@@ -1616,12 +1616,7 @@ fn inv_v38_d05_dual_channel_intent_session_control_mcp_and_builtin_slash() -> Te
     })
     .to_string();
     mock.push(MockReply::Text(intent_rotate)); // Front-door classifier
-    mock.push(MockReply::Text(serde_json::to_string(
-        &EpochCapsuleDigest {
-            goal: "Start Phase B".into(),
-            ..EpochCapsuleDigest::default()
-        },
-    )?)); // Capsule generation
+    // The empty first epoch uses an offline capsule and consumes no model response.
     mock.push(MockReply::Text("carry_over_done".into())); // Turn in Epoch 2
 
     let before_carry = mock.captured_len();
@@ -1642,6 +1637,19 @@ fn inv_v38_d05_dual_channel_intent_session_control_mcp_and_builtin_slash() -> Te
         return Err("ListContextEpochs failed".into());
     };
     let after_reqs = mock.captured_since(before_carry);
+    assert_eq!(after_reqs.len(), 2);
+    assert!(
+        after_reqs[0]
+            .to_string()
+            .contains("Classify session rotation")
+    );
+    assert!(after_reqs[1].to_string().contains("carry-over-task-v38"));
+    let deltas = query_stream_events_json(&daemon.db_path(), &sid)?;
+    assert!(deltas.iter().any(|event| {
+        serde_json::from_str::<Value>(event).is_ok_and(|v| {
+            v["delta"]["kind"] == "text_delta" && v["delta"]["delta"] == "carry_over_done"
+        })
+    }));
     assert_eq!(
         active_epoch_for(&epochs, &bot_id)?.epoch_no,
         2,

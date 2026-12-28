@@ -30,8 +30,12 @@ pub(super) struct PersistentOpenCode {
 
 /// Maps Hexagon's 4-tier `SessionPermissionMode` to OpenCode ACP mode identifiers.
 #[must_use]
-pub const fn mode_id_for_permission(_: SessionPermissionMode, bound: bool) -> &'static str {
-    if bound { "default" } else { "plan" }
+pub const fn mode_id_for_permission(mode: SessionPermissionMode, bound: bool) -> &'static str {
+    if bound && !matches!(mode, SessionPermissionMode::ReadOnlyPlan) {
+        "default"
+    } else {
+        "plan"
+    }
 }
 
 /// Injects `clientCapabilities.auth.terminal = true` into ACP `initialize` without `fs`/`terminal`.
@@ -144,9 +148,15 @@ impl<H: NativeHost> Run<'_, H> {
         self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
             .await?;
         let r = self.oc_reply(id).await?;
-        (r.get("error").is_none() && r.get("result").is_some())
-            .then_some(())
-            .ok_or(Denied)
+        (r.get("error").is_none()
+            && r.get("result").is_some()
+            && (method != "session/set_mode"
+                || super::gemini::valid_mode_ack(
+                    &r["result"],
+                    params["modeId"].as_str().ok_or(Denied)?,
+                )))
+        .then_some(())
+        .ok_or(Denied)
     }
 
     pub(super) async fn opencode_open(
@@ -206,15 +216,15 @@ impl<H: NativeHost> Run<'_, H> {
         }
         let mode = mode_id_for_permission(self.binding().mode(), self.binding().workspace_bound);
         let avail = res["modes"]["availableModes"].as_array();
-        if res["modes"]["currentModeId"] != mode
-            && avail.is_some_and(|a| a.iter().any(|v| v == mode || v["id"] == mode))
+        let current = res["modes"]["currentModeId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or(Denied)?;
+        if current != mode && avail.is_some_and(|a| a.iter().any(|v| v == mode || v["id"] == mode))
         {
             let p = json!({"sessionId":self.id,"modeId":mode});
             self.oc_set(&mut wire, "session/set_mode", p).await?;
-        } else if res["modes"]["currentModeId"]
-            .as_str()
-            .is_some_and(|current| current != mode)
-        {
+        } else if current != mode {
             return Err(Denied);
         }
         let prompt = rpc_val(n2.ok_or(Denied)?)?;
@@ -235,28 +245,14 @@ impl<H: NativeHost> Run<'_, H> {
         used: &mut HashMap<String, bool>,
     ) -> Result<()> {
         let (p, call, id) = (&v["params"], &v["params"]["toolCall"], &v["id"]);
-        let floor = match call["kind"].as_str() {
-            Some("read" | "search") => ToolRiskClass::ReadOnlyProbe,
-            Some("edit" | "move") => ToolRiskClass::WorkspaceWrite,
-            Some("execute")
-                if ["command", "cmd", "CommandLine"].iter().any(|k| {
-                    call["rawInput"][*k]
-                        .as_str()
-                        .is_some_and(super::gemini::status_probe)
-                }) =>
-            {
-                ToolRiskClass::ReadOnlyProbe
-            }
-            Some("execute") => ToolRiskClass::CommandExec,
-            Some("delete") => ToolRiskClass::DestructiveMutation,
-            _ => ToolRiskClass::ExternalSideEffect,
-        };
+        let floor = self.binding().acp_floor(call);
         let opts = p["options"].as_array().map_or(&[][..], Vec::as_slice);
         let selected = if p["sessionId"] == self.id
             && let Ok(cid) = identifier(&call["toolCallId"])
             && (used.len() < MAX_CALLS || used.contains_key(cid))
             && used.insert(cid.to_owned(), false).is_none()
             && call["rawInput"].is_object()
+            && self.binding().acp_writable(call, floor)
             && let Some(allow) = pick_opt(opts, "allow_once")
             && let Some(risk) = self.permit_with_risk(id, p, floor).await?
         {
@@ -314,6 +310,11 @@ impl<H: NativeHost> Run<'_, H> {
                 return Err(AgentError::Incompatible);
             }
             let upd = &v["params"]["update"];
+            self.tool_observed |= v["method"] == "session/request_permission"
+                || matches!(
+                    upd["sessionUpdate"].as_str(),
+                    Some("tool_call" | "tool_call_update")
+                );
             if v["method"] == "session/update"
                 && v["params"]["sessionId"] == self.id
                 && upd["sessionUpdate"] == "tool_call_update"
@@ -365,7 +366,8 @@ impl<H: NativeHost> Run<'_, H> {
                     }
                     Payload::Terminal(Stop::Completed) => return Ok(()),
                     Payload::Terminal(Stop::Truncated) if !self.text.is_empty() => return Ok(()),
-                    Payload::Terminal(_) => return Err(Unavailable),
+                    Payload::Terminal(Stop::Failed(signal)) => return self.failed_signal(&signal),
+                    Payload::Terminal(_) => return Err(Denied),
                     _ => {}
                 }
             }

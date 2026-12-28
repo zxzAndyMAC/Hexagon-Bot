@@ -614,7 +614,7 @@ read -r _init
 echo '{{"id":1,"result":{{}}}}'
 read -r _inited
 read -r _thread
-echo '{{"id":2,"result":{{"thread":{{"id":"th-d65"}}}}}}'
+echo '{{"id":2,"result":{{"approvalsReviewer":"user","sandbox":{{"type":"readOnly","networkAccess":false}},"thread":{{"id":"th-d65"}}}}}}'
 read -r _turn
 echo '{{"id":3,"result":{{"turn":{{"id":"tu-d65"}}}}}}'
 echo '{{"method":"error","params":{{"threadId":"th-d65","turnId":"tu-d65","willRetry":true}}}}'
@@ -1368,7 +1368,7 @@ fn config_without_model_is_not_a_model_id() {
         );
         let args: Vec<_> = command.get_args().collect();
         assert_eq!(
-            &args[..7],
+            &args[..9],
             &[
                 "app-server",
                 "--listen",
@@ -1376,9 +1376,135 @@ fn config_without_model_is_not_a_model_id() {
                 "--disable",
                 "plugins",
                 "--disable",
-                "apps"
+                "apps",
+                "--disable",
+                "unbounded_connection_retries"
             ]
         );
-        assert_eq!(&args[7..], expected.as_slice());
+        assert_eq!(&args[9..], expected.as_slice());
+    }
+}
+
+#[test]
+fn v44_explicit_mode_echo_cannot_contradict_plan() {
+    use serde_json::json;
+    for res in [
+        json!(null),
+        json!({"currentModeId":"default"}),
+        json!({"modeId":null}),
+        json!({"modes":{"currentModeId":"auto"}}),
+    ] {
+        assert!(!gemini::valid_mode_ack(&res, "plan"));
+    }
+    for res in [json!({}), json!({"currentModeId":"plan"})] {
+        assert!(gemini::valid_mode_ack(&res, "plan"));
+    }
+}
+
+impl crate::RuntimeHost for AcpUnitPort {
+    fn timestamp(&self) -> hex_core::TimestampMs {
+        hex_core::TimestampMs::ZERO
+    }
+    fn commit(
+        &mut self,
+        _: &hex_core::SwitchoverState,
+        _: &[hex_core::DomainEffect],
+        _: Option<&Event>,
+    ) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn v44_driver_and_backend_cannot_override_route_mode() -> Check {
+    use hex_core as c;
+    for mode in [c::ExecutionMode::Opaque, c::ExecutionMode::HostMediated] {
+        let (_dir, _install, host) = AcpTestHost::new("exit 1", vec![])?;
+        let (spec, mut port) = host
+            .acp_open_state
+            .into_inner()
+            .map_err(|_| Denied)?
+            .ok_or(Denied)?;
+        let uid = |n| c::UuidV7::from_parts(72, n, [7; 8]);
+        let slot = c::FallbackSlot {
+            backend_id: spec.backend.id,
+            model_id: "fixture".into(),
+            pool_id: c::PoolId::new("test"),
+            effort: None,
+            permission_profile: None,
+            context_window_tokens: 4096,
+            allowed_data_egress: c::DataEgressScope::Unrestricted,
+            capabilities: c::CapabilityMask::all(),
+        };
+        let chain = c::FallbackChain::new(
+            c::FallbackChainId::from_uuid(uid(22)),
+            c::Revision::initial(),
+            vec![slot],
+            c::SwitchoverPolicy::default(),
+        );
+        let token = &spec.fence.token;
+        let state = c::SwitchoverState::new(
+            token.session_id,
+            token.bot_id,
+            token.turn_id,
+            token.epoch,
+            chain,
+            mode,
+        );
+        let mut lane = crate::TurnRuntime::new(state);
+        lane.control(&mut port, c::DecisionInput::Start)?;
+        let account = crate::Attribution {
+            record_id: c::UsageRecordId::from_uuid(uid(23)),
+            account: None,
+            workspace: None,
+            domain: "generation".into(),
+            billing: c::BillingMode::UnknownPricing,
+        };
+        // The actual driver is host-mediated and the backend is opaque. Neither can set the expectation.
+        assert!(matches!(
+            lane.open(
+                &mut port,
+                &crate::FakeAgentBackend::quota_429(1),
+                spec,
+                account
+            ),
+            Err(Denied)
+        ));
+        assert!(port.claimed.is_none() && port.queue.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn v44_only_availability_errors_enable_switching() {
+    use codex_app_server::service_error;
+    use serde_json::json;
+    for code in [
+        "badRequest",
+        "unauthorized",
+        "inferenceHookDenied",
+        "sandboxError",
+        "bioPolicy",
+        "other",
+        "future",
+    ] {
+        assert_eq!(service_error(&json!({"codexErrorInfo":code})), Denied);
+    }
+    assert_eq!(
+        service_error(&json!({"codexErrorInfo":"modelNotFound"})),
+        Unavailable
+    );
+    assert_eq!(
+        service_error(&json!({"codexErrorInfo":"rateLimitExceeded"})),
+        AgentError::Budget
+    );
+    for status in [401, 403, 429, 503] {
+        for error in [json!({"httpStatusCode":status}), json!({"code":status})] {
+            assert_eq!(service_error(&error) == Unavailable, status == 503);
+        }
+        let err = service_error(
+            &json!({"codexErrorInfo":{"httpConnectionFailed":{"httpStatusCode":status}}}),
+        );
+        assert_eq!(err == Unavailable, status == 503);
     }
 }

@@ -2549,7 +2549,7 @@ fn serve_one_models_catalog(listener: &TcpListener) -> std::result::Result<(), S
     if !headers.starts_with("get /v1/models ") {
         return Err(format!("expected GET /v1/models, got: {headers}"));
     }
-    let body = r#"{"data":[{"id":"lab-chat"}]}"#;
+    let body = r#"{"data":[{"id":"lab-chat","max_output_tokens":2048}]}"#;
     let resp = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
@@ -2766,7 +2766,7 @@ fn cold_start_default_auto_and_manual_compact_use_active_online_route_without_re
     };
     let sid = session.session_id.clone();
 
-    let wait_idle = |client: &mut Client| -> TestResult<CanonicalSessionSnapshot> {
+    let wait_idle = |client: &mut Client, stage: u8| -> TestResult<CanonicalSessionSnapshot> {
         let deadline = Instant::now() + Duration::from_secs(6);
         loop {
             let R::SessionLoaded { snapshot } = q_call(
@@ -2784,7 +2784,12 @@ fn cold_start_default_auto_and_manual_compact_use_active_online_route_without_re
                 return Ok(*snapshot);
             }
             if Instant::now() >= deadline {
-                return Err("turn idle timeout".into());
+                return Err(format!(
+                    "turn idle timeout {stage}, entries={} active={}",
+                    snapshot.entries.len(),
+                    snapshot.active_turns.len()
+                )
+                .into());
             }
             thread::sleep(Duration::from_millis(15));
         }
@@ -2828,8 +2833,9 @@ fn cold_start_default_auto_and_manual_compact_use_active_online_route_without_re
         },
     )?;
     let turn1_reply = "<proposed_plan>\n# Cold Start Ship\n1. Verify active route fallback\n2. Verify drift CAS\n</proposed_plan>";
-    let _ = serve_one_sse_capture_body(&listener, turn1_reply)?;
-    let snap1 = wait_idle(&mut client)?;
+    let _ =
+        serve_one_sse_capture_body(&listener, turn1_reply).map_err(|e| format!("turn1: {e}"))?;
+    let snap1 = wait_idle(&mut client, 1)?;
     let plan = snap1.proposed_plans.last().ok_or("missing plan")?.clone();
     let A::ProposedPlanReviewed { plan: approved } = c_call(
         &mut client,
@@ -2880,17 +2886,17 @@ fn cold_start_default_auto_and_manual_compact_use_active_online_route_without_re
     let cold_fast_clone = cold_fast_json.clone();
     let l_fast = listener.try_clone()?;
     let srv_fast = thread::spawn(move || -> std::result::Result<(String, String), String> {
-        let p1 =
-            serve_one_sse_capture_body(&l_fast, &cold_fast_clone).map_err(|e| e.to_string())?;
+        let p1 = serve_one_sse_capture_body(&l_fast, &cold_fast_clone)
+            .map_err(|e| format!("fast compact: {e}"))?;
         let p2 = serve_one_sse_capture_body(&l_fast, "Turn 2 acknowledged.")
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| format!("fast turn: {e}"))?;
         Ok((p1, p2))
     });
     let _ = c_call(
         &mut client,
         C::SendMessage {
             session_id: sid.clone(),
-            text: "Proceed after cold auto-compact.".into(),
+            text: "Proceed with the next step.".into(),
             attachments: vec![],
             mentions: vec![],
             override_backend_id: None,
@@ -2902,7 +2908,8 @@ fn cold_start_default_auto_and_manual_compact_use_active_online_route_without_re
         },
     )?;
     let (compact_post1, turn2_post) = srv_fast.join().map_err(|_| "srv_fast")??;
-    let snap2 = wait_idle(&mut client)?;
+    assert!(!compact_post1.contains("Classify session rotation"));
+    let snap2 = wait_idle(&mut client, 2)?;
     let compact_req1: serde_json::Value = serde_json::from_str(&compact_post1)?;
     assert_eq!(compact_req1["model"], "lab-chat");
     assert!(
@@ -2959,8 +2966,9 @@ fn cold_start_default_auto_and_manual_compact_use_active_online_route_without_re
     let _ = serve_one_sse_capture_body(
         &listener,
         &"Verbose Turn 3 assistant evidence block for automatic timeout test. ".repeat(45),
-    )?;
-    let snap3 = wait_idle(&mut client)?;
+    )
+    .map_err(|e| format!("turn3: {e}"))?;
+    let snap3 = wait_idle(&mut client, 3)?;
     let _ = c_call(
         &mut client,
         C::SetContextPolicy {
@@ -3034,7 +3042,7 @@ fn cold_start_default_auto_and_manual_compact_use_active_online_route_without_re
         send_elapsed < Duration::from_millis(750),
         "cold-start default automatic compaction waited past 120ms cutoff: {send_elapsed:?}"
     );
-    let _snap4 = wait_idle(&mut client)?;
+    let _snap4 = wait_idle(&mut client, 4)?;
     let (through_after_timeout, offline_after_timeout): (i64, String) = {
         let conn = Connection::open(&db_path)?;
         conn.query_row(
@@ -3049,7 +3057,10 @@ fn cold_start_default_auto_and_manual_compact_use_active_online_route_without_re
         !offline_after_timeout.contains("\"approved_plan_ref\""),
         "timeout must degrade from 6-field semantic JSON to offline fallback digest"
     );
-    srv_timeout.join().map_err(|_| "srv_timeout")??;
+    srv_timeout
+        .join()
+        .map_err(|_| "srv_timeout")?
+        .map_err(|e| format!("timeout: {e}"))?;
     thread::sleep(Duration::from_millis(40));
     let body_after_late: String = {
         let conn = Connection::open(&db_path)?;
@@ -3066,7 +3077,7 @@ fn cold_start_default_auto_and_manual_compact_use_active_online_route_without_re
 
     // 3) Cold-start default automatic compaction mid-compaction Plan advance -> short CAS tx
     //    intercepts drift with 0 writes (invoked via default production host entry, ZERO bypass).
-    {
+    let (drift_db, drift_state) = {
         let conn = Connection::open(&db_path)?;
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.execute(
@@ -3078,7 +3089,28 @@ fn cold_start_default_auto_and_manual_compact_use_active_online_route_without_re
                 bot_id.as_str()
             ],
         )?;
-    }
+        // Rewinding the summary also invalidates the idle turn's precomputed candidate.
+        speculative::invalidate_session(&conn, &sid)?;
+        let stale: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM speculative_compactions WHERE session_id=?1)",
+            [sid.as_str()],
+            |r| r.get(0),
+        )?;
+        assert!(!stale, "rewound fixture must have no speculative candidate");
+        let state = conn.query_row(
+            "SELECT s.through_seq,e.boundary_seq,e.compaction_count,
+                    EXISTS(SELECT 1 FROM route_bindings JOIN service_models USING(service,model) WHERE model='lab-chat'),
+                    p.source_through_seq,p.masked_through_seq
+             FROM context_summaries s JOIN bot_context_epochs e
+               ON e.session_id=s.session AND e.bot_id=s.bot AND e.status='active'
+             LEFT JOIN speculative_compactions p ON p.session_id=s.session AND p.bot_id=s.bot
+             WHERE s.session=?1 AND s.bot=?2",
+            rusqlite::params![sid.as_str(), bot_id.as_str()],
+            |r| Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,bool>(3)?,
+                r.get::<_,Option<i64>>(4)?,r.get::<_,Option<i64>>(5)?)),
+        )?;
+        (conn, state)
+    };
     let db_path_drift = db_path.clone();
     let sid_drift = sid.clone();
     let plan_drift = approved.plan_id.clone();
@@ -3124,7 +3156,9 @@ fn cold_start_default_auto_and_manual_compact_use_active_online_route_without_re
     });
     // `LoadSession` invokes `context::refresh_instructions(k, s, &sid)` -> `automatic_with_kernel`
     // directly with `k: &Kernel` outside any write tx.
-    let R::SessionLoaded { .. } = q_call(
+    let R::SessionLoaded {
+        snapshot: drift_snapshot,
+    } = q_call(
         &mut client,
         Q::LoadSession {
             session_id: sid.clone(),
@@ -3135,7 +3169,23 @@ fn cold_start_default_auto_and_manual_compact_use_active_online_route_without_re
     else {
         return Err("load drift".into());
     };
-    srv_drift.join().map_err(|_| "srv_drift")??;
+    srv_drift
+        .join()
+        .map_err(|_| "srv_drift")?
+        .map_err(|e| {
+            let after = drift_db.query_row(
+                "SELECT s.through_seq,p.source_through_seq FROM context_summaries s
+                 LEFT JOIN speculative_compactions p ON p.session_id=s.session AND p.bot_id=s.bot
+                 WHERE s.session=?1 AND s.bot=?2",
+                rusqlite::params![sid.as_str(), bot_id.as_str()],
+                |r| Ok((r.get::<_,i64>(0)?,r.get::<_,Option<i64>>(1)?)),
+            ).ok();
+            let usage = drift_snapshot.context_usage.map(|u| (
+                u.used_tokens.get(), u.working_budget_tokens.map(|w| w.get()), u.auto_compact_threshold_pct,
+                u.breakdown.map(|b| (b.conversation.get(), b.output_reserve.get())),
+            ));
+            format!("plan drift: {e}, cursor/boundary/count/route/spec/mask={drift_state:?}, after={after:?}, seq={} running={} usage={usage:?}", drift_snapshot.summary.last_seq.get(), drift_snapshot.summary.is_running)
+        })?;
     assert!(
         drift_applied.load(Ordering::SeqCst),
         "mid-compaction plan step CAS must advance w3_plans.epoch"
@@ -3245,7 +3295,10 @@ fn cold_start_default_auto_and_manual_compact_use_active_online_route_without_re
     else {
         return Err("load seq drift".into());
     };
-    srv_seq.join().map_err(|_| "srv_seq")??;
+    srv_seq
+        .join()
+        .map_err(|_| "srv_seq")?
+        .map_err(|e| format!("seq drift: {e}"))?;
     assert!(
         seq_drift_applied.load(Ordering::SeqCst),
         "mid-compaction last_seq advance and fresh speculative row insert must succeed"
@@ -3308,7 +3361,10 @@ fn cold_start_default_auto_and_manual_compact_use_active_online_route_without_re
     else {
         return Err("manual compact via active route".into());
     };
-    let manual_post = srv_manual.join().map_err(|_| "srv_manual")??;
+    let manual_post = srv_manual
+        .join()
+        .map_err(|_| "srv_manual")?
+        .map_err(|e| format!("manual: {e}"))?;
     let manual_req: serde_json::Value = serde_json::from_str(&manual_post)?;
     assert_eq!(manual_req["model"], "lab-chat");
     assert!(manual_req.get("tools").is_none());

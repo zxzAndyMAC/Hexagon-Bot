@@ -158,6 +158,8 @@ fn inv_tos_05_codex_explicit_sandbox_and_no_escalation() {
         "never",
         "workspace-write",
         "read-only",
+        "approvalsReviewer",
+        "unbounded_connection_retries",
         "developerInstructions",
         ".hexagon/**",
         "grantRoot",

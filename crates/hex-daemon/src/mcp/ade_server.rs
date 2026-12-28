@@ -6,7 +6,7 @@ use super::cred_free_bridge::mint_session_token;
 use crate::hooks::{run_ade_post_tool, run_ade_pre_tool};
 use crate::transport::wire::ask_wizard::{self, ade::Binding as AskBinding};
 use crate::transport::wire::{AdeWorkRoot, browser_tools, effective_session_permission};
-use crate::{Error, Result, auth::workspace, pty::proc_host::ManagedProcHost, store::Store};
+use crate::{Error, Result, pty::proc_host::ManagedProcHost, store::Store};
 use browser_tools::TOOL_BROWSER_INTERACT;
 use hex_core::SessionPermissionMode as CoreMode;
 use hex_protocol::{BotId, SessionId, WorkspaceScopeId};
@@ -46,7 +46,12 @@ pub struct AdeMcpSessionBinding {
 pub(crate) type ApproveMcp =
     Arc<dyn Fn(&str, bool, CoreMode, &AtomicBool) -> Result<()> + Send + Sync>;
 
+pub(crate) type ControlledExecutor =
+    Arc<dyn Fn(&str, &Value, &AtomicBool) -> Result<String> + Send + Sync>;
+
 pub struct AdeMcpServer {
+    controlled: Option<(Vec<hex_agent::ToolDefinition>, ControlledExecutor)>,
+    pub(super) observed: Arc<AtomicBool>,
     group_coord: Option<GroupCoordBinding>,
     ask: Option<AskBinding>,
     approve_mcp: Option<ApproveMcp>,
@@ -71,25 +76,8 @@ impl AdeMcpServer {
         proc_host: Arc<ManagedProcHost>,
         browser: Arc<AdeBrowserGateway>,
     ) -> Result<Self> {
-        let canonical = binding.workspace_path.canonicalize()?;
-        let fp = workspace::fingerprint(&canonical)?;
-        let work_root = AdeWorkRoot::from_verified(
-            binding.session_id.clone(),
-            binding.workspace_scope_id.clone(),
-            binding.generation.clone(),
-            fp,
-            canonical.clone(),
-        )?;
-        let chk = work_root.clone();
-        store.db.call(move |db| chk.check(db))?;
-        let external = store
-            .external_route(binding.session_id.as_str(), None)
-            .ok()
-            .filter(|r| {
-                r.scope == binding.workspace_scope_id
-                    && r.generation == binding.generation
-                    && r.path == canonical
-            });
+        let (binding, work_root) = binding.verify(&store)?;
+        let external = binding.external(&store, None).ok();
         let mut server = Self::new_session_control(store, binding.session_id.clone(), None)?;
         server.surface = if external
             .as_ref()
@@ -101,10 +89,7 @@ impl AdeMcpServer {
         };
         server.group_coord = GroupCoordBinding::single(&server.store, &binding.session_id);
         server.external = external;
-        server.binding = AdeMcpSessionBinding {
-            workspace_path: canonical,
-            ..binding
-        };
+        server.binding = binding;
         server.work_root = Some(work_root);
         server.proc_host = Some(proc_host);
         server.browser = Some(browser);
@@ -116,13 +101,21 @@ impl AdeMcpServer {
         binding: AdeMcpSessionBinding,
         bot: BotId,
         approve: ApproveMcp,
+        controlled: Option<(Vec<hex_agent::ToolDefinition>, ControlledExecutor)>,
     ) -> Result<Self> {
-        let route = store.external_route(binding.session_id.as_str(), Some(bot.clone()))?;
-        if route.scope != binding.workspace_scope_id
-            || route.generation != binding.generation
-            || route.path != binding.workspace_path
-            || store.external_rows(&route)?.is_empty()
-        {
+        if let Some(controlled) = controlled {
+            // Never expose proc_start or external servers as alternative command channels.
+            let mut server =
+                Self::new_session_control(store, binding.session_id.clone(), Some(bot))?;
+            let (binding, root) = binding.verify(&server.store)?;
+            server.work_root = Some(root);
+            server.binding = binding;
+            server.surface = AdeToolSurface::ControlledCodexWorkspace;
+            server.controlled = Some(controlled);
+            return Ok(server);
+        }
+        let route = binding.external(&store, Some(bot.clone()))?;
+        if store.external_rows(&route)?.is_empty() {
             return Err(Error::Denied);
         }
         let mut server = Self::new(
@@ -155,6 +148,8 @@ impl AdeMcpServer {
         Ok(Self {
             group_coord,
             surface: AdeToolSurface::SessionControlOnly,
+            controlled: None,
+            observed: Arc::default(),
             external: None,
             ask: AskBinding::capture(&store, &session_id, bot_id.as_ref()),
             approve_mcp: None,
@@ -197,19 +192,12 @@ impl AdeMcpServer {
         }
     }
 
-    pub fn handle_jsonrpc_line(&self, line: &str) -> String {
-        if line.len() > MAX_ADE_MCP_LINE_BYTES {
-            return rpc_err(Value::Null, -32600, "Request exceeds 64 KiB bound");
-        }
-        let Ok(req) = serde_json::from_str::<Value>(line) else {
-            return rpc_err(Value::Null, -32700, "Malformed JSON");
-        };
-        let id = req["id"].clone();
+    pub(super) fn respond(&self, req: &Value, id: Value) -> String {
         let Some(method) = req["method"].as_str().filter(|_| req["jsonrpc"] == "2.0") else {
             return rpc_err(id, -32600, "Invalid JSON-RPC 2.0 request");
         };
         let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
-        if self.verify_auth(&req, &params).is_err() {
+        if self.verify_auth(req, &params).is_err() {
             return rpc_err(id, -32001, "Unauthorized ADE MCP session token");
         }
         match method {
@@ -220,6 +208,13 @@ impl AdeMcpServer {
             "tools/list" => {
                 let mut tools =
                     super::exposure::ade_tools(self.surface, &self.store, self.external.as_ref());
+                if let Some((definitions, _)) = &self.controlled {
+                    tools.extend(
+                        definitions
+                            .iter()
+                            .map(|t| json!({"name":t.name,"inputSchema":t.schema})),
+                    );
+                }
                 if self.coordinator(&params).is_some() {
                     tools.extend(GroupCoordBinding::definitions());
                 }
@@ -244,16 +239,8 @@ impl AdeMcpServer {
             .filter(|ask| ask.allowed(&self.store, &self.binding, params))
     }
 
-    fn scope_ok(&self, obj: &Value) -> bool {
-        let eq = |k: &str, want: &str| obj.get(k).is_none_or(|v| v.as_str() == Some(want));
-        let scope = self.binding.workspace_scope_id.as_str();
-        eq("session_id", self.binding.session_id.as_str())
-            && (self.surface == AdeToolSurface::SessionControlOnly
-                || eq("workspace_scope_id", scope))
-    }
-
     fn verify_auth(&self, req: &Value, params: &Value) -> Result<()> {
-        if self.is_revoked() || !self.scope_ok(params) {
+        if self.is_revoked() || !self.binding.scope_ok(self.surface, params) {
             return Err(Error::Denied);
         }
         let supplied = params["_meta"]["auth_token"]
@@ -270,6 +257,7 @@ impl AdeMcpServer {
     }
 
     fn handle_tool_call(&self, id: Value, params: &Value) -> String {
+        self.observed.store(true, Ordering::Release);
         let Some(name) = params.get("name").and_then(Value::as_str) else {
             return rpc_err(id, -32602, "Missing tool name");
         };
@@ -280,7 +268,9 @@ impl AdeMcpServer {
         if !args.is_object() {
             return rpc_err(id, -32602, "Tool arguments must be a JSON object");
         }
-        if !self.scope_ok(&args) {
+        if !self.binding.scope_ok(self.surface, &args)
+            || args.to_string().contains(self.auth_token())
+        {
             return rpc_err(id, -32001, "Cross-session or cross-workspace call denied");
         }
         if GroupCoordBinding::is_group_tool(name) {
@@ -297,8 +287,11 @@ impl AdeMcpServer {
             return self.format_tool_result(id, ask.call(&self.store, &self.revoked, args));
         }
         if self.surface == AdeToolSurface::SessionControlOnly
-            || (self.surface == AdeToolSurface::FullWorkspaceWithExternalMcp
-                && SESSION_CONTROL_MCP_TOOLS.contains(&name))
+            || (matches!(
+                self.surface,
+                AdeToolSurface::FullWorkspaceWithExternalMcp
+                    | AdeToolSurface::ControlledCodexWorkspace
+            ) && SESSION_CONTROL_MCP_TOOLS.contains(&name))
         {
             let out = super::dispatch_session_control_mcp(
                 &self.store,
@@ -308,6 +301,14 @@ impl AdeMcpServer {
                 &args,
             );
             return self.format_tool_result(id, out);
+        }
+        if let Some((definitions, execute)) = &self.controlled {
+            if !definitions.iter().any(|t| t.name == name) || self.is_revoked() {
+                return rpc_err(id, -32003, "Workspace tool unavailable");
+            }
+            let result = execute(name, &args, &self.revoked)
+                .map_err(|_| (-32003, "Workspace action denied or failed".to_owned()));
+            return self.format_tool_result(id, result);
         }
         let external = self.external.is_some() && super::exposure::is_mcp_meta_tool(name);
         if !external && !ADE_MCP_TOOLS.contains(&name) {
@@ -344,7 +345,7 @@ impl AdeMcpServer {
             Ok(res) => res,
             Err(reason) => return rpc_err(id, -32003, &self.scrub(&reason)),
         };
-        if !effective_args.is_object() || !self.scope_ok(&effective_args) {
+        if !effective_args.is_object() || !self.binding.scope_ok(self.surface, &effective_args) {
             return rpc_err(id, -32001, "Rewritten tool arguments failed scope check");
         }
         let mut out = self.dispatch_tool(name, &effective_args, mode, &args);

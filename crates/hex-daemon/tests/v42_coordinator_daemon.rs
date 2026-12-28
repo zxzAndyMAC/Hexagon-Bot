@@ -1635,7 +1635,9 @@ for line in sys.stdin:
             sw=config["sandbox_workspace_write"]
             assert sw["network_access"] is False
             policy.update(type="workspaceWrite",excludeTmpdirEnvVar=sw["exclude_tmpdir_env_var"],excludeSlashTmp=sw["exclude_slash_tmp"],writableRoots=[os.getcwd().replace("/private/tmp/","/tmp/")])
-        send(id=v["id"],result=dict(thread=dict(id="bound"),sandbox=policy,approvalPolicy=p["approvalPolicy"],cwd=os.getcwd()))
+        assert p["approvalsReviewer"]=="user"
+        send(method="mcpServer/startupStatus/updated",params=dict(name="ade",status="ready"))
+        send(id=v["id"],result=dict(thread=dict(id="bound"),approvalsReviewer="user",sandbox=policy,approvalPolicy=p["approvalPolicy"],cwd=os.getcwd()))
     elif method=="turn/start":
         p=v["params"]
         assert "additionalContext" not in p

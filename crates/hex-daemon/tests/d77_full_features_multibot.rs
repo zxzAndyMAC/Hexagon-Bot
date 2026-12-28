@@ -639,7 +639,11 @@ echo started >> "__LOG__"
 while IFS= read -r line; do
   case "$line" in
     *'"method":"initialize"'*) echo '{"id":1,"result":{"userAgent":"codex-d77"}}';;
-    *'"method":"thread/start"'*) echo '{"id":2,"result":{"thread":{"id":"th-d77"}}}';;
+    *'"method":"thread/start"'*)
+      case "$line" in
+        *'"mcp_servers":{"ade":'*) echo '{"method":"mcpServer/startupStatus/updated","params":{"name":"ade","status":"ready"}}' ;;
+      esac
+      echo '{"id":2,"result":{"thread":{"id":"th-d77"}}}';;
     *'"method":"turn/start"'*)
       echo '{"id":3,"result":{"turn":{"id":"turn-1"}}}'
       echo '{"method":"item/agentMessage/delta","params":{"threadId":"th-d77","turnId":"turn-1","delta":"foreground"}}'
@@ -837,7 +841,29 @@ exit 1
     else {
         return Err("offer".into());
     };
-    assert_eq!(bot.fallback_chain_id, hired_bot.fallback_chain_id);
+    assert_ne!(bot.fallback_chain_id, hired_bot.fallback_chain_id);
+    let R::FallbackChainList { chains } = query(&mut c, Q::ListFallbackChains)? else {
+        return Err("missing chains".into());
+    };
+    let original = chains
+        .iter()
+        .find(|chain| chain.chain_id == hired_bot.fallback_chain_id)
+        .ok_or("original")?;
+    let cloned = chains
+        .iter()
+        .find(|chain| chain.chain_id == bot.fallback_chain_id)
+        .ok_or("clone")?;
+    assert!(!original.shared && !cloned.shared);
+    assert_eq!(original.slots, cloned.slots);
+    let R::BotList { bots } = query(&mut c, Q::ListBots)? else {
+        return Err("missing bots".into());
+    };
+    for expected in [&hired_bot, &bot] {
+        assert!(
+            bots.iter().any(|b| b.bot_id == expected.bot_id
+                && b.fallback_chain_id == expected.fallback_chain_id)
+        );
+    }
     assert!(!launches.exists());
     let sid = create_session(
         &mut c,
@@ -1397,7 +1423,9 @@ while IFS= read -r line; do
       printf '{"id":%s,"result":{"userAgent":"codex-dual"}}\n' "$id"
       ;;
     *'"method":"thread/start"'*)
-      printf '{"id":%s,"result":{"thread":{"id":"th-dual"}}}\n' "$id"
+      case "$line" in *'"sandbox":"workspace-write"'*) sb='{"type":"workspaceWrite","networkAccess":false,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true}';; *) sb='{"type":"readOnly","networkAccess":false}';; esac
+      echo '{"method":"mcpServer/startupStatus/updated","params":{"name":"ade","status":"ready"}}'
+      printf '{"id":%s,"result":{"approvalsReviewer":"user","sandbox":'"$sb"',"thread":{"id":"th-dual"}}}\n' "$id"
       ;;
     *'"method":"turn/start"'*)
       printf '{"id":%s,"result":{"turn":{"id":"turn-1"}}}\n' "$id"
@@ -1575,7 +1603,9 @@ while IFS= read -r line; do
       printf '{"id":%s,"result":{"userAgent":"codex-att"}}\n' "$id"
       ;;
     *'"method":"thread/start"'*)
-      printf '{"id":%s,"result":{"thread":{"id":"th-att"}}}\n' "$id"
+      case "$line" in *'"sandbox":"workspace-write"'*) sb='{"type":"workspaceWrite","networkAccess":false,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true}';; *) sb='{"type":"readOnly","networkAccess":false}';; esac
+      echo '{"method":"mcpServer/startupStatus/updated","params":{"name":"ade","status":"ready"}}'
+      printf '{"id":%s,"result":{"approvalsReviewer":"user","sandbox":'"$sb"',"thread":{"id":"th-att"}}}\n' "$id"
       ;;
     *'"method":"turn/start"'*)
       printf '%s\n' "$line" >> "__CODEX_LOG__"
@@ -1994,7 +2024,9 @@ while IFS= read -r line; do
       printf '{"id":%s,"result":{"userAgent":"codex-eff"}}\n' "$id"
       ;;
     *'"method":"thread/start"'*)
-      printf '{"id":%s,"result":{"thread":{"id":"th-eff"}}}\n' "$id"
+      case "$line" in *'"sandbox":"workspace-write"'*) sb='{"type":"workspaceWrite","networkAccess":false,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true}';; *) sb='{"type":"readOnly","networkAccess":false}';; esac
+      echo '{"method":"mcpServer/startupStatus/updated","params":{"name":"ade","status":"ready"}}'
+      printf '{"id":%s,"result":{"approvalsReviewer":"user","sandbox":'"$sb"',"thread":{"id":"th-eff"}}}\n' "$id"
       ;;
     *'"method":"turn/start"'*)
       printf '{"id":%s,"result":{"turn":{"id":"turn-1"}}}\n' "$id"
@@ -2106,7 +2138,9 @@ while IFS= read -r line; do
       printf '{"id":%s,"result":{"userAgent":"codex-t1"}}\n' "$id"
       ;;
     *'"method":"thread/start"'*)
-      printf '{"id":%s,"result":{"thread":{"id":"th-t1"}}}\n' "$id"
+      case "$line" in *'"sandbox":"workspace-write"'*) sb='{"type":"workspaceWrite","networkAccess":false,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true}';; *) sb='{"type":"readOnly","networkAccess":false}';; esac
+      echo '{"method":"mcpServer/startupStatus/updated","params":{"name":"ade","status":"ready"}}'
+      printf '{"id":%s,"result":{"approvalsReviewer":"user","sandbox":'"$sb"',"thread":{"id":"th-t1"}}}\n' "$id"
       ;;
     *'"method":"turn/start"'*)
       printf '%s\n' "$line" >> "__LOG__"
@@ -2259,7 +2293,10 @@ while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
   case "$line" in
     *'"method":"initialize"'*) printf '{"id":%s,"result":{"userAgent":"codex"}}\n' "$id" ;;
-    *'"method":"thread/start"'*) printf '{"id":%s,"result":{"thread":{"id":"th-neg"}}}\n' "$id" ;;
+    *'"method":"thread/start"'*)
+      case "$line" in *'"sandbox":"workspace-write"'*) sb='{"type":"workspaceWrite","networkAccess":false,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true}';; *) sb='{"type":"readOnly","networkAccess":false}';; esac
+      echo '{"method":"mcpServer/startupStatus/updated","params":{"name":"ade","status":"ready"}}'
+      printf '{"id":%s,"result":{"approvalsReviewer":"user","sandbox":'"$sb"',"thread":{"id":"th-neg"}}}\n' "$id" ;;
     *'"method":"turn/start"'*)
       printf '{"id":%s,"result":{"turn":{"id":"turn-1"}}}\n' "$id"
       printf '{"method":"item/agentMessage/delta","params":{"threadId":"th-neg","turnId":"turn-1","delta":"should-not-run"}}\n'
@@ -2388,8 +2425,8 @@ done
 /// D77-2 Hardening:
 /// - Part A (INV-UNKNOWN escalated floor): Codex `commandExecution` claims read-only
 ///   `commandActions` (`floor == ReadOnlyProbe`), host `classify` escalates `touch escalated.txt`
-///   to `CommandExec`, human approves, then Codex crashes BEFORE `item/completed` -> MUST enter
-///   `PausedUnknownSideEffect` (never silently Idle!).
+///   to `CommandExec` and denies the direct request. Codex crashes during the approved ADE
+///   command after the file appears, so the turn MUST enter `PausedUnknownSideEffect`.
 /// - Part B (Crash-restart `preserve_terminal` + `turns.status = 'live'`): Simulate daemon crash
 ///   with `live_grants.phase = 'draining'` and `turns.status = 'live'`, restart daemon so
 ///   `Active::preserve_terminal` runs, verify `ListNeedsYou` surfaces `RecoveryCheckpoint`, and
@@ -2410,7 +2447,10 @@ while IFS= read -r line; do
       printf '{"id":%s,"result":{"userAgent":"codex-d77-2c"}}\n' "$id"
       ;;
     *'"method":"thread/start"'*)
-      printf '{"id":%s,"result":{"thread":{"id":"th-2c"}}}\n' "$id"
+      case "$line" in *'"sandbox":"workspace-write"'*) sb='{"type":"workspaceWrite","networkAccess":false,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true}';; *) sb='{"type":"readOnly","networkAccess":false}';; esac
+      ade=$(printf '%s' "$line" | /usr/bin/python3 -IBc 'import json,sys; print(json.load(sys.stdin)["params"]["config"]["mcp_servers"]["ade"]["command"])')
+      echo '{"method":"mcpServer/startupStatus/updated","params":{"name":"ade","status":"ready"}}'
+      printf '{"id":%s,"result":{"approvalsReviewer":"user","sandbox":'"$sb"',"thread":{"id":"th-2c"}}}\n' "$id"
       ;;
     *'"method":"turn/start"'*)
       printf '{"id":%s,"result":{"turn":{"id":"turn-1"}}}\n' "$id"
@@ -2420,8 +2460,12 @@ while IFS= read -r line; do
           printf '{"method":"item/commandExecution/requestApproval","id":77,"params":{"threadId":"th-2c","turnId":"turn-1","itemId":"cmd-esc","command":"touch escalated.txt","commandActions":[{"type":"read"}]}}\n'
           IFS= read -r resp || exit 91
           case "$resp" in
-            *'"decision":"accept"'*) touch escalated.txt; exit 43 ;;
+            *'"decision":"decline"'*) ;;
+            *) exit 94 ;;
           esac
+          printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_shell","arguments":{"command":"touch escalated.txt && sleep 5"}}}' | "$ade" >/dev/null &
+          while [ ! -f escalated.txt ]; do sleep 0.02; done
+          exit 43
           ;;
         *)
           printf '{"method":"item/agentMessage/delta","params":{"threadId":"th-2c","turnId":"turn-1","delta":"post-preserve-ok"}}\n'
@@ -2454,7 +2498,7 @@ done
     )?;
     set_l1(&mut c, &sid)?;
 
-    // Part A: escalated floor (`ReadOnlyProbe` -> `CommandExec`) crash before `item/completed`
+    // Part A: escalated floor (`ReadOnlyProbe` -> `CommandExec`) crash before ADE completion
     // MUST enter `PausedUnknownSideEffect`!
     let t1 = send_msg(&mut c, &sid, "ESCALATED_READ_FLOOR_CRASH", vec![], vec![])?[0].clone();
     let (aid, entry, tool_name) = wait_approval(&mut c, &sid, &[])?;
@@ -2467,6 +2511,7 @@ done
         ToolApprovalResolution::ApprovedOnce,
     )?;
     let snap = wait_snapshot_settled(&mut c, &sid)?;
+    assert!(repo.join("escalated.txt").is_file());
     assert!(
         snap.active_turns
             .iter()

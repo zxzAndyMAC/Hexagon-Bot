@@ -133,6 +133,90 @@ fn acp_option<'a>(options: &'a [Value], kind: &str) -> Option<&'a str> {
         .then_some(id)
 }
 
+// ACP permits an empty acknowledgement. Any explicit mode echo has to agree.
+pub(super) fn valid_mode_ack(result: &Value, mode: &str) -> bool {
+    result.is_object()
+        && result.get("currentModeId").is_none_or(|v| v == mode)
+        && result.get("modeId").is_none_or(|v| v == mode)
+        && result
+            .get("modes")
+            .is_none_or(|m| m["currentModeId"] == mode)
+}
+
+impl NativeBinding {
+    pub(super) fn acp_floor(&self, call: &Value) -> ToolRiskClass {
+        match call["kind"].as_str() {
+            Some("read" | "search") => ToolRiskClass::ReadOnlyProbe,
+            Some("edit" | "move") => ToolRiskClass::WorkspaceWrite,
+            Some("execute")
+                if [
+                    "command",
+                    "cmd",
+                    "CommandLine",
+                    "commandLine",
+                    "command_line",
+                ]
+                .iter()
+                .any(|k| call["rawInput"][*k].as_str().is_some_and(status_probe)) =>
+            {
+                ToolRiskClass::ReadOnlyProbe
+            }
+            Some("execute") => ToolRiskClass::CommandExec,
+            Some("delete") => ToolRiskClass::DestructiveMutation,
+            Some("other" | "mcp")
+                if self.ade.is_some()
+                    && call["name"]
+                        .as_str()
+                        .and_then(|n| n.strip_prefix("mcp__ade__"))
+                        .is_some_and(|n| {
+                            matches!(
+                                n,
+                                "group_list_members"
+                                    | "group_list_tasks"
+                                    | "group_create_task"
+                                    | "group_delegate_bot"
+                                    | "group_update_task"
+                                    | "hex_session_rotate"
+                                    | "hex_session_policy_set"
+                            )
+                        }) =>
+            {
+                ToolRiskClass::ReadOnlyProbe
+            }
+            _ => ToolRiskClass::ExternalSideEffect,
+        }
+    }
+    pub(super) fn acp_writable(&self, call: &Value, floor: ToolRiskClass) -> bool {
+        let locations = call["locations"].as_array().map_or(&[][..], Vec::as_slice);
+        if call["kind"] == "edit" {
+            let mut targets = [
+                "file_path",
+                "path",
+                "Path",
+                "FilePath",
+                "filePath",
+                "file",
+                "TargetFile",
+                "targetFile",
+                "target_file",
+                "absolutePath",
+                "absolute_path",
+                "AbsolutePath",
+                "directory",
+                "Directory",
+            ]
+            .iter()
+            .filter_map(|k| call["rawInput"].get(k))
+            .chain(locations.iter().map(|l| &l["path"]))
+            .peekable();
+            (targets.peek().is_some() || self.may_mutate(floor, None))
+                && targets.all(|target| self.may_mutate(floor, target.as_str()))
+        } else {
+            self.may_mutate(floor, None)
+        }
+    }
+}
+
 impl<H: NativeHost> Run<'_, H> {
     async fn handshake_response(&mut self, id: u64) -> Result<Value> {
         loop {
@@ -229,7 +313,7 @@ impl<H: NativeHost> Run<'_, H> {
         {
             let id = wire.steer.reserve_id()?;
             self.send(json!({"jsonrpc":"2.0","id":id,"method":"session/set_model","params":{"sessionId":self.id,"modelId":model}})).await?;
-            self.check_setting(id).await?;
+            self.check_setting(id, None).await?;
         }
         // Only Agy has a separate bound plan handshake. The host enforces every write.
         let mode = if self.binding().workspace_bound
@@ -240,14 +324,11 @@ impl<H: NativeHost> Run<'_, H> {
         } else {
             "default"
         };
-        let require_explicit_current = !self.binding().workspace_bound;
-        let needs_switch = if require_explicit_current {
-            r["modes"]["currentModeId"]
-                .as_str()
-                .is_some_and(|current| current != mode)
-        } else {
-            r["modes"]["currentModeId"] != mode
-        };
+        let needs_switch = r["modes"]["currentModeId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or(Denied)?
+            != mode;
         if needs_switch
             && r["modes"]["availableModes"]
                 .as_array()
@@ -255,8 +336,8 @@ impl<H: NativeHost> Run<'_, H> {
         {
             let id = wire.steer.reserve_id()?;
             self.send(json!({"jsonrpc":"2.0","id":id,"method":"session/set_mode","params":{"sessionId":self.id,"modeId":mode}})).await?;
-            self.check_setting(id).await?;
-        } else if needs_switch && r["modes"]["currentModeId"].is_string() {
+            self.check_setting(id, Some(mode)).await?;
+        } else if needs_switch {
             return Err(Denied);
         }
         Ok(PersistentAcp {
@@ -269,9 +350,12 @@ impl<H: NativeHost> Run<'_, H> {
         })
     }
 
-    async fn check_setting(&mut self, id: u64) -> Result<()> {
+    async fn check_setting(&mut self, id: u64, mode: Option<&str>) -> Result<()> {
         let response = self.handshake_response(id).await?;
-        if response.get("error").is_some() || response.get("result").is_none() {
+        if response.get("error").is_some()
+            || response.get("result").is_none()
+            || mode.is_some_and(|m| !valid_mode_ack(&response["result"], m))
+        {
             return Err(Denied);
         }
         Ok(())
@@ -304,13 +388,15 @@ impl<H: NativeHost> Run<'_, H> {
         }
         if used.insert(cid.to_owned(), AcpCall::Retired) == Some(AcpCall::Pending) {
             let direct = self.in_flight_direct_effects.remove(cid);
+            let completed = direct && status == "completed";
+            // As in Codex, settle the keyed write before the generic post hook consumes it.
+            if completed {
+                self.host().on_direct_effect_settled(cid);
+            }
             if status != "cancelled" {
                 self.host().on_tool_result(cid, status == "failed")?;
             }
-            if direct && status == "completed" {
-                self.host().on_direct_effect_settled(cid);
-                return Ok(true);
-            }
+            return Ok(completed);
         }
         Ok(false)
     }
@@ -323,22 +409,8 @@ impl<H: NativeHost> Run<'_, H> {
         let p = &v["params"];
         let call = &p["toolCall"];
         let id = &v["id"];
-        let floor = match call["kind"].as_str() {
-            Some("read" | "search") => ToolRiskClass::ReadOnlyProbe,
-            Some("edit" | "move") => ToolRiskClass::WorkspaceWrite,
-            Some("execute")
-                if ["command", "cmd", "CommandLine"]
-                    .iter()
-                    .any(|k| call["rawInput"][*k].as_str().is_some_and(status_probe)) =>
-            {
-                ToolRiskClass::ReadOnlyProbe
-            }
-            Some("execute") => ToolRiskClass::CommandExec,
-            Some("delete") => ToolRiskClass::DestructiveMutation,
-            _ => ToolRiskClass::ExternalSideEffect,
-        };
+        let floor = self.binding().acp_floor(call);
         let options = p["options"].as_array().map_or(&[][..], Vec::as_slice);
-        let locations = call["locations"].as_array().map_or(&[][..], Vec::as_slice);
         let location_only = (floor == ToolRiskClass::ReadOnlyProbe
             || (call["kind"] == "edit"
                 && call["content"].as_array().is_some_and(|parts| {
@@ -353,28 +425,7 @@ impl<H: NativeHost> Run<'_, H> {
                         .iter()
                         .all(|l| l["path"].as_str().is_some_and(|s| !s.is_empty()))
             });
-        let writable = if call["kind"] == "edit" {
-            let mut targets = [
-                "file_path",
-                "path",
-                "Path",
-                "FilePath",
-                "filePath",
-                "file",
-                "TargetFile",
-                "AbsolutePath",
-                "directory",
-                "Directory",
-            ]
-            .iter()
-            .filter_map(|k| call["rawInput"].get(k))
-            .chain(locations.iter().map(|l| &l["path"]))
-            .peekable();
-            (targets.peek().is_some() || self.binding().may_mutate(floor, None))
-                && targets.all(|target| self.binding().may_mutate(floor, target.as_str()))
-        } else {
-            self.binding().may_mutate(floor, None)
-        };
+        let writable = self.binding().acp_writable(call, floor);
         let selected = if p["sessionId"] == self.id
             && let Ok(cid) = acp_identifier(&call["toolCallId"])
             // Reusing a pending ID makes any later completion ambiguous.
@@ -493,6 +544,11 @@ impl<H: NativeHost> Run<'_, H> {
             if v["jsonrpc"] != "2.0" {
                 return Err(AgentError::Incompatible);
             }
+            self.tool_observed |= v["method"] == "session/request_permission"
+                || matches!(
+                    v["params"]["update"]["sessionUpdate"].as_str(),
+                    Some("tool_call" | "tool_call_update")
+                );
             if self.settle_acp_update(&v, &mut state.used_calls)? {
                 approved_effects_completed += 1;
             }
@@ -577,7 +633,8 @@ impl<H: NativeHost> Run<'_, H> {
                             approved_effects_completed,
                         );
                     }
-                    Payload::Terminal(_) => return Err(Unavailable),
+                    Payload::Terminal(Stop::Failed(signal)) => return self.failed_signal(&signal),
+                    Payload::Terminal(_) => return Err(Denied),
                     _ => {}
                 }
             }

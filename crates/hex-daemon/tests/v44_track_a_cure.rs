@@ -1,0 +1,419 @@
+#![forbid(unsafe_code)]
+//! Native foreground routes over real UDS, app-server, ADE and ACP boundaries.
+use hex_daemon::{
+    auth::AppKey,
+    transport::{Client, Reply, Request},
+};
+use hex_protocol::{
+    CommandRequest as C, CommandResponse as A, QueryRequest as Q, QueryResponse as R, *,
+};
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    thread,
+    time::{Duration, Instant},
+};
+
+type Test<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+fn id() -> String {
+    uuid::Uuid::now_v7().to_string()
+}
+fn digest(value: &impl serde::Serialize) -> Test<[u8; 32]> {
+    Ok(*hex_core::sha256(&serde_json::to_vec(value)?).as_bytes())
+}
+const DRIVER: &str = r#"import json,sys,subprocess,pathlib,os
+home=pathlib.Path.home()
+mode=(home/'mode').read_text()
+def emit(**d): print(json.dumps(dict(jsonrpc='2.0',**d)))
+def permit(name,args,kind='other',want='yes'):
+ meta=dict(antigravity=dict(autoReview=dict(mode='auto',decision='allow',trigger=dict(type='edit',detail='file'))))
+ tc=dict(toolCallId=name,kind=kind,sessionUpdate='tool_call',name=name,args=args,rawInput=args,_meta=meta)
+ opts=[dict(kind=k+'_once',optionId=i) for k,i in [('allow','yes'),('reject','no')]]
+ emit(id=name,method='session/request_permission',params=dict(sessionId='agy',toolCall=tc,options=opts,_meta=meta))
+ assert json.loads(next(sys.stdin))['result']['outcome']['optionId']==want
+def call(name,args,ok=True):
+ if acp and name.startswith('group_'): permit('mcp__ade__'+name,args)
+ def line(**d):return json.dumps(dict(jsonrpc='2.0',**d))+'\n'
+ data=line(method='notifications/initialized')+line(id=12,method='tools/call',params=dict(name=name,arguments=args))
+ r=json.loads(subprocess.check_output([ade],input=data,text=True,timeout=10))
+ assert r['id']==12 and ('error' not in r)==ok,(name,r)
+ if ok:return r['result']['content'][0]['text']
+for row in sys.stdin:
+ v=json.loads(row); m=v.get('method'); p=v.get('params',{}); out={}
+ if 'id' not in v:continue
+ if m=='initialize':out=dict(protocolVersion=1,agentCapabilities=dict(loadSession=True))
+ if m in ('session/new','session/load'):
+    acp=True; ade=p['mcpServers'][0]['command']
+    out=dict(sessionId='agy',modes=dict(currentModeId='default'))
+ if m in ('thread/start','thread/resume'):
+    acp=False; server=p['config']['mcp_servers']['ade']; ade=server['command']
+    assert server['enabled'] and p['approvalsReviewer']=='user' and p['sandbox']=='read-only'
+    if m=='thread/start':assert 'mcp__ade__apply_patch' in p['developerInstructions']
+    else:assert 'developerInstructions' not in p
+    out=dict(thread=dict(id='lead'),approvalsReviewer='auto_review' if mode=='reviewer' else 'user',sandbox=dict(type='readOnly',networkAccess=False))
+    emit(id=v['id'],result=out)
+    if mode!='timeout':emit(method='mcpServer/startupStatus/updated',params=dict(name='ade',threadId='lead',status='ready'))
+    continue
+ if m in ('turn/start','session/prompt'):
+    text='done'
+    if not acp:
+        assert p['approvalsReviewer']=='user' and p['sandboxPolicy']==dict(type='readOnly',networkAccess=False)
+        emit(id=v['id'],result=dict(turn=dict(id='active')))
+        ctx=dict(threadId='lead',turnId='active')
+        if mode in ('reviewer','timeout'): (home/'unexpected').touch()
+        if mode=='quota':
+            emit(method='error',params=dict(ctx,willRetry=True,error=dict(codexErrorInfo='rateLimitExceeded')))
+            continue
+        if mode=='retry':
+            for t in ['hookPrompt','contextCompaction','enteredReviewMode','exitedReviewMode']:emit(method='item/started',params=dict(ctx,item=dict(type=t)))
+            for i in range(4):emit(method='error',params=dict(threadId='lead',turnId=None,willRetry=True))
+            continue
+        if mode=='crash':
+            pathlib.Path('changed.txt').write_text('proof')
+            emit(method='item/agentMessage/delta',params=dict(ctx,delta='partial evidence'))
+            emit(method='error',params=dict(ctx,willRetry=False))
+            continue
+        if mode=='patch':
+            req=json.dumps(dict(jsonrpc='2.0',method='tools/list',id=4))+chr(10)
+            tools=json.loads(subprocess.check_output([ade],input=req,text=True))['result']['tools']
+            names={t['name'] for t in tools}
+            assert {'apply_patch','run_shell'} <= names and not {'hex_proc_start','mcp_invoke','tool_search'} & names
+            emit(method='mcpServer/elicitation/request',id=70,params=dict(ctx,serverName='other',mode='form',requestedSchema=dict(type='object',properties={})))
+            assert 'error' in json.loads(next(sys.stdin))
+            for n,a in [('apply_patch',dict(op='create',rel_path=x,content='x')) for x in ['.env','.hexagon/hooks.json','link','broken','alias/file','../escape']]+[('run_shell',dict(command='cat .env'))]:
+                call(n,a,False)
+            for x in ['denied','once','grant','reuse']:
+                files=[dict(op='create',rel_path=x,content='data')]
+                if x=='once':files+=[dict(op='modify',rel_path='old',hunks=[dict(old_lines=['before'],new_lines=['after'])])]
+                call('apply_patch',dict(files=files),x!='denied')
+            batch=[dict(op='create',rel_path='batch'+str(i),content='data') for i in range(9)]
+            call('apply_patch',dict(files=batch[:8]+[dict(op='create',rel_path='.hexagon/private',content='bad')]),False)
+            call('apply_patch',dict(files=batch),False)
+            call('run_shell',dict(command='echo hello > shell'),False)
+            call('run_shell',dict(command='printf hello > approved'))
+            call('run_shell',dict(command='printf reused > approved2'))
+            call('run_shell',dict(command='rm -r approved'),False)
+            for path in ['.env','link','broken','alias/file','.hexagon/config']:
+                call('run_shell',dict(command='echo nope > '+path),False)
+            call('apply_patch',dict(rel_path='.env',op='create',content='bad'),False)
+    if acp and mode in ('auto','controlled'):
+        permit('write_to_file',dict(targetFile=mode,codeContent='data',TargetLintErrorIds=[],Classification='code',Importance=1),'edit')
+        pathlib.Path(mode).write_text('data')
+        emit(method='session/update',params=dict(sessionId='agy',update=dict(sessionUpdate='tool_call_update',toolCallId='write_to_file',status='completed')))
+    if mode.startswith('team') and not (home/mode).exists():
+        assert acp==(mode=='team-agy')
+        (home/mode).touch()
+        if acp:
+            permit('mcp__other__group_list_tasks',{},want='no')
+            permit('mcp__ade__group_update_task',{},want='no')
+        else:
+            emit(method='mcpServer/elicitation/request',id=71,params=dict(ctx,serverName='ade',mode='form',message='Continue?',requestedSchema=dict(type='object',properties={})))
+            assert json.loads(next(sys.stdin))['result']['action']=='accept'
+        task=json.loads(call('group_create_task',dict(title='Review',delegate=False)))
+        call('group_delegate_bot',dict(task_id=task['task_id'],target_bot_id=(home/'owners').read_text().splitlines()[0],instruction='Review'))
+    if acp:
+        with (home/'prompts').open('a') as f:print(mode,file=f)
+        emit(method='session/update',params=dict(sessionId='agy',update=dict(sessionUpdate='agent_message_chunk',content=dict(type='text',text='backup'))))
+        out=dict(stopReason='end_turn')
+    else:
+        emit(method='item/agentMessage/delta',params=dict(ctx,delta=text))
+        emit(method='turn/completed',params=dict(threadId='lead',turn=dict(id='active',status='completed')))
+        continue
+ emit(id=v['id'],result=out)
+"#;
+#[test]
+fn v44_real_ade_approvals_shadow_failover_and_five_member_teams() -> Test {
+    let temp = tempfile::tempdir_in("/private/tmp")?;
+    use std::os::unix::fs::DirBuilderExt;
+    let home = temp.path();
+    fs::set_permissions(home, fs::Permissions::from_mode(0o700))?;
+    for dir in [".local/bin", ".hexagon/v2/run", ".codex", "repo"] {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(home.join(dir))?;
+    }
+    fs::write(
+        home.join(".codex/models_cache.json"),
+        r#"{"models":[{"slug":"gpt-5.4","priority":1}]}"#,
+    )?;
+    fs::write(home.join("mock.py"), DRIVER)?;
+    for (name, version) in [("codex", "codex-cli 0.180.0"), ("agy", "1.6.4")] {
+        let bin = home.join(".local/bin").join(name);
+        let stub = format!(
+            r#"#!/bin/sh
+case "$1" in
+--version) echo "{version}"; exit 0;;
+--help) printf 'exec\napp-server\n'; exit 0;;
+login) echo "Logged in using ChatGPT"; exit 0;;
+models) echo default; exit 0;;
+esac
+exec /usr/bin/python3 -IBu "$HOME/mock.py" 2>>"$HOME/fixture-error"
+"#
+        );
+        fs::write(&bin, stub)?;
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700))?;
+        let mut probe = std::process::Command::new(bin);
+        let out = probe.env_clear().arg("--version").output()?;
+        assert!(out.status.success());
+    }
+    let run = home.join(".hexagon/v2/run");
+    let dir = run.clone();
+    let services = hex_daemon::transport::HostServices::default().with_home_dir(home.to_owned());
+    let server = thread::spawn(move || hex_daemon::transport::serve_host(&dir, [43; 32], services));
+    let start = Instant::now();
+    let mut c = loop {
+        if let Ok(c) = Client::connect(&run.join("daemon.sock"), &AppKey::new([43; 32])) {
+            break c;
+        }
+        assert!(start.elapsed() < Duration::from_secs(15));
+        thread::sleep(Duration::from_millis(25));
+    };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Test {
+        macro_rules! call {
+            ($op:ident $args:tt) => {{
+                match c.ping(ClientFrame::Command{request_id:id().into(),command:C::$op $args})? {
+                    ServerFrame::CommandAck {result,..}=>result,
+                    frame=>return Err(format!("{frame:?}").into())
+                }
+            }};
+            ($op:ident $args:tt => $reply:ident.$field:ident) => {{
+                let A::$reply{$field,..}=call!($op $args) else{return Err(stringify!($op).into())};
+                $field
+            }};
+        }
+        macro_rules! get {
+            ($query:expr => $reply:ident.$field:ident) => {{
+                match c.ping(ClientFrame::Query {
+                    request_id: id().into(),
+                    query: $query,
+                })? {
+                    ServerFrame::QueryResult {
+                        result: R::$reply { $field, .. },
+                        ..
+                    } => $field,
+                    frame => return Err(format!("{frame:?}").into()),
+                }
+            }};
+        }
+        macro_rules! attest {
+            ($kind:expr,$target:expr,$rev:expr,$resource:expr,$decision:expr) => {{
+                let Reply::ApprovalAttested(grant) = c.request(&Request::AttestHumanApproval {
+                    kind: $kind.into(),
+                    target_id: $target.into(),
+                    expected_rev_or_pin: $rev,
+                    resource_digest: $resource,
+                    decision_digest: digest(&$decision)?,
+                })?
+                else {
+                    return Err("attestation denied".into());
+                };
+                ApprovalReceiptId::new(grant.to_string())
+            }};
+        }
+        let (first, next) = loop {
+            let backends = get!(Q::ListBackends{kind_filter:None} => BackendList.backends);
+            let slot = |name: &str, model: &str| {
+                backends
+                    .iter()
+                    .find(|b| b.display_name == name && b.capabilities.streaming)
+                    .map(|b| FallbackSlot {
+                        backend_id: b.backend_id.clone(),
+                        model_id: model.into(),
+                        effort: None,
+                        permission_profile: None,
+                        health: FallbackSlotHealth::Ready,
+                    })
+            };
+            if let (Some(a), Some(b)) = (slot("codex", "gpt-5.4"), slot("agy", "default")) {
+                break (a, b);
+            }
+            assert!(start.elapsed() < Duration::from_secs(25), "{backends:?}");
+            thread::sleep(Duration::from_millis(50));
+        };
+        let scope = call!(BindWorkspacePath {raw_path:home.join("repo").display().to_string()} => WorkspaceBound.scope);
+        let mut bots = vec![];
+        for name in ["Lead", "Design", "Build", "Review", "Test"] {
+            let mut slots = vec![next.clone()];
+            if bots.is_empty() {
+                slots.insert(0, first.clone());
+            }
+            let chain = call!(UpsertFallbackChain {chain_id:None,name:name.into(),shared:true,slots} => FallbackChainSaved.chain);
+            let bot = call!(UpsertBot {
+                bot_id:None,display_name:name.into(),color_token:"teal".into(),
+                soul_markdown:format!("Identity {name}"),fallback_chain_id:chain.chain_id,
+                tool_permissions:ToolPermissionProfile::StandardWorkspace,
+                default_workspace_id:None,capability_overrides:None,look_around:None
+            } => BotSaved.bot);
+            bots.push(bot.bot_id);
+        }
+        let lead = bots[0].clone();
+        fs::write(home.join("owners"), bots[1].as_str())?;
+        let group = call!(UpsertGroup {
+            group_id:None,display_name:"Team".into(),color_token:"indigo".into(),member_bot_ids:bots,
+            policy:GroupPolicy {routing_mode:GroupRoutingMode::LeadBot{lead_bot_id:lead.clone()},max_bot_hops:2}
+        } => GroupSaved.group);
+        let group = SessionTarget::GroupChat {
+            group_id: group.group_id,
+        };
+        let direct = SessionTarget::DirectBot {
+            bot_id: lead.clone(),
+        };
+        let repo = home.join("repo");
+        fs::write(repo.join("old"), "before\n")?;
+        fs::write(repo.join(".env"), "blocked")?;
+        fs::create_dir(repo.join("real"))?;
+        for (src, dst) in [("old", "link"), ("absent", "broken"), ("real", "alias")] {
+            std::os::unix::fs::symlink(src, repo.join(dst))?;
+        }
+        let cases = "patch crash retry reviewer timeout quota team-codex team-agy controlled auto";
+        for mode in cases.split_whitespace() {
+            let acp = matches!(mode, "controlled" | "auto" | "team-agy");
+            let target = if mode.starts_with("team") {
+                group.clone()
+            } else {
+                direct.clone()
+            };
+            let session = call!(CreateSession {target,workspace:scope.clone(),title:None,is_instant:false} => SessionCreated.session);
+            let sid = session.session_id.clone();
+            let (permission, grant) = if mode == "auto" {
+                let settings = get!(Q::GetAppSettings => AppSettings.settings);
+                let patch = AppSettingsPatch {
+                    default_autonomy_tier: Some(AutonomyTier::L2),
+                    ..Default::default()
+                };
+                let k = "UpdateAppSettings";
+                let d = digest(&settings)?;
+                let pin = hex_core::ContentDigest::from_bytes(d).to_hex();
+                let grant = attest!(k, "global_app_settings", pin, d, (k, &patch));
+                let _ = call! {UpdateAppSettings {patch,host_approval_receipt_id:Some(grant)}};
+                let k = "SetSessionPermissionMode";
+                let m = SessionPermissionMode::WorkspaceAuto;
+                let rev = session.updated_at_ms.get().to_string();
+                let hash = digest(&(
+                    &sid,
+                    &session.target,
+                    &session.workspace,
+                    session.permission_mode,
+                ))?;
+                let grant = attest!(k, sid.as_str(), rev, hash, (k, &sid, m));
+                (m, Some(grant))
+            } else {
+                (SessionPermissionMode::ControlledApproval, None)
+            };
+            let _ = call! {SetSessionPermissionMode {session_id:sid.clone(),mode:permission,host_approval_receipt_id:grant}};
+            fs::write(home.join("mode"), mode)?;
+            fs::write(home.join("prompts"), "")?;
+            let dispatched_turn_ids = call!(SendMessage {
+                session_id:sid.clone(),text:mode.into(),attachments:vec![],mentions:vec![],
+                override_backend_id:acp.then(||next.backend_id.clone()),override_model_id:acp.then(||"default".into()),
+                reply_to:None,attachment_tokens:vec![],reply_target:None,diff_annotations:vec![]
+            } => MessageAccepted.dispatched_turn_ids);
+            let turn = dispatched_turn_ids.first().ok_or("turn")?;
+            use ToolApprovalResolution::*;
+            let mut approvals = match mode {
+                "patch" => vec![
+                    ("denied", Rejected),
+                    ("once, old", ApprovedOnce),
+                    ("grant", ApprovedSession),
+                    ("(+1 more)", Rejected),
+                    ("echo hello", Rejected),
+                    ("printf hello", ApprovedSession),
+                    ("rm -r approved", Rejected),
+                ],
+                "controlled" => vec![("controlled", ApprovedOnce)],
+                _ => vec![],
+            }
+            .into_iter();
+            let start = Instant::now();
+            let entries = loop {
+                let errors = fs::read_to_string(home.join("fixture-error")).unwrap_or_default();
+                assert!(errors.is_empty(), "{mode} {errors}");
+                let snapshot = get!(Q::LoadSession{session_id:sid.clone(),since_seq:None,limit:None} => SessionLoaded.snapshot);
+                // A delegation can briefly leave no active turn before the specialist or join starts.
+                let joined = !mode.starts_with("team")
+                    || snapshot
+                        .entries
+                        .iter()
+                        .filter(|e| matches!(e.kind, TimelineEntryKind::AssistantMessage { .. }))
+                        .count()
+                        >= 3;
+                if !snapshot.summary.is_running && joined {
+                    break snapshot.entries;
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(20),
+                    "{mode} {:?}",
+                    snapshot.entries
+                );
+                let pending = get!(Q::ListNeedsYou{workspace_scope_id:None,include_resolved:false} => NeedsYouList.entries);
+                for e in pending {
+                    let NeedsYouDetail::ToolApproval {
+                        session_id,
+                        approval_id,
+                        target,
+                        ..
+                    } = &e.detail
+                    else {
+                        continue;
+                    };
+                    if session_id != &sid {
+                        continue;
+                    }
+                    let (want, res) = approvals.next().ok_or("unexpected approval")?;
+                    assert!(
+                        e.requires_host_approval_receipt && target.contains(want),
+                        "{target}"
+                    );
+                    let kind = "ResolveToolApproval";
+                    let rev = e.rev.get().to_string();
+                    let choice = (kind, &sid, approval_id, res, None::<&String>);
+                    let receipt = if res == Rejected {
+                        None
+                    } else {
+                        Some(attest! {kind,approval_id.as_str(),rev,digest(&e)?,choice})
+                    };
+                    let _ = call! {ResolveToolApproval {session_id:sid.clone(),approval_id:approval_id.clone(),resolution:res,note:None,host_approval_receipt_id:receipt}};
+                }
+                thread::sleep(Duration::from_millis(25));
+            };
+            assert_eq!(approvals.len(), 0, "{mode} {entries:?}");
+            let log = serde_json::to_string(&entries)?;
+            let prompts = fs::read_to_string(home.join("prompts"))?;
+            if !acp && !matches!(mode, "retry" | "timeout") && !mode.starts_with("team") {
+                assert!(prompts.is_empty(), "{mode} {log}");
+            }
+            match mode{
+                "patch"=>{
+                    assert!(!repo.join("batch0").exists()&&!repo.join("denied").exists()&&!repo.join("shell").exists()&&!repo.join("real/file").exists()&&!repo.join("absent").exists());
+                    for name in ["once","grant","reuse"]{assert_eq!(fs::read_to_string(repo.join(name))?,"data");}
+                    assert_eq!(fs::read_to_string(repo.join("approved"))?,"hello");
+                    assert_eq!(fs::read_to_string(repo.join("approved2"))?,"reused");
+                    assert_eq!(fs::read_to_string(repo.join(".env"))?,"blocked");
+                    assert_eq!(fs::read_to_string(repo.join("old"))?,"after\n");
+                    let diff=get!(Q::GetTurnDiff{session_id:sid.clone(),turn_id:Some(turn.clone())} => TurnDiff.diff);
+                    assert!(!log.contains(".env")&&!log.contains(".hexagon/private"));
+                    let sha=diff.files.into_iter().find(|f|f.relative_path=="old").and_then(|f|f.current_sha256).ok_or("hunk")?;
+                    let _=call!{RevertTurnHunk {session_id:sid,turn_id:turn.clone(),rel_path:"old".into(),hunk_index:0,expected_sha256:sha}};
+                    assert_eq!(fs::read_to_string(repo.join("old"))?,"before\n");
+                    let _=call!{RotateContextEpoch {command_id:id().into(),session_id:session.session_id.clone(),scope:EpochRotationScope::SingleBot{bot_id:lead.clone()},inherit_mode:EpochInheritMode::MemoryOnly,focus_hint:None,trigger_source:EpochTriggerSource::ManualUi,carry_over_prompt:None}};
+                    let epochs=get!(Q::ListContextEpochs{session_id:session.session_id,include_archived:true} => ContextEpochList.epochs);
+                    assert!(epochs.iter().any(|e|e.epoch_no==1 && e.created_at_ms==session.created_at_ms));
+                }
+                "crash"=>assert!(log.contains("Turn failed after modifying workspace files (1): changed.txt")&&entries.iter().any(|e|matches!(&e.kind,TimelineEntryKind::AssistantMessage{text,tool_receipts,..} if text.contains("partial evidence")&&tool_receipts.iter().any(|r|r.tool_name=="native_write"&&r.status==ToolExecutionStatus::Committed))),"{log}"),
+                "retry"=>assert!(log.contains("backup")&&log.contains("switchover")&&start.elapsed()<Duration::from_secs(15),"{log}"),
+                "timeout"|"reviewer"|"quota"=>assert!(!home.join("unexpected").exists()&&!log.contains("\"done\"")),
+                "auto"|"controlled"=>assert_eq!(fs::read_to_string(repo.join(mode))?,"data"),
+                _=>{
+                    let tasks=get!(Q::ListGroupTasks{session_id:Some(sid),group_id:None,include_closed:true,limit:None,offset:None} => GroupTaskList.tasks);
+                    assert!(!tasks.is_empty()&&prompts.contains(mode),"{log}");
+                }
+            }
+        }
+        Ok(())
+    }));
+    c.request(&Request::Shutdown)?;
+    server.join().map_err(|_| "host")??;
+    result.unwrap_or_else(|e| std::panic::resume_unwind(e))
+}

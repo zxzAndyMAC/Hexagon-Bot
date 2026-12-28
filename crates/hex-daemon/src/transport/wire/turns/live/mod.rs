@@ -320,7 +320,10 @@ impl Workers {
                 reply.send(Err(Error::Stale));
             }
             if let Err(error) = run_result {
-                let custom = worker_error_message(&error);
+                let custom = host
+                    .native_failure_notice
+                    .take()
+                    .or_else(|| worker_error_message(&error));
                 worker.fail_with_message(host.lane, worker_error_code(&error), custom)
             } else if let Some(next) = host.lane.next.take() {
                 if next.check_relay(&worker.store).is_ok()
@@ -428,6 +431,7 @@ struct Host {
     emitted_tool_receipts: std::sync::Arc<std::sync::Mutex<Vec<ToolReceiptSummary>>>,
     shadow: tools::patch_tool::TurnShadowTracker,
     shadow_boundary: Option<TurnShadowBoundary>,
+    native_failure_notice: Option<String>,
     round_index: u32,
     direct_call_ids: std::collections::HashSet<String>,
     projected_calls: std::collections::HashMap<String, String>,
@@ -1860,6 +1864,7 @@ impl Host {
             emitted_tool_receipts: Default::default(),
             shadow: Default::default(),
             shadow_boundary: None,
+            native_failure_notice: None,
             native_spawn_attempted: false,
             round_index: 0,
             direct_call_ids: Default::default(),
@@ -2008,6 +2013,13 @@ impl Host {
                     },
                 )
                 .map_err(|_| Error::Stale)?;
+            let target = runtime
+                .state()
+                .pending_target_slot()
+                .and_then(|i| runtime.state().chain().slot(i))
+                .ok_or(Error::Stale)?;
+            let target_id = target.backend_id;
+            require(self.lane.active.summary.backend_id.as_str() == target_id.to_string())?;
             let next_route = self
                 .rt
                 .providers
@@ -2018,6 +2030,16 @@ impl Host {
             runtime
                 .control(self, Input::Activate)
                 .map_err(|_| Error::Stale)?;
+            require(runtime.state().active_backend_id() == Some(target_id))?;
+            let mode = if next_route.native().is_some() {
+                core::ExecutionMode::Opaque
+            } else {
+                core::ExecutionMode::HostMediated
+            };
+            runtime
+                .bind_switched_mode(mode)
+                .map_err(|_| Error::Denied)?;
+            self.lane.state = runtime.state().clone();
             prompt = self.imported.take().ok_or(Error::Stale)?;
             if let Some(reply) = manual {
                 self.acknowledge_switch(reply);
@@ -2395,7 +2417,11 @@ impl Host {
             "Approved provider",
             transport,
             slot.capabilities,
-            driver.mode(),
+            if native {
+                core::ExecutionMode::Opaque
+            } else {
+                core::ExecutionMode::HostMediated
+            },
             slot.context_window_tokens,
         );
         self.rt
@@ -2627,22 +2653,61 @@ impl Host {
         writer_quiesced: bool,
         reason: &str,
     ) -> Result<()> {
+        self.finish_turn_shadow_checkpoint_with_diff(writer_quiesced, reason)
+            .map(drop)
+    }
+
+    pub(super) fn finish_turn_shadow_checkpoint_with_diff(
+        &mut self,
+        writer_quiesced: bool,
+        reason: &str,
+    ) -> Result<Vec<String>> {
         self.shadow.set_host_managed(false);
         let Some(boundary) = self.shadow_boundary.take() else {
-            return Ok(());
+            return Ok(vec![]);
         };
         if !writer_quiesced {
-            let persist_res = self.record_shadow_interrupted(&boundary, reason);
-            drop(boundary);
-            persist_res?;
-            return Ok(());
+            self.record_shadow_interrupted(&boundary, reason)?;
+            return Ok(vec![]);
         }
-        match boundary.capture_post(self.lane.active.turn_id.as_str()) {
-            Ok(_) => {
-                let clear_res = self.clear_pending_shadow_record();
-                drop(boundary);
-                clear_res?;
-                Ok(())
+        let id = self.lane.active.turn_id.as_str();
+        match boundary.capture_post(id) {
+            Ok(post) => {
+                let mut paths = Vec::new();
+                if post.changed && reason == "native_failure" {
+                    let shield = self
+                        .lane
+                        .resources
+                        .root
+                        .as_ref()
+                        .and_then(|r| r.to_work_root(self.lane.active.session_id.clone()).ok())
+                        .and_then(|r| r.shield().ok());
+                    // A filtered or unparseable diff must still prevent replay.
+                    if let Ok(files) = boundary.store.diff_turn(id) {
+                        for file in files {
+                            let rel = file.entry.relative_path;
+                            if !paths.contains(&rel)
+                                && !tools::is_protected_workspace_metadata_path(&rel)
+                                && w3_work::files::validate_rel_path(&rel).is_ok()
+                                && self.guard(&rel).is_ok()
+                                && !rel.chars().any(char::is_control)
+                                && shield.as_ref().is_some_and(|sh| {
+                                    tools::check_ancestors_and_file(sh, &rel, false).is_ok()
+                                })
+                            {
+                                paths.push(rel);
+                                if paths.len() == 64 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if paths.is_empty() {
+                        paths.push("[redacted]".into());
+                    }
+                }
+                self.clear_pending_shadow_record()?;
+                Ok(paths)
             }
             Err(_) => {
                 let persist_res = self.record_shadow_interrupted(&boundary, "post_capture_failed");
@@ -2883,7 +2948,7 @@ impl Host {
             let Ok(active) = Active::get(db, &turn_id) else {
                 return Ok(false);
             };
-            recover_direct_projection(
+            recover_failure_projection(
                 db,
                 &active,
                 through,
@@ -2898,7 +2963,7 @@ impl Host {
     }
 }
 
-fn recover_direct_projection(
+fn recover_failure_projection(
     db: &Connection,
     active: &Active,
     through: SafeU64,
@@ -3079,8 +3144,36 @@ pub(super) fn emitted_tool_receipts_for_turn(
     let mut out: Vec<ToolReceiptSummary> = Vec::new();
     for receipt in events.into_iter().rev() {
         if let Some(slot) = out.iter_mut().find(|r| r.call_id == receipt.call_id) {
-            if !terminal_receipt(slot) {
-                *slot = receipt;
+            if slot.status == ToolExecutionStatus::Committed
+                && receipt.status == slot.status
+                && receipt.tool_name == slot.tool_name
+                && slot.digest.is_none()
+                && receipt
+                    .digest
+                    .as_ref()
+                    .is_some_and(|d| d.as_str() == "settled")
+            {
+                slot.digest = receipt.digest;
+            } else if !terminal_receipt(slot) {
+                // Keep the host approval identity alongside its executor's final status.
+                if matches!(
+                    (slot.tool_name.as_str(), receipt.tool_name.as_str()),
+                    ("native_command", "run_shell") | ("native_write", "apply_patch")
+                ) && matches!(
+                    slot.payload,
+                    Some(ToolReceiptPayload::Approval {
+                        resolution: Some(_),
+                        ..
+                    })
+                ) && terminal_receipt(&receipt)
+                {
+                    slot.status = receipt.status;
+                    slot.summary = receipt.summary;
+                    slot.digest =
+                        (slot.status == ToolExecutionStatus::Committed).then(|| "settled".into());
+                } else {
+                    *slot = receipt;
+                }
             }
         } else {
             out.push(receipt);
@@ -3102,6 +3195,7 @@ pub(super) fn merge_emitted_and_settled(
 fn terminal_receipt(r: &ToolReceiptSummary) -> bool {
     r.status == ToolExecutionStatus::Failed
         || r.status == ToolExecutionStatus::Committed
+        || r.status == ToolExecutionStatus::OutcomeUnknown
         || r.digest.as_ref().is_some_and(|d| d.as_str() == "settled")
 }
 fn merge_receipts(
@@ -4467,7 +4561,7 @@ mod shadow_publish_recheck_tests {
                         let all = format!("已有{tail}");
                         let output = project::VisibleOutput::fixture(&all, &[]);
                         let recover = || {
-                            recover_direct_projection(
+                            recover_failure_projection(
                                 db,
                                 &active,
                                 through,
@@ -4519,7 +4613,7 @@ mod shadow_publish_recheck_tests {
                             probe.tool_name = "count".into();
                             probe.status = ToolExecutionStatus::Failed;
                             active.publish_tool(db, probe.clone(), None)?;
-                            assert!(recover_direct_projection(
+                            assert!(recover_failure_projection(
                                 db,
                                 &active,
                                 through,
@@ -4527,7 +4621,7 @@ mod shadow_publish_recheck_tests {
                                 Some(probe.clone()),
                                 &output
                             )?);
-                            assert!(!recover_direct_projection(
+                            assert!(!recover_failure_projection(
                                 db,
                                 &active,
                                 through,
@@ -4600,7 +4694,7 @@ mod shadow_publish_recheck_tests {
                     payload: None,
                 };
                 let recover = || {
-                    recover_direct_projection(
+                    recover_failure_projection(
                         db,
                         &active,
                         through,

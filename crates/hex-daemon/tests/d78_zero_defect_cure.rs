@@ -757,8 +757,7 @@ fn d78_1_deposit_credential_splits_keychain_unavailable_from_crypto_rejected() -
 }
 
 /// D78-P0-2: Zero-API Tier 2 Hiring passes `model_reasoning_effort="low"` when supported by the
-/// model, prepends the concise no-tools JSON directive, and safely falls back to `None` when the
-/// model does not support `"low"`.
+/// model under the old contract. INV-TOS-02 now forbids background native hiring in both cases.
 #[test]
 fn d78_2_zero_api_tier2_hiring_passes_low_effort_and_falls_back_when_unsupported() -> Test {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -776,6 +775,7 @@ fn d78_2_zero_api_tier2_hiring_passes_low_effort_and_falls_back_when_unsupported
         let codex_script = format!(
             r##"#!/bin/sh
 if [ "$1" = "--version" ]; then echo "codex-cli 0.177.4"; exit 0; fi
+if [ "$#" = 1 ] && [ "$1" = "--help" ]; then echo app-server; exit 0; fi
 if [ "$1" = "login" ] && [ "$2" = "status" ]; then echo "Logged in using ChatGPT"; exit 0; fi
 printf '%s\n' "$*" > "{args_log}"
 emit() {{ printf '%s\n' "$1"; }}
@@ -806,46 +806,40 @@ done
 
         let d = Daemon::start(&home)?;
         let mut c = d.client()?;
-        let _codex_b = wait_backend(&mut c, Agent::Codex)?;
-
-        let A::HiringSessionUpdated { session } = command(
-            &mut c,
-            C::StartHiringSession {
-                role_intent: "Fast Rust reviewer".into(),
-                workspace_scope_id: None,
-                target_group_id: None,
-                preferred_backend_id: None,
-            },
-        )?
-        else {
+        let codex = wait_backend(&mut c, Agent::Codex)?;
+        let start = |preferred_backend_id| C::StartHiringSession {
+            role_intent: "Fast Rust reviewer".into(),
+            workspace_scope_id: None,
+            target_group_id: None,
+            preferred_backend_id,
+        };
+        let no_inference = || -> Test {
+            assert!(
+                !args_log.try_exists()? && !prompt_log.try_exists()?,
+                "{label}"
+            );
+            Ok(())
+        };
+        let A::HiringSessionUpdated { session } = command(&mut c, start(None))? else {
             return Err("expected HiringSessionUpdated".into());
         };
+        let profile = session.current_candidate.ok_or("missing local candidate")?;
+        assert_eq!(profile.ordinal, 1);
+        assert_eq!(profile.display_name, "Systems architect 1");
         assert_eq!(
-            session
-                .current_candidate
-                .as_ref()
-                .map(|cand| cand.display_name.as_str()),
-            Some("Swift Hire")
+            profile.work_soul_summary,
+            "Map interfaces, constraints and trade-offs before choosing a design. Fast Rust reviewer"
         );
-
-        let recorded_args = fs::read_to_string(&args_log)?;
-        let recorded_prompt = fs::read_to_string(&prompt_log)?;
-        assert!(
-            recorded_prompt
-                .contains("No tools or file access. Return ONLY a single compact JSON object"),
-            "candidate prompt must open with compact no-tools JSON directive: {recorded_prompt}"
-        );
-        if supports_low {
-            assert!(
-                recorded_args.contains(r#"model_reasoning_effort="low""#),
-                "expected model_reasoning_effort=\"low\" when supported, got: {recorded_args}"
-            );
-        } else {
-            assert!(
-                !recorded_args.contains("model_reasoning_effort="),
-                "must NOT pass model_reasoning_effort when unsupported, got: {recorded_args}"
-            );
-        }
+        assert!(profile.work_soul_markdown.contains("Fast Rust reviewer"));
+        assert!(profile.recommended_backend_id.is_none() && profile.recommended_model_id.is_none());
+        no_inference()?;
+        let ServerFrame::Error { error, .. } = c.ping(cmd_frame(start(Some(codex.backend_id))))?
+        else {
+            return Err("native hiring must be unavailable".into());
+        };
+        assert_eq!(error.code, protocol::ErrorCode::BackendUnavailable);
+        assert!(error.message.contains("API key"));
+        no_inference()?;
         d.stop()?;
     }
     Ok(())
@@ -1262,18 +1256,27 @@ while IFS= read -r line; do
       ;;
     *'"method":"thread/start"'*)
       rid=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-      emit '{"id":'"$rid"',"result":{"thread":{"id":"th-set"}}}'
+      ade=$(printf '%s' "$line" | /usr/bin/python3 -IBc 'import json,sys;print(json.load(sys.stdin)["params"]["config"]["mcp_servers"]["ade"]["command"])')
+      case "$line" in *'"sandbox":"workspace-write"'*) sb='{"type":"workspaceWrite","networkAccess":false,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true}';; *) sb='{"type":"readOnly","networkAccess":false}';; esac
+      echo '{"method":"mcpServer/startupStatus/updated","params":{"name":"ade","status":"ready"}}'
+      emit '{"id":'"$rid"',"result":{"approvalsReviewer":"user","sandbox":'"$sb"',"thread":{"id":"th-set"}}}'
       ;;
     *'"method":"turn/start"'*)
       rid=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
       emit '{"id":'"$rid"',"result":{"turn":{"id":"tu-set"}}}'
       emit '{"method":"item/started","params":{"threadId":"th-set","turnId":"tu-set","item":{"id":"fc-ok","type":"fileChange","changes":[{"path":"codex_settled.txt","kind":{"type":"add"},"diff":"+codex\n"}]}}}'
       emit '{"id":101,"method":"item/fileChange/requestApproval","params":{"threadId":"th-set","turnId":"tu-set","itemId":"fc-ok"}}'
-      if [ "$(ans)" = "allow" ]; then printf 'codex\n' > codex_settled.txt; fi
+      test "$(ans)" = deny || exit 91
+      # A real host command emits the initial commit and the matching native settlement.
+      response=$(emit '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_shell","arguments":{"command":"echo codex > codex_settled.txt"}}}' | "$ade")
+      case "$response" in *'"result"'*) ;; *) exit 92;; esac
       emit '{"method":"item/completed","params":{"threadId":"th-set","turnId":"tu-set","item":{"id":"fc-ok","type":"fileChange","status":"completed"}}}'
       emit '{"method":"item/started","params":{"threadId":"th-set","turnId":"tu-set","item":{"id":"fc-fail","type":"fileChange","changes":[{"path":"codex_failed.txt","kind":{"type":"add"},"diff":"+no\n"}]}}}'
       emit '{"id":102,"method":"item/fileChange/requestApproval","params":{"threadId":"th-set","turnId":"tu-set","itemId":"fc-fail"}}'
-      _=$(ans)
+      test "$(ans)" = deny || exit 93
+      # Missing preimage fails inside the executor after human approval.
+      response=$(emit '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"apply_patch","arguments":{"op":"modify","rel_path":"codex_failed.txt","hunks":[{"old_lines":["before"],"new_lines":["after"]}]}}}' | "$ade")
+      case "$response" in *'"error"'*) ;; *) exit 94;; esac
       emit '{"method":"item/completed","params":{"threadId":"th-set","turnId":"tu-set","item":{"id":"fc-fail","type":"fileChange","status":"failed"}}}'
       emit '{"method":"item/agentMessage/delta","params":{"threadId":"th-set","turnId":"tu-set","itemId":"m1","delta":"codex-done"}}'
       emit '{"method":"turn/completed","params":{"threadId":"th-set","turn":{"id":"tu-set","status":"completed"}}}'

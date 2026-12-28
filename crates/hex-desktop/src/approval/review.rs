@@ -822,6 +822,12 @@ async fn mcp(peer: &Peer, c: &C) -> Result<Option<Review>> {
         ),
     )?))
 }
+fn skill_workspace(ws: &WorkspaceScope, lang: native::text::Language) -> Result<String> {
+    // The attestation still binds the exact scope id. Only render the user's project name.
+    let name = facts(&workspace_display_name(ws).ok_or_else(denied)?, lang)?;
+    Ok(format!("{} {name}", lang.fact_value("kind", "workspace")))
+}
+
 async fn skill(peer: &Peer, c: &C) -> Result<Option<Review>> {
     let C::CreateSkill {
         name,
@@ -836,13 +842,13 @@ async fn skill(peer: &Peer, c: &C) -> Result<Option<Review>> {
         return Err(denied());
     };
     let lang = native::text::current();
-    let mut details = String::new();
+    let mut details = lang.global_scope().to_owned();
     let prefix = match owner {
         SkillScope::Global => "global".into(),
         SkillScope::Workspace {
             workspace_scope_id: id,
         } => {
-            details = facts(&scope(peer, id).await?, lang)?;
+            details = skill_workspace(&scope(peer, id).await?, lang)?;
             format!("workspace:{id}")
         }
         SkillScope::Bot { bot_id } => {
@@ -867,7 +873,7 @@ async fn skill(peer: &Peer, c: &C) -> Result<Option<Review>> {
         excerpt.push('…');
     }
     let fields = lang.skill_details((
-        &format!("{} {details}", facts(owner, lang)?),
+        &details,
         &facts(name, lang)?,
         &facts(trigger_description, lang)?,
         &facts(slash_command, lang)?,
@@ -1076,4 +1082,30 @@ mod tests {
         }
         Ok(())
     }
+}
+
+#[test]
+fn v44_skill_review_uses_workspace_name_only() -> Result<()> {
+    use native::text::Language::*;
+    let ws = WorkspaceScope::GitRepo {
+        scope_id: format!("git-{}", "a".repeat(64)).into(),
+        common_dir_hash: "a".repeat(64).into(),
+        display_name: "Project".into(),
+        branch: Some("main".into()),
+        dirty_count: 32,
+    };
+    for lang in [Hans, Hant, En, Ja, Es, Pt, Fr] {
+        let rendered = skill_workspace(&ws, lang)?;
+        assert!(rendered.contains("Project"));
+        for raw in [
+            "common dir hash",
+            "dirty count",
+            "git_repo",
+            "aaaaaaaa",
+            "32",
+        ] {
+            assert!(!rendered.contains(raw));
+        }
+    }
+    Ok(())
 }

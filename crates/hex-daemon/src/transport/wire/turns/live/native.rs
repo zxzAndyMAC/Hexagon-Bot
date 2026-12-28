@@ -103,12 +103,15 @@ struct NativeRun {
     registered: AtomicBool,
     active: Arc<AtomicBool>,
     tools_confirmed: AtomicBool,
+    controlled_lock: Mutex<()>,
+    host_executing: AtomicBool,
     effect_dispatched: AtomicBool,
     unresolved_direct_effect: AtomicBool,
     group_confirmed: AtomicBool,
     clean: AtomicBool,
     prompt: core::ContentDigest,
     pending: Mutex<Option<Approved>>,
+    write_paths: Mutex<WritePaths>,
     post_hooks: Mutex<std::collections::HashMap<String, Option<EffectCalls>>>,
     in_flight_receipts: Mutex<VecDeque<(Option<String>, ToolReceiptSummary)>>,
     steer: steer::SteerMailbox,
@@ -121,42 +124,127 @@ struct EffectCalls {
     calls: std::collections::BTreeMap<String, Option<crate::hooks::HookEvalRequest>>,
 }
 
-fn preserve_failed_approvals(
+#[test]
+fn v44_only_committed_call_paths_cover_shadow_changes() {
+    let receipt = |id: &str, status| ToolReceiptSummary {
+        call_id: id.into(),
+        tool_name: "native_write".into(),
+        tier: ToolExecutionTier::WriteOrCommandCard,
+        status,
+        summary: String::new(),
+        digest: None,
+        affected_target: Some("unrelated".into()),
+        payload: None,
+    };
+    let receipts = [
+        receipt("second", ToolExecutionStatus::Committed),
+        receipt("first", ToolExecutionStatus::Committed),
+        receipt("failed", ToolExecutionStatus::Failed),
+    ];
+    let writes = std::collections::HashMap::from([
+        ("first".into(), vec!["a".into()]),
+        ("second".into(), vec!["b".into(), "c".into()]),
+        ("failed".into(), vec!["d".into()]),
+    ]);
+    let paths = ["a", "unrelated", "b", "c", "d"].map(str::to_owned);
+    assert_eq!(
+        uncovered_writes(&paths, &receipts, &writes),
+        ["unrelated", "d"]
+    );
+}
+
+type WritePaths = std::collections::HashMap<String, Vec<String>>;
+
+// Approval labels may be clipped or include a generation. Only committed call IDs cover paths.
+fn uncovered_writes(
+    paths: &[String],
+    receipts: &[ToolReceiptSummary],
+    writes: &WritePaths,
+) -> Vec<String> {
+    let covered: std::collections::HashSet<_> = receipts
+        .iter()
+        .filter(|r| {
+            r.status == ToolExecutionStatus::Committed
+                && matches!(r.tool_name.as_str(), "native_write" | "apply_patch")
+        })
+        .filter_map(|r| writes.get(&r.call_id))
+        .flatten()
+        .collect();
+    paths
+        .iter()
+        .filter(|p| !covered.contains(p))
+        .cloned()
+        .collect()
+}
+
+fn preserve_native_failure_state(
     db: &Connection,
-    session_id: &SessionId,
-    turn: &TurnId,
-    text: String,
-    revoked_without_effect: bool,
-) -> Result<()> {
-    let settled = tools::approval_broker::settled_receipts_for_turn(db, session_id, turn)?;
-    if !settled.is_empty()
-        && let Ok(active) = Active::get(db, turn)
+    active: &Active,
+    through: SafeU64,
+    visible: &project::VisibleOutput,
+    paths: &[String],
+    writes: &WritePaths,
+    revoked: bool,
+) -> Result<Option<String>> {
+    let turn = &active.turn_id;
+    let mut receipts = emitted_tool_receipts_for_turn(db, &active.session_id, turn)?;
+    receipts.extend(tools::approval_broker::settled_receipts_for_turn(
+        db,
+        &active.session_id,
+        turn,
+    )?);
+    if revoked
+        && paths.is_empty()
+        && visible.text.is_empty()
+        && receipts.iter().all(|r| {
+            r.status == ToolExecutionStatus::Failed
+                && matches!(
+                    r.payload,
+                    Some(ToolReceiptPayload::Approval {
+                        resolution: Some(ToolApprovalResolution::Rejected),
+                        ..
+                    })
+                )
+        })
     {
-        let emitted = emitted_tool_receipts_for_turn(db, session_id, turn)?;
-        // The broker has already persisted the rejection and emitted its ToolEvent.
-        // A revoked, unanswered approval alone is not an assistant reply.
-        if revoked_without_effect
-            && text.is_empty()
-            && emitted.iter().chain(&settled).all(|r| {
-                r.status == ToolExecutionStatus::Failed
-                    && matches!(
-                        &r.payload,
-                        Some(ToolReceiptPayload::Approval {
-                            resolution: Some(ToolApprovalResolution::Rejected),
-                            ..
-                        })
-                    )
-            })
-        {
-            return Ok(());
-        }
-        active.publish_tools_batch(
-            db,
-            merge_emitted_and_settled(emitted, settled, None),
-            Some(text),
-        )?;
+        return Ok(None);
     }
-    Ok(())
+    let committed = receipts.iter().find(|r| {
+        r.status == ToolExecutionStatus::Committed
+            && matches!(r.tool_name.as_str(), "native_write" | "apply_patch")
+    });
+    let mut extra = Vec::new();
+    let notice = if paths.is_empty() {
+        committed.map(|r| {
+            format!(
+                "Turn failed after modifying workspace files (1): {}",
+                r.affected_target.as_deref().unwrap_or("[redacted]")
+            )
+        })
+    } else {
+        let target = approval_parse::format_batch_approval_paths(paths);
+        let uncovered = uncovered_writes(paths, &receipts, writes);
+        if !uncovered.is_empty() {
+            let target = approval_parse::format_batch_approval_paths(&uncovered);
+            extra.push(ToolReceiptSummary {
+                call_id: format!("shadow-diff-{}", turn.as_str()),
+                tool_name: "native_write".into(),
+                tier: ToolExecutionTier::WriteOrCommandCard,
+                status: ToolExecutionStatus::Committed,
+                summary: format!("Workspace changes: {target}"),
+                digest: Some("settled".into()),
+                affected_target: Some(target),
+                payload: None,
+            });
+        }
+        Some(format!(
+            "Turn failed after modifying workspace files ({}): {target}",
+            paths.len()
+        ))
+    };
+    // Reuse the terminal projection to subtract persisted text and avoid re-emitting ToolEvents.
+    recover_failure_projection(db, active, through, extra, None, visible)?;
+    Ok(notice)
 }
 
 impl Host {
@@ -321,48 +409,92 @@ impl Host {
         if coord.is_some() && protocol == LegacyCodex {
             return Err(Error::Rpc(ErrorCode::Unsupported));
         }
-        let launcher = route.live_probe().filter(|p| p.direct()).and_then(|_| {
-            let bot = self.lane.active.summary.bot_id.clone();
-            if let Some(root) = root.as_ref()
-                && rights.effective() != core::SessionPermissionMode::ReadOnlyPlan
-            {
-                let slot = owner.clone();
-                let binding = AdeMcpSessionBinding {
-                    session_id: root.session.clone(),
-                    workspace_scope_id: root.scope.clone(),
-                    generation: root.generation.clone(),
-                    workspace_path: root.path().to_owned(),
-                };
-                let approval = Arc::new(
-                    move |target: &str, review: bool, mode, revoked: &AtomicBool| {
-                        let run = slot
-                            .get()
-                            .and_then(std::sync::Weak::upgrade)
-                            .ok_or(Error::Denied)?;
-                        run.approve_mcp(target, review, mode, revoked)
-                    },
-                );
-                if let Ok(server) = AdeMcpServer::for_launcher(
-                    self.rt.store.clone(),
-                    binding,
-                    bot.clone(),
-                    approval,
-                ) {
-                    return AdeMcpLauncherGuard::bind(server, home).ok();
+        let controlled = root.is_some()
+            && protocol == CodexAppServer
+            && rights.effective() == core::SessionPermissionMode::ControlledApproval;
+        require(!controlled || self.shadow_boundary.is_some())?;
+        let launcher = route
+            .live_probe()
+            .filter(|p| controlled || p.direct())
+            .and_then(|_| {
+                let bot = self.lane.active.summary.bot_id.clone();
+                if let Some(root) = root.as_ref()
+                    && rights.effective() != core::SessionPermissionMode::ReadOnlyPlan
+                {
+                    let slot = owner.clone();
+                    let binding = AdeMcpSessionBinding {
+                        session_id: root.session.clone(),
+                        workspace_scope_id: root.scope.clone(),
+                        generation: root.generation.clone(),
+                        workspace_path: root.path().to_owned(),
+                    };
+                    let approval = Arc::new(
+                        move |target: &str, review: bool, mode, revoked: &AtomicBool| {
+                            let run = slot
+                                .get()
+                                .and_then(std::sync::Weak::upgrade)
+                                .ok_or(Error::Denied)?;
+                            run.approve_mcp(target, review, mode, revoked)
+                        },
+                    );
+                    let executor = controlled.then(|| {
+                        let slot = owner.clone();
+                        let shadow = self.shadow.clone();
+                        let diagnostics = self.services.diagnostics.clone();
+                        let emitted = self.emitted_tool_receipts.clone();
+                        let secret = self.secret.clone();
+                        let execute: crate::mcp::ade_server::ControlledExecutor =
+                            Arc::new(move |name, args, revoked| {
+                                let run = slot
+                                    .get()
+                                    .and_then(std::sync::Weak::upgrade)
+                                    .ok_or(Error::Denied)?;
+                                let cancel = run.guard.cancel_token();
+                                let ctx = tools::ToolExecCtx {
+                                    rt: &run.rt,
+                                    active: &run.lane.active,
+                                    root: run.root.as_ref().ok_or(Error::Denied)?,
+                                    secret: &secret,
+                                    cancel: &cancel,
+                                    shadow: &shadow,
+                                    diagnostics: &diagnostics,
+                                    emitted_receipts: &emitted,
+                                };
+                                run.controlled_tool(name, args, revoked, ctx)
+                            });
+                        let definitions = tools::coding_tools()
+                            .into_iter()
+                            .filter(|t| {
+                                matches!(
+                                    t.name.as_str(),
+                                    tools::TOOL_APPLY_PATCH | tools::TOOL_RUN_SHELL
+                                )
+                            })
+                            .collect();
+                        (definitions, execute)
+                    });
+                    if let Ok(server) = AdeMcpServer::for_launcher(
+                        self.rt.store.clone(),
+                        binding,
+                        bot.clone(),
+                        approval,
+                        executor,
+                    ) {
+                        return AdeMcpLauncherGuard::bind(server, home).ok();
+                    }
                 }
-            }
-            if has_http_utility && coord.is_none() {
-                return None;
-            }
-            crate::mcp::ade_server::SessionControlLauncherGuard::start(
-                self.rt.store.clone(),
-                self.lane.active.session_id.clone(),
-                Some(bot),
-                home,
-            )
-            .ok()
-        });
-        if coord.is_some() && launcher.is_none() {
+                if controlled || (has_http_utility && coord.is_none()) {
+                    return None;
+                }
+                crate::mcp::ade_server::SessionControlLauncherGuard::start(
+                    self.rt.store.clone(),
+                    self.lane.active.session_id.clone(),
+                    Some(bot),
+                    home,
+                )
+                .ok()
+            });
+        if (controlled || coord.is_some()) && launcher.is_none() {
             return Err(Error::Rpc(ErrorCode::Unsupported));
         }
         let ade = launcher.as_ref().map(|g| g.binding_pair());
@@ -468,6 +600,8 @@ impl Host {
             redactor: core::SecretRedactor::new(),
             generation: u128::from_be_bytes(*self.run.as_bytes()),
             tools_confirmed: AtomicBool::new(false),
+            controlled_lock: Mutex::new(()),
+            host_executing: AtomicBool::new(false),
             effect_dispatched: AtomicBool::new(false),
             unresolved_direct_effect: AtomicBool::new(false),
             group_confirmed: AtomicBool::new(false),
@@ -476,6 +610,7 @@ impl Host {
             clean: AtomicBool::new(false),
             prompt: prompt_digest,
             pending: Mutex::new(None),
+            write_paths: Mutex::default(),
             post_hooks: Mutex::default(),
             in_flight_receipts: Mutex::new(VecDeque::new()),
             steer: self.control.steer(),
@@ -513,7 +648,11 @@ impl Host {
             }
             Ok(())
         });
+        let mcp_seen = launcher.as_ref().map(|g| g.tool_observed());
         drop(launcher);
+        if mcp_seen.is_some_and(|v| v.load(Ordering::Acquire)) {
+            bridge.tools_confirmed.store(true, Ordering::Release);
+        }
         // serve joins the driver after quiesce/finish, including errors and cancellation.
         if let Some((root, before)) = metadata {
             before.reconcile(&bridge, root)?;
@@ -526,44 +665,6 @@ impl Host {
             bridge.anchor.verify(&self.rt.store.root)?;
             Ok(reply)
         });
-        // Only a confirmed effect and a reaped, quiescent group can outlive a lost final frame.
-        if matches!(result, Err(Error::Rpc(ErrorCode::BackendUnavailable)))
-            && bridge.group_confirmed.load(Ordering::Acquire)
-            && !bridge.unresolved_direct_effect.load(Ordering::Acquire)
-            && bridge.effect_dispatched.load(Ordering::Acquire)
-            && bridge.in_flight_receipts.lock().is_ok_and(|q| q.is_empty())
-            && !self.token.is_cancelled()
-            && self.current(&fence)
-        {
-            let checkpoint = bridge.checkpoint.clone();
-            let active = self.lane.active.clone();
-            let committed = self.rt.store.db.write(move |db| {
-                let receipts =
-                    emitted_tool_receipts_for_turn(db, &active.session_id, &active.turn_id)?;
-                let confirmed = receipts.iter().any(|r| {
-                    r.status == ToolExecutionStatus::Committed
-                        && r.digest.as_ref().is_some_and(|d| d.as_str() == "settled")
-                });
-                if confirmed {
-                    checkpoint.settle(db, None)?;
-                }
-                Ok(confirmed)
-            })?;
-            if committed {
-                runtime
-                    .port(self)
-                    .emit(agent::Event {
-                        fence: fence.clone(),
-                        seq: seq + 1,
-                        origin: agent::Origin::Live,
-                        payload: agent::Payload::Terminal(agent::Stop::Completed),
-                    })
-                    .map_err(|_| Error::Stale)?;
-                self.coalescer.close();
-                self.lease.take();
-                return Ok(agent::Stop::Completed);
-            }
-        }
         let revoked_without_effect =
             !bridge.channel.current() && !bridge.effect_dispatched.load(Ordering::Acquire);
         if result.is_err() {
@@ -581,35 +682,11 @@ impl Host {
                 self.rt.changes.notify();
             }
         }
-        if bridge.registered.load(Ordering::Acquire) && !bridge.clean.load(Ordering::Acquire) {
-            self.coalescer.close();
-            if !bridge.unresolved_direct_effect.load(Ordering::Acquire)
-                && bridge.group_confirmed.load(Ordering::Acquire)
-            {
-                let checkpoint = bridge.checkpoint.clone();
-                let turn = self.lane.active.turn_id.clone();
-                let session_id = self.lane.active.session_id.clone();
-                let preserved_output = self.output.clone();
-                let _ = self.rt.store.db.write(move |db| {
-                    let _ = checkpoint.settle(db, None);
-                    preserve_failed_approvals(
-                        db,
-                        &session_id,
-                        &turn,
-                        preserved_output,
-                        revoked_without_effect,
-                    )
-                });
-                let shadow_reason = if bridge.effect_dispatched.load(Ordering::Acquire) {
-                    "native_effects_settled_quiesced"
-                } else {
-                    "native_zero_effect_quiesced"
-                };
-                self.finish_turn_shadow_checkpoint(true, shadow_reason)?;
-                return Err(result
-                    .err()
-                    .unwrap_or(Error::Rpc(ErrorCode::BackendUnavailable)));
-            }
+        if bridge.registered.load(Ordering::Acquire)
+            && (!bridge.group_confirmed.load(Ordering::Acquire)
+                || bridge.unresolved_direct_effect.load(Ordering::Acquire))
+            && result.is_err()
+        {
             self.unknown_side_effect.store(true, Ordering::Release);
             if !self.token.is_cancelled() {
                 let turn = self.lane.active.turn_id.clone();
@@ -631,36 +708,43 @@ impl Host {
             return Err(Error::OutcomeUnknown);
         }
         let reply = match result {
-            Err(err) if bridge.clean.load(Ordering::Acquire) => {
+            Err(err) if bridge.registered.load(Ordering::Acquire) => {
+                let paths = self.finish_turn_shadow_checkpoint_with_diff(true, "native_failure")?;
+                let unchanged = paths.is_empty();
+                let writes = bridge.write_paths.into_inner().unwrap_or_default();
                 let checkpoint = bridge.checkpoint.clone();
-                let registered = bridge.registered.load(Ordering::Acquire);
-                let turn = self.lane.active.turn_id.clone();
-                let session_id = self.lane.active.session_id.clone();
-                let preserved_output = self.output.clone();
-                self.rt.store.db.write(move |db| {
-                    if registered {
-                        checkpoint.settle(db, None)?;
-                    }
-                    preserve_failed_approvals(
+                let active = self.lane.active.clone();
+                let through = self.through;
+                // Cancellation retires the text channel, not evidence of a completed write.
+                if self.token.is_cancelled() || !bridge.channel.current() {
+                    self.token.revoke_output();
+                }
+                let no_output = self.output.is_empty() && !self.token.output_revoked();
+                let visible = self.take_visible_output();
+                let (notice, has_receipts) = self.rt.store.db.write(move |db| {
+                    checkpoint.settle(db, None)?;
+                    let current = Active::get(db, &active.turn_id)?;
+                    let notice = preserve_native_failure_state(
                         db,
-                        &session_id,
-                        &turn,
-                        preserved_output,
+                        &current,
+                        through,
+                        &visible,
+                        &paths,
+                        &writes,
                         revoked_without_effect,
-                    )
+                    )?;
+                    let has_receipts =
+                        !emitted_tool_receipts_for_turn(db, &active.session_id, &active.turn_id)?
+                            .is_empty();
+                    Ok((notice, has_receipts))
                 })?;
-                let shadow_reason = if bridge.effect_dispatched.load(Ordering::Acquire) {
-                    "native_effects_settled_quiesced"
-                } else {
-                    "native_zero_effect_quiesced"
-                };
-                self.finish_turn_shadow_checkpoint(true, shadow_reason)?;
-                if registered
+                self.native_failure_notice = notice;
+                if unchanged
+                    && !has_receipts
+                    && no_output
                     && seq == 0
                     && delta_rx.try_recv().is_err()
-                    && bridge.group_confirmed.load(Ordering::Acquire)
                     && !bridge.effect_dispatched.load(Ordering::Acquire)
-                    && !bridge.unresolved_direct_effect.load(Ordering::Acquire)
                     && !bridge.tools_confirmed.load(Ordering::Acquire)
                     && bridge.in_flight_receipts.lock().is_ok_and(|q| q.is_empty())
                     && !revoked_without_effect
@@ -968,6 +1052,269 @@ fn load_group_room_history(
 }
 
 impl NativeRun {
+    fn controlled_tool(
+        &self,
+        name: &str,
+        args: &serde_json::Value,
+        revoked: &AtomicBool,
+        ctx: tools::ToolExecCtx<'_>,
+    ) -> Result<String> {
+        use crate::hooks::{run_ade_post_tool, run_ade_pre_tool};
+        use hex_core::{SessionPermissionMode as Mode, ToolRiskClass as Risk};
+        use tools::{ControlledRequest, approval_broker::*};
+        let _serial = self.controlled_lock.try_lock().map_err(|_| Error::Denied)?;
+        let mode = Mode::ControlledApproval;
+        let active = ctx.active;
+        let root = ctx.root;
+        let secret = ctx.secret;
+        let check = || {
+            require(
+                self.binding.protocol == NativeProtocol::CodexAppServer
+                    && self.binding.mode() == mode
+                    && self.binding.ade.is_some()
+                    && self.registered.load(Ordering::Acquire)
+                    && self.active.load(Ordering::Acquire)
+                    && !revoked.load(Ordering::Acquire),
+            )?;
+            self.current()?;
+            self.installation.recheck()
+        };
+        check()?;
+        require(
+            tools::coding_tools()
+                .iter()
+                .any(|d| d.name == name && tools::schema::matches_schema(&d.schema, args)),
+        )?;
+        let red = tools::redactor_with_canary(secret);
+        let raw = args.to_string();
+        red.inspect_workspace_source(&raw)
+            .map_err(|_| Error::Denied)?;
+        approval_parse::inspect_fields(args, &red)?;
+        let mut patch_paths = None;
+        let (request, tool_name, target, high) = match name {
+            tools::TOOL_APPLY_PATCH => {
+                let patch = tools::patch_tool::parse_patch_args(args).map_err(|_| Error::Denied)?;
+                let paths: Vec<_> = patch
+                    .ops
+                    .iter()
+                    .map(|op| op.rel_path().to_owned())
+                    .collect();
+                let target = approval_parse::format_batch_approval_paths(&paths);
+                let destructive = patch.has_delete() || target != paths.join(", ");
+                patch_paths = Some(paths);
+                (
+                    ControlledRequest::Patch(patch),
+                    "native_write",
+                    target,
+                    destructive,
+                )
+            }
+            tools::TOOL_RUN_SHELL => {
+                require(
+                    self.policy.allow_shell
+                        && !self.binding.linked_roots.iter().any(|r| r.read_only),
+                )?;
+                let shell: tools::bash_tool::RunShellArgs =
+                    serde_json::from_value(args.clone()).map_err(|_| Error::Denied)?;
+                // Native commands bound the 4 KiB header separately from validated literal heredocs.
+                let approval_parse::Operation::DirectCommand(_, display, _, risk, hook) =
+                    approval_parse::controlled_command(root, &red, &shell.command)?
+                else {
+                    return Err(Error::Denied);
+                };
+                (
+                    ControlledRequest::Shell(shell, risk, hook),
+                    "native_command",
+                    display,
+                    risk == Risk::DestructiveMutation || hook,
+                )
+            }
+            _ => return Err(Error::Denied),
+        };
+        // Every destination and byte, including hidden batch entries, belongs to this one call.
+        let call_id = core::sha256(
+            &serde_json::to_vec(&(
+                fresh(),
+                &active.turn_id,
+                &root.scope,
+                &root.generation,
+                name,
+                args,
+            ))
+            .map_err(|_| Error::Denied)?,
+        )
+        .to_hex();
+        let mut pending_grant = None;
+        let mut hook = None;
+        let mut approval = None;
+        let result = tools::execute_controlled(ctx, &call_id, request, |bucket, preflight| {
+            // A shortened list never conveys reusable authority for hidden destinations.
+            let bucket = bucket.filter(|_| !high);
+            let (effective, pre) = run_ade_pre_tool(
+                &self.rt.store,
+                &active.session_id,
+                &root.scope,
+                root.path(),
+                mode,
+                name,
+                args.clone(),
+            )
+            .map_err(|_| Error::Denied)?;
+            require(effective == *args)?;
+            hook = pre;
+            check()?;
+            preflight()?;
+            let s = active.session_id.clone();
+            let bot = active.summary.bot_id.clone();
+            let scope = root.scope.clone();
+            let generation = root.generation.clone();
+            let tier = self.rt.store.db.call(move |db| {
+                let session = SessionSummary::get(db, &s)?;
+                super::super::approval::effective(db, &session)
+            })?;
+            let sid = active.session_id.clone();
+            let grant = if let Some(bucket) = bucket {
+                self.rt.store.db.call(move |db| {
+                    find_reusable_session_grant(db, &sid, &bot, &scope, &generation, tier, bucket)
+                })?
+            } else {
+                None
+            };
+            let input = guardian::GuardianInput {
+                session_id: &active.session_id,
+                turn_id: &active.turn_id,
+                tool_call_id: &call_id,
+                mode: mode.into(),
+                tool_name,
+                command_or_target: &target,
+                workspace_bound_ok: true,
+                requires_host_receipt: true,
+                secret,
+                parent_cancel: &self.parent,
+            };
+            let ann = guardian::record_deterministic(
+                &self.rt.store,
+                &input,
+                if grant.is_some() {
+                    GuardianVerdictKind::AllowLowRisk
+                } else {
+                    GuardianVerdictKind::EscalateNeedsYou
+                },
+                if grant.is_some() {
+                    "Reused approved session grant"
+                } else if name == tools::TOOL_RUN_SHELL {
+                    "Native workspace command"
+                } else {
+                    "Native workspace edit"
+                },
+            );
+            let spec = ApprovalRequestSpec {
+                active,
+                scope_id: Some(&root.scope),
+                generation: Some(&root.generation),
+                call_id: &call_id,
+                tool_name,
+                target: &target,
+                tier,
+                requires_host_approval_receipt: true,
+                high_severity: high,
+                guardian: Some(ann),
+                mcp_min_autonomy: None,
+            };
+            check()?;
+            preflight()?;
+            if let Some(id) = grant {
+                approval = Some(publish_reused_session_grant(
+                    &self.rt,
+                    &spec,
+                    call_id.clone(),
+                    id,
+                ));
+            } else {
+                let _pause = self.channel.pause_for_human()?;
+                let (id, rx) = self
+                    .approvals
+                    .register_with_bucket(&self.rt, spec, bucket)?;
+                pending_grant = bucket.map(|_| id.clone());
+                let decision = tools::wait_for_approval(&rx, &self.parent, &self.approvals, &id)?;
+                require(matches!(
+                    decision,
+                    ToolApprovalResolution::ApprovedOnce | ToolApprovalResolution::ApprovedSession
+                ))?;
+                let a = active.clone();
+                let key = call_id.clone();
+                approval = Some(self.rt.store.db.call(move |db| {
+                    settled_receipts_for_turn(db, &a.session_id, &a.turn_id)?
+                        .into_iter()
+                        .find(|r| r.call_id == key)
+                        .ok_or(Error::Denied)
+                })?);
+            }
+            check()?;
+            preflight()?;
+            self.effect_dispatched.store(true, Ordering::Release);
+            self.host_executing.store(true, Ordering::Release);
+            Ok(())
+        });
+        let executing = self.host_executing.swap(false, Ordering::AcqRel);
+        // A path or policy can change during the prompt. Retire only this attempt's new grant
+        // before releasing the serial gate, even if cancellation raced a human decision.
+        if result.is_err()
+            && let Some(id) = pending_grant
+        {
+            self.rt.store.db.write(move |db| {
+                db.execute(
+                    "UPDATE tool_approvals SET reusable=0 WHERE id=? AND reusable=1",
+                    [id.as_str()],
+                )?;
+                Ok(())
+            })?;
+        }
+        if executing && !self.active.load(Ordering::Acquire) {
+            self.unresolved_direct_effect.store(true, Ordering::Release);
+        } else if let Some(mut receipt) = approval {
+            // Approval is not a commit. Only a successful host executor settles the call.
+            let success = result.as_ref().is_ok_and(|r| !r.is_error);
+            if success
+                && let Some(paths) = patch_paths
+                && let Ok(mut writes) = self.write_paths.lock()
+            {
+                writes.insert(call_id, paths);
+            }
+            receipt.status = if success {
+                ToolExecutionStatus::Committed
+            } else {
+                ToolExecutionStatus::Failed
+            };
+            receipt.digest = success.then(|| "settled".into());
+            receipt.summary = if success {
+                "Workspace action completed"
+            } else {
+                "Workspace action failed"
+            }
+            .into();
+            let a = active.clone();
+            self.rt
+                .store
+                .db
+                .write(move |db| a.publish_tool(db, receipt, None).map(drop))?;
+            self.rt.changes.notify();
+        }
+        let mut out = result
+            .and_then(|r| {
+                require(!r.is_error)?;
+                Ok(tools::sanitize_for_model(&r.content, secret))
+            })
+            .map_err(|_| (-32003, "Workspace action denied or failed".to_owned()));
+        run_ade_post_tool(&self.rt.store, hook.as_ref(), &mut out);
+        let mut text = out.map_err(|_| Error::Denied)?;
+        check()?;
+        red.inspect_workspace_source(&text)
+            .map_err(|_| Error::Denied)?;
+        text.truncate(text.floor_char_boundary(8192.min(text.len())));
+        Ok(text)
+    }
+
     fn approve_mcp(
         &self,
         target: &str,
@@ -1125,6 +1472,7 @@ impl NativeRun {
         if let Some(err) = stream_err {
             return Err(err);
         }
+        on_tick()?;
         result.map_err(|e| match e {
             agent::AgentError::UnsupportedAttachment => Error::Rpc(ErrorCode::Unsupported),
             agent::AgentError::TooLarge => Error::Rpc(ErrorCode::ContextOverflow),
@@ -1137,11 +1485,8 @@ impl NativeRun {
                 if !self.unresolved_direct_effect.load(Ordering::Acquire)
                     && self.group_confirmed.load(Ordering::Acquire)
                 {
-                    if self.parent.is_cancelled() {
-                        Error::Stale
-                    } else {
-                        Error::Rpc(ErrorCode::BackendUnavailable)
-                    }
+                    // An unexplained disconnect is not evidence of a retryable provider error.
+                    Error::Stale
                 } else {
                     Error::OutcomeUnknown
                 }
@@ -1149,7 +1494,6 @@ impl NativeRun {
             _ => Error::Denied,
         })?;
         require(self.clean.load(Ordering::Acquire) && !self.parent.is_cancelled())?;
-        on_tick()?;
         done.try_recv().map_err(|_| Error::Stale)
     }
 }

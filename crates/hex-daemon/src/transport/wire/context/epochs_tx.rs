@@ -235,7 +235,7 @@ pub(super) fn commit_epoch_rotation_tx(
     let mut parents = Vec::with_capacity(inp.targets.len());
     let mut max_no = 2u32;
     for b in inp.targets {
-        let (pid, _, _) = epochs::ensure_materialized_active(db, sid, b, ts)?;
+        let (pid, _, _) = epochs::ensure_materialized_active(db, sid, b, s.created_at_ms.get())?;
         let next_no: u32 = db.query_row("SELECT COALESCE(MAX(epoch_no),0)+1 FROM bot_context_epochs WHERE session_id=?1 AND bot_id=?2", params![sid.as_str(), b.as_str()], |r| r.get(0))?;
         max_no = max_no.max(next_no);
         parents.push((b.clone(), pid, next_no));
@@ -461,4 +461,39 @@ pub(super) fn undo_epoch_rotation_tx(
     };
     save_epoch_idem(db, sid, cmd_id, "undo", &ack)?;
     Ok(ack)
+}
+
+#[test]
+fn v44_epoch_one_retains_session_time_before_and_after_compaction() -> Result<()> {
+    let dir = tempfile::tempdir_in("/private/tmp")?;
+    let store = crate::store::Store::open(dir.path())?;
+    store.db.write(|db|{
+        let bot=Bot::all(db)?.pop().ok_or(Error::Invalid)?.bot_id;
+        for compact_first in [true,false]{
+            let mut s=sessions::create(db,SessionTarget::DirectBot{bot_id:bot.clone()},WorkspaceScope::Unbound,None)?;
+            // A historical timestamp makes this independent of the host clock's resolution.
+            s.created_at_ms=SafeU64::from_u32(1234);
+            s.save(db)?;
+            let created=|number:u32|->Result<i64>{
+                Ok(db.query_row("SELECT created_at_ms FROM bot_context_epochs WHERE session_id=? AND bot_id=? AND epoch_no=?",
+                    params![s.session_id.as_str(),bot.as_str(),number],|r|r.get(0))?)
+            };
+            if compact_first{
+                record_compaction_commit(db,&s,&bot,0)?;
+                assert_eq!(created(1)?,1234);
+            }
+            let input=CommitRotationInput{
+                command_id:&CommandId::new(fresh()),session_id:&s.session_id,
+                targets:std::slice::from_ref(&bot),scope:&EpochRotationScope::SingleBot{bot_id:bot.clone()},
+                inherit_mode:EpochInheritMode::MemoryOnly,focus_hint:None,trigger_source:EpochTriggerSource::ManualUi,capsules:&[]
+            };
+            commit_epoch_rotation_tx(db,input)?;
+            let rotated=created(2)?;
+            assert!(rotated>1234);
+            let updated=SessionSummary::get(db,&s.session_id)?;
+            record_compaction_commit(db,&updated,&bot,0)?;
+            assert_eq!((created(1)?,created(2)?),(1234,rotated));
+        }
+        Ok(())
+    })
 }

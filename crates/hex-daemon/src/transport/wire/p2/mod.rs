@@ -212,14 +212,8 @@ pub(super) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
             Ok(A::DoctorFixApplied {
                 fix_id,
                 applied,
-                summary: if !applied {
-                    "Manual action required."
-                } else if crate::platform::probe::cached().is_some() {
-                    "Probe cache refreshed."
-                } else {
-                    "Scan finished without a cached probe."
-                }
-                .into(),
+                summary: doctor_fix_summary(applied, crate::platform::probe::cached().is_some())
+                    .into(),
             })
         }
         _ => accounts_drafts::command(k, s, c),
@@ -413,4 +407,26 @@ fn repair_round(store: &Store, turn: &TurnId) -> Result<u64> {
             )?
             .into())
     })
+}
+
+#[test]
+fn v44_doctor_summaries_describe_the_result_in_plain_language() {
+    let mut distinct = std::collections::HashSet::new();
+    for (applied, cached) in [(false, false), (true, false), (true, true)] {
+        let summary = doctor_fix_summary(applied, cached);
+        assert!(distinct.insert(summary) && !summary.is_empty());
+        for word in ["cli", "acp", "probe", "cache", "allowlist"] {
+            assert!(!summary.to_ascii_lowercase().contains(word));
+        }
+    }
+}
+
+fn doctor_fix_summary(applied: bool, ready: bool) -> &'static str {
+    if !applied {
+        "Please complete this step manually."
+    } else if ready {
+        "Updated the list of available engines."
+    } else {
+        "The scan finished without saving any results."
+    }
 }

@@ -353,12 +353,13 @@ fn reconcile_exit_cmd(
         || out.plan.route != ExitRoute::InvalidateProbe
         || !out.distillation.diff_stat.trim().is_empty()
         || !out.distillation.pty_tail.trim().is_empty();
-    if write_delta && sum.goal.is_none() {
-        sum.goal = Some(format!(
-            "Returned from {} CLI. {} new turns detected.",
-            out.backend_kind, out.detected_turns
-        ));
-    }
+    sum.goal = reconciled_goal(
+        sum.goal,
+        out.detected_turns,
+        &out.distillation.diff_stat,
+        &out.backend_kind,
+        write_delta,
+    );
     let snap = lease.clone();
     let committed = k.store.db.write(move |db| {
         if write_delta {
@@ -379,5 +380,34 @@ fn reconcile_exit_cmd(
     Ok(A::CliPtyExitReconciled {
         lease: Box::new(lease),
         summary: committed,
+    })
+}
+
+#[test]
+fn v44_no_goal_for_empty_reconciliation() {
+    assert_eq!(reconciled_goal(None, 0, "  ", "local", true), None);
+    assert_eq!(
+        reconciled_goal(Some("0 turns".into()), 0, "", "local", true),
+        None
+    );
+    assert!(reconciled_goal(None, 1, "", "local", true).is_some());
+    assert_eq!(
+        reconciled_goal(Some("edits".into()), 0, "one file", "local", true).as_deref(),
+        Some("edits")
+    );
+}
+
+fn reconciled_goal(
+    goal: Option<String>,
+    turns: u32,
+    diff: &str,
+    backend: &str,
+    write_delta: bool,
+) -> Option<String> {
+    if turns == 0 && diff.trim().is_empty() {
+        return None;
+    }
+    goal.or_else(|| {
+        write_delta.then(|| format!("Returned from {backend} CLI. {turns} new turns detected."))
     })
 }

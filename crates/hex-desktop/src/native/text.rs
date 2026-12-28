@@ -122,6 +122,24 @@ impl Language {
 
     pub(crate) fn fact_value<'a>(self, key: &str, value: &'a str) -> &'a str {
         match (key, value) {
+            ("kind", "git_repo") => [
+                "Git 仓库",
+                "Git 儲存庫",
+                "Git repository",
+                "Git リポジトリ",
+                "Repositorio Git",
+                "Repositório Git",
+                "Dépôt Git",
+            ][self as usize],
+            ("kind", "directory") => [
+                "文件夹",
+                "資料夾",
+                "Folder",
+                "フォルダー",
+                "Carpeta",
+                "Pasta",
+                "Dossier",
+            ][self as usize],
             ("event", "pre_tool_use") => [
                 "工具运行前",
                 "工具執行前",
@@ -181,6 +199,56 @@ impl Language {
     }
     pub(crate) fn fact_label(self, key: &str) -> String {
         match key {
+            "common_dir_hash" => [
+                "共享目录校验值",
+                "共用目錄校驗值",
+                "Shared folder checksum",
+                "共通フォルダーのチェックサム",
+                "Suma de verificación de la carpeta compartida",
+                "Soma de verificação da pasta compartilhada",
+                "Somme de contrôle du dossier partagé",
+            ][self as usize]
+                .into(),
+            "dir_hash" => [
+                "目录校验值",
+                "目錄校驗值",
+                "Folder checksum",
+                "フォルダーのチェックサム",
+                "Suma de verificación de la carpeta",
+                "Soma de verificação da pasta",
+                "Somme de contrôle du dossier",
+            ][self as usize]
+                .into(),
+            "dirty_count" => [
+                "修改的文件数",
+                "修改的檔案數",
+                "Changed files",
+                "変更されたファイル数",
+                "Archivos modificados",
+                "Arquivos alterados",
+                "Fichiers modifiés",
+            ][self as usize]
+                .into(),
+            "scope_id" => [
+                "范围标识",
+                "範圍識別碼",
+                "Scope ID",
+                "範囲 ID",
+                "Identificador del ámbito",
+                "Identificador do escopo",
+                "Identifiant de portée",
+            ][self as usize]
+                .into(),
+            "branch" => [
+                "分支",
+                "分支",
+                "Branch",
+                "ブランチ",
+                "Rama",
+                "Ramo",
+                "Branche",
+            ][self as usize]
+                .into(),
             "display_name" => {
                 ["名称", "名稱", "Name", "名前", "Nombre", "Nome", "Nom"][self as usize].into()
             }

@@ -304,6 +304,18 @@ fn resolve_or_create_chain(
     bot_name: &str,
     now_ms: SafeU64,
 ) -> Result<FallbackChainId> {
+    // Offer and ownership check share the same write transaction, including implicit selection.
+    let assign = |mut chain: FallbackChain| -> Result<FallbackChainId> {
+        if !chain.shared && db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM wire_records WHERE kind='Bot' AND json_extract(body,'$.fallback_chain_id')=?)",
+            [chain.chain_id.as_str()],|r|r.get::<_,bool>(0))? {
+            chain.chain_id=Uuid::now_v7().to_string().into();
+            chain.name=format!("{bot_name} Chain");
+            chain.updated_at_ms=now_ms;
+            save_wire_record(db,"FallbackChain",chain.chain_id.as_str(),&chain)?;
+        }
+        Ok(chain.chain_id)
+    };
     if let Some(cid) = requested {
         let raw: String = db
             .query_row(
@@ -313,8 +325,11 @@ fn resolve_or_create_chain(
             )
             .optional()?
             .ok_or(Error::Rpc(ErrorCode::NotFound))?;
-        let _: FallbackChain = serde_json::from_str(&raw).map_err(|_| Error::Invalid)?;
-        return Ok(cid);
+        let chain: FallbackChain = serde_json::from_str(&raw).map_err(|_| Error::Invalid)?;
+        if chain.chain_id != cid {
+            return Err(Error::Invalid);
+        }
+        return assign(chain);
     }
     if let Some((backend_id, model_id)) = rec_backend
         .zip(rec_model)
@@ -358,7 +373,7 @@ fn resolve_or_create_chain(
                     && ready.contains(&s.backend_id)
             })
         {
-            return Ok(chain.chain_id);
+            return assign(chain);
         }
     }
     Err(Error::Exhausted)
@@ -424,4 +439,78 @@ pub(crate) fn create_initial_session_tx(
     super::save_session(db, &row)?;
     super::save_candidate(db, &cand)?;
     super::to_session_view(db, &row)
+}
+
+#[test]
+fn v44_agy_offers_do_not_share_private_chains() -> Result<()> {
+    let dir = tempfile::tempdir_in("/private/tmp")?;
+    let store = crate::store::Store::open(dir.path())?;
+    store.db.write(|db| {
+        let ts = SafeU64::from_u32(10);
+        let backend = BackendId::new(Uuid::now_v7().to_string());
+        let chain = FallbackChain {
+            chain_id: Uuid::now_v7().to_string().into(),
+            name: "Writer".into(),
+            shared: false,
+            updated_at_ms: ts,
+            slots: vec![FallbackSlot {
+                backend_id: backend.clone(),
+                model_id: "test".into(),
+                permission_profile: None,
+                effort: None,
+                health: FallbackSlotHealth::Ready,
+            }],
+        };
+        save_wire_record(db, "FallbackChain", chain.chain_id.as_str(), &chain)?;
+        let mut owners = std::collections::HashSet::new();
+        for requested in [
+            Some(chain.chain_id.clone()),
+            Some(chain.chain_id.clone()),
+            None,
+        ] {
+            let hiring_id = HiringId::new(Uuid::now_v7().to_string());
+            create_initial_session_tx(
+                db,
+                NewHiringRecord {
+                    hiring_id: hiring_id.clone(),
+                    role_intent: "Writer".into(),
+                    workspace_scope_id: None,
+                    target_group_id: None,
+                    prestudy_status: hex_protocol::PreStudyStatus::NotStarted,
+                    prestudy_summary: None,
+                    prestudy_capsule: None,
+                    profile: super::interview::local_candidate("Writer", None, 1, &[], None)?,
+                    ts,
+                    expires_at_ms: SafeU64::from_u32(1000),
+                },
+            )?;
+            let (bot, _) = extend_offer_tx(
+                db,
+                ExtendOfferInput {
+                    command_id: Uuid::now_v7().to_string().into(),
+                    hiring_id,
+                    display_name: None,
+                    work_soul_override: Some("x".repeat(32768)),
+                    persona: None,
+                    target_group_id: None,
+                    fallback_chain_id: requested,
+                    capability_overrides: vec![],
+                    import_interview_summary: false,
+                    ready_backends: vec![backend.clone()],
+                    fallback_route: None,
+                },
+                ts,
+            )?;
+            let raw: String = db.query_row(
+                "SELECT body FROM wire_records WHERE kind='FallbackChain' AND id=?",
+                [bot.fallback_chain_id.as_str()],
+                |r| r.get(0),
+            )?;
+            let own: FallbackChain = serde_json::from_str(&raw).map_err(|_| Error::Invalid)?;
+            assert_eq!(own.slots, chain.slots);
+            assert!(!own.shared);
+            assert!(owners.insert(own.chain_id));
+        }
+        Ok(())
+    })
 }

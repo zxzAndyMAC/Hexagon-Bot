@@ -750,7 +750,7 @@ pub(in crate::transport::wire) fn record_compaction_commit(
         return Ok(CompactionFollowUp::None);
     }
     let (cid, _, bseq) =
-        epochs::ensure_materialized_active(db, &s.session_id, bot_id, now()?.get())?;
+        epochs::ensure_materialized_active(db, &s.session_id, bot_id, s.created_at_ms.get())?;
     db.execute(
         "UPDATE bot_context_epochs SET compaction_count=compaction_count+1 WHERE context_epoch_id=?",
         [cid.as_str()],

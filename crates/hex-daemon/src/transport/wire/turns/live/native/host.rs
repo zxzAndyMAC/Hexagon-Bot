@@ -304,6 +304,9 @@ impl NativeRun {
         })?;
         self.anchor.verify(&self.rt.store.root)?;
         self.private.verify()?;
+        if let Some((path, hash)) = &self.binding.ade {
+            require(crate::mcp::ade_server::is_verified_session_control_launcher(path, hash))?;
+        }
         // Custom exclusion rules cannot be expressed by the static sandbox profile.
         if let Some(root) = &self.root {
             require(matches!(
@@ -311,10 +314,7 @@ impl NativeRun {
                 core::HexignoreState::Absent | core::HexignoreState::Active { rule_count: 0 }
             ))?;
         } else {
-            let ade_ok = self.binding.ade.as_ref().is_none_or(|(p, h)| {
-                crate::mcp::ade_server::is_verified_session_control_launcher(p, h)
-            });
-            require(self.binding.mode() == core::SessionPermissionMode::ReadOnlyPlan && ade_ok)?;
+            require(self.binding.mode() == core::SessionPermissionMode::ReadOnlyPlan)?;
         }
         let m = self.binding.root.symlink_metadata()?;
         require(current == self.policy && m.is_dir() && (m.dev(), m.ino()) == self.binding.identity)
@@ -494,6 +494,7 @@ impl NativeHost for NativeRun {
         if turn != 1
             || self.binding()? != *binding
             || !self.active.swap(false, Ordering::AcqRel)
+            || self.controlled_lock.try_lock().is_err()
             || self.pending.lock().map_err(|_| Denied)?.is_some()
         {
             return Err(Denied);
@@ -505,6 +506,15 @@ impl NativeHost for NativeRun {
     }
 
     fn classify(&self, request: &Value) -> agent::Result<(Risk, bool)> {
+        if [&request["tool_name"], &request["toolCall"]["name"]]
+            .iter()
+            .any(|v| v.as_str().is_some_and(|s| s.starts_with("mcp__")))
+            && !self.binding.ade.as_ref().is_some_and(|(p, h)| {
+                crate::mcp::ade_server::is_verified_session_control_launcher(p, h)
+            })
+        {
+            return Err(Denied);
+        }
         let Some(root) = &self.root else {
             if self.binding.ade.as_ref().is_some_and(|(p, h)| {
                 crate::mcp::ade_server::is_verified_session_control_launcher(p, h)
@@ -532,15 +542,67 @@ impl NativeHost for NativeRun {
         call: &NativeCall,
         request: &Value,
     ) -> agent::Result<Option<NativeReceipt>> {
-        self.review_operation(call, request)
+        let approved = self
+            .review_operation(call, request)
             .await
-            .map_err(|_| Denied)
+            .map_err(|_| Denied)?;
+        // Evidence is advisory. Failed revalidation leaves all Shadow paths visible.
+        if approved.is_some()
+            && matches!(call.risk, Risk::WorkspaceWrite | Risk::DestructiveMutation)
+            && let Some(root) = &self.root
+            && let Ok(op) = Operation::parse(
+                request,
+                root,
+                &self.redactor,
+                self.route.live_probe().is_some_and(|p| p.direct()),
+                self.policy.allow_shell,
+            )
+            && let Ok(mut writes) = self.write_paths.lock()
+        {
+            match op {
+                Operation::Write(path, ..) => {
+                    writes.insert(call.digest.to_hex(), vec![path]);
+                }
+                Operation::DirectWrite(paths, ..) => {
+                    writes.insert(call.digest.to_hex(), paths);
+                }
+                _ => {}
+            }
+        }
+        Ok(approved)
     }
 
     fn consume(&self, receipt: NativeReceipt) -> agent::Result<()> {
         self.commit_operation(receipt).map_err(|_| Denied)
     }
 
+    fn ade_not_ready(&self, err: agent::AgentError) {
+        let sid = self.lane.active.session_id.clone();
+        let reason = if err == agent::AgentError::Timeout {
+            "Readiness timed out"
+        } else {
+            "Startup failed"
+        };
+        let _ = self.rt.store.db.write(move |db| {
+            crate::transport::wire::audit::append(
+                db,
+                AuditEventCategory::RecoveryDecision,
+                NeedsYouSeverity::Medium,
+                Some(&sid),
+                "Workspace bridge unavailable",
+                reason,
+                "blocked",
+            )
+            .map(drop)
+        });
+    }
+
+    fn revoke_output(&self) {
+        self.parent.revoke_output();
+    }
+    fn on_tool_observed(&self) {
+        self.tools_confirmed.store(true, Ordering::Release);
+    }
     fn set_unresolved_direct_effects(&self, unresolved: bool) {
         self.unresolved_direct_effect
             .store(unresolved, Ordering::Release);
@@ -566,10 +628,12 @@ impl NativeHost for NativeRun {
             return;
         };
         receipt.status = ToolExecutionStatus::Committed;
-        receipt.digest = Some("settled".into());
         let turn = self.lane.active.turn_id.clone();
         let _ = self.rt.store.db.write(move |db| {
             if let Ok(active) = Active::get(db, &turn) {
+                // Approval was only Running. Publish commit and IDE refresh atomically after completion.
+                active.publish_tool(db, receipt.clone(), None)?;
+                receipt.digest = Some("settled".into());
                 active.publish_tool(db, receipt, None)?;
             }
             Ok(())
@@ -579,6 +643,9 @@ impl NativeHost for NativeRun {
 
     fn finish(&self, _: &NativeBinding, exit: Option<GroupExit>, unresolved: bool) {
         self.active.store(false, Ordering::Release);
+        if self.host_executing.load(Ordering::Acquire) {
+            self.unresolved_direct_effect.store(true, Ordering::Release);
+        }
         self.guard.trigger();
         self.approvals.cancel_turn(&self.lane.active.turn_id);
         let active = self.lane.active.clone();

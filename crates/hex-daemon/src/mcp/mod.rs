@@ -1350,7 +1350,7 @@ const SESSION_CONTROL_LAUNCHER_PREFIX: &str = ".hx-sc-";
 const SESSION_CONTROL_LAUNCHER_LEAF: &str = "session-mcp";
 const ENV_ADE_MCP_SOCKET: &str = "HEX_ADE_MCP_SOCKET";
 const ENV_ADE_MCP_TOKEN: &str = "HEX_ADE_MCP_TOKEN";
-const ADE_MCP_PYTHON_BRIDGE: &str = r#"import json,os,socket,sys;exec("M=65536\ns=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)\ns.connect(os.environ['HEX_ADE_MCP_SOCKET'])\nt=os.environ['HEX_ADE_MCP_TOKEN']\nf=s.makefile('rwb',buffering=0)\nwhile True:\n l=sys.stdin.buffer.readline(M+2)\n if not l: break\n if len(l)>M: sys.exit(1)\n try:\n  r=json.loads(l)\n  if isinstance(r,dict):\n   p=r.setdefault('params',{})\n   if p is None: p=r['params']={}\n   if isinstance(p,dict):\n    m=p.setdefault('_meta',{})\n    if m is None: m=p['_meta']={}\n    if isinstance(m,dict): m['auth_token']=t\n   l=(json.dumps(r)+chr(10)).encode()\n except Exception:\n  pass\n if len(l)>M: sys.exit(1)\n f.write(l)\n o=f.readline(M+2)\n if not o or len(o)>M: break\n sys.stdout.buffer.write(o)\n sys.stdout.buffer.flush()\n")"#;
+const ADE_MCP_PYTHON_BRIDGE: &str = r#"import json,os,socket,sys;exec("M=65536\ns=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)\ns.connect(os.environ['HEX_ADE_MCP_SOCKET'])\nt=os.environ['HEX_ADE_MCP_TOKEN']\nf=s.makefile('rwb',buffering=0)\nwhile True:\n l=sys.stdin.buffer.readline(M+2)\n if not l: break\n if len(l)>M: sys.exit(1)\n notify=False\n try:\n  r=json.loads(l)\n  if isinstance(r,dict):\n   notify='id' not in r\n   p=r.setdefault('params',{})\n   if p is None: p=r['params']={}\n   if isinstance(p,dict):\n    m=p.setdefault('_meta',{})\n    if m is None: m=p['_meta']={}\n    if isinstance(m,dict): m['auth_token']=t\n   l=(json.dumps(r)+chr(10)).encode()\n except Exception:\n  pass\n if len(l)>M: sys.exit(1)\n f.write(l)\n if notify: continue\n o=f.readline(M+2)\n if not o or len(o)>M: break\n sys.stdout.buffer.write(o)\n sys.stdout.buffer.flush()\n")"#;
 
 fn verified_session_launchers() -> &'static Mutex<HashMap<PathBuf, hex_core::ContentDigest>> {
     static REGISTRY: std::sync::OnceLock<Mutex<HashMap<PathBuf, hex_core::ContentDigest>>> =
@@ -1583,6 +1583,9 @@ pub fn run_ade_mcp_stdio_bridge() -> Result<()> {
         sock_writer.write_all(b"\n").map_err(|_| Error::Eof)?;
         sock_writer.flush().map_err(|_| Error::Eof)?;
 
+        if serde_json::from_str::<Value>(&outbound).is_ok_and(|v| v.get("id").is_none()) {
+            continue;
+        }
         let mut resp_buf = Vec::new();
         let rn = sock_reader
             .by_ref()
@@ -1741,6 +1744,10 @@ impl AdeMcpLauncherGuard {
             launcher_file_id,
             _listener: listener,
         })
+    }
+
+    pub(crate) fn tool_observed(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        self._listener.server.observed.clone()
     }
 
     pub fn binding_pair(&self) -> (PathBuf, hex_core::ContentDigest) {
@@ -2317,7 +2324,58 @@ impl Drop for AdeMcpUdsListener {
     }
 }
 
+impl ade_server::AdeMcpSessionBinding {
+    fn scope_ok(&self, surface: exposure::AdeToolSurface, obj: &Value) -> bool {
+        let eq = |k: &str, want: &str| obj.get(k).is_none_or(|v| v.as_str() == Some(want));
+        let scope = self.workspace_scope_id.as_str();
+        eq("session_id", self.session_id.as_str())
+            && (surface == exposure::AdeToolSurface::SessionControlOnly
+                || eq("workspace_scope_id", scope))
+    }
+
+    fn verify(mut self, store: &Store) -> Result<(Self, crate::transport::wire::AdeWorkRoot)> {
+        self.workspace_path = self.workspace_path.canonicalize()?;
+        let root = crate::transport::wire::AdeWorkRoot::from_verified(
+            self.session_id.clone(),
+            self.workspace_scope_id.clone(),
+            self.generation.clone(),
+            crate::auth::workspace::fingerprint(&self.workspace_path)?,
+            self.workspace_path.clone(),
+        )?;
+        let check = root.clone();
+        store.db.call(move |db| check.check(db))?;
+        Ok((self, root))
+    }
+
+    fn external(&self, store: &Store, bot: Option<hex_protocol::BotId>) -> Result<registry::Route> {
+        let route = store.external_route(self.session_id.as_str(), bot)?;
+        if route.scope != self.workspace_scope_id
+            || route.generation != self.generation
+            || route.path != self.workspace_path
+        {
+            return Err(Error::Denied);
+        }
+        Ok(route)
+    }
+}
+
 impl ade_server::AdeMcpServer {
+    pub fn handle_jsonrpc_line(&self, line: &str) -> Option<String> {
+        if line.len() > ade_server::MAX_ADE_MCP_LINE_BYTES {
+            return Some(ade_server::rpc_err(
+                Value::Null,
+                -32600,
+                "Request exceeds 64 KiB bound",
+            ));
+        }
+        let Ok(req) = serde_json::from_str::<Value>(line) else {
+            return Some(ade_server::rpc_err(Value::Null, -32700, "Malformed JSON"));
+        };
+        // Notifications carry no authority, including a notification named tools/call.
+        let id = req.get("id")?.clone();
+        Some(self.respond(&req, id))
+    }
+
     /// Binds a private `0o700` short-root dir + `0o600` Unix domain socket on demand.
     pub fn bind_uds(self: Arc<Self>, _base_dir: &std::path::Path) -> Result<AdeMcpUdsListener> {
         let (listener, guard) = ade_socket::bind_ade_mcp_socket()?;
@@ -2365,8 +2423,10 @@ impl ade_server::AdeMcpServer {
                 }
             };
             let trimmed = line.trim();
-            if !trimmed.is_empty() {
-                writeln!(writer, "{}", self.handle_jsonrpc_line(trimmed))?;
+            if !trimmed.is_empty()
+                && let Some(reply) = self.handle_jsonrpc_line(trimmed)
+            {
+                writeln!(writer, "{reply}")?;
                 writer.flush()?;
             }
         }
@@ -2622,4 +2682,41 @@ for line in sys.stdin:
         assert!(keys.ids.lock().map_err(|_| Error::Stopped)?.is_empty());
         Ok(())
     }
+}
+
+#[test]
+fn v44_agy_notifications_never_reply_or_dispatch() -> Result<()> {
+    use ade_server::AdeMcpServer;
+    use serde_json::json;
+    let temp = tempfile::tempdir_in("/private/tmp")?;
+    let server = AdeMcpServer::new_session_control(
+        Store::open(temp.path())?,
+        uuid::Uuid::now_v7().to_string().into(),
+        None,
+    )?;
+    let fake = temp.path().join("session-mcp");
+    std::fs::write(&fake, b"unregistered")?;
+    assert!(!is_verified_session_control_launcher(
+        &fake,
+        &sha256(b"unregistered")
+    ));
+    let bad = json!({"jsonrpc":"2.0","method":"tools/call","id":9,
+        "params":{"name":"group_create_task","arguments":{"title":"untrusted"}}});
+    let denied = server
+        .handle_jsonrpc_line(&bad.to_string())
+        .ok_or(Error::Invalid)?;
+    let denied: Value = serde_json::from_str(&denied).map_err(|_| Error::Invalid)?;
+    assert_eq!(denied["error"]["code"], -32001);
+    let mut out = Vec::new();
+    let frames = ["notifications/initialized","notifications/cancelled","tools/call","tools/list"].into_iter().map(|method|{
+        let mut frame=json!({"jsonrpc":"2.0","method":method,"params":{"_meta":{"auth_token":server.auth_token()}}});
+        if method=="tools/list"{frame["id"]=json!(17);}
+        format!("{frame}\n")
+    }).collect::<String>();
+    server.serve_stdio(frames.as_bytes(), &mut out)?;
+    let reply: Value = serde_json::from_slice(&out).map_err(|_| Error::Invalid)?;
+    assert!(!server.observed.load(Ordering::Acquire));
+    assert_eq!(reply["id"], 17);
+    assert!(reply["result"]["tools"].is_array());
+    Ok(())
 }

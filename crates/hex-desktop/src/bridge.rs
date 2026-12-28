@@ -504,12 +504,9 @@ impl Lane {
                     && (crate::pair::query(query, result) || w35_pair_query(query, result)) =>
                 {
                     match result {
-                        // The desktop language is persisted by the shell, outside AppSettings.
-                        QueryResponse::LookAroundSuggestionList { suggestions } => {
-                            let language = crate::native::text::current();
-                            for suggestion in suggestions {
-                                language.patrol(suggestion);
-                            }
+                        QueryResponse::LookAroundSuggestionList { .. }
+                        | QueryResponse::NeedsYouList { .. } => {
+                            localize_patrol(result, crate::native::text::current());
                         }
                         QueryResponse::ProtocolInfo { info, .. } => {
                             peer.check_epoch(info.daemon_instance_epoch)?
@@ -1779,5 +1776,28 @@ mod w33b_tests {
         };
         assert!(pair::command(&clear_req, &clear_ok));
         assert!(!pair::command(&clear_req, &clear_not_cleared));
+    }
+}
+
+// The desktop language is persisted by the shell, outside AppSettings.
+pub(crate) fn localize_patrol(reply: &mut QueryResponse, language: crate::native::text::Language) {
+    match reply {
+        QueryResponse::LookAroundSuggestionList { suggestions } => {
+            for s in suggestions {
+                language.patrol(s);
+            }
+        }
+        QueryResponse::NeedsYouList { entries } => {
+            for e in entries {
+                if let hex_protocol::NeedsYouDetail::LookAroundSuggestion { suggestion } =
+                    &mut e.detail
+                {
+                    language.patrol(suggestion);
+                    e.title.clone_from(&suggestion.title);
+                    e.summary.clone_from(&suggestion.evidence_summary);
+                }
+            }
+        }
+        _ => {}
     }
 }

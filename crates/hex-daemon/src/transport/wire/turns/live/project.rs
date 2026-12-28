@@ -276,15 +276,9 @@ impl Host {
         err: Error,
     ) -> Result<agent::Stop> {
         use std::sync::atomic::Ordering::Acquire;
-        if !matches!(
-            err,
-            Error::Rpc(
-                ErrorCode::BackendUnavailable
-                    | ErrorCode::QuotaExhausted
-                    | ErrorCode::RateLimited
-                    | ErrorCode::AuthExpired
-            )
-        ) || self.token.is_cancelled()
+        // Never synthesize a 503 from quota, auth or rate-limit evidence.
+        if !matches!(err, Error::Rpc(ErrorCode::BackendUnavailable))
+            || self.token.is_cancelled()
             || self.control.manual_pending()
             || self.lane.draft.is_some()
             || self.lane.utility.is_some()

@@ -698,3 +698,59 @@ fn v43_native_probe_budget_and_hook_labels() -> Test {
     }
     Ok(())
 }
+
+#[test]
+fn v44_patrol_inbox_localizes_nested_and_visible_text() -> Test {
+    use crate::native::text::Language::*;
+    use hex_protocol::*;
+    let mut localized = std::collections::HashSet::new();
+    for lang in [Hans, Hant, En, Ja, Es, Pt, Fr] {
+        let suggestion = LookAroundSuggestion {
+            suggestion_id: uuid::Uuid::now_v7().to_string().into(),
+            bot_id: uuid::Uuid::now_v7().to_string().into(),
+            workspace_scope_id: None,
+            title: "Review project rules".into(),
+            evidence_summary: "The selected project has no saved rules.".into(),
+            status: LookAroundSuggestionStatus::Pending,
+            created_at_ms: SafeU64::ZERO,
+        };
+        let mut reply = QueryResponse::NeedsYouList {
+            entries: vec![NeedsYouEntry {
+                item_id: uuid::Uuid::now_v7().to_string().into(),
+                title: suggestion.title.clone(),
+                summary: suggestion.evidence_summary.clone(),
+                severity: NeedsYouSeverity::Info,
+                workspace_scope_id: None,
+                bot_id: None,
+                detail: NeedsYouDetail::LookAroundSuggestion { suggestion },
+                requires_host_approval_receipt: false,
+                rev: 1.into(),
+                created_at_ms: SafeU64::ZERO,
+            }],
+        };
+        crate::bridge::localize_patrol(&mut reply, lang);
+        let QueryResponse::NeedsYouList { entries } = reply else {
+            return Err("inbox".into());
+        };
+        let e = &entries[0];
+        let NeedsYouDetail::LookAroundSuggestion { suggestion } = &e.detail else {
+            return Err("patrol".into());
+        };
+        assert_eq!(e.title, suggestion.title);
+        assert_eq!(e.summary, suggestion.evidence_summary);
+        assert!(localized.insert((e.title.clone(), e.summary.clone())));
+        for k in [
+            "common_dir_hash",
+            "dir_hash",
+            "dirty_count",
+            "scope_id",
+            "branch",
+        ] {
+            assert_ne!(lang.fact_label(k), k);
+        }
+        for v in ["git_repo", "directory"] {
+            assert_ne!(lang.fact_value("kind", v), v);
+        }
+    }
+    Ok(())
+}

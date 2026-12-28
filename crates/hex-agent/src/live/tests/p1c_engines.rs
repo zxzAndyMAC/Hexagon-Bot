@@ -265,7 +265,7 @@ async fn opencode_acp_zero_port_four_modes_and_approval_routing() -> Check {
         (
             Permission::ReadOnlyPlan,
             ReviewOutcome::Approve,
-            "default",
+            "plan",
             false,
         ),
         (
@@ -332,8 +332,7 @@ async fn opencode_acp_zero_port_four_modes_and_approval_routing() -> Check {
         );
         if mode == Permission::ReadOnlyPlan {
             assert_eq!(broker.reviews.load(Ordering::Acquire), 0);
-            let log = fs::read_to_string(broker.binding.root.join("set_modes.log"))?;
-            assert!(log.contains("\"modeId\":\"default\""));
+            assert!(!broker.binding.root.join("set_modes.log").exists());
         } else if mode == Permission::ControlledApproval && outcome == ReviewOutcome::Deny {
             assert_eq!(broker.reviews.load(Ordering::Acquire), 1);
             assert!(reply.text.contains("rejected"));
@@ -341,7 +340,7 @@ async fn opencode_acp_zero_port_four_modes_and_approval_routing() -> Check {
             assert_eq!(reply.text, "opencode-ok");
             assert_eq!(broker.reviews.load(Ordering::Acquire), 1);
         }
-        {
+        if mode != Permission::ReadOnlyPlan {
             let log = fs::read_to_string(broker.binding.root.join("set_modes.log"))?;
             assert!(log.contains(&format!("\"modeId\":\"{expected_mode_id}\"")));
         }
