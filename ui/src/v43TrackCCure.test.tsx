@@ -39,7 +39,12 @@ import { TooltipProvider } from './components/ui/tooltip'
 import { CodeBlock, MarkdownBody } from './components/MarkdownBody'
 import { InlineArtifactPreviewCard } from './components/artifacts/InlineArtifactPreviewCard'
 import { inlineArtifactPool, resetInlineArtifactPoolForTest } from './components/artifacts/inlineArtifactPool'
-import { CHAT_VIRTUALIZE_CHAR_THRESHOLD, CHAT_VIRTUALIZE_THRESHOLD } from './components/chat/ChatMessageList'
+import {
+  CHAT_VIRTUALIZE_CHAR_THRESHOLD,
+  CHAT_VIRTUALIZE_THRESHOLD,
+  ChatMessageList,
+} from './components/chat/ChatMessageList'
+import { RootErrorBoundary } from './main'
 import { ContextEpochDivider } from './components/chat/ContextEpochDivider'
 import { ScrollToBottomPill } from './components/chat/ScrollToBottomPill'
 import { CursorReplayBar } from './components/browser/CursorReplayBar'
@@ -960,6 +965,132 @@ describe('V43-TRACK-C: IDE, Multi-Repo, LSP & Zero-Jargon 7-Locale Polish (INV-V
       if (nonCjkLocales.has(locName)) {
         expect(CJK_RE.test(joined), `${locName} must have 0 CJK leaks`).toBe(false)
       }
+    }
+  })
+
+  it('V43.1 P0 regression: ChatMessageList mounts Virtuoso safely in real-browser UA for N in {2, 10, 25, 46, 50} (including >16KB N=2)', async () => {
+    await setupDemoStore('en')
+    const bots = useAppStore.getState().bots
+    const now = Date.now()
+    const uaSpy = vi
+      .spyOn(window.navigator, 'userAgent', 'get')
+      .mockReturnValue(
+        'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)',
+      )
+
+    const buildEntries = (n: number, overCharBudget: boolean): TimelineEntry[] => {
+      const filler = overCharBudget ? `\n${'x'.repeat(CHAT_VIRTUALIZE_CHAR_THRESHOLD + 512)}` : ''
+      return Array.from({ length: n }, (_, idx) => {
+        const seq = idx + 1
+        if (seq % 2 === 1) {
+          return {
+            seq,
+            session_id: `virt-reg-${n}`,
+            timestamp_ms: now + seq,
+            kind: {
+              kind: 'user_message' as const,
+              text: `Prompt ${seq}`,
+              attachments: [],
+              mentions: [],
+            },
+          }
+        }
+        return {
+          seq,
+          session_id: `virt-reg-${n}`,
+          timestamp_ms: now + seq,
+          kind: {
+            kind: 'assistant_message' as const,
+            turn_id: `turn-${n}-${seq}`,
+            attempt_epoch: 1,
+            bot_id: bots[0]?.bot_id ?? 'bot-architect',
+            backend_id: 'claude-code',
+            model_id: 'claude-sonnet-4-5',
+            text: `Reply ${seq}${seq === n ? filler : ''}`,
+            tool_receipts: [],
+          },
+        }
+      })
+    }
+
+    try {
+      const cases: Array<{ n: number; overCharBudget: boolean }> = [
+        { n: 2, overCharBudget: true },
+        { n: 10, overCharBudget: true },
+        { n: 25, overCharBudget: false },
+        { n: 46, overCharBudget: false },
+        { n: 50, overCharBudget: false },
+      ]
+      for (const { n, overCharBudget } of cases) {
+        const entries = buildEntries(n, overCharBudget)
+        const host = await mountNode(
+          <div data-slot="chat-scroll-region" style={{ height: '640px', overflowY: 'auto' }}>
+            <ChatMessageList
+              entries={entries}
+              sessionId={`virt-reg-${n}`}
+              isGroupChat={false}
+              bots={bots}
+              resolveBotAvatar={() => undefined}
+              backendDisplayName={(id) => id}
+              forcedExpandedCalls={{}}
+              highlightedCallId={null}
+              resolvingToolApprovalId={null}
+              onReply={() => {}}
+            />
+          </div>,
+        )
+        const listEl = host.querySelector<HTMLElement>('[data-slot="chat-message-list"]')
+        expect(listEl, `N=${n} list must mount`).not.toBeNull()
+        expect(listEl?.dataset.virtualized, `N=${n} must virtualize`).toBe('true')
+        expect(host.innerHTML.length, `N=${n} rendered DOM must be non-empty`).toBeGreaterThan(0)
+      }
+    } finally {
+      uaSpy.mockRestore()
+    }
+  })
+
+  it('V43.1 P0 regression: RootErrorBoundary catches render crash and renders recoverable reload card', async () => {
+    const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const onReload = vi.fn()
+    let shouldThrow = true
+
+    function FaultyChild() {
+      if (shouldThrow) {
+        throw new Error('Simulated Virtuoso out-of-bounds crash')
+      }
+      return <div data-recovered-ok>Recovered UI</div>
+    }
+
+    try {
+      const host = await mountNode(
+        <RootErrorBoundary onReload={onReload}>
+          <FaultyChild />
+        </RootErrorBoundary>,
+      )
+
+      const fallback = host.querySelector<HTMLElement>('[data-slot="root-error-boundary"]')
+      expect(fallback).not.toBeNull()
+      expect(host.querySelector('[data-slot="root-error-detail"]')?.textContent).toContain(
+        'Simulated Virtuoso out-of-bounds crash',
+      )
+
+      const reloadBtn = host.querySelector<HTMLButtonElement>('[data-root-error-reload]')
+      expect(reloadBtn).not.toBeNull()
+      await act(async () => {
+        reloadBtn?.click()
+      })
+      expect(onReload).toHaveBeenCalledTimes(1)
+
+      shouldThrow = false
+      const retryBtn = host.querySelector<HTMLButtonElement>('[data-root-error-retry]')
+      expect(retryBtn).not.toBeNull()
+      await act(async () => {
+        retryBtn?.click()
+      })
+      expect(host.querySelector('[data-recovered-ok]')?.textContent).toBe('Recovered UI')
+      expect(host.querySelector('[data-slot="root-error-boundary"]')).toBeNull()
+    } finally {
+      consoleErrorSpy.mockRestore()
     }
   })
 })
