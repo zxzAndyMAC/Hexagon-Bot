@@ -1272,6 +1272,24 @@ fn w2a_builtin_browser_rpc_and_stream_roundtrip() -> TestResult {
     })?;
     assert!(ann_json.contains("\"trust\":\"untrusted_web_content\""));
 
+    for key in [
+        "arrow_down",
+        "arrow_up",
+        "arrow_left",
+        "arrow_right",
+        "enter",
+        "escape",
+        "tab",
+        "space",
+        "backspace",
+    ] {
+        let wire = format!(r#""{key}""#);
+        assert_eq!(roundtrip(&from_str::<BrowserNavKey>(&wire)?)?, wire);
+    }
+    for key in ["ArrowDown", "ctrl+c", "meta", "delete", "a", ""] {
+        assert!(from_str::<BrowserNavKey>(&format!(r#""{key}""#)).is_err());
+    }
+
     // CDP Click / InsertText / Scroll
     for action in [
         BrowserInputAction::Click {
@@ -1281,6 +1299,10 @@ fn w2a_builtin_browser_rpc_and_stream_roundtrip() -> TestResult {
         BrowserInputAction::InsertText {
             frame_id: frame_id.clone(),
             text: "hello".to_owned(),
+        },
+        BrowserInputAction::KeyPress {
+            frame_id: frame_id.clone(),
+            key: BrowserNavKey::ArrowDown,
         },
         BrowserInputAction::Scroll {
             frame_id: frame_id.clone(),
@@ -5142,6 +5164,23 @@ fn w32a_all_8_groups_roundtrip_and_contracts() -> TestResult {
             },
         },
     })?;
+    let scope = SkillScope::Workspace {
+        workspace_scope_id: scope_id.clone(),
+    };
+    assert!(
+        roundtrip(&CommandRequest::DeleteSkill {
+            name: "rust-audit".into(),
+            scope: scope.clone(),
+        })?
+        .contains("delete_skill")
+    );
+    assert!(
+        roundtrip(&CommandResponse::SkillDeleted {
+            name: "rust-audit".into(),
+            scope,
+        })?
+        .contains("skill_deleted")
+    );
     let _ = roundtrip(&ClientFrame::Command {
         request_id: RequestId::new("c-dedupe"),
         command: CommandRequest::DedupeMemories {

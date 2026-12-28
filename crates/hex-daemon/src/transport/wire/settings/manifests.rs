@@ -34,6 +34,48 @@ fn validate_slash(s: &SlashCommandSummary) -> Result<()> {
     Ok(())
 }
 
+fn identity(db: &Connection, name: &str, scope: &SkillScope) -> Result<(String, Option<String>)> {
+    valid(
+        (1..=128).contains(&name.len())
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-".contains(&b)),
+    )?;
+    clean(name)?;
+    let generation = match scope {
+        SkillScope::Workspace { workspace_scope_id } => {
+            Some(workspace::generation(db, workspace_scope_id)?)
+        }
+        SkillScope::Bot { bot_id } => {
+            Bot::get(db, bot_id)?;
+            None
+        }
+        SkillScope::Global => None,
+    };
+    let id = hex_core::sha256(json(&(name, scope, &generation))?.as_bytes()).to_hex();
+    Ok((id, generation))
+}
+
+pub(super) fn delete(db: &Connection, name: String, scope: SkillScope) -> Result<A> {
+    let (id, generation) = identity(db, &name, &scope)?;
+    let created = CreatedSkill::get(db, &id)?;
+    require(
+        created.manifest.name == name
+            && created.manifest.scope == scope
+            && created.generation == generation,
+    )?;
+    let mut query = db.prepare(
+        "SELECT json_extract(body,'$.scope') FROM wire_records WHERE kind='Binding'
+         AND json_extract(body,'$.binding.skill_name')=? AND json_extract(body,'$.binding.enabled')=1",
+    )?;
+    let mut rows = query.query([&name])?;
+    while let Some(row) = rows.next()? {
+        require(decode::<SkillScope>(row.get(0)?)? != scope)?;
+    }
+    CreatedSkill::remove(db, &id)?;
+    Ok(A::SkillDeleted { name, scope })
+}
+
 pub(super) fn create(db: &Connection, c: C) -> Result<A> {
     let C::CreateSkill {
         name,
@@ -47,17 +89,13 @@ pub(super) fn create(db: &Connection, c: C) -> Result<A> {
     else {
         return Err(Error::Invalid);
     };
+    let (id, generation) = identity(db, &name, &scope)?;
     valid(
-        (1..=128).contains(&name.len())
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-".contains(&b))
-            && trigger_description.len() <= 512
+        trigger_description.len() <= 512
             && !trigger_description.chars().any(char::is_control)
             && !body_markdown.trim().is_empty()
             && !body_markdown.contains('\0'),
     )?;
-    clean(&name)?;
     clean(&trigger_description)?;
     hex_core::SecretRedactor::new()
         .inspect(&body_markdown)
@@ -69,17 +107,6 @@ pub(super) fn create(db: &Connection, c: C) -> Result<A> {
         clean(&hook.hook_id)?;
         valid(hook.timeout_ms > SafeU64::ZERO)?;
     }
-    let generation = match &scope {
-        SkillScope::Workspace { workspace_scope_id } => {
-            Some(workspace::generation(db, workspace_scope_id)?)
-        }
-        SkillScope::Bot { bot_id } => {
-            Bot::get(db, bot_id)?;
-            None
-        }
-        SkillScope::Global => None,
-    };
-    let id = hex_core::sha256(json(&(&name, &scope, &generation))?.as_bytes()).to_hex();
     // Two callers can finish disk discovery together. Recheck this layer under IMMEDIATE.
     require(CreatedSkill::find(db, &id)?.is_none())?;
     let content_digest = hex_core::sha256(body_markdown.as_bytes()).to_hex().into();

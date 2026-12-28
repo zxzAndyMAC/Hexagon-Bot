@@ -662,6 +662,7 @@ fn wire_command(command: &CommandRequest) -> Result<()> {
         | C::GenerateAvatar { .. }
         | C::AddMcpServer { .. }
         | C::RemoveMcpServer { .. }
+        | C::DeleteSkill { .. }
         | C::CreateSkill { .. }
         | C::DedupeMemories { .. } => Ok(()),
         C::UpdateAppSettings { patch, .. } => patch

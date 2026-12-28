@@ -105,6 +105,7 @@ pub(super) fn command(db: &Connection, c: C, approved: bool) -> Result<A> {
             multiplexer::approved::insert(db, transport, server)
         }
         C::CreateSkill { .. } if approved => manifests::create(db, c),
+        C::DeleteSkill { name, scope } => manifests::delete(db, name, scope),
         C::DedupeMemories {
             workspace_scope_id,
             bot_id,

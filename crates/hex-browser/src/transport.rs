@@ -4,6 +4,7 @@ use crate::{
     BrowserError as Error, OpenCancel, Result,
     diagnostics::{Filter, Rings},
 };
+use base64::prelude::*;
 use serde_json::{Value, json};
 use std::{
     sync::{
@@ -58,8 +59,29 @@ pub(super) enum Commit {
     SameDocument,
 }
 
+const MAX_JPEG: usize = 512 * 1024;
+
+pub(super) struct Screencast {
+    pub epoch: u64,
+    pub on_screencast_frame: Arc<dyn Fn() + Send + Sync>,
+    pub next_delivery: Instant,
+    pub frames: [Option<Vec<u8>>; 2],
+}
+
+fn jpeg(data: &str) -> Option<Vec<u8>> {
+    if data.len() > MAX_JPEG.div_ceil(3) * 4 {
+        return None;
+    }
+    let bytes = BASE64_STANDARD.decode(data).ok()?;
+    (bytes.len() <= MAX_JPEG
+        && bytes.starts_with(&[0xff, 0xd8, 0xff])
+        && bytes.ends_with(&[0xff, 0xd9]))
+    .then_some(bytes)
+}
+
 #[derive(Default)]
 pub(super) struct Events {
+    pub cast: Option<Screencast>,
     pub epoch: u64,
     pub committed: u64,
     pub main: Option<String>,
@@ -330,6 +352,9 @@ impl Link {
                 answer,
             })
             .map_err(|_| Error::Disconnected)?;
+        if let Some(worker) = &self.worker {
+            worker.thread().unpark();
+        }
         let end = self
             .opening
             .as_ref()
@@ -354,6 +379,7 @@ impl Link {
             until = until.min(opening.until);
         }
         let worker = self.worker.take().ok_or(Error::CleanupUnconfirmed)?;
+        worker.thread().unpark();
         let result = self.gate.finish(worker, until);
         self.closed = Some(result);
         result
@@ -370,6 +396,8 @@ struct Pump {
     serial: u64,
     session: Option<String>,
     pending: Option<(u64, Request)>,
+    acks: std::collections::VecDeque<(u64, Instant)>,
+    wake_pending: bool,
     dialog: Option<(u64, Instant)>,
 }
 
@@ -390,7 +418,30 @@ impl Pump {
         shared: &Shared,
         requests: Receiver<Request>,
     ) -> Result<()> {
+        let mut last_packet = Instant::now();
         while !shared.stop.load(Ordering::Acquire) {
+            if self
+                .acks
+                .front()
+                .is_some_and(|(_, until)| Instant::now() >= *until)
+            {
+                return Err(Error::Timeout);
+            }
+            // Coalesce only damage, including the final frame of a burst.
+            if self.wake_pending {
+                let events = shared.events()?;
+                match &events.cast {
+                    Some(cast)
+                        if cast.frames[0].is_some() && Instant::now() < cast.next_delivery => {}
+                    Some(cast) if cast.frames[0].is_some() => {
+                        let wake = cast.on_screencast_frame.clone();
+                        drop(events);
+                        self.wake_pending = false;
+                        wake();
+                    }
+                    _ => self.wake_pending = false,
+                }
+            }
             if self.dialog.is_some_and(|(_, end)| Instant::now() >= end) {
                 return Err(Error::Timeout);
             }
@@ -403,10 +454,18 @@ impl Pump {
                     let _ = req.answer.send(Err(Error::StaleFrame));
                     continue;
                 }
-                let id = self.send(io, req.method, req.params.take())?;
+                let id = match self.send(io, req.method, req.params.take()) {
+                    // A DOM-only transport may decline optional screenshot observations.
+                    Err(Error::Denied) if req.method == "Page.getLayoutMetrics" => {
+                        let _ = req.answer.send(Err(Error::Denied));
+                        continue;
+                    }
+                    sent => sent?,
+                };
                 self.pending = Some((id, req));
             }
             if let Some(packet) = io.receive()? {
+                last_packet = Instant::now();
                 if let Some(id) = packet["id"].as_u64() {
                     self.reply(id, packet)?;
                 } else if self.session.is_some()
@@ -419,6 +478,15 @@ impl Pump {
                 {
                     return Err(Error::Disconnected);
                 }
+            } else if self.pending.is_none()
+                && self.dialog.is_none()
+                && self.acks.is_empty()
+                && !self.wake_pending
+                && last_packet.elapsed() >= Duration::from_millis(200)
+                && shared.events()?.cast.is_some()
+            {
+                // Back off the pipe's 2 ms idle timeout. Commands and close unpark immediately.
+                thread::park_timeout(Duration::from_millis(32));
             }
         }
         Ok(())
@@ -427,6 +495,14 @@ impl Pump {
     fn reply(&mut self, id: u64, mut packet: Value) -> Result<()> {
         if self.session.as_deref() != packet["sessionId"].as_str() {
             return Err(Error::Protocol);
+        }
+        if let Some(index) = self.acks.iter().position(|(ack, _)| *ack == id) {
+            self.acks.remove(index);
+            return if packet["result"].is_object() && packet.get("error").is_none() {
+                Ok(())
+            } else {
+                Err(Error::Protocol)
+            };
         }
         if self.dialog.is_some_and(|(expected, _)| id == expected) {
             self.dialog = None;
@@ -459,6 +535,30 @@ impl Pump {
     fn event(&mut self, io: &mut impl CdpTransport, shared: &Shared, packet: Value) -> Result<()> {
         let method = packet["method"].as_str().ok_or(Error::Protocol)?;
         let params = &packet["params"];
+        if method == "Page.screencastFrame" {
+            let session = params["sessionId"]
+                .as_u64()
+                .filter(|n| *n <= i32::MAX as u64)
+                .ok_or(Error::Protocol)?;
+            if self.acks.len() >= 64 {
+                return Err(Error::Protocol);
+            }
+            // ACK even discarded pixels before decoding or touching the host.
+            let id = self.send(io, "Page.screencastFrameAck", json!({"sessionId":session}))?;
+            self.acks.push_back((id, Instant::now() + ACTION));
+            if let Some(bytes) = params["data"].as_str().and_then(jpeg) {
+                let mut events = shared.events()?;
+                let epoch = events.epoch;
+                if !events.navigating
+                    && let Some(cast) = events.cast.as_mut()
+                    && cast.epoch == epoch
+                {
+                    cast.frames[1] = cast.frames[0].replace(bytes);
+                    self.wake_pending = true;
+                }
+            }
+            return Ok(());
+        }
         if method == "Page.javascriptDialogOpening" {
             if self.dialog.is_some() {
                 return Err(Error::Protocol);

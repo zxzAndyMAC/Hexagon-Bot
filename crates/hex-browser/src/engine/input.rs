@@ -107,7 +107,25 @@ impl BrowserSession {
 
     pub fn click(&mut self, id: FrameId, point: ImagePoint) -> Result<()> {
         let (x, y) = point.css(self.viewport)?;
+        let obs = self.validate(id)?;
+        let (backend, ..) = self.hit_at(&obs, x, y)?;
+        let target = json!({"backendNodeId":backend});
+        let desc = self
+            .link
+            .call("DOM.describeNode", target.clone(), Some(obs.epoch))?;
+        if desc["node"]["backendNodeId"] != backend {
+            return Err(Error::StaleFrame);
+        }
         self.validate(id)?;
+        if desc["node"]["localName"] == "select" {
+            // A native popup is outside the headless surface. Keep keys on the select.
+            // A background headless target otherwise reports no :focus after DOM.focus.
+            self.write("Page.bringToFront", json!({}), Some(obs.epoch))?;
+            if self.write("DOM.focus", target, Some(obs.epoch)).is_err() {
+                return self.unknown();
+            }
+            return Ok(());
+        }
         let event = |kind: &str| json!({"type":kind,"x":x,"y":y,"button":"left","clickCount":1});
         self.write(
             "Input.dispatchMouseEvent",
@@ -153,6 +171,46 @@ impl BrowserSession {
         {
             return Err(Error::Denied);
         }
+        self.check_focus(id, false)?;
+        self.write(
+            "Input.insertText",
+            json!({"text":input.0}),
+            Some(id.document_epoch),
+        )?;
+        Ok(())
+    }
+
+    pub fn key_press(&mut self, id: FrameId, key: crate::NavKey) -> Result<()> {
+        use crate::NavKey::*;
+        let (key, code, vk) = match key {
+            ArrowDown => ("ArrowDown", "ArrowDown", 40),
+            ArrowUp => ("ArrowUp", "ArrowUp", 38),
+            ArrowLeft => ("ArrowLeft", "ArrowLeft", 37),
+            ArrowRight => ("ArrowRight", "ArrowRight", 39),
+            Enter => ("Enter", "Enter", 13),
+            Escape => ("Escape", "Escape", 27),
+            Tab => ("Tab", "Tab", 9),
+            Space => (" ", "Space", 32),
+            Backspace => ("Backspace", "Backspace", 8),
+        };
+        self.check_focus(id, true)?;
+        let event = |kind: &str| {
+            json!({
+                "type":kind,"key":key,"code":code,"windowsVirtualKeyCode":vk,
+            })
+        };
+        let epoch = Some(id.document_epoch);
+        self.write("Input.dispatchKeyEvent", event("rawKeyDown"), epoch)?;
+        if self
+            .write("Input.dispatchKeyEvent", event("keyUp"), epoch)
+            .is_err()
+        {
+            return self.unknown();
+        }
+        Ok(())
+    }
+
+    fn check_focus(&mut self, id: FrameId, navigation: bool) -> Result<()> {
         self.validate(id)?;
         let epoch = Some(id.document_epoch);
         let doc = self
@@ -171,7 +229,7 @@ impl BrowserSession {
         let desc = self
             .link
             .call("DOM.describeNode", json!({"nodeId":node}), epoch)?;
-        check_control(&self.link.shared.filter, &desc["node"])?;
+        check_control(&self.link.shared.filter, &desc["node"], navigation)?;
         self.validate(id)?;
         let now = self.link.call(
             "DOM.querySelector",
@@ -181,13 +239,14 @@ impl BrowserSession {
         if now["nodeId"] != node {
             return Err(Error::Denied);
         }
-        self.write("Input.insertText", json!({"text":input.0}), epoch)?;
         Ok(())
     }
 }
 
-fn check_control(f: &Filter, node: &Value) -> Result<()> {
-    if !matches!(node["localName"].as_str(), Some("input" | "textarea")) {
+fn check_control(f: &Filter, node: &Value, navigation: bool) -> Result<()> {
+    if !(matches!(node["localName"].as_str(), Some("input" | "textarea"))
+        || (navigation && node["localName"] == "select"))
+    {
         return Err(Error::Denied);
     }
     for (key, value) in attrs(node)? {

@@ -95,9 +95,13 @@ pub(super) fn update_set(k: &Kernel, c: C) -> Result<A> {
     }
 }
 
+pub(in crate::transport::wire) type Frame = (Arc<br::Snapshot>, BrowserFrameSummary);
+
 #[derive(Default)]
 pub(in crate::transport::wire) struct Visual {
-    pub(in crate::transport::wire) latest: Option<(br::Snapshot, BrowserFrameSummary)>,
+    pub(in crate::transport::wire) latest: Option<Frame>,
+    sequences: std::ops::Range<u64>,
+    previous: Option<Frame>,
     frames: Vec<(h::ContentDigest, br::FrameId)>,
     picks: Vec<(PickedElement, Option<br::StyleTarget>)>,
     draft: Option<br::VisualDraft>,
@@ -107,10 +111,51 @@ pub(in crate::transport::wire) struct Visual {
 const TRUST: ContentTrust = ContentTrust::UntrustedWebContent;
 
 impl Visual {
+    pub(in crate::transport::wire) fn read(&self, sequence: SafeU64) -> Option<&Frame> {
+        self.latest
+            .iter()
+            .chain(&self.previous)
+            .find(|(_, frame)| frame.frame_id.sequence == sequence)
+    }
+
+    pub(in crate::transport::wire) fn clear_frames(&mut self) {
+        self.latest = None;
+        self.previous = None;
+    }
+
+    pub(in crate::transport::wire) fn install(
+        &mut self,
+        store: &Store,
+        session_id: SessionId,
+        shot: br::Snapshot,
+    ) -> Result<BrowserFrameSummary> {
+        if self
+            .latest
+            .as_ref()
+            .is_some_and(|(old, _)| old.id.document_epoch() != shot.id.document_epoch())
+            || self
+                .frames
+                .last()
+                .is_some_and(|(_, id)| id.document_epoch() != shot.id.document_epoch())
+        {
+            *self = Self::default();
+        }
+        let frame = browser::summary(store, session_id, &shot, &mut self.sequences)?;
+        if shot.format == br::FrameFormat::Png {
+            self.frames.push((h::sha256(shot.host_bytes()), shot.id));
+            if self.frames.len() > 200 {
+                self.frames.remove(0);
+            }
+        }
+        self.brush_draft = None;
+        self.previous = self.latest.replace((Arc::new(shot), frame.clone()));
+        Ok(frame)
+    }
+
     pub(in crate::transport::wire) fn current(
         &self,
         engine: &mut br::BrowserSession,
-    ) -> Result<Option<&(br::Snapshot, BrowserFrameSummary)>> {
+    ) -> Result<Option<&Frame>> {
         if let Some((shot, _)) = &self.latest {
             engine.validate_frame(shot.id).map_err(map)?;
         }
@@ -128,21 +173,8 @@ impl Visual {
         c: C,
     ) -> Result<A> {
         if let C::CaptureBrowserFrame { session_id } = c {
-            let shot = engine.capture().map_err(map)?;
-            let frame = browser::summary(store, session_id, &shot)?;
-            if self
-                .frames
-                .last()
-                .is_some_and(|(_, id)| id.document_epoch() != shot.id.document_epoch())
-            {
-                *self = Self::default();
-            }
-            self.frames.push((h::sha256(shot.host_png()), shot.id));
-            self.brush_draft = None;
-            if self.frames.len() > 200 {
-                self.frames.remove(0);
-            }
-            self.latest = Some((shot, frame.clone()));
+            let shot = engine.capture_frozen().map_err(map)?;
+            let frame = self.install(store, session_id, shot)?;
             return Ok(A::BrowserFrameCaptured { frame });
         }
         let (shot, current) = self.current(engine)?.ok_or(Error::Stale)?;

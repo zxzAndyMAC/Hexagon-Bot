@@ -176,7 +176,9 @@ async fn chunk_pairing_rejects_wrong_identity_limits_and_non_progress() -> Test 
         ("session_id", json!("foreign")),
         ("sequence", json!(8)),
         ("offset", json!(1)),
-        ("mime_type", json!("image/jpeg")),
+        ("mime_type", json!("text/html")),
+        ("mime_type", json!("image/svg+xml")),
+        ("mime_type", json!("image/webp")),
         ("total_bytes", json!(SIZE - 1)),
         ("total_bytes", json!(SIZE)),
         ("next_offset", json!(null)),
@@ -191,6 +193,11 @@ async fn chunk_pairing_rejects_wrong_identity_limits_and_non_progress() -> Test 
         data[field] = value;
         bad.push(serde_json::from_value(data)?);
     }
+    let mut jpeg = chunk(0, 5, "/9j//9k=");
+    if let S::BrowserFrameChunk { mime_type, .. } = &mut jpeg {
+        *mime_type = "image/jpeg".into();
+    }
+    assert!(pair::query(&query(0, SIZE), &jpeg));
     rpc::query_pair(query(0, SIZE), full, bad).await?;
     let final_byte = chunk(total - 1, total, "gg=="); // Last byte of the IEND CRC.
     let mut bad = vec![];

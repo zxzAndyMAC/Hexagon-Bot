@@ -2358,6 +2358,10 @@ pub enum CommandRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         host_approval_receipt_id: Option<ApprovalReceiptId>,
     },
+    DeleteSkill {
+        name: String,
+        scope: SkillScope,
+    },
 }
 
 /// Acknowledgements returned on the `Command` channel.
@@ -3109,6 +3113,10 @@ pub enum CommandResponse {
         new_epoch_no: u32,
         #[serde(default)]
         used_shadow_draft: bool,
+    },
+    SkillDeleted {
+        name: String,
+        scope: SkillScope,
     },
 }
 

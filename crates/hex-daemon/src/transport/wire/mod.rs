@@ -981,7 +981,17 @@ impl Kernel {
             C::ControlMcpServer { server_id, action } => {
                 return self.control_server(s, server_id, action);
             }
-            C::BindBotSkill { .. } | C::UnbindBotSkill { .. } => return self.skill(s, c),
+            C::BindBotSkill { .. } | C::DeleteSkill { .. } => {
+                // Bind discovers manifests outside the writer. Fence deletion through its commit.
+                static SKILL_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+                let _guard = SKILL_WRITE.lock().map_err(|_| Error::Stopped)?;
+                return if matches!(c, C::DeleteSkill { .. }) {
+                    settings::command(self, s, c)
+                } else {
+                    self.skill(s, c)
+                };
+            }
+            C::UnbindBotSkill { .. } => return self.skill(s, c),
             C::PrepareScmHookPlan { .. } | C::ExecuteApprovedScmHook { .. } => {
                 return self.hook_command(s, c);
             }
