@@ -454,6 +454,15 @@ fn wait_approval(
     session_id: &SessionId,
     seen: &[ToolApprovalId],
 ) -> Test<(ToolApprovalId, NeedsYouEntry, String, bool)> {
+    wait_approval_with_timeout(c, session_id, seen, Duration::from_secs(8))
+}
+
+fn wait_approval_with_timeout(
+    c: &mut Client,
+    session_id: &SessionId,
+    seen: &[ToolApprovalId],
+    timeout: Duration,
+) -> Test<(ToolApprovalId, NeedsYouEntry, String, bool)> {
     let start = Instant::now();
     loop {
         let R::NeedsYouList { entries } = query(
@@ -485,7 +494,7 @@ fn wait_approval(
                 ));
             }
         }
-        if start.elapsed() > Duration::from_secs(8) {
+        if start.elapsed() > timeout {
             return Err("timed out waiting for ToolApproval".into());
         }
         thread::sleep(Duration::from_millis(15));
@@ -704,6 +713,13 @@ fn cat2_security_redlines_fail_closed_zero_popups() -> Test {
     let _serial = SERIAL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Exercise cold bridge startup before timing approval. No launcher credentials must fail closed.
+    let bridge = std::process::Command::new(env!("CARGO_BIN_EXE_hex-daemon"))
+        .arg("--ade-mcp-stdio")
+        .env_clear()
+        .output()?;
+    assert_eq!(bridge.status.code(), Some(1));
+    assert!(bridge.stdout.is_empty());
     let (_tmp, home, repo) = temp_root()?;
     symlink(home.join("outside"), repo.join("link_out"))?;
     symlink(repo.join(".env"), repo.join("link_env"))?;
@@ -858,16 +874,29 @@ fn cat3a_codex_l1_human_approval_e2e_and_no_daemon_root_replace() -> Test {
   emit '{"method":"item/started","params":{"threadId":"bound1","turnId":"'"$tid"'","item":{"id":"cmd1","type":"commandExecution","command":"echo d63-ok > out.txt","cwd":"'"$PWD"'","commandActions":[{"type":"unknown","command":"echo d63-ok > out.txt"}]}}}'
   emit '{"method":"item/commandExecution/requestApproval","id":"r1","params":{"threadId":"bound1","turnId":"'"$tid"'","itemId":"cmd1","command":"echo d63-ok > out.txt","cwd":"'"$PWD"'"}}'
   test "$(ans)" = dec || exit 94
-  a1=$(ade run_shell "echo d63-ok > out.txt")
+  launcher=$(/usr/bin/plutil -extract params.config.mcp_servers.ade.command raw -expect string -o - "$HOME/codex_thread_start.json") || exit 96
+  field() { printf '%s' "$reply" | /usr/bin/plutil -extract "$1" raw -expect "$2" -o - -; }
+  call() {
+    reply=$(printf '{"id":7,"jsonrpc":"2.0","method":"tools/call","params":{"name":"%s","arguments":%s}}\n' "$1" "$2" | "$launcher") || return 1
+    test "$(field id integer)" = 7 || return 1
+    if test "$(field result.isError bool)" = false; then
+      printf acc
+    elif test "$(field error.code integer)" = -32003; then
+      printf dec
+    else
+      return 1
+    fi
+  }
+  a1=$(call run_shell '{"command":"echo d63-ok > out.txt"}') || exit 96
   emit '{"method":"item/started","params":{"threadId":"bound1","turnId":"'"$tid"'","item":{"id":"fc1","type":"fileChange","changes":[{"path":"keep.txt","kind":{"type":"update"},"diff":"@@ -1 +1 @@\n-v1\n+v2\n"},{"path":"added.txt","kind":{"type":"add"},"diff":"+added\n"},{"path":"old.txt","kind":{"type":"delete"},"diff":"-drop\n"},{"path":"move_me.txt","kind":{"type":"update","move_path":"moved.txt"},"diff":""}]}}}'
   emit '{"method":"item/fileChange/requestApproval","id":"r2","params":{"threadId":"bound1","turnId":"'"$tid"'","itemId":"fc1"}}'
   test "$(ans)" = dec || exit 94
   test "$(cat keep.txt)" = "v1" || exit 95
-  a2=$(ade apply_patch '{"files":[{"op":"modify","rel_path":"keep.txt","hunks":[{"old_lines":["v1"],"new_lines":["real-codex-v2"]}]},{"op":"create","rel_path":"added.txt","content":"added\n"},{"op":"delete","rel_path":"old.txt"},{"op":"delete","rel_path":"move_me.txt"},{"op":"create","rel_path":"moved.txt","content":"mv\n"}]}' )
+  a2=$(call apply_patch '{"files":[{"op":"modify","rel_path":"keep.txt","hunks":[{"old_lines":["v1"],"new_lines":["real-codex-v2"]}]},{"op":"create","rel_path":"added.txt","content":"added\n"},{"op":"delete","rel_path":"old.txt"},{"op":"delete","rel_path":"move_me.txt"},{"op":"create","rel_path":"moved.txt","content":"mv\n"}]}') || exit 96
   emit '{"method":"item/started","params":{"threadId":"bound1","turnId":"'"$tid"'","item":{"id":"cmd2","type":"commandExecution","command":"echo nope > rejected.txt","cwd":"'"$PWD"'"}}}'
   emit '{"method":"item/commandExecution/requestApproval","id":"r3","params":{"threadId":"bound1","turnId":"'"$tid"'","itemId":"cmd2","command":"echo nope > rejected.txt","cwd":"'"$PWD"'"}}'
   test "$(ans)" = dec || exit 94
-  a3=$(ade run_shell "echo nope > rejected.txt")
+  a3=$(call run_shell '{"command":"echo nope > rejected.txt"}') || exit 96
   emit '{"method":"item/agentMessage/delta","params":{"threadId":"bound1","turnId":"'"$tid"'","delta":"'"$a1,$a2,$a3"'"}}'
 "#,
     );
@@ -886,7 +915,9 @@ fn cat3a_codex_l1_human_approval_e2e_and_no_daemon_root_replace() -> Test {
     let mut seen = Vec::new();
 
     // 1. ADE run_shell -> native_command -> ApprovedOnce
-    let (aid1, entry1, tool1, req1) = wait_approval(&mut c, &sid, &seen)?;
+    // Only the first approval includes cold startup of the ADE stdio bridge.
+    let (aid1, entry1, tool1, req1) =
+        wait_approval_with_timeout(&mut c, &sid, &seen, Duration::from_secs(12))?;
     assert_eq!(tool1, "native_command");
     assert!(req1);
     seen.push(aid1.clone());

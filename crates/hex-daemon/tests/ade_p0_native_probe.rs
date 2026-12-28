@@ -440,7 +440,15 @@ fn wait_for_tool_approval_entry(
     c: &mut Client,
     session_id: &SessionId,
 ) -> Test<(hex_protocol::ToolApprovalId, NeedsYouEntry)> {
-    let deadline = Instant::now() + Duration::from_secs(6);
+    wait_for_tool_approval_with_timeout(c, session_id, Duration::from_secs(6))
+}
+
+fn wait_for_tool_approval_with_timeout(
+    c: &mut Client,
+    session_id: &SessionId,
+    timeout: Duration,
+) -> Test<(hex_protocol::ToolApprovalId, NeedsYouEntry)> {
+    let deadline = Instant::now() + timeout;
     loop {
         let ServerFrame::QueryResult {
             result: R::NeedsYouList { entries },
@@ -709,6 +717,9 @@ fn durable_identity_ttl_and_out_of_order_generations() -> Test {
 
 #[test]
 fn startup_retries_only_before_connect_and_never_past_deadline() -> Test {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     use std::io::ErrorKind::{ConnectionRefused, NotFound, PermissionDenied, TimedOut};
     let deadline = Instant::now() + Duration::from_secs(1);
     let mut attempts = 0;
@@ -751,6 +762,17 @@ models) printf m >> "$HOME/probes"; /bin/sleep 5.24; echo sample ;;
 esac
 "#;
     write_exec(&home.join(".local/bin/agy"), script.as_bytes(), 0o700)?;
+    // Prepare only empty directories. The daemon still creates both databases and the probe cache.
+    for leaf in [
+        "db",
+        "staging",
+        "avatars",
+        "attachments",
+        "previews",
+        "spool",
+    ] {
+        private_dir(&home.join(".hexagon/v2"), leaf)?;
+    }
     let d = plain_daemon(&home)?;
     let stream = connect_before(d.started + Duration::from_millis(50), || {
         UnixStream::connect(&d.sock)
@@ -817,8 +839,8 @@ emit '{"method":"item/fileChange/requestApproval","id":"write","params":{"thread
 answer
 case "$thread" in *mcp__ade__apply_patch*)
     test "$result" = denied || exit 94
-    command=$(printf '%s' "$thread" | /usr/bin/python3 -IBc 'import json,sys; print(json.load(sys.stdin)["params"]["config"]["mcp_servers"]["ade"]["command"])')
-    reply=$(printf '%s\n' '{"id":1,"jsonrpc":"2.0","method":"tools/call","params":{"name":"apply_patch","arguments":{"op":"create","rel_path":"approved.rs","content":"committed"}}}' | "$command")
+    command=$(printf '%s' "$thread" | /usr/bin/plutil -extract params.config.mcp_servers.ade.command raw -expect string -o - -) || exit 95
+    reply=$(printf '%s\n' '{"id":1,"jsonrpc":"2.0","method":"tools/call","params":{"name":"apply_patch","arguments":{"op":"create","rel_path":"approved.rs","content":"committed"}}}' | "$command") || exit 95
     case "$reply" in *'"result"'*) result=allowed;; *'"error"'*) result=denied;; *) exit 95;; esac
 esac
 emit '{"method":"item/agentMessage/delta","params":{"threadId":"bound1","turnId":"t","delta":"sourceOK '"$resumed $result"'"}}'
@@ -1375,7 +1397,9 @@ fn cancellation_at_start_review_and_execution_fences_late_callbacks() -> Test {
         )?;
         let pid = events.wait("leader")?.trim().parse::<i32>()?;
         let late = if phase == "approval" {
-            let (aid, entry) = wait_for_tool_approval_entry(&mut c, &id)?;
+            // The first controlled call includes cold startup of the ADE stdio bridge.
+            let (aid, entry) =
+                wait_for_tool_approval_with_timeout(&mut c, &id, Duration::from_secs(12))?;
             Some(resolve(
                 &id,
                 &aid,
@@ -1421,6 +1445,9 @@ fn cancellation_at_start_review_and_execution_fences_late_callbacks() -> Test {
 
 #[test]
 fn parent_exits_first_group_is_reaped_and_input_closed() -> Test {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let tmp = TempDir::new_in("/tmp")?;
     let mut cmd = Command::new("/bin/sh");
     cmd.args(["-c", "/bin/sleep 30 & echo $! > \"$HOME/pid\"; exit 0"]);

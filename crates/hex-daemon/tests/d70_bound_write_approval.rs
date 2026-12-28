@@ -489,8 +489,14 @@ with subprocess.Popen([server["command"]],stdin=subprocess.PIPE,stdout=subproces
         params=dict(name="run_shell",arguments=dict(command=command))
         print(json.dumps(dict(jsonrpc="2.0",id=i+1,method="tools/call",params=params)),file=bridge.stdin,flush=True)
         reply=json.loads(bridge.stdout.readline())
-        assert reply["id"]==i+1
-        print(name+"="+("acc" if "result" in reply else "dec")+",",end="")
+        assert reply["id"]==i+1 and ("result" in reply) != ("error" in reply)
+        if "result" in reply:
+            assert reply["result"]["isError"] is False
+            outcome="ok"
+        else:
+            assert reply["error"]["code"]==-32003
+            outcome="err"
+        print(name+"="+outcome+",",end="")
     bridge.stdin.close()
 PYTHON
 ) || exit 97
@@ -1005,8 +1011,8 @@ fn d70_r3_quoted_heredoc_20kib_svg_allows_and_unquoted_or_sensitive_denies() -> 
     assert_eq!(
         assistant_for_turn(&snap, &turn).as_deref(),
         Some(
-            "good=acc,tee_ok=acc,unquoted=dec,env=dec,escape=dec,post=dec,\
-             sh_exec=dec,py_exec=dec,node_exec=dec,pipe_sh=dec,tee_env=dec,"
+            "good=ok,tee_ok=ok,unquoted=err,env=err,escape=err,post=err,\
+             sh_exec=err,py_exec=err,node_exec=err,pipe_sh=err,tee_env=err,"
         )
     );
     assert!(fs::read_to_string(repo.join("sub/art.svg"))?.len() > 20_000);
@@ -1438,7 +1444,7 @@ python3 -S -c \"from pathlib import Path; assert '</html>' in Path('s-check.html
 
     let mut cases = Vec::new();
     let mut expected = String::new();
-    for (id, cmd, exec_on_acc) in positives
+    for (id, cmd, expect_success) in positives
         .iter()
         .map(|&(id, cmd, _)| (id, cmd, true))
         .chain(negatives.iter().map(|&(id, cmd)| (id, cmd, false)))
@@ -1447,7 +1453,7 @@ python3 -S -c \"from pathlib import Path; assert '</html>' in Path('s-check.html
         cases.push((id, cmd));
         expected.push_str(&format!(
             "{id}={},",
-            if exec_on_acc { "acc" } else { "dec" }
+            if expect_success { "ok" } else { "err" }
         ));
     }
     let body = run_matrix(&home, cases)?;
@@ -1863,6 +1869,59 @@ done
     d.stop()
 }
 
+// The controlled ADE bridge returns the same RPC error for denial and shell failure.
+// Only the ordered host events retain both the approval identity and the shell exit.
+fn approved_shell_runs(
+    home: &Path,
+    sid: &SessionId,
+    turn: &TurnId,
+    approvals: &[ToolApprovalId],
+) -> Test<Vec<ToolReceiptSummary>> {
+    let db = Connection::open(home.join(".hexagon/v2/db/main.sqlite"))?;
+    let topic = serde_json::to_string(&protocol::StreamTopic::SessionTimeline {
+        session_id: sid.clone(),
+    })?;
+    let mut stmt = db.prepare("SELECT body FROM wire_log WHERE topic=? ORDER BY seq")?;
+    let mut pending = None;
+    let mut runs = Vec::new();
+    for row in stmt.query_map([topic], |r| r.get::<_, String>(0))? {
+        let protocol::StreamPayload::SessionDelta {
+            delta:
+                protocol::StreamDeltaEvent::ToolEvent {
+                    session_id,
+                    turn_id,
+                    receipt,
+                    ..
+                },
+        } = serde_json::from_str(&row?)?
+        else {
+            continue;
+        };
+        if &session_id != sid || &turn_id != turn {
+            continue;
+        }
+        if receipt.tool_name == "native_command"
+            && receipt.status == ToolExecutionStatus::Running
+            && let Some(ToolReceiptPayload::Approval {
+                approval_id,
+                resolution: Some(ToolApprovalResolution::ApprovedOnce),
+                requires_host_approval_receipt: true,
+                tier: AutonomyTier::L1,
+                ..
+            }) = &receipt.payload
+        {
+            assert_eq!(approvals.get(runs.len()), Some(approval_id));
+            assert!(pending.replace(receipt.call_id).is_none());
+        } else if receipt.tool_name == "run_shell" {
+            assert_eq!(pending.take().as_ref(), Some(&receipt.call_id));
+            runs.push(receipt);
+        }
+    }
+    assert!(pending.is_none());
+    assert_eq!(runs.len(), approvals.len());
+    Ok(runs)
+}
+
 #[test]
 fn d73_l1_compound_verify_4_blind_spots_and_6_negative_groups() -> Test {
     let _serial = SERIAL
@@ -2067,19 +2126,7 @@ test \"$(tail -n 1 pelican-smoke.html)\" = '</html>' && rg -q '<svg ' pelican-sm
         ),
     ];
 
-    let mut cases = Vec::new();
-    let mut expected = String::new();
-    for (id, cmd, exec_on_acc) in positives
-        .iter()
-        .map(|&(id, cmd)| (id, cmd, true))
-        .chain(negatives.iter().map(|&(id, cmd)| (id, cmd, false)))
-    {
-        cases.push((id, cmd));
-        expected.push_str(&format!(
-            "{id}={},",
-            if exec_on_acc { "acc" } else { "dec" }
-        ));
-    }
+    let cases: Vec<_> = positives.iter().chain(&negatives).collect();
     let body = run_matrix(&home, cases)?;
     write_exec(&home.join(".local/bin/codex"), &codex_stub(body))?;
     let d = Daemon::start(&home)?;
@@ -2121,6 +2168,60 @@ test \"$(tail -n 1 pelican-smoke.html)\" = '</html>' && rg -q '<svg ' pelican-sm
     }
 
     let snap = wait_snapshot_settled(&mut c, &sid)?;
+    let runs = approved_shell_runs(&home, &sid, &turn, &seen)?;
+    assert_eq!(runs.len(), positives.len());
+    let mut expected = String::new();
+    for ((id, cmd), run) in positives.into_iter().zip(runs) {
+        let Some(ToolReceiptPayload::Bash {
+            command,
+            exit_code,
+            stdout_tail,
+            ..
+        }) = run.payload
+        else {
+            return Err(format!("case {id} missing shell receipt").into());
+        };
+        // The executor retains at most the first 256 bytes of the command.
+        assert_eq!(command, &cmd[..cmd.floor_char_boundary(256)], "case {id}");
+        let outcome = match (run.status, exit_code) {
+            (ToolExecutionStatus::Committed, Some(0)) => "ok",
+            (ToolExecutionStatus::Failed, Some(127)) => {
+                let output = stdout_tail
+                    .as_deref()
+                    .and_then(|s| s.strip_prefix("[exit_code: 127]\n"))
+                    .ok_or("missing shell diagnostic")?
+                    .trim();
+                if command.ends_with("wc -c < i4.html && rg -q '</svg>' i4.html 2>/dev/null") {
+                    // stderr is suppressed. Verify wc ran and rg is absent from the executor PATH.
+                    assert_eq!(
+                        output.parse::<u64>()?,
+                        fs::metadata(repo.join("i4.html"))?.len()
+                    );
+                    let env = hex_daemon::pty::build_sanitized_shell_env(
+                        &hex_daemon::pty::ShellEnvConfig::default(),
+                        &home,
+                        &hex_core::SecretRedactor::new(),
+                    )?;
+                    for dir in std::env::split_paths(&env["PATH"]) {
+                        assert!(!dir.join("rg").try_exists()?, "case {id}: rg is present");
+                    }
+                } else {
+                    assert!(
+                        output.ends_with(": rg: command not found")
+                            || output.ends_with(": command not found: rg")
+                            || output.ends_with(": rg: not found"),
+                        "case {id}: {output}"
+                    );
+                }
+                "err"
+            }
+            other => return Err(format!("case {id} unexpected execution: {other:?}").into()),
+        };
+        expected.push_str(&format!("{id}={outcome},"));
+    }
+    for (id, _) in negatives {
+        expected.push_str(&format!("{id}=err,"));
+    }
     assert_eq!(
         assistant_for_turn(&snap, &turn).as_deref(),
         Some(expected.as_str())
@@ -2884,12 +2985,12 @@ fn d79_shell_noclobber_heredoc_allows_benign_set_preludes_and_rejects_unsafe() -
     assert_eq!(
         assistant_for_turn(&snap, &turn).as_deref(),
         Some(
-            "loop9b_ok=acc,loop9b_deny=dec,loop9b_blank=acc,set_c=acc,clobber_ok=acc,\
-             multi_set=acc,semi_zone2=acc,and_zone2=acc,\
-             neg_bare_set=dec,neg_double_dash=dec,neg_set_x=dec,neg_plus_o=dec,\
-             neg_unknown_opt=dec,neg_dangling_o=dec,neg_env_prefix=dec,neg_set_redir=dec,\
-             neg_shopt=dec,neg_unquoted=dec,neg_traversal=dec,neg_clobber_trav=dec,\
-             neg_inject_z1=dec,neg_inject_z2=dec,neg_symlink=dec,"
+            "loop9b_ok=ok,loop9b_deny=err,loop9b_blank=ok,set_c=ok,clobber_ok=ok,\
+             multi_set=ok,semi_zone2=ok,and_zone2=ok,\
+             neg_bare_set=err,neg_double_dash=err,neg_set_x=err,neg_plus_o=err,\
+             neg_unknown_opt=err,neg_dangling_o=err,neg_env_prefix=err,neg_set_redir=err,\
+             neg_shopt=err,neg_unquoted=err,neg_traversal=err,neg_clobber_trav=err,\
+             neg_inject_z1=err,neg_inject_z2=err,neg_symlink=err,"
         )
     );
     assert_eq!(
