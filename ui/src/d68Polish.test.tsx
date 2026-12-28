@@ -295,11 +295,19 @@ describe('D68-2: 4-way Markdown link routing + out-of-workspace preview + securi
     )
 
     const links = Array.from(el.querySelectorAll<HTMLAnchorElement>('a'))
-    expect(links).toHaveLength(7)
+    const blockedPills = Array.from(el.querySelectorAll<HTMLButtonElement>('[data-out-of-workspace-link]'))
+    expect(links).toHaveLength(6)
+    expect(blockedPills).toHaveLength(1)
+    expect(blockedPills[0].getAttribute('data-out-of-workspace-link')).toBe('/repo-evil/a.ts')
 
     for (const link of links) {
       await act(async () => {
         link.click()
+      })
+    }
+    for (const pill of blockedPills) {
+      await act(async () => {
+        pill.click()
       })
     }
     await flushMicrotasks()
@@ -310,11 +318,10 @@ describe('D68-2: 4-way Markdown link routing + out-of-workspace preview + securi
     expect(onOpenFile).toHaveBeenNthCalledWith(3, 'src/main.rs', 42)
     expect(onOpenFile).toHaveBeenNthCalledWith(4, 'docs/guide.md', 7)
 
-    // `/repo-evil/a.ts` MUST NOT match `/repo`; it routes to out-of-workspace preview instead of `onOpenFile`
-    expect(onOpenLocalPreviewFile).toHaveBeenCalledTimes(1)
-    expect(onOpenLocalPreviewFile).toHaveBeenCalledWith('file:///repo-evil/a.ts#L3')
+    // INV-V45-05: `/repo-evil/a.ts` MUST NOT match `/repo` and MUST NOT read disk; blocked pill emits toast only.
+    expect(onOpenLocalPreviewFile).not.toHaveBeenCalled()
 
-    // Traversal links never invoke onOpenFile or onOpenLocalPreviewFile and emit blocked toast
+    // Out-of-workspace & traversal links emit blocked toast with copy action
     expect(
       useAppStore
         .getState()
@@ -343,8 +350,24 @@ describe('D68-2: 4-way Markdown link routing + out-of-workspace preview + securi
     expect(scrollIntoView).toHaveBeenCalledWith({ behavior: 'smooth', block: 'start' })
   })
 
-  it('opens out-of-workspace .md in Artifact Preview and .txt in Virtual IDE Preview, and handles not_found & policy-blocked with copy action', async () => {
+  it('opens authorized linked-root .md in Artifact Preview and .txt in Virtual IDE Preview, blocks unlinked paths, and handles not_found & policy-blocked with copy action', async () => {
     await setupDemoStore('zh-CN')
+    useAppStore.setState({
+      boundWorkspaces: [
+        { kind: 'directory', scope_id: 'ws-primary', dir_hash: 'a'.repeat(64), display_name: '/repo' },
+      ],
+      workspaceSets: [
+        {
+          set_id: 'set-d68',
+          display_name: 'D68 Set',
+          primary_scope_id: 'ws-primary',
+          linked_roots: [
+            { alias: 'demo-root', workspace_scope_id: 'ws-demo', display_name: '/Users/demo', read_only: true },
+          ],
+          updated_at_ms: 1,
+        },
+      ],
+    })
     const writeText = vi.fn(async () => {})
     Object.defineProperty(navigator, 'clipboard', {
       value: { writeText },
@@ -453,6 +476,22 @@ describe('D68-2: 4-way Markdown link routing + out-of-workspace preview + securi
 
   it('P1 & P2: reuses deterministic artifact tab id on repeated clicks and ignores stale out-of-order local preview completions', async () => {
     await setupDemoStore('en')
+    useAppStore.setState({
+      boundWorkspaces: [
+        { kind: 'directory', scope_id: 'ws-primary', dir_hash: 'a'.repeat(64), display_name: '/repo' },
+      ],
+      workspaceSets: [
+        {
+          set_id: 'set-d68-p1',
+          display_name: 'D68 Set',
+          primary_scope_id: 'ws-primary',
+          linked_roots: [
+            { alias: 'demo-root', workspace_scope_id: 'ws-demo', display_name: '/Users/demo', read_only: true },
+          ],
+          updated_at_ms: 1,
+        },
+      ],
+    })
     const md = [
       '- [plan](file:///Users/demo/.gemini/antigravity/implementation_plan.md)',
       '- [spec](file:///Users/demo/notes/spec.markdown)',
@@ -538,7 +577,9 @@ describe('D68-2: 4-way Markdown link routing + out-of-workspace preview + securi
         {'[root](file:///repo) [secret](file:///Users/demo/.ssh/id_rsa)'}
       </MarkdownBody>,
     )
-    const [rootLink, secretLink] = Array.from(el.querySelectorAll<HTMLAnchorElement>('a'))
+    const [rootLink] = Array.from(el.querySelectorAll<HTMLAnchorElement>('a'))
+    const secretPill = el.querySelector<HTMLButtonElement>('[data-out-of-workspace-link="/Users/demo/.ssh/id_rsa"]')!
+    expect(secretPill).not.toBeNull()
     await act(async () => {
       rootLink.click()
     })
@@ -560,12 +601,12 @@ describe('D68-2: 4-way Markdown link routing + out-of-workspace preview + securi
       configurable: true,
     })
     await act(async () => {
-      secretLink.click()
+      secretPill.click()
     })
     await flushMicrotasks()
     const blockedToast1 = useAppStore
       .getState()
-      .toasts.find((t) => t.tone === 'err' && t.code === 'secret_redaction_blocked')!
+      .toasts.find((t) => t.tone === 'err' && t.code === 'validation_failed')!
     await act(async () => {
       await blockedToast1.action?.run()
     })
@@ -610,6 +651,20 @@ describe('D68-2: 4-way Markdown link routing + out-of-workspace preview + securi
     const existingWorkspaceSha = 'a'.repeat(64)
     await act(async () => {
       useAppStore.setState((s) => ({
+        boundWorkspaces: [
+          { kind: 'directory', scope_id: 'ws-primary', dir_hash: 'a'.repeat(64), display_name: '/repo' },
+        ],
+        workspaceSets: [
+          {
+            set_id: 'set-d68-b1',
+            display_name: 'D68 Set',
+            primary_scope_id: 'ws-primary',
+            linked_roots: [
+              { alias: 'demo-root', workspace_scope_id: 'ws-demo', display_name: '/Users/demo', read_only: true },
+            ],
+            updated_at_ms: 1,
+          },
+        ],
         ideOpenTabs: ['summary.txt'],
         ideActivePath: 'summary.txt',
         ideContentByPath: { ...s.ideContentByPath, 'summary.txt': existingWorkspaceContent },
@@ -643,6 +698,22 @@ describe('D68-2: 4-way Markdown link routing + out-of-workspace preview + securi
 
   it('B2: passes clean fragment/query-stripped absPath to readLocalPreviewFile and drops late resolve/reject after client swap', async () => {
     await setupDemoStore('en')
+    useAppStore.setState({
+      boundWorkspaces: [
+        { kind: 'directory', scope_id: 'ws-primary', dir_hash: 'a'.repeat(64), display_name: '/repo' },
+      ],
+      workspaceSets: [
+        {
+          set_id: 'set-d68-b2',
+          display_name: 'D68 Set',
+          primary_scope_id: 'ws-primary',
+          linked_roots: [
+            { alias: 'demo-root', workspace_scope_id: 'ws-demo', display_name: '/Users/demo', read_only: true },
+          ],
+          updated_at_ms: 1,
+        },
+      ],
+    })
     const spy = vi.spyOn(demo, 'readLocalPreviewFile')
     const el = await mountNode(
       <MarkdownBody workspaceRootPath="/repo">

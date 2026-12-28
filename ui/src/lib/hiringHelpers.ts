@@ -277,7 +277,7 @@ export interface PassiveHiringSuggestion {
 }
 
 const HIRING_GAP_RE =
-  /(?:还缺什么角色|缺一个|补一个|招一个|招聘|增补.*?(?:角色|岗位|工程师|评审)|need a (?:[A-Za-z0-9_-]+\s+){0,5}(?:specialist|reviewer|engineer|bot|host|narrator|writer|analyst|designer)|missing role|hire a )/i
+  /(?:还缺什么角色|缺一个|补一个|招一个|招聘|增补.*?(?:角色|岗位|工程师|评审)|(?:请|帮我|想|要|可以|能)?(?:找个|找一个|找一名|新建一个|新建一名|建一个|配一个|配个|请个|请一个)[^，。！？,.!?\n;；:：]{0,20}?(?:领班|专家|助手|员工|评审|顾问|架构师|工程师|分析师|设计师|讲解员|主持人|测试|写手|专员)|need a (?:[A-Za-z0-9_-]+\s+){0,5}(?:specialist|reviewer|engineer|bot|host|narrator|writer|analyst|designer)|missing role|hire a )/i
 
 const QA_HIRING_RE = /\b(?:qa|test(?:ing|er)?|regression|e2e|quality\s+assurance)\b|测试|回归|质检|验收/i
 const FRONTEND_HIRING_RE = /\b(?:ui|ux|css|frontend|react)\b|前端/i
@@ -285,7 +285,7 @@ const RUST_SECURITY_HIRING_RE = /\b(?:rust|audio|security)\b|音频|安全/i
 
 function extractNamedRoleFromIntent(text: string): string | null {
   const zhMatch =
-    /(?:招一个|缺一个|补一个|招聘(?:一个|一名)?|增补(?:一个|一名)?|需要(?:一个|一名)?)\s*([^，。！？,.!?\n;；:：]{2,28})/.exec(
+    /(?:招一个|缺一个|补一个|招聘(?:一个|一名)?|增补(?:一个|一名)?|需要(?:一个|一名)?|(?:请|帮我|想)?(?:找个|找一个|找一名|新建一个|新建一名|建一个|配一个|配个|请个|请一个))\s*([^，。！？,.!?\n;；:：]{2,28})/.exec(
       text,
     )
   if (zhMatch?.[1]) {

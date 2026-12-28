@@ -46,8 +46,10 @@ export function createStreamDeltaCoalescer(
   onFlush: (batches: CoalescedLiveDelta[]) => void,
   opts?: { scheduleFrame?: (cb: () => void) => number; cancelFrame?: (id: number) => void },
 ): StreamDeltaCoalescer {
-  const pending = new Map<SessionId, CoalescedLiveDelta>()
+  const pending = new Map<string, CoalescedLiveDelta>()
   let rafId: number | null = null
+
+  const keyFor = (sessionId: SessionId, turnId: TurnId) => `${sessionId}\0${turnId}`
 
   const cancelScheduled = () => {
     if (rafId === null) return
@@ -59,11 +61,16 @@ export function createStreamDeltaCoalescer(
 
   const flush = (sessionId?: SessionId) => {
     if (sessionId !== undefined) {
-      const item = pending.get(sessionId)
-      if (!item) return
-      pending.delete(sessionId)
+      const matched: CoalescedLiveDelta[] = []
+      for (const [k, item] of pending.entries()) {
+        if (item.sessionId === sessionId) {
+          matched.push(item)
+          pending.delete(k)
+        }
+      }
+      if (matched.length === 0) return
       if (pending.size === 0) cancelScheduled()
-      onFlush([item])
+      onFlush(matched)
       return
     }
     cancelScheduled()
@@ -89,19 +96,20 @@ export function createStreamDeltaCoalescer(
   return {
     enqueue: (delta, currentEpoch, currentLastSeq) => {
       const sid = delta.session_id
-      const prev = pending.get(sid)
-      const baseEpoch = prev && prev.turnId === delta.turn_id ? prev.attemptEpoch : currentEpoch
-      const baseSeq = prev && prev.turnId === delta.turn_id ? prev.lastSeq : currentLastSeq
+      const key = keyFor(sid, delta.turn_id)
+      const prev = pending.get(key)
+      const baseEpoch = prev ? prev.attemptEpoch : currentEpoch
+      const baseSeq = prev ? prev.lastSeq : currentLastSeq
       if (delta.attempt_epoch < baseEpoch) return false
       if (delta.attempt_epoch === baseEpoch && delta.seq <= baseSeq) return false
 
       const epochAdvanced = delta.attempt_epoch > baseEpoch
       const next: CoalescedLiveDelta =
-        prev && prev.turnId === delta.turn_id && !epochAdvanced
+        prev && !epochAdvanced
           ? prev
           : {
               sessionId: sid, turnId: delta.turn_id, attemptEpoch: delta.attempt_epoch, lastSeq: delta.seq,
-              resetText: epochAdvanced || Boolean(prev?.turnId === delta.turn_id && prev.resetText),
+              resetText: epochAdvanced || Boolean(prev?.resetText),
               textDelta: '', reasoningDelta: '', reasoningElapsedMs: null, liveTokPerSec: null,
             }
       next.attemptEpoch = delta.attempt_epoch
@@ -112,16 +120,29 @@ export function createStreamDeltaCoalescer(
         next.reasoningElapsedMs = delta.elapsed_ms
         if (delta.live_tok_per_sec !== undefined) next.liveTokPerSec = delta.live_tok_per_sec
       }
-      pending.set(sid, next)
+      pending.set(key, next)
       schedule()
       return true
     },
     flush,
     clear: (sessionId) => {
-      if (sessionId !== undefined) { pending.delete(sessionId); if (pending.size === 0) cancelScheduled() }
-      else { pending.clear(); cancelScheduled() }
+      if (sessionId !== undefined) {
+        for (const [k, item] of pending.entries()) {
+          if (item.sessionId === sessionId) pending.delete(k)
+        }
+        if (pending.size === 0) cancelScheduled()
+      } else {
+        pending.clear()
+        cancelScheduled()
+      }
     },
-    hasPending: (sessionId) => (sessionId !== undefined ? pending.has(sessionId) : pending.size > 0),
+    hasPending: (sessionId) => {
+      if (sessionId === undefined) return pending.size > 0
+      for (const item of pending.values()) {
+        if (item.sessionId === sessionId) return true
+      }
+      return false
+    },
   }
 }
 
@@ -144,21 +165,66 @@ export function upsertSnapshotWithLru(
   return next
 }
 
+const LEGACY_OFFLINE_DEMO_NAME_RE = /^offline\s+demo$/i
+
+export function isLegacyOfflineDemoName(name: string | null | undefined): boolean {
+  return Boolean(name && LEGACY_OFFLINE_DEMO_NAME_RE.test(name.trim()))
+}
+
+export function isBotOnRealEngine(
+  bot: Bot,
+  fallbackChains: readonly FallbackChain[],
+  backends: readonly AgentBackendStatus[],
+  explicitBackendId?: string | null,
+): boolean {
+  const targetBackendId =
+    explicitBackendId ??
+    fallbackChains.find((c) => c.chain_id === bot.fallback_chain_id)?.slots[0]?.backend_id
+  if (!targetBackendId) return false
+  const backend = backends.find((b) => b.backend_id === targetBackendId)
+  return backend ? !isDemoBackend(backend) : !isDemoBackendId(targetBackendId, backends)
+}
+
+export function formatBotDisplayNameForUi(
+  bot: Bot | null | undefined,
+  fallbackChains: readonly FallbackChain[],
+  backends: readonly AgentBackendStatus[],
+  fallbackLabel = 'Hexagon',
+  explicitBackendId?: string | null,
+): string {
+  if (!bot) return fallbackLabel
+  if (
+    isLegacyOfflineDemoName(bot.display_name) &&
+    isBotOnRealEngine(bot, fallbackChains, backends, explicitBackendId)
+  ) {
+    return fallbackLabel
+  }
+  return bot.display_name
+}
+
 export function pickPreferredDefaultBot(
   bots: readonly Bot[],
   fallbackChains: readonly FallbackChain[],
   backends: readonly AgentBackendStatus[],
 ): Bot | null {
   if (bots.length === 0) return null
-  const readyReal = bots.find((bot) => {
+  const isReadyReal = (bot: Bot) => {
     const slot0 = fallbackChains.find((c) => c.chain_id === bot.fallback_chain_id)?.slots[0]
     if (!slot0) return false
     const backend = backends.find((b) => b.backend_id === slot0.backend_id)
-    return backend ? !isDemoBackend(backend) && isBackendDispatchReady(backend) : !isDemoBackendId(slot0.backend_id, backends)
-  })
-  if (readyReal) return readyReal
-  return bots.find((bot) => {
+    return backend
+      ? !isDemoBackend(backend) && isBackendDispatchReady(backend)
+      : !isDemoBackendId(slot0.backend_id, backends)
+  }
+  const isReal = (bot: Bot) => {
     const slot0 = fallbackChains.find((c) => c.chain_id === bot.fallback_chain_id)?.slots[0]
     return slot0 ? !isDemoBackendId(slot0.backend_id, backends) : true
-  }) ?? bots[0]
+  }
+  return (
+    bots.find((bot) => isReadyReal(bot) && !isLegacyOfflineDemoName(bot.display_name)) ??
+    bots.find(isReadyReal) ??
+    bots.find((bot) => isReal(bot) && !isLegacyOfflineDemoName(bot.display_name)) ??
+    bots.find(isReal) ??
+    bots[0]
+  )
 }

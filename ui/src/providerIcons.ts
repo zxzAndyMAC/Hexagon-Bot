@@ -55,6 +55,7 @@ const DIRECT_PROVIDER_PRIORITY_KEYS = new Set<string>([
   'baidu',
   'baidu-cloud',
   'minimax',
+  'mimo',
 ])
 
 /** Explicit non-ACP provider & connector aliases mapping onto `./assets/providers/` stems. */
@@ -303,6 +304,9 @@ function resolveAvailableKey(
       }
       if ((trimmed === 'z-ai' || trimmed === 'z_ai') && providerIconAsset('glm', urls)) {
         return 'glm'
+      }
+      if (trimmed === 'mimo' && providerIconAsset('mimo-code', urls)) {
+        return 'mimo-code'
       }
     }
     const providerKey = PROVIDER_ALIASES[trimmed] ?? trimmed

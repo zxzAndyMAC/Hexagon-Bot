@@ -1,9 +1,12 @@
 // D42-1 + W33A Composer Queue Bar, Honest 4-State Live Steer Controls & Stash Draft Control.
 // Follows D37 neutral restraint: zero bright fills, honest `Unknown` notice with 0 auto-retry.
 import { useTranslation } from 'react-i18next'
-import { ArchiveRestore, Bookmark, CornerDownRight, Pencil, Square, Trash2, X, Zap } from 'lucide-react'
+import { ArchiveRestore, Bookmark, CornerDownRight, Pencil, Play, Square, Trash2, X, Zap } from 'lucide-react'
 import type { SteerCapability } from '@hexagon/protocol-ts'
+import type { QueuePausedReason } from '@/stores/composerQueueSlice'
 import type { QueuedComposerMessage, SteerOutcomeRecord } from '@/stores/w3Types'
+import { useAppStore } from '@/store'
+import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Dot } from '@/components/ui/dot'
 
@@ -15,11 +18,13 @@ export function ComposerQueueBar({
   lastSteerOutcome,
   hasDraft,
   hasStashedDraft,
+  pausedReason: pausedReasonProp,
   onEdit,
   onRemove,
   onLiveSteer,
   onInterruptAndRequeue,
   onInterrupt,
+  onContinueQueue,
   onDismissSteerOutcome,
   onToggleStash,
 }: {
@@ -30,15 +35,32 @@ export function ComposerQueueBar({
   lastSteerOutcome: SteerOutcomeRecord | null
   hasDraft: boolean
   hasStashedDraft: boolean
+  pausedReason?: QueuePausedReason | null
   onEdit: (id: string) => void
   onRemove: (id: string) => void
   onLiveSteer: (id: string) => void
   onInterruptAndRequeue: (id: string) => void
   onInterrupt: () => void
+  onContinueQueue?: () => void
   onDismissSteerOutcome: () => void
   onToggleStash: () => void
 }) {
   const { t } = useTranslation()
+  const activeSessionId = useAppStore((s) => s.activeSessionId)
+  const storePausedReason = useAppStore((s) => {
+    const sid = items[0]?.sessionId ?? activeSessionId
+    return sid ? (s.queuePausedReasonBySession[sid] ?? null) : null
+  })
+  const continueQueuedMessages = useAppStore((s) => s.continueQueuedMessages)
+  const pausedReason = pausedReasonProp !== undefined ? pausedReasonProp : storePausedReason
+  const handleContinueQueue = () => {
+    if (onContinueQueue) {
+      onContinueQueue()
+      return
+    }
+    const sid = items[0]?.sessionId ?? activeSessionId
+    if (sid) void continueQueuedMessages(sid)
+  }
   const showQueue = items.length > 0
   const showStash = hasDraft || hasStashedDraft
   const showOutcome = lastSteerOutcome !== null
@@ -103,12 +125,25 @@ export function ComposerQueueBar({
           data-slot="queued-messages-list"
           className="flex flex-col gap-1 rounded-[var(--r-card)] bg-surface px-2.5 py-2 shadow-[var(--shadow-card)]"
         >
-          <div className="flex items-center justify-between text-[11px] font-medium text-ink-3">
-            <span className="inline-flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-medium text-ink-3">
+            <span className="inline-flex flex-wrap items-center gap-1.5">
               <CornerDownRight className="size-3" />
               {t('composerQueue.heading', { count: items.length })}
+              {!isStreaming && (
+                <Badge
+                  variant={pausedReason === 'previous_turn_failed' ? 'warn' : 'neutral'}
+                  data-queue-paused-badge={pausedReason ?? 'paused'}
+                >
+                  <Dot tone={pausedReason === 'restored_after_restart' ? 'info' : 'warn'} />
+                  {pausedReason === 'restored_after_restart'
+                    ? t('composerQueue.restoredPausedBadge')
+                    : pausedReason === 'previous_turn_failed'
+                      ? t('composerQueue.failedPausedBadge')
+                      : t('composerQueue.pausedBadge')}
+                </Badge>
+              )}
             </span>
-            {isStreaming && (
+            {isStreaming ? (
               <Button
                 size="xs"
                 variant="ghost"
@@ -117,6 +152,17 @@ export function ComposerQueueBar({
               >
                 <Square className="size-2.5 fill-current" />
                 {t('composerQueue.interruptTurn')}
+              </Button>
+            ) : (
+              <Button
+                size="xs"
+                variant="primary"
+                disabled={steerInFlight}
+                data-queue-continue-btn
+                onClick={handleContinueQueue}
+              >
+                <Play className="size-2.5 fill-current" />
+                {t('composerQueue.continueSending')}
               </Button>
             )}
           </div>

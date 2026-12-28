@@ -15,6 +15,11 @@ import {
 } from '@/acpCliIcons'
 import { iconKeyForBackend, iconKeyForBackendStatus, providerIconAsset } from '@/providerIcons'
 import { ProviderIcon } from '@/components/ProviderIcon'
+import { Tier0CliPresetDirectory } from '@/components/engines/Tier0CliPresetDirectory'
+import { EnginesCatalogTab } from '@/components/engines/EnginesCatalogTab'
+import { ModelProvidersTab } from '@/components/settings/ModelProvidersTab'
+import { TooltipProvider } from '@/components/ui/tooltip'
+import { useAppStore } from '@/store'
 
 ;(globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true
 
@@ -24,13 +29,13 @@ const ACP_CLI_RAW_SVGS = import.meta.glob('./assets/acp-cli/*.svg', {
   import: 'default',
 }) as Record<string, string>
 
-const PROVIDER_SVG_KEYS = Object.keys(
-  import.meta.glob('./assets/providers/*.svg', {
-    eager: true,
-    query: '?url',
-    import: 'default',
-  }),
-)
+const PROVIDER_RAW_SVGS = import.meta.glob('./assets/providers/*.svg', {
+  eager: true,
+  query: '?raw',
+  import: 'default',
+}) as Record<string, string>
+
+const PROVIDER_SVG_KEYS = Object.keys(PROVIDER_RAW_SVGS)
 
 let root: Root | null = null
 let host: HTMLElement | null = null
@@ -40,7 +45,7 @@ async function mount(node: ReactNode): Promise<HTMLElement> {
   document.body.appendChild(host)
   root = createRoot(host)
   await act(async () => {
-    root!.render(node)
+    root!.render(<TooltipProvider>{node}</TooltipProvider>)
   })
   return host
 }
@@ -390,5 +395,176 @@ describe('Dual-theme contrast protection & currentColor CSS mask rendering', () 
       expect(mask.style.maskPosition).toBe('center')
       expect(mask.style.maskSize).toBe('contain')
     }
+  })
+})
+
+describe('INV-V45-13: 73/73 UI directory, CoreSVG zero-compact-arc guard & dark contrast', () => {
+  it('enforces zero compact A/a arc syntax across ALL 104 acp-cli SVGs and ALL providers SVGs', () => {
+    const numRe = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/
+    const assertStandardArcs = (label: string, raw: string) => {
+      for (const m of raw.matchAll(/\bd="([^"]+)"/g)) {
+        const arcSegs = m[1].match(/[Aa][^AaMmLlHhVvCcSsQqTtZz]*/g) ?? []
+        for (const seg of arcSegs) {
+          const parts = seg.slice(1).trim().split(/[\s,]+/).filter(Boolean)
+          expect(parts.length > 0 && parts.length % 7 === 0, `${label}: compact arc ${seg.slice(0, 48)}`).toBe(true)
+          for (let i = 0; i < parts.length; i += 7) {
+            const [rx, ry, rot, laf, sf, x, y] = parts.slice(i, i + 7)
+            expect(
+              numRe.test(rx) &&
+                numRe.test(ry) &&
+                numRe.test(rot) &&
+                /^[01]$/.test(laf) &&
+                /^[01]$/.test(sf) &&
+                numRe.test(x) &&
+                numRe.test(y),
+              `${label}: malformed arc tuple ${parts.slice(i, i + 7).join(' ')}`,
+            ).toBe(true)
+          }
+        }
+      }
+    }
+
+    const acpEntries = Object.entries(ACP_CLI_RAW_SVGS)
+    expect(acpEntries).toHaveLength(104)
+    for (const [file, raw] of acpEntries) {
+      assertStandardArcs(file, raw)
+    }
+
+    const provEntries = Object.entries(PROVIDER_RAW_SVGS)
+    expect(provEntries.length).toBeGreaterThan(0)
+    for (const [file, raw] of provEntries) {
+      assertStandardArcs(file, raw)
+    }
+  })
+
+  it('switches darkBgSafe === false icons (qwen, openhands) to -mono.svg mask on dark theme, expands fast-agent dots to 5.80, and prioritizes direct mimo', () => {
+    for (const slug of ['qwen', 'openhands'] as const) {
+      expect(ACP_CLI_META_BY_SLUG[slug].darkBgSafe).toBe(false)
+      const asset = resolveAcpCliIconAsset(slug)!
+      expect(asset.lightMode).toBe('img')
+      expect(asset.darkMode).toBe('mask')
+      expect(asset.light).toContain(`${slug}.svg`)
+      expect(asset.dark).toContain(`${slug}-mono.svg`)
+    }
+
+    const fastAgentSvg = ACP_CLI_RAW_SVGS['./assets/acp-cli/fast-agent.svg']
+    expect(fastAgentSvg).toContain('r="5.80"')
+    expect(fastAgentSvg).not.toContain('r="4.50"')
+
+    // Direct provider `mimo` uses dedicated provider asset instead of colliding with `mimo-code` CLI icon
+    const mimoProvider = providerIconAsset('mimo')!
+    expect(mimoProvider.acpSlug).toBeUndefined()
+    expect(mimoProvider.light).toContain('mimo')
+    expect(iconKeyForBackend('mimo', undefined, undefined, 'cli')).toBe('mimo-code')
+  })
+
+  it('renders all 73/73 icons in Tier0CliPresetDirectory with 1-step prefill, removes Devin opacity-75, and renders official doubao icon in ModelProvidersTab', async () => {
+    const selected: string[] = []
+    const el = await mount(
+      <Tier0CliPresetDirectory
+        onSelectPreset={(entry) => {
+          selected.push(entry.slug)
+        }}
+      />,
+    )
+    const cards = el.querySelectorAll<HTMLButtonElement>('[data-tier0-preset-card]')
+    expect(cards).toHaveLength(73)
+    const fastCard = el.querySelector<HTMLButtonElement>('[data-tier0-preset-card="fast-agent"]')!
+    expect(fastCard).not.toBeNull()
+    await act(async () => {
+      fastCard.click()
+    })
+    expect(selected).toEqual(['fast-agent'])
+
+    // Devin card in EnginesCatalogTab must NOT dim whole card with opacity-75
+    const devinBackend = {
+      backend_id: 'devin-acp',
+      host_id: { kind: 'local_host' as const },
+      display_name: 'Devin CLI',
+      kind: 'acp' as const,
+      capabilities: {
+        streaming: true,
+        native_tools: true,
+        mcp_injection: true,
+        session_resume: true,
+        multimodal_vision: false,
+        exact_usage_tokens: true,
+        quota_probe: false,
+        cua_compatible: false,
+        cancel_inflight: true,
+      },
+      orthogonal: {
+        installation: { kind: 'available' as const, resolved_path: '/usr/local/bin/devin', version: '1.0.0' },
+        auth: 'authenticated' as const,
+        protocol: { kind: 'acp' as const },
+        driver_version: '1.0.0',
+        privilege_boundary: 'local_user_privilege' as const,
+        inspected_at_ms: 100,
+      },
+      ui_status: { primary: 'ready' as const, sub_badges: [] },
+      available_models: ['devin-1'],
+      execution_readiness: {
+        kind: 'unsupported_upstream' as const,
+        reason: 'Upstream disabled',
+      },
+    }
+    await act(async () => {
+      useAppStore.setState({
+        backends: [devinBackend],
+      })
+      root!.render(
+        <TooltipProvider>
+          <EnginesCatalogTab
+            filteredBackends={[devinBackend]}
+            onOpenGuide={() => {}}
+          />
+        </TooltipProvider>,
+      )
+    })
+    const devinCard = el.querySelector<HTMLElement>('[data-backend-card="devin-acp"]')!
+    expect(devinCard).not.toBeNull()
+    expect(devinCard.className).not.toContain('opacity-75')
+
+    // ModelProvidersTab renders official doubao icon for preset.id === 'doubao'
+    const origState = useAppStore.getState()
+    const origRefresh = origState.refreshServices
+    const origRefreshAccounts = origState.refreshAccountProfiles
+    const origRefreshSecrets = origState.refreshSecretProviderStatus
+    await act(async () => {
+      useAppStore.setState({
+        refreshServices: async () => {},
+        refreshAccountProfiles: async () => [],
+        refreshSecretProviderStatus: async () => [],
+        providerPresets: [
+          {
+            id: 'doubao',
+            name: 'Doubao (Volcengine)',
+            protocol: 'open_ai_chat',
+            brand_key: 'volcengine',
+            category: 'cloud',
+            default_base_url: 'https://ark.cn-beijing.volces.com/api/v3',
+            example_models: ['doubao-1-5-pro'],
+          },
+        ],
+        services: [],
+      })
+      root!.render(
+        <TooltipProvider>
+          <ModelProvidersTab />
+        </TooltipProvider>,
+      )
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    const doubaoBtn = el.querySelector<HTMLElement>('[data-provider-preset="doubao"]')!
+    expect(doubaoBtn).not.toBeNull()
+    expect(doubaoBtn.querySelector('[data-provider-icon="doubao"]')).not.toBeNull()
+    await act(async () => {
+      useAppStore.setState({
+        refreshServices: origRefresh,
+        refreshAccountProfiles: origRefreshAccounts,
+        refreshSecretProviderStatus: origRefreshSecrets,
+      })
+    })
   })
 })

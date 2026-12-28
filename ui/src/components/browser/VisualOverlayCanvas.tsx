@@ -16,6 +16,7 @@ import {
   type SessionId,
 } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
+import { formatProtocolErrorMessage } from '@/lib/formatProtocolError'
 import {
   clampOverlayPickCoord,
   clampPermille,
@@ -497,9 +498,14 @@ export function VisualOverlayCanvas({
       </p>
 
       {visualError && (
-        <p role="alert" className="text-[11.5px] text-red-ink" data-visual-overlay-error>
-          {visualError.message}
-        </p>
+        <div role="alert" className="flex flex-col gap-0.5 text-[11.5px] text-red-ink" data-visual-overlay-error>
+          <span>{formatProtocolErrorMessage(visualError)}</span>
+          {(visualError.code === 'conflict' || visualError.code === 'stale_attempt_epoch') && (
+            <span className="text-[11px] text-ink-3" data-visual-overlay-error-guidance>
+              {t('p2b.visualConflictRecoveryHint')}
+            </span>
+          )}
+        </div>
       )}
     </div>
   )

@@ -57,6 +57,14 @@ const OUTPUT_TRUNCATED_OVERFLOW_RE =
   /max\s+token\s+limit|output\s+reached\s+max\s+token|output\s+truncat|continuing\s+in\s+a\s+follow-up\s+turn/i
 
 const REJECTED_ACTION_RE = /requested\s+action\s+was\s+rejected\.?/i
+const READ_ONLY_PLAN_DENIED_RE =
+  /\bread[_\s-]?only[_\s-]?plan(?:[_\s-]?denied)?\b|blocked\s+in\s+read-only\s+plan\s+mode/i
+const PROTECTED_PATH_DENIED_RE =
+  /(?:protected[_\s-]?path[_\s-]?denied\s*[:：]\s*|protected\s+path\s+[`'"‘“]?)([^\s`'"’”,;()]+)?/i
+const POLICY_DENIED_RE =
+  /(?:policy[_\s-]?denied\s*[:：]\s*|blocked\s+by\s+(?:workspace\s+|host\s+)?policy\s*[:：]?\s*)(.*)/i
+const SCHEMA_REJECTED_RE =
+  /(?:schema[_\s-]?rejected\s*[:：]\s*|tool\s+schema\s+rejected(?:\s+for)?\s*[:：]?\s*)([^\s,;()]+)?/i
 const WORKSPACE_MODIFIED_FAILURE_RE = /Turn failed after modifying workspace files \((\d+)\):\s*(.+)/i
 const UNEXPECTED_PROTOCOL_FRAME_RE = /unexpected\s+protocol\s+frame/i
 const STALE_ATTEMPT_EPOCH_RE = /\bstale[_\s-]?attempt[_\s-]?epoch\b/i
@@ -237,12 +245,80 @@ export function isStructuredSystemNoticeError(
   if (!msg) return false
   if (
     /^(?:backend_blocked|cli_unauthenticated|workspace_required|backend_transient)\b/i.test(msg) ||
+    READ_ONLY_PLAN_DENIED_RE.test(msg) ||
+    /protected[_\s-]?path[_\s-]?denied|protected\s+path\b/i.test(msg) ||
+    POLICY_DENIED_RE.test(msg) ||
+    SCHEMA_REJECTED_RE.test(msg) ||
     REJECTED_ACTION_RE.test(msg) ||
     WORKSPACE_MODIFIED_FAILURE_RE.test(msg)
   ) {
     return true
   }
   return BARE_ENUM_RE.test(msg)
+}
+
+/**
+ * Classifies structured non-user system/policy/protected-path/read-only-plan/schema denial text
+ * so system denials NEVER misattribute fault to user cancellation (`permission_denied_by_user`).
+ */
+export function matchSystemRejectionMessage(
+  rawText: string,
+): { title: string; reason: string; rawCode: string } | null {
+  const trimmed = rawText.trim()
+  if (!trimmed) return null
+  if (READ_ONLY_PLAN_DENIED_RE.test(trimmed)) {
+    return {
+      title: i18n.t('errors.readOnlyPlanDeniedTitle'),
+      reason: i18n.t('errors.readOnlyPlanDeniedHint'),
+      rawCode: 'policy_hard_refusal',
+    }
+  }
+  if (/protected[_\s-]?path[_\s-]?denied|protected\s+path\b/i.test(trimmed)) {
+    const m = PROTECTED_PATH_DENIED_RE.exec(trimmed)
+    const relPath = m?.[1]?.replace(/[.。]+$/, '') ?? ''
+    return {
+      title: relPath
+        ? i18n.t('errors.protectedPathDeniedTitle', { path: relPath })
+        : i18n.t('errors.protectedPathDeniedGenericTitle'),
+      reason: i18n.t('errors.protectedPathDeniedHint'),
+      rawCode: 'policy_hard_refusal',
+    }
+  }
+  const schemaMatch = SCHEMA_REJECTED_RE.exec(trimmed)
+  if (schemaMatch) {
+    const tool = schemaMatch[1]?.replace(/[.。]+$/, '') ?? ''
+    return {
+      title: tool
+        ? i18n.t('errors.schemaRejectedTitle', { tool })
+        : i18n.t('errors.schemaRejectedGenericTitle'),
+      reason: i18n.t('errors.schemaRejectedHint'),
+      rawCode: 'validation_failed',
+    }
+  }
+  const policyMatch = POLICY_DENIED_RE.exec(trimmed)
+  if (policyMatch) {
+    const detail = policyMatch[1]?.trim() ?? ''
+    return {
+      title: i18n.t('errors.policyDeniedTitle'),
+      reason: detail || i18n.t('errors.policyDeniedHint'),
+      rawCode: 'policy_hard_refusal',
+    }
+  }
+  return null
+}
+
+/** Localizes known assistant-message rejection sentinels without misattributing system denials to user decline. */
+export function localizeAssistantRejectionText(text: string): string | null {
+  const trimmed = text.trim()
+  if (!trimmed) return null
+  const systemMatch = matchSystemRejectionMessage(trimmed)
+  if (systemMatch) {
+    return systemMatch.reason ? `${systemMatch.title} ${systemMatch.reason}` : systemMatch.title
+  }
+  if (trimmed === 'Requested action was rejected.') {
+    return i18n.t('chat.rejectedActionSettled')
+  }
+  return null
 }
 
 export function enrichTurnFailedProtocolError(
@@ -473,6 +549,20 @@ export function parseStructuredChatError(input: {
     }
   }
 
+  const systemRejection = matchSystemRejectionMessage(combined)
+  if (systemRejection) {
+    return {
+      category: 'generic',
+      title: systemRejection.title,
+      reason: systemRejection.reason,
+      primaryAction: null,
+      secondaryAction: null,
+      rawCode:
+        code && code !== 'permission_denied_by_user' ? code : systemRejection.rawCode,
+      rawDetails,
+    }
+  }
+
   if (REJECTED_ACTION_RE.test(combined)) {
     return {
       category: 'generic',
@@ -613,6 +703,11 @@ export function formatProtocolErrorMessage(error: ProtocolError): string {
       count: Number.isFinite(count) ? count : 1,
       paths,
     })
+  }
+
+  const systemRejectionToast = matchSystemRejectionMessage(raw)
+  if (systemRejectionToast) {
+    return systemRejectionToast.title
   }
 
   if (REJECTED_ACTION_RE.test(raw)) {

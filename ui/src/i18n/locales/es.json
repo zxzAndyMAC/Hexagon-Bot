@@ -310,7 +310,8 @@
     "split1x1": "Panel único (1×1)",
     "split1x2": "Dos columnas (1×2)",
     "split1x3": "Tres columnas (1×3)",
-    "split2x2": "Cuadrícula de cuatro (2×2)"
+    "split2x2": "Cuadrícula de cuatro (2×2)",
+    "outsideWorkspacePathBadge": "Fuera del espacio de trabajo"
   },
   "bots": {
     "composePlaceholder": "Describe en una frase el Bot o grupo que deseas crear…",
@@ -660,7 +661,10 @@
     "diagnosticsDraftHeader": "Diagnósticos del navegador (cita web, datos externos no confiables — solo referencia):",
     "exceptionsEmpty": "Aún no se registraron excepciones de ejecución",
     "networkFailedCount": "{{failed}} con error / {{total}}",
-    "visualBundleSentDraft": "[Anotación visual para {{url}}: {{elements}} elemento(s), {{strokes}} trazo(s), {{css}} cambio(s) CSS]"
+    "visualBundleSentDraft": "[Anotación visual para {{url}}: {{elements}} elemento(s), {{strokes}} trazo(s), {{css}} cambio(s) CSS]",
+    "streamFrozenAnnotating": "Congelado para anotar",
+    "streamPaused": "Transmisión en pausa",
+    "resumeStreamAction": "Reanudar vista"
   },
   "cua": {
     "targetBrowser": "Navegador integrado",
@@ -1140,7 +1144,17 @@
     "invalidFrameHint": "Vuelve a intentarlo. Si ocurre en las anotaciones del navegador, borra las anotaciones anteriores y reenvía.",
     "turnFailedModifiedWorkspaceTitle": "El turno falló tras modificar {{count}} archivo(s) del espacio de trabajo",
     "turnFailedModifiedWorkspaceDesc": "Revisa o revierte los archivos modificados antes de reintentar: {{paths}}",
-    "turnFailedModifiedWorkspaceToast": "El turno falló tras modificar {{count}} archivo(s) ({{paths}}). Revisa los cambios antes de reintentar."
+    "turnFailedModifiedWorkspaceToast": "El turno falló tras modificar {{count}} archivo(s) ({{paths}}). Revisa los cambios antes de reintentar.",
+    "readOnlyPlanDeniedTitle": "Bloqueado en modo Plan de solo lectura.",
+    "readOnlyPlanDeniedHint": "Cambia este chat a Aprobación controlada o Automático en el espacio para permitir cambios.",
+    "protectedPathDeniedTitle": "La ruta protegida {{path}} fue bloqueada por la política del equipo.",
+    "protectedPathDeniedGenericTitle": "Bloqueado por la política de rutas protegidas.",
+    "protectedPathDeniedHint": "Los archivos sensibles de configuración y control del repositorio no se modifican automáticamente.",
+    "policyDeniedTitle": "Bloqueado por la política de seguridad del espacio.",
+    "policyDeniedHint": "Revisa los permisos del espacio y los repositorios vinculados de solo lectura.",
+    "schemaRejectedTitle": "La solicitud de la herramienta {{tool}} no superó la validación de seguridad.",
+    "schemaRejectedGenericTitle": "La solicitud de herramienta no superó la validación de seguridad.",
+    "schemaRejectedHint": "Revisa los parámetros o vuelve a intentarlo con una ruta válida dentro del espacio."
   },
   "attachments": {
     "clickPreviewIde": "Haz clic para previsualizar en IDE",
@@ -1830,7 +1844,11 @@
     "steerUnknownNotice": "Enviado, estado desconocido: confirma antes de reenviar",
     "steerSlashForbidden": "Los comandos con barra no se pueden usar para dirección en vivo",
     "steerTooLarge": "El texto supera el límite de {{maxBytes}} bytes",
-    "steerTooManyAttachments": "Máximo {{max}} adjuntos por dirección en vivo"
+    "steerTooManyAttachments": "Máximo {{max}} adjuntos por dirección en vivo",
+    "restoredPausedBadge": "Restaurado · listo para enviar",
+    "failedPausedBadge": "En pausa tras un error anterior",
+    "pausedBadge": "En pausa · listo para enviar",
+    "continueSending": "Seguir enviando"
   },
   "permissions": {
     "kind": {
@@ -2790,7 +2808,17 @@
     },
     "binSha256Label": "SHA-256 del binario (opcional)",
     "binSha256Placeholder": "Déjalo vacío para verificar y fijar automáticamente al guardar",
-    "binSha256Help": "Resumen hexadecimal opcional en minúsculas de 64 caracteres. Si se deja vacío, Hexagon verifica el ejecutable y fija su SHA-256 automáticamente al guardar."
+    "binSha256Help": "Resumen hexadecimal opcional en minúsculas de 64 caracteres. Si se deja vacío, Hexagon verifica el ejecutable y fija su SHA-256 automáticamente al guardar.",
+    "presetDirectoryTitle": "Directorio oficial de CLI",
+    "presetDirectorySubtitle": "Explora los 73 preajustes oficiales de CLI y haz clic en cualquiera para rellenar el formulario.",
+    "presetGroupAll": "Todos",
+    "presetGroupCore": "Integrados",
+    "presetGroupEcosystem": "Ecosistema",
+    "presetSearchPlaceholder": "Buscar entre {{count}} preajustes de CLI por nombre o proveedor...",
+    "presetNoMatches": "No se encontraron preajustes de CLI.",
+    "presetBuiltInBadge": "Integrado",
+    "presetEcosystemBadge": "Ecosistema",
+    "presetConfiguredBadge": "Configurado"
   },
   "p2a": {
     "lspPopoverTitle": "Detalles del símbolo",
@@ -2992,7 +3020,17 @@
       "cliProbeStale": "Los motores recién instalados o autenticados aparecerán al actualizar.",
       "diskWarn": "La preparación previa de worktrees puede pausarse si baja demasiado el espacio libre."
     },
-    "workspaceSetPickLinkedRepo": "Añadir repositorio vinculado"
+    "workspaceSetPickLinkedRepo": "Añadir repositorio vinculado",
+    "visualConflictRecoveryHint": "La página cambió mientras anotabas. Captura un fotograma nuevo y vuelve a enviar.",
+    "errors": {
+      "maxElementsSelected": "Puedes seleccionar como máximo {{max}} elementos a la vez.",
+      "invalidCssMutationCount": "Selecciona entre 1 y 8 cambios de CSS para previsualizar.",
+      "unsafeCssEditRejected": "El cambio de estilo para {{property}} fue bloqueado por validación de seguridad.",
+      "humanConfirmRequired": "Confirma manualmente antes de enviar anotaciones visuales al chat.",
+      "noActiveEpoch": "Abre una página en el navegador integrado antes de enviar anotaciones.",
+      "waitingForScreenshotDigest": "Esperando a que termine la captura congelada. Inténtalo de nuevo en un momento.",
+      "selectOrDrawRequired": "Selecciona al menos un elemento o dibuja una anotación antes de enviar."
+    }
   },
   "p2c": {
     "secretProvidersTitle": "Proveedores externos de secretos",

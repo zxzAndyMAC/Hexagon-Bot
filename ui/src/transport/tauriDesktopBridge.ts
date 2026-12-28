@@ -35,6 +35,7 @@ import {
   type DesktopPickedAttachment,
   type ExportArtifactArgs,
   type ExportArtifactResult,
+  type LocalPreviewFileContext,
   type LocalPreviewFileResult,
   type RestartDaemonResult,
   type ShellPathStatus,
@@ -784,11 +785,19 @@ export class TauriDesktopBridge {
     }
   }
 
-  async readLocalPreviewFile(path: string): Promise<LocalPreviewFileResult> {
+  async readLocalPreviewFile(
+    path: string,
+    ctx?: LocalPreviewFileContext,
+  ): Promise<LocalPreviewFileResult> {
     const bridge = await this.getBridge()
+    const sessionId = ctx?.sessionId?.trim() || ''
+    const scopeId = ctx?.scopeId?.trim() || ''
+    // INV-V45-05 (msg_976e4c0b89af): Strict pair-only semantics — pass { path, sessionId, scopeId }
+    // ONLY when BOTH are non-empty; when either is missing, omit BOTH so only { path } is sent.
+    const payload: { path: string; sessionId?: string; scopeId?: string } =
+      sessionId && scopeId ? { path, sessionId, scopeId } : { path }
     try {
-      // Exact contract with crates/hex-desktop/src/invoke.rs (`{ path }`; host binds `page` server-side).
-      const res = await bridge.invoke<unknown>('hex_read_local_preview_file', { path })
+      const res = await bridge.invoke<unknown>('hex_read_local_preview_file', payload)
       if (!isLocalPreviewFileResult(res)) {
         throw new ProtocolErrorException({
           code: 'invalid_frame',

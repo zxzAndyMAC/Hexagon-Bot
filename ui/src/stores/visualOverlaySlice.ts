@@ -32,6 +32,7 @@ import {
   type SessionId,
   type Sha256Hex,
 } from '@hexagon/protocol-ts'
+import i18n from '@/i18n'
 import { normalizeProtocolError, type HexClient } from '@/transport/client'
 
 export const EMPTY_PICKED_ELEMENTS: readonly PickedElement[] = Object.freeze([])
@@ -351,7 +352,7 @@ export function createVisualOverlaySlice<T extends VisualOverlaySliceHost>(
         set({
           visualError: {
             code: 'validation_failed',
-            message: `Maximum ${MAX_MULTI_SELECTED_ELEMENTS} elements selected`,
+            message: i18n.t('p2b.errors.maxElementsSelected', { max: MAX_MULTI_SELECTED_ELEMENTS }),
             retryable: false,
             recovery_action: { kind: 'none' },
           },
@@ -492,7 +493,7 @@ export function createVisualOverlaySlice<T extends VisualOverlaySliceHost>(
         set({
           visualError: {
             code: 'validation_failed',
-            message: 'Invalid CSS mutation count',
+            message: i18n.t('p2b.errors.invalidCssMutationCount'),
             retryable: false,
             recovery_action: { kind: 'none' },
           },
@@ -509,7 +510,7 @@ export function createVisualOverlaySlice<T extends VisualOverlaySliceHost>(
           set({
             visualError: {
               code: 'validation_failed',
-              message: `Unsafe CSS edit rejected: ${edit.property}`,
+              message: i18n.t('p2b.errors.unsafeCssEditRejected', { property: edit.property }),
               retryable: false,
               recovery_action: { kind: 'none' },
             },
@@ -783,7 +784,7 @@ export function createVisualOverlaySlice<T extends VisualOverlaySliceHost>(
         set({
           visualError: {
             code: 'permission_denied_by_user',
-            message: 'Explicit human confirmation is required before sending visual annotations',
+            message: i18n.t('p2b.errors.humanConfirmRequired'),
             retryable: false,
             recovery_action: { kind: 'none' },
           },
@@ -796,7 +797,7 @@ export function createVisualOverlaySlice<T extends VisualOverlaySliceHost>(
         set({
           visualError: {
             code: 'validation_failed',
-            message: 'No active browser document epoch available',
+            message: i18n.t('p2b.errors.noActiveEpoch'),
             retryable: false,
             recovery_action: { kind: 'none' },
           },
@@ -837,8 +838,8 @@ export function createVisualOverlaySlice<T extends VisualOverlaySliceHost>(
             code: 'validation_failed',
             message:
               s.brushStrokes.length > 0
-                ? 'Waiting for screenshot digest before sending brush annotations'
-                : 'Select at least one element or draw a brush annotation before sending',
+                ? i18n.t('p2b.errors.waitingForScreenshotDigest')
+                : i18n.t('p2b.errors.selectOrDrawRequired'),
             retryable: false,
             recovery_action: { kind: 'none' },
           },

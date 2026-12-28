@@ -20,6 +20,7 @@ import {
   ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuSeparator, ContextMenuTrigger,
 } from '@/components/ui/context-menu'
 import { useAvatarResolver } from '@/lib/useResolvedAvatar'
+import { formatBotDisplayNameForUi, isBotOnRealEngine, isLegacyOfflineDemoName } from '@/stores/streamDeltaCoalescer'
 import { BotAvatarWithPresence, type BotPresenceStatus } from '@/components/ui/BotAvatarWithPresence'
 import { GroupAvatar } from '@/components/ui/GroupAvatar'
 import { DeleteSessionDialog } from './DeleteSessionDialog'
@@ -38,6 +39,8 @@ export function SidebarSessionsList() {
   const setSidebarProjectFilterScopeId = useAppStore((s) => s.setSidebarProjectFilterScopeId)
   const bots = useAppStore((s) => s.bots)
   const groups = useAppStore((s) => s.groups)
+  const fallbackChains = useAppStore((s) => s.fallbackChains)
+  const backends = useAppStore((s) => s.backends)
   const avatarHashes = useMemo(
     () => [...bots.map((b) => b.avatar?.hash), ...groups.map((g) => g.avatar?.hash)],
     [bots, groups],
@@ -258,10 +261,13 @@ export function SidebarSessionsList() {
       )
     }
     const bot = bots.find((b) => b.bot_id === (sess.target.kind === 'direct_bot' ? sess.target.bot_id : ''))
+    const displayBotName = bot
+      ? formatBotDisplayNameForUi(bot, fallbackChains, backends, 'Hexagon')
+      : sess.title
     return (
       <BotAvatarWithPresence
         id={bot?.bot_id ?? sess.session_id}
-        name={bot?.display_name ?? sess.title}
+        name={displayBotName}
         colorToken={bot?.color_token}
         customAvatar={resolveAvatar('bot', bot?.bot_id, bot?.avatar?.hash)}
         status={sess.is_running ? 'working' : 'idle'}
@@ -425,7 +431,19 @@ export function SidebarSessionsList() {
                                     <div className="min-w-0 flex-1">
                                       <div className="flex items-center gap-1">
                                         <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium">
-                                          {sess.title}
+                                          {(() => {
+                                            if (
+                                              sess.target.kind === 'direct_bot' &&
+                                              isLegacyOfflineDemoName(sess.title)
+                                            ) {
+                                              const directBotId = sess.target.bot_id
+                                              const b = bots.find((x) => x.bot_id === directBotId)
+                                              if (b && isBotOnRealEngine(b, fallbackChains, backends)) {
+                                                return t('sidebar.newChat')
+                                              }
+                                            }
+                                            return sess.title
+                                          })()}
                                         </span>
                                         {sess.is_instant && (
                                           <Badge variant="neutral" data-session-instant-badge={sess.session_id}>

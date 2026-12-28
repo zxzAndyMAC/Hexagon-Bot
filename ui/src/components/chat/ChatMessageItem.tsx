@@ -18,10 +18,12 @@ import {
   extractBotPrefixFromNotice,
   isNonRetryableErrorCode,
   isStructuredSystemNoticeError,
+  localizeAssistantRejectionText,
   parseStructuredChatError,
   shouldSuppressSystemNoticeEntry,
   type StructuredErrorActionKind,
 } from '@/lib/formatProtocolError'
+import { formatBotDisplayNameForUi } from '@/stores/streamDeltaCoalescer'
 import { findLastUserIndexInActiveEpoch } from '@/stores/sessionEpochSlice'
 import { iconKeyForBackendStatus } from '@/providerIcons'
 import { useAppStore } from '@/store'
@@ -380,7 +382,11 @@ export const ChatMessageItem = memo(function ChatMessageItem({
   const handleDuplicateReceipt = useCallback((receiptId: string, fp: string, relPath: string) => {
     setDedupedReceipts((prev) => (prev[receiptId] ? prev : { ...prev, [receiptId]: { fp, relPath } }))
   }, [])
-  const botName = (id: BotId) => bots.find((b) => b.bot_id === id)?.display_name ?? id
+  const fallbackChains = useAppStore((s) => s.fallbackChains)
+  const botName = (id: BotId, backendId?: string | null) => {
+    const found = bots.find((b) => b.bot_id === id)
+    return found ? formatBotDisplayNameForUi(found, fallbackChains, backends, 'Hexagon', backendId) : id
+  }
   const timestamp = formatMessageTime(entry.timestamp_ms)
   const highlightRing = isHighlighted
     ? 'rounded-[var(--r-card)] bg-hover/60 ring-1 ring-line-strong transition-colors'
@@ -474,7 +480,16 @@ export const ChatMessageItem = memo(function ChatMessageItem({
                 </div>
               )}
               <div className="hx-md-user min-w-0 max-w-full">
-                <MarkdownBody preserveLineBreaks workspaceRootPath={workspaceRootPath} onOpenFile={onOpenFile} onOpenLocalPreviewFile={onOpenLocalPreviewFile}>{k.text}</MarkdownBody>
+                <MarkdownBody
+                  preserveLineBreaks
+                  workspaceRootPath={workspaceRootPath}
+                  inlineSessionId={sessionId}
+                  inlineWorkspaceScopeId={workspaceScopeId}
+                  onOpenFile={onOpenFile}
+                  onOpenLocalPreviewFile={onOpenLocalPreviewFile}
+                >
+                  {k.text}
+                </MarkdownBody>
               </div>
             </MessageContextMenu>
           )}
@@ -669,10 +684,12 @@ export const ChatMessageItem = memo(function ChatMessageItem({
   const roleLabel = botObj?.soul?.markdown?.startsWith('# ')
     ? botObj.soul.markdown.split('\n')[0].replace(/^#\s+/, '')
     : null
-  const isRejectedActionSentinel = k.text.trim() === REJECTED_ACTION_SENTINEL
-  const displayAssistantText = isRejectedActionSentinel ? t('chat.rejectedActionSettled') : k.text
+  const localizedRejection = localizeAssistantRejectionText(k.text)
+  const isRejectedActionSentinel = k.text.trim() === REJECTED_ACTION_SENTINEL || localizedRejection !== null
+  const displayAssistantText = localizedRejection ?? k.text
+  const resolvedBotLabel = botName(k.bot_id, k.backend_id)
   const triggerAssistantReply = (selectedText?: string | null) =>
-    onReply(entry.seq, botName(k.bot_id), isRejectedActionSentinel ? null : selectedText, k.text)
+    onReply(entry.seq, resolvedBotLabel, isRejectedActionSentinel ? null : selectedText, k.text)
 
   return (
     <article
@@ -688,7 +705,7 @@ export const ChatMessageItem = memo(function ChatMessageItem({
           <>
             <BotAvatarWithPresence
               id={k.bot_id}
-              name={botName(k.bot_id)}
+              name={resolvedBotLabel}
               colorToken={botObj?.color_token}
               customAvatar={resolveBotAvatar(k.bot_id, botObj?.avatar?.hash)}
               status="idle"
@@ -705,7 +722,7 @@ export const ChatMessageItem = memo(function ChatMessageItem({
         {!isGroupedContinuation && (
           <div className="flex min-h-[22px] flex-wrap items-center gap-2 text-[12px]">
             <span className="text-[13.5px] font-semibold tracking-[-0.01em] text-ink">
-              {stripLeadingEmoji(botName(k.bot_id))}
+              {stripLeadingEmoji(resolvedBotLabel)}
             </span>
             {roleLabel && <span className="hx-role-pill max-w-[160px] truncate">{roleLabel}</span>}
             {k.routing_rationale && (
@@ -823,7 +840,7 @@ export const LiveTurnMessageItem = memo(function LiveTurnMessageItem({
   forcedExpandedCalls,
   highlightedCallId,
   resolvingToolApprovalId,
-  workspaceRootPath, onOpenFile, onOpenLocalPreviewFile, onResolveApproval,
+  workspaceRootPath, workspaceScopeId: propWorkspaceScopeId, onOpenFile, onOpenLocalPreviewFile, onResolveApproval,
 }: {
   liveTurn: {
     turn_id: string
@@ -860,6 +877,12 @@ export const LiveTurnMessageItem = memo(function LiveTurnMessageItem({
 }) {
   const { t } = useTranslation()
   const backends = useAppStore((s) => s.backends)
+  const fallbackWorkspaceScopeId = useAppStore((s) => {
+    if (propWorkspaceScopeId !== undefined || !sessionId) return null
+    const ws = s.snapshots[sessionId]?.summary.workspace ?? s.sessions.find((item) => item.session_id === sessionId)?.workspace
+    return ws && ws.kind !== 'unbound' ? ws.scope_id : null
+  })
+  const workspaceScopeId = propWorkspaceScopeId !== undefined ? propWorkspaceScopeId : fallbackWorkspaceScopeId
   const wizardIds = useAppStore((s) =>
     sessionId ? s.askWizardIdsBySession[sessionId] ?? EMPTY_ASK_WIZARD_IDS : EMPTY_ASK_WIZARD_IDS,
   )
@@ -887,11 +910,11 @@ export const LiveTurnMessageItem = memo(function LiveTurnMessageItem({
     [bubbleIds, questionBubblesById],
   )
   const botObj = bots.find((b) => b.bot_id === liveTurn.bot_id)
-  const label = botObj?.display_name ?? liveTurn.bot_id
-  const displayLiveText =
-    liveTurn.text.trim() === REJECTED_ACTION_SENTINEL
-      ? t('chat.rejectedActionSettled')
-      : liveTurn.text
+  const fallbackChains = useAppStore((s) => s.fallbackChains)
+  const label = botObj
+    ? formatBotDisplayNameForUi(botObj, fallbackChains, backends, 'Hexagon', liveTurn.backend_id)
+    : liveTurn.bot_id
+  const displayLiveText = localizeAssistantRejectionText(liveTurn.text) ?? liveTurn.text
 
   return (
     <article
@@ -959,6 +982,8 @@ export const LiveTurnMessageItem = memo(function LiveTurnMessageItem({
             <div className="msg-body live min-w-0 w-full max-w-full border-0 bg-transparent p-0" data-streaming-caret="true">
               <MarkdownBody
                 workspaceRootPath={workspaceRootPath}
+                inlineSessionId={sessionId}
+                inlineWorkspaceScopeId={workspaceScopeId ?? null}
                 onOpenFile={onOpenFile}
                 onOpenLocalPreviewFile={onOpenLocalPreviewFile}
                 allowInlineArtifactCard={false}

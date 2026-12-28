@@ -128,7 +128,7 @@ export const ACP_CLI_ICON_CATALOG: readonly AcpCliIconMeta[] = [
   { slug: 'amp', name: 'Sourcegraph Amp', vendor: 'Sourcegraph', tier: 'ecosystem', inOrca: true, colorMode: 'multicolor', lightBgSafe: true, darkBgSafe: true, hasMono: true },
   { slug: 'droid', name: 'Factory Droid CLI', vendor: 'Factory AI', tier: 'ecosystem', inOrca: true, colorMode: 'currentColor', lightBgSafe: true, darkBgSafe: true, hasMono: false },
   { slug: 'auggie', name: 'Augment Code / Auggie CLI', vendor: 'Augment Code', tier: 'ecosystem', inOrca: true, colorMode: 'currentColor', lightBgSafe: true, darkBgSafe: true, hasMono: false },
-  { slug: 'qwen', name: 'Qwen Code CLI', vendor: 'Alibaba Qwen', tier: 'ecosystem', inOrca: true, colorMode: 'multicolor', lightBgSafe: true, darkBgSafe: true, hasMono: true },
+  { slug: 'qwen', name: 'Qwen Code CLI', vendor: 'Alibaba Qwen', tier: 'ecosystem', inOrca: true, colorMode: 'multicolor', lightBgSafe: true, darkBgSafe: false, hasMono: true },
   { slug: 'vibe', name: 'Mistral Vibe CLI', vendor: 'Mistral AI', tier: 'ecosystem', inOrca: true, colorMode: 'currentColor', lightBgSafe: true, darkBgSafe: true, hasMono: false },
   { slug: 'kimi', name: 'Kimi CLI / Kimi Code', vendor: 'Moonshot AI', tier: 'ecosystem', inOrca: true, colorMode: 'currentColor', lightBgSafe: true, darkBgSafe: true, hasMono: false },
   { slug: 'crush', name: 'Charm Crush', vendor: 'Charmbracelet', tier: 'ecosystem', inOrca: true, colorMode: 'multicolor', lightBgSafe: false, darkBgSafe: true, hasMono: true },
@@ -140,7 +140,7 @@ export const ACP_CLI_ICON_CATALOG: readonly AcpCliIconMeta[] = [
   { slug: 'junie', name: 'JetBrains Junie', vendor: 'JetBrains', tier: 'ecosystem', inOrca: false, colorMode: 'currentColor', lightBgSafe: true, darkBgSafe: true, hasMono: false },
   { slug: 'kilo', name: 'Kilo Code', vendor: 'Kilo Org', tier: 'ecosystem', inOrca: true, colorMode: 'currentColor', lightBgSafe: true, darkBgSafe: true, hasMono: false },
   { slug: 'qoder', name: 'Qoder CLI', vendor: 'Alibaba Qoder', tier: 'ecosystem', inOrca: true, colorMode: 'currentColor', lightBgSafe: true, darkBgSafe: true, hasMono: false },
-  { slug: 'openhands', name: 'OpenHands CLI', vendor: 'All Hands AI', tier: 'ecosystem', inOrca: false, colorMode: 'multicolor', lightBgSafe: true, darkBgSafe: true, hasMono: true },
+  { slug: 'openhands', name: 'OpenHands CLI', vendor: 'All Hands AI', tier: 'ecosystem', inOrca: false, colorMode: 'multicolor', lightBgSafe: true, darkBgSafe: false, hasMono: true },
 
   // protocol (1)
   { slug: 'acp', name: 'Agent Client Protocol (ACP)', vendor: 'ACP / Zed Industries & Community', tier: 'protocol', inOrca: false, colorMode: 'currentColor', lightBgSafe: true, darkBgSafe: true, hasMono: false },
@@ -445,15 +445,15 @@ export function resolveAcpCliIconAsset(
     }
   }
 
-  // Multicolor with `lightBgSafe === false` (codegeex, trae, crush):
-  // automatically switch to `-mono.svg` CSS mask on light theme and full-color primary on dark theme.
-  if (!meta.lightBgSafe && mono) {
+  // Multicolor with `lightBgSafe === false` and/or `darkBgSafe === false`:
+  // automatically switch to `-mono.svg` CSS mask on the unsafe theme while preserving full color on the safe theme.
+  if ((!meta.lightBgSafe || !meta.darkBgSafe) && mono) {
     return {
       slug,
-      light: mono,
-      dark: primary,
-      lightMode: 'mask',
-      darkMode: 'img',
+      light: meta.lightBgSafe ? primary : mono,
+      dark: meta.darkBgSafe ? primary : mono,
+      lightMode: meta.lightBgSafe ? 'img' : 'mask',
+      darkMode: meta.darkBgSafe ? 'img' : 'mask',
       mono,
       primary,
       meta,

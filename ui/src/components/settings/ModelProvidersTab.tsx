@@ -67,6 +67,14 @@ function honestServiceStatus(
   }
 }
 
+function resolveProviderPresetIconKey(
+  presetId: string | null | undefined,
+  brandKey: string | null | undefined,
+): string {
+  if (presetId === 'doubao') return 'doubao'
+  return brandKey ?? presetId ?? 'openai'
+}
+
 export function ModelProvidersTab() {
   const { t } = useTranslation()
   const presets = useAppStore((s) => s.providerPresets)
@@ -182,7 +190,7 @@ export function ModelProvidersTab() {
                 >
                   <div className="flex min-w-0 items-center justify-between gap-2">
                     <div className="flex min-w-0 items-center gap-2.5">
-                      <ProviderIcon iconKey={svc.brand_key ?? svc.preset_id ?? 'openai'} size={24} />
+                      <ProviderIcon iconKey={resolveProviderPresetIconKey(svc.preset_id, svc.brand_key)} size={24} />
                       <div className="min-w-0">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <span className="truncate text-[13px] font-medium text-ink">{svc.name}</span>
@@ -309,7 +317,7 @@ export function ModelProvidersTab() {
         >
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
-              <ProviderIcon iconKey={selectedPreset.brand_key} size={24} />
+              <ProviderIcon iconKey={resolveProviderPresetIconKey(selectedPreset.id, selectedPreset.brand_key)} size={24} />
               <span className="text-[13px] font-semibold text-ink">{selectedPreset.name}</span>
             </div>
             <Button size="xs" variant="ghost" onClick={() => setSelectedPreset(null)}>
@@ -403,7 +411,7 @@ export function ModelProvidersTab() {
               onClick={() => startFromPreset(preset)}
               className="hx-focus flex min-w-0 cursor-pointer items-center gap-2.5 rounded-[var(--r-sm)] bg-inset px-2.5 py-2 text-left transition-colors hover:bg-hover"
             >
-              <ProviderIcon iconKey={preset.brand_key} size={24} />
+              <ProviderIcon iconKey={resolveProviderPresetIconKey(preset.id, preset.brand_key)} size={24} />
               <div className="min-w-0 flex-1">
                 <div className="truncate text-[12.5px] font-medium text-ink">{preset.name}</div>
                 <div className="truncate font-mono text-[10.5px] text-ink-3">{preset.default_base_url}</div>

@@ -11,6 +11,7 @@ import {
 import i18n from '@/i18n'
 import { clampBrowserViewport } from '@/lib/browserViewport'
 import { formatProtocolErrorMessage } from '@/lib/formatProtocolError'
+import { setBrowserScreencast, type BrowserStatusEventV45 } from '@/lib/v45AdditiveProtocol'
 import { normalizeProtocolError, type CuaStopTriggerSource, type HexClient, type StreamSubscriptionHandle } from '@/transport'
 
 export type BrowserNavKeyCompat =
@@ -122,6 +123,7 @@ async function computeChunksSha256Hex(chunks: readonly Uint8Array[], totalBytes:
 export interface BrowserCuaSlice {
   sidecarTab: 'browser' | 'git' | 'ide'; browserAnnotateMode: boolean; browserDevToolsOpen: boolean; browserUrl: string
   browserSessionId: SessionId | null; browserAttemptGen: number; browserNavigatedInGen: number | null; browserClosingPending: boolean; browserLifecycle: BrowserSessionLifecycleState
+  browserScreencastActive: boolean | null
   browserFrame: BrowserFrameSummary | null; browserFrameBlobUrl: string | null; browserFrameLoading: boolean
   browserFrameError: string | null; browserLastOpenError: string | null; browserFrameResetSeq: number
   browserDiagnostics: BrowserDiagnosticsSnapshot | null; browserLastDraft: BrowserAnnotationDraft | null
@@ -133,6 +135,7 @@ export interface BrowserCuaSlice {
   setSidecarTab: (tab: 'browser' | 'git' | 'ide') => void
   openBrowserSession: (sessionId: SessionId, viewport?: BrowserViewport | null) => Promise<void>
   closeBrowserSession: (sessionId?: SessionId | null, expectedGen?: number | null) => Promise<void>
+  setBrowserScreencastActive: (sessionId: SessionId, active: boolean) => Promise<boolean>
   fetchBrowserFrameBlob: (sessionId: SessionId, frame: BrowserFrameSummary) => Promise<string | null>
   navigateBrowser: (sessionId: SessionId, action: BrowserNavigationAction) => Promise<void>
   captureBrowserFrame: (sessionId: SessionId) => Promise<BrowserFrameSummary | null>
@@ -232,6 +235,7 @@ export function createBrowserCuaSlice<T extends BrowserCuaHostState>(
     set((s) => ({
       browserFrameBlobUrl: null, browserFrameLoading: false, browserFrameError: null,
       browserFrame: opts?.clearFrame ? null : s.browserFrame,
+      browserScreencastActive: opts?.bumpOpenGen ? null : s.browserScreencastActive,
       browserNavigatedInGen: opts?.bumpOpenGen ? null : s.browserNavigatedInGen,
       browserLastOpenError: opts?.clearOpenError ? null : s.browserLastOpenError,
       browserFrameResetSeq: opts?.bumpResetSeq ? s.browserFrameResetSeq + 1 : s.browserFrameResetSeq,
@@ -264,7 +268,7 @@ export function createBrowserCuaSlice<T extends BrowserCuaHostState>(
 
   const setAttemptBlocked = (attempt: BrowserAttempt, state: BrowserSessionLifecycleState) => {
     if (currentBrowserAttempt === attempt) currentBrowserAttempt = null
-    set({ browserSessionId: null, browserLifecycle: state, browserClosingPending: false } as Partial<T>)
+    set({ browserSessionId: null, browserLifecycle: state, browserScreencastActive: null, browserClosingPending: false } as Partial<T>)
   }
 
   const probeBrowserCleanupState = async (attempt: BrowserAttempt, client: HexClient, preserveReadyAsUnknown: boolean): Promise<void> => {
@@ -376,7 +380,7 @@ export function createBrowserCuaSlice<T extends BrowserCuaHostState>(
   const slice: BrowserCuaSlice = {
     sidecarTab: 'browser', browserAnnotateMode: false, browserDevToolsOpen: false,
     browserUrl: 'http://localhost:1420/demo-app', browserSessionId: null, browserAttemptGen: 0, browserNavigatedInGen: null,
-    browserClosingPending: false, browserLifecycle: 'closed', browserFrame: null,
+    browserClosingPending: false, browserLifecycle: 'closed', browserScreencastActive: null, browserFrame: null,
     browserFrameBlobUrl: null, browserFrameLoading: false, browserFrameError: null,
     browserLastOpenError: null, browserFrameResetSeq: 0, browserDiagnostics: null, browserLastDraft: null,
     cuaGlobalSnapshot: null, cuaSnapshot: null, cuaError: null, cuaAnnouncement: '',
@@ -440,28 +444,41 @@ export function createBrowserCuaSlice<T extends BrowserCuaHostState>(
           {
             onEvent: (payload) => {
               if (payload.channel !== 'browser_status' || payload.event.session_id !== sessionId) return
-              const ev = payload.event
+              const ev = payload.event as BrowserStatusEventV45
+              const nextScreencast =
+                typeof ev.screencast_active === 'boolean' ? ev.screencast_active : undefined
               if (ev.state === 'quarantined_cleanup_unconfirmed' || ev.cleanup === 'unknown') attempt.observedQuarantined = true
               else if (ev.state === 'closed' && ev.cleanup === 'confirmed') { attempt.observedConfirmedCleanup = true; unconfirmedBrowserCleanupBySession.delete(sessionId) }
               if (attempt.closeRequested || openGen !== browserOpenGen || get().browserSessionId !== sessionId) return
               if (ev.state === 'closed' || ev.state === 'closing' || ev.state === 'quarantined_cleanup_unconfirmed') {
-                invalidateBrowserSurface({ clearFrame: true, bumpResetSeq: true }); set({ browserLifecycle: ev.state } as Partial<T>); return
+                invalidateBrowserSurface({ clearFrame: true, bumpResetSeq: true }); set({ browserLifecycle: ev.state, browserScreencastActive: false } as Partial<T>); return
               }
               if (ev.state === 'ready') {
                 if (!ev.latest_frame) {
                   // V43-TRACK-C (INV-V43-08) + V44 (INV-V44-08): Preserve double-buffered frame on transient empty push;
                   // if no frame is displayed yet, schedule bounded self-heal (<= 2 retries, 250ms cooldown).
-                  set({ browserLifecycle: 'ready' } as Partial<T>)
+                  set({
+                    browserLifecycle: 'ready',
+                    ...(nextScreencast !== undefined ? { browserScreencastActive: nextScreencast } : {}),
+                  } as Partial<T>)
                   if (!get().browserFrame && !get().browserFrameBlobUrl) {
                     scheduleEmptyFrameSelfHeal(sessionId, openGen, client)
                   }
                   return
                 }
-                set({ browserLifecycle: 'ready', browserFrame: ev.latest_frame } as Partial<T>)
+                set({
+                  browserLifecycle: 'ready',
+                  browserFrame: ev.latest_frame,
+                  ...(nextScreencast !== undefined ? { browserScreencastActive: nextScreencast } : {}),
+                } as Partial<T>)
                 if (shouldFetchBrowserFrame(openGen, ev.latest_frame)) void get().fetchBrowserFrameBlob(sessionId, ev.latest_frame)
                 return
               }
-              set({ browserLifecycle: ev.state, browserFrame: ev.latest_frame ?? null } as Partial<T>)
+              set({
+                browserLifecycle: ev.state,
+                browserFrame: ev.latest_frame ?? null,
+                ...(nextScreencast !== undefined ? { browserScreencastActive: nextScreencast } : {}),
+              } as Partial<T>)
             },
           },
           { sinceSeq: null },
@@ -527,6 +544,21 @@ export function createBrowserCuaSlice<T extends BrowserCuaHostState>(
       }
       return teardownBrowserAttempt(currentBrowserAttempt)
     },
+
+    setBrowserScreencastActive: (sessionId, active) =>
+      runReadyOp(
+        sessionId,
+        false,
+        async (client, openGen) => {
+          const res = await setBrowserScreencast(client, sessionId, active)
+          if (openGen !== browserOpenGen || get().client !== client) return false
+          if (res.supported) {
+            set({ browserScreencastActive: res.active } as Partial<T>)
+          }
+          return res.active
+        },
+        false,
+      ),
 
     fetchBrowserFrameBlob: async (sessionId, frame) => {
       const state = get(); const { client } = state

@@ -8,10 +8,12 @@ import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Pencil, Plus, RefreshCw, Terminal, Trash2 } from 'lucide-react'
 import type { CliAdapterManifest } from '@hexagon/protocol-ts'
+import type { AcpCliIconMeta } from '@/acpCliIcons'
 import { useAppStore } from '@/store'
 import { formatProtocolErrorMessage } from '@/lib/formatProtocolError'
 import { iconKeyForBackend } from '@/providerIcons'
 import { ProviderIcon } from '@/components/ProviderIcon'
+import { Tier0CliPresetDirectory } from './Tier0CliPresetDirectory'
 import {
   ALLOWED_TIER0_ENV_KEYS,
   validateCliAdapterManifestDraft,
@@ -130,6 +132,22 @@ export function Tier0CliManifestSection() {
 
   const openAddDialog = () => {
     setDraft(DEFAULT_FORM)
+    setFormError(null)
+    setDialogOpen(true)
+  }
+
+  const openPresetDialog = (entry: AcpCliIconMeta) => {
+    const existing = manifests.find((m) => m.manifest_id === entry.slug)
+    if (existing) {
+      openEditDialog(existing)
+      return
+    }
+    setDraft({
+      ...DEFAULT_FORM,
+      manifestId: entry.slug,
+      displayName: entry.name,
+      binPath: `/opt/homebrew/bin/${entry.slug}`,
+    })
     setFormError(null)
     setDialogOpen(true)
   }
@@ -337,6 +355,11 @@ export function Tier0CliManifestSection() {
           })}
         </div>
       )}
+
+      <Tier0CliPresetDirectory
+        configuredIds={new Set(manifests.map((m) => m.manifest_id))}
+        onSelectPreset={openPresetDialog}
+      />
 
       <Dialog open={dialogOpen} onOpenChange={(open) => { if (!open) setDialogOpen(false) }}>
         <DialogContent className="w-[min(560px,calc(100vw-32px))]" data-slot="cli-manifest-dialog">

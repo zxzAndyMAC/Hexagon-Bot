@@ -7,8 +7,8 @@ import { useTranslation } from 'react-i18next'
 import { AlertTriangle, BellDot, GitBranch, Layers, RefreshCw, X } from 'lucide-react'
 import type { ThreadStatusFacet } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
-import { EMPTY_UNIFIED_THREADS } from '@/stores/workspaceWorkbenchSlice'
-import { bindingFor } from '@/keymap'
+import { EMPTY_UNIFIED_THREADS, unifiedThreadsFilterKey } from '@/stores/workspaceWorkbenchSlice'
+import { bindingFor, isComposingEvent } from '@/keymap'
 import { readableWorkspaceName } from '@/lib/workspaceScope'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -60,6 +60,7 @@ export function UnifiedThreadsView() {
   const rows = useAppStore((s) => s.unifiedThreads ?? EMPTY_UNIFIED_THREADS)
   const hasMore = useAppStore((s) => s.unifiedThreadsHasMore)
   const filter = useAppStore((s) => s.unifiedThreadsFilter)
+  const loadedFilterKey = useAppStore((s) => s.unifiedThreadsLoadedFilterKey)
   const loading = useAppStore((s) => Boolean(s.workbenchP2BusyByKey['unified_threads:list']))
   const boundWorkspaces = useAppStore((s) => s.boundWorkspaces)
   const backends = useAppStore((s) => s.backends)
@@ -69,6 +70,25 @@ export function UnifiedThreadsView() {
   const setActiveView = useAppStore((s) => s.setActiveView)
 
   const [selectedIndex, setSelectedIndex] = useState(0)
+  const [workspaceSelectOpen, setWorkspaceSelectOpen] = useState(false)
+  const [engineSelectOpen, setEngineSelectOpen] = useState(false)
+  const currentFilterKey = unifiedThreadsFilterKey(filter)
+  const [prevFilterKey, setPrevFilterKey] = useState(currentFilterKey)
+  const [prevOpen, setPrevOpen] = useState(open)
+
+  if (prevFilterKey !== currentFilterKey) {
+    setPrevFilterKey(currentFilterKey)
+    setSelectedIndex(0)
+  }
+  if (prevOpen !== open) {
+    setPrevOpen(open)
+    if (!open) {
+      setWorkspaceSelectOpen(false)
+      setEngineSelectOpen(false)
+    } else {
+      setSelectedIndex(0)
+    }
+  }
 
   useEffect(() => {
     if (!open) return
@@ -89,13 +109,33 @@ export function UnifiedThreadsView() {
         data-slot="unified-threads-view"
         className="flex h-[min(640px,84vh)] w-[min(760px,calc(100vw-32px))] flex-col overflow-hidden p-0"
         onKeyDown={(e) => {
+          if (e.defaultPrevented || isComposingEvent(e)) return
+          if (workspaceSelectOpen || engineSelectOpen) return
+          const target = e.target as HTMLElement | null
+          const isThreadRow = Boolean(target?.closest('[data-unified-thread-row]'))
+          if (
+            target &&
+            !isThreadRow &&
+            Boolean(
+              target.closest(
+                '[data-slot="select-content"], [data-slot="select-trigger"], [role="combobox"], [role="listbox"], button',
+              ),
+            )
+          ) {
+            return
+          }
           if (e.key === 'ArrowDown') {
             e.preventDefault()
             setSelectedIndex((prev) => (rows.length > 0 ? Math.min(rows.length - 1, prev + 1) : 0))
           } else if (e.key === 'ArrowUp') {
             e.preventDefault()
             setSelectedIndex((prev) => Math.max(0, prev - 1))
-          } else if (e.key === 'Enter' && rows[clampedIdx]) {
+          } else if (
+            e.key === 'Enter' &&
+            !loading &&
+            loadedFilterKey === currentFilterKey &&
+            rows[clampedIdx]
+          ) {
             e.preventDefault()
             void openThread(rows[clampedIdx].session_id)
           } else if (e.key === 'Escape') {
@@ -159,6 +199,8 @@ export function UnifiedThreadsView() {
 
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
             <Select
+              open={workspaceSelectOpen}
+              onOpenChange={setWorkspaceSelectOpen}
               value={filter.workspaceScopeId ?? '__all__'}
               onValueChange={(v) => {
                 setSelectedIndex(0)
@@ -179,6 +221,8 @@ export function UnifiedThreadsView() {
             </Select>
 
             <Select
+              open={engineSelectOpen}
+              onOpenChange={setEngineSelectOpen}
               value={filter.backendId ?? '__all__'}
               onValueChange={(v) => {
                 setSelectedIndex(0)

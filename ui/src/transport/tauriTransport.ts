@@ -64,6 +64,7 @@ import {
   type HostCommandAckHandler,
   type HostErrorHandler,
   type IdeDropStagedHandler,
+  type LocalPreviewFileContext,
   type LocalPreviewFileResult,
   type McpOAuthStartArgs,
   type McpOAuthStartOutcome,
@@ -1588,8 +1589,11 @@ export class TauriTransport implements HexClient {
     }
   }
 
-  readLocalPreviewFile(path: string): Promise<LocalPreviewFileResult> {
-    return this.desktop.readLocalPreviewFile(path)
+  readLocalPreviewFile(
+    path: string,
+    ctx?: LocalPreviewFileContext,
+  ): Promise<LocalPreviewFileResult> {
+    return this.desktop.readLocalPreviewFile(path, ctx)
   }
 
   startVoiceCapture(): Promise<VoiceCaptureStarted> {

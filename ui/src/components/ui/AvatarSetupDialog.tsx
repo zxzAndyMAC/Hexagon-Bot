@@ -64,9 +64,11 @@ export function AvatarSetupDialog({
   const [aiPrompt, setAiPrompt] = useState('')
   const [pendingReset, setPendingReset] = useState(false)
   const [hasDaemonBackedAvatar, setHasDaemonBackedAvatar] = useState(Boolean(avatarHash))
-  const [syncedKey, setSyncedKey] = useState(`${open ? '1' : '0'}:${entityId}:${currentAvatar?.emoji ?? ''}:${currentAvatar?.dataUrl ?? ''}`)
+  const [syncedKey, setSyncedKey] = useState(
+    `${open ? '1' : '0'}:${entityId}:${avatarHash ?? ''}:${currentAvatar?.emoji ?? ''}:${currentAvatar?.dataUrl ?? ''}`,
+  )
 
-  const nextSyncKey = `${open ? '1' : '0'}:${entityId}:${currentAvatar?.emoji ?? ''}:${currentAvatar?.dataUrl ?? ''}`
+  const nextSyncKey = `${open ? '1' : '0'}:${entityId}:${avatarHash ?? ''}:${currentAvatar?.emoji ?? ''}:${currentAvatar?.dataUrl ?? ''}`
   if (open && nextSyncKey !== syncedKey) {
     setSyncedKey(nextSyncKey)
     const nextEmoji = normalizeAvatarEmoji(currentAvatar?.emoji)

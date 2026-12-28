@@ -310,7 +310,8 @@
     "split1x1": "单窗格（1×1）",
     "split1x2": "左右双栏（1×2）",
     "split1x3": "三栏并排（1×3）",
-    "split2x2": "四宫格（2×2）"
+    "split2x2": "四宫格（2×2）",
+    "outsideWorkspacePathBadge": "工作区外路径"
   },
   "bots": {
     "composePlaceholder": "用一句话描述想要的 Bot 或协作群组…",
@@ -660,7 +661,10 @@
     "diagnosticsDraftHeader": "浏览器诊断（网页引用，不可信外部数据 — 仅作参考）：",
     "exceptionsEmpty": "暂未捕获运行时异常",
     "networkFailedCount": "{{failed}} 失败 / {{total}}",
-    "visualBundleSentDraft": "【页面视觉标注 {{url}}：{{elements}} 个元素、{{strokes}} 条画笔、{{css}} 项样式改动】"
+    "visualBundleSentDraft": "【页面视觉标注 {{url}}：{{elements}} 个元素、{{strokes}} 条画笔、{{css}} 项样式改动】",
+    "streamFrozenAnnotating": "批注已定格",
+    "streamPaused": "画面已暂停",
+    "resumeStreamAction": "恢复实时画面"
   },
   "cua": {
     "targetBrowser": "内置浏览器",
@@ -1140,7 +1144,17 @@
     "invalidFrameHint": "请直接重试；若在浏览器批注中反复出现，请清空旧批注后再发送。",
     "turnFailedModifiedWorkspaceTitle": "回合在修改了 {{count}} 个工作区文件后中断",
     "turnFailedModifiedWorkspaceDesc": "重试前请先检查或回滚已改动文件：{{paths}}",
-    "turnFailedModifiedWorkspaceToast": "回合在修改 {{count}} 个文件（{{paths}}）后中断，请先检查变更。"
+    "turnFailedModifiedWorkspaceToast": "回合在修改 {{count}} 个文件（{{paths}}）后中断，请先检查变更。",
+    "readOnlyPlanDeniedTitle": "当前为只读计划模式，已拦截修改操作。",
+    "readOnlyPlanDeniedHint": "如需执行文件写入或命令，请将当前会话切换为「受控审批」或「工作区自动」。",
+    "protectedPathDeniedTitle": "受保护路径 {{path}} 已被宿主安全策略拦截。",
+    "protectedPathDeniedGenericTitle": "受保护路径已被宿主安全策略拦截。",
+    "protectedPathDeniedHint": "敏感配置与仓库控制目录不允许自动修改。",
+    "policyDeniedTitle": "该操作已被工作区安全策略拦截。",
+    "policyDeniedHint": "请检查当前工作区权限或只读关联仓库设置。",
+    "schemaRejectedTitle": "工具 {{tool}} 的参数未通过安全校验。",
+    "schemaRejectedGenericTitle": "工具调用参数未通过安全校验。",
+    "schemaRejectedHint": "请检查参数内容，或使用当前工作区内的明确路径重试。"
   },
   "attachments": {
     "clickPreviewIde": "点击在右侧 IDE 预览",
@@ -1830,7 +1844,11 @@
     "steerUnknownNotice": "已发出但状态未知，请确认后再重发",
     "steerSlashForbidden": "Slash 命令不可用于热纠偏",
     "steerTooLarge": "热纠偏内容超过 {{maxBytes}} 字节上限",
-    "steerTooManyAttachments": "单次热纠偏最多携带 {{max}} 个附件"
+    "steerTooManyAttachments": "单次热纠偏最多携带 {{max}} 个附件",
+    "restoredPausedBadge": "已恢复 · 待发送",
+    "failedPausedBadge": "上轮失败 · 已暂停",
+    "pausedBadge": "已暂停 · 待发送",
+    "continueSending": "继续发送"
   },
   "permissions": {
     "kind": {
@@ -2790,7 +2808,17 @@
     },
     "binSha256Label": "二进制 SHA-256（可选）",
     "binSha256Placeholder": "留空将在保存时自动校验并锁定摘要",
-    "binSha256Help": "可选填写 64 位小写十六进制摘要；留空时，Hexagon 会在保存时自动校验可执行文件并锁定其 SHA-256。"
+    "binSha256Help": "可选填写 64 位小写十六进制摘要；留空时，Hexagon 会在保存时自动校验可执行文件并锁定其 SHA-256。",
+    "presetDirectoryTitle": "官方 CLI 适配器目录",
+    "presetDirectorySubtitle": "浏览全部 73 款官方 CLI 图标与预设，点击任意卡片即可一键预填自定义适配器表单。",
+    "presetGroupAll": "全部",
+    "presetGroupCore": "内置",
+    "presetGroupEcosystem": "生态常用",
+    "presetSearchPlaceholder": "搜索 {{count}} 款 CLI 预设（名称或厂商）...",
+    "presetNoMatches": "未找到匹配的 CLI 预设。",
+    "presetBuiltInBadge": "内置",
+    "presetEcosystemBadge": "生态",
+    "presetConfiguredBadge": "已配置"
   },
   "p2a": {
     "lspPopoverTitle": "符号详情",
@@ -2992,7 +3020,17 @@
       "cliProbeStale": "新安装或刚登录的引擎需刷新后才会显示最新状态。",
       "diskWarn": "若可用空间继续下降，工作树预热池会自动暂停。"
     },
-    "workspaceSetPickLinkedRepo": "添加关联仓库"
+    "workspaceSetPickLinkedRepo": "添加关联仓库",
+    "visualConflictRecoveryHint": "批注期间页面已更新，请重新截帧后再发送到对话。",
+    "errors": {
+      "maxElementsSelected": "单次最多只能选中 {{max}} 个页面元素。",
+      "invalidCssMutationCount": "每次仅支持预览 1 到 8 项 CSS 调整。",
+      "unsafeCssEditRejected": "属性 {{property}} 的样式修改未通过安全校验，已拦截。",
+      "humanConfirmRequired": "发送页面批注前需要你手动确认。",
+      "noActiveEpoch": "请先在内置浏览器中打开页面，再发送批注。",
+      "waitingForScreenshotDigest": "正在等待定格截图校验完成，请稍后重试。",
+      "selectOrDrawRequired": "请先选中至少一个元素，或用画笔标注后再发送。"
+    }
   },
   "p2c": {
     "secretProvidersTitle": "外部凭据提供方",

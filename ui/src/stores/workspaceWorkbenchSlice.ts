@@ -224,6 +224,7 @@ export interface WorkspaceWorkbenchSlice {
   unifiedThreadsNextCursor: string | null
   unifiedThreadsHasMore: boolean
   unifiedThreadsFilter: UnifiedThreadsFilter
+  unifiedThreadsLoadedFilterKey: string | null
   unifiedThreadsOpen: boolean
   doctorReport: DoctorReport | null
   doctorModalOpen: boolean
@@ -273,6 +274,10 @@ export interface WorkspaceWorkbenchSlice {
   resetWorkspaceWorkbenchState: () => void
 }
 
+export function unifiedThreadsFilterKey(filter: UnifiedThreadsFilter): string {
+  return `${filter.statusFacet ?? 'all'}|${filter.workspaceScopeId ?? 'all'}|${filter.backendId ?? 'all'}`
+}
+
 export interface WorkspaceWorkbenchSliceHost extends WorkspaceWorkbenchSlice {
   client: HexClient
 }
@@ -315,6 +320,7 @@ export function createWorkspaceWorkbenchSlice<T extends WorkspaceWorkbenchSliceH
     unifiedThreadsNextCursor: null,
     unifiedThreadsHasMore: false,
     unifiedThreadsFilter: { statusFacet: null, workspaceScopeId: null, backendId: null },
+    unifiedThreadsLoadedFilterKey: null,
     unifiedThreadsOpen: false,
     doctorReport: null,
     doctorModalOpen: false,
@@ -638,10 +644,13 @@ export function createWorkspaceWorkbenchSlice<T extends WorkspaceWorkbenchSliceH
     refreshUnifiedThreads: async (opts) => {
       const append = Boolean(opts?.append)
       const busyKey = 'unified_threads:list'
-      if (busyKeys.has(busyKey)) return get().unifiedThreads
+      // INV-V45-12: Only skip concurrent append pagination; non-append filter changes ALWAYS
+      // supersede stale in-flight requests via `seq` so fast filter switches never drop.
+      if (append && busyKeys.has(busyKey)) return get().unifiedThreads
       const client = get().client
       const seq = bump(busyKey)
       const filter = get().unifiedThreadsFilter
+      const filterKey = unifiedThreadsFilterKey(filter)
       const cursor = append ? get().unifiedThreadsNextCursor : null
       setBusy(busyKey, true)
       try {
@@ -661,6 +670,7 @@ export function createWorkspaceWorkbenchSlice<T extends WorkspaceWorkbenchSliceH
           unifiedThreads: append ? [...s.unifiedThreads, ...incoming] : incoming,
           unifiedThreadsNextCursor: res.next_cursor ?? null,
           unifiedThreadsHasMore: Boolean(res.has_more),
+          unifiedThreadsLoadedFilterKey: filterKey,
           workbenchP2Error: null,
         }) as Partial<T>)
         return get().unifiedThreads
@@ -671,7 +681,9 @@ export function createWorkspaceWorkbenchSlice<T extends WorkspaceWorkbenchSliceH
         }
         return get().unifiedThreads
       } finally {
-        setBusy(busyKey, false)
+        if (isFresh(busyKey, seq, client)) {
+          setBusy(busyKey, false)
+        }
       }
     },
 
@@ -761,6 +773,7 @@ export function createWorkspaceWorkbenchSlice<T extends WorkspaceWorkbenchSliceH
         unifiedThreadsNextCursor: null,
         unifiedThreadsHasMore: false,
         unifiedThreadsFilter: { statusFacet: null, workspaceScopeId: null, backendId: null },
+        unifiedThreadsLoadedFilterKey: null,
         unifiedThreadsOpen: false,
         doctorReport: null,
         doctorModalOpen: false,
