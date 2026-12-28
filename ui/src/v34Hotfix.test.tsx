@@ -266,13 +266,21 @@ describe('Defect 2: Official SVG brand icons for daemon UUIDv7 & CLI/ACP engines
       </>,
     )
 
-    expect(el.querySelectorAll('[data-slot="engines-catalog-tab"] [data-provider-icon]').length).toBe(6)
-    expect(el.querySelectorAll('[data-slot="engines-catalog-tab"] [data-provider-icon="neutral"]').length).toBe(0)
-    expect(el.querySelectorAll('[data-slot="engines-catalog-tab"] [data-provider-icon] img[src]').length).toBeGreaterThanOrEqual(6)
+    expect(el.querySelectorAll('[data-slot="engines-catalog-tab"] [data-slot="backend-grid"] [data-provider-icon]').length).toBe(6)
+    expect(el.querySelectorAll('[data-slot="engines-catalog-tab"] [data-slot="backend-grid"] [data-provider-icon="neutral"]').length).toBe(0)
+    expect(
+      el.querySelectorAll(
+        '[data-slot="engines-catalog-tab"] [data-slot="backend-grid"] [data-provider-icon] :is(img[src], [data-render-mode="mask"])',
+      ).length,
+    ).toBeGreaterThanOrEqual(6)
 
     expect(el.querySelectorAll('[data-slot="subscription-quota-cards"] [data-provider-icon]').length).toBe(6)
     expect(el.querySelectorAll('[data-slot="subscription-quota-cards"] [data-provider-icon="neutral"]').length).toBe(0)
-    expect(el.querySelectorAll('[data-slot="subscription-quota-cards"] [data-provider-icon] img[src]').length).toBeGreaterThanOrEqual(6)
+    expect(
+      el.querySelectorAll(
+        '[data-slot="subscription-quota-cards"] [data-provider-icon] :is(img[src], [data-render-mode="mask"])',
+      ).length,
+    ).toBeGreaterThanOrEqual(6)
   })
 })
 

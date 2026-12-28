@@ -10,6 +10,8 @@ import { Pencil, Plus, RefreshCw, Terminal, Trash2 } from 'lucide-react'
 import type { CliAdapterManifest } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
 import { formatProtocolErrorMessage } from '@/lib/formatProtocolError'
+import { iconKeyForBackend } from '@/providerIcons'
+import { ProviderIcon } from '@/components/ProviderIcon'
 import {
   ALLOWED_TIER0_ENV_KEYS,
   validateCliAdapterManifestDraft,
@@ -254,6 +256,10 @@ export function Tier0CliManifestSection() {
               >
                 <CardHeader className="flex flex-row items-center justify-between gap-2 pb-2">
                   <div className="flex min-w-0 flex-wrap items-center gap-2">
+                    <ProviderIcon
+                      iconKey={iconKeyForBackend(m.manifest_id, undefined, undefined, 'cli', m.display_name) || 'acp'}
+                      size={20}
+                    />
                     <Dot tone={enabled ? 'on' : 'off'} />
                     <CardTitle className="truncate text-[13.5px]">{m.display_name}</CardTitle>
                     <Badge variant="line" className="font-mono text-[11px]">
