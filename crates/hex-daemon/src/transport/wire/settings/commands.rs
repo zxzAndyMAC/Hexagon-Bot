@@ -126,10 +126,26 @@ pub(in crate::transport::wire) fn command(k: &Kernel, s: &Session, c: C) -> Resu
         }
         _ => Ok(()),
     };
+    let deletion = if let C::DeleteSkill {
+        scope: SkillScope::Workspace { workspace_scope_id },
+        ..
+    } = &c
+    {
+        let owner = k.owner(s, None, Some(workspace_scope_id.clone()))?;
+        if k.skill_paths(&owner)?.is_empty() {
+            return Err(Error::Denied);
+        }
+        Some((workspace_scope_id.clone(), owner.generation))
+    } else {
+        None
+    };
     let result = k.store.db.write(move |db| {
         let approved = grant.is_some();
         if let Some(grant) = grant {
             grant.consume(db, &c)?;
+        }
+        if let Some((scope, generation)) = deletion {
+            require(Some(workspace::generation(db, &scope)?) == generation)?;
         }
         available?;
         match c {

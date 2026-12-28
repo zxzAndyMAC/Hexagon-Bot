@@ -12,25 +12,54 @@ const VIEW: BrowserViewport = BrowserViewport {
 };
 
 fn installed(h: &TempDir, app: &std::ffi::OsStr) -> Test<Daemon> {
-    install_bundle(h, app)?;
+    if Path::new(app) != Path::new("/Applications/Google Chrome.app") {
+        install_bundle(h, app)?;
+    }
     desktop(h.path())
 }
 
-// The process group alone misses detached helpers. Match executable paths
-// inside this test's private bundle, including crashpad after reparenting.
+// Detached helpers can outlive the group. For a shared signed binary, require
+// both the trusted bundle and this fixture's private profile in the command.
+fn leader_name(name: &str) -> bool {
+    matches!(name, "Google Chrome for Testing" | "Google Chrome")
+}
+
 fn bundle_processes(data: &Path) -> Test<Vec<(i32, String)>> {
+    let private = data.join("Google Chrome for Testing.app");
+    let mut scoped = vec![];
+    let app = if private.is_dir() {
+        private
+    } else {
+        let prefix = data.join("run/hex-cdp-");
+        let ids = Command::new("/usr/bin/pgrep")
+            .arg("-f")
+            .arg(prefix.to_str().ok_or("profile")?.replace('.', "[.]"))
+            .output()?;
+        assert!(matches!(ids.status.code(), Some(0 | 1)));
+        scoped = std::str::from_utf8(&ids.stdout)?
+            .lines()
+            .map(str::parse::<i32>)
+            .collect::<Result<Vec<_>, _>>()?;
+        if scoped.is_empty() {
+            return Ok(vec![]);
+        }
+        PathBuf::from("/Applications/Google Chrome.app")
+    };
     let out = Command::new("/bin/ps")
         .args(["-axww", "-o", "pid=,comm="])
         .output()?;
     assert!(out.status.success());
-    let app = data.join("Google Chrome for Testing.app");
     Ok(String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter_map(|s| {
             let (pid, path) = s.trim().split_once(' ')?;
             let path = Path::new(path.trim());
+            let pid = pid.parse().ok()?;
+            if !scoped.is_empty() && !scoped.contains(&pid) {
+                return None;
+            }
             Some((
-                pid.parse().ok()?,
+                pid,
                 path.strip_prefix(&app)
                     .ok()?
                     .file_name()?
@@ -386,7 +415,7 @@ impl Drop for Stopped {
         let leader = self.pids[0];
         if bundle_processes(&self.data).is_ok_and(|all| {
             all.iter()
-                .any(|(pid, name)| *pid == leader && name == "Google Chrome for Testing")
+                .any(|(pid, name)| *pid == leader && leader_name(name))
         }) {
             let _ = kill(Pid::from_raw(leader), Signal::SIGCONT);
         }
@@ -397,20 +426,26 @@ fn freeze(d: &Daemon, data: &Path) -> Test<Stopped> {
     // Stop only this launch's own group leader. It cannot finish the CDP
     // handshake before Close, even on a fast warm launch.
     let start = Instant::now();
+    // Signed Chrome launches one crash reporter, the private CfT fixture launches two.
+    let reporters = if data.join("Google Chrome for Testing.app").is_dir() {
+        2
+    } else {
+        1
+    };
     let leader = loop {
-        assert!(start.elapsed() < Duration::from_secs(10), "no owned CfT");
+        assert!(start.elapsed() < Duration::from_secs(10), "no owned Chrome");
         let owned = bundle_processes(data)?;
         if owned
             .iter()
             .filter(|(_, name)| name == "chrome_crashpad_handler")
             .count()
-            < 2
+            < reporters
         {
             continue;
         }
         let group = children(d.0.id())?;
         if let Some((pid, _)) = owned.iter().find(|(p, name)| {
-            name == "Google Chrome for Testing"
+            leader_name(name)
                 && group.contains(p)
                 && nix::unistd::getpgid(Some(Pid::from_raw(*p))) == Ok(Pid::from_raw(*p))
         }) {
@@ -430,7 +465,7 @@ fn freeze(d: &Daemon, data: &Path) -> Test<Stopped> {
     );
     writeln!(
         std::io::stderr(),
-        "stopped CfT + crashpad {:?}",
+        "stopped Chrome + crashpad {:?}",
         stopped.pids
     )?;
     Ok(stopped)
@@ -461,6 +496,29 @@ fn serve(listener: std::net::TcpListener, stop: UnixStream) -> std::io::Result<V
             "(resolution:2dppx){body{background-color:#a0b0c0}}"
         );
         let (mime, csp, body) = match path.as_str() {
+            "/motion" | "/select" => {
+                let motion = if path == "/motion" {
+                    "animation:move 1s linear infinite"
+                } else {
+                    ""
+                };
+                let body = format!(
+                    r#"<!doctype html><style nonce="damage">
+                    body {{ background:#123456 }}
+                    body:has(option:nth-child(2):checked) {{ background:#654321 }}
+                    select {{ width:200px;height:96px;padding-top:28px }}
+                    @keyframes move {{ to {{ transform:translateX(500px) }} }}
+                    div {{ width:100px;height:100px;background:white;{motion} }}
+                    </style><select size=3><option selected>First</option><option>Second</option><option>Third</option></select>
+                    <div></div><p>{}</p>"#,
+                    "review line ".repeat(200)
+                );
+                (
+                    "text/html",
+                    "default-src 'none'; style-src 'nonce-damage'",
+                    body,
+                )
+            }
             "/size.css" => ("text/css", STRICT, CSS.to_owned()),
             "/review" | "/demo-app" | "/viewport" | "/capture-fault" => {
                 let (csp, style, color) = match path.as_str() {
@@ -643,10 +701,15 @@ fn r2_navigation() -> Test {
             assert_eq!(session_id, id);
             assert_eq!(frame.viewport, VIEW);
             assert_eq!(frame.frame_id.session_id, id);
-            assert_eq!(
-                frame.frame_id.target_generation,
-                old.frame_id.target_generation
-            );
+            // The first human loopback navigation must replace the public renderer.
+            if i == 0 {
+                assert!(frame.frame_id.target_generation > old.frame_id.target_generation);
+            } else {
+                assert_eq!(
+                    frame.frame_id.target_generation,
+                    old.frame_id.target_generation
+                );
+            }
             assert!(frame.frame_id.document_epoch > old.frame_id.document_epoch);
             assert_eq!(
                 frame.frame_id.sequence.get(),
@@ -742,4 +805,253 @@ fn r2_navigation() -> Test {
         ]
     );
     Ok(())
+}
+
+#[test]
+fn r2_damage_select_and_stale_input_recovery() -> Test {
+    let Some(app) = std::env::var_os("HEX_WAVE_BROWSER") else {
+        return Ok(());
+    };
+    let _slot = cold_browser_slot()?;
+    let h = tempfile::tempdir()?;
+    let d = installed(&h, &app)?;
+    let id = session(&d, WorkspaceScope::Unbound)?;
+    open(&d, &id, VIEW)?;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let (done, stop) = UnixStream::pair()?;
+    let server = std::thread::spawn(move || serve(listener, stop));
+    let check = (|| -> Test {
+        let navigate = |path: &str| -> Test {
+            d.client()?.cmd(C::NavigateBrowser {
+                session_id: id.clone(),
+                action: BrowserNavigationAction::Navigate {
+                    url: format!("http://{addr}/{path}"),
+                },
+            })?;
+            Ok(())
+        };
+        let mut watch = d.client()?;
+        watch.0.set_read_timeout(Some(Duration::from_secs(4)))?;
+        watch.sub(
+            "damage",
+            StreamTopic::BrowserStatus {
+                session_id: id.clone(),
+            },
+            None,
+        )?;
+        navigate("motion")?;
+        let mut jpeg = vec![];
+        let mut image = d.client()?;
+        let mut delivered = Vec::new();
+        let mut queued = None;
+        for _ in 0..96 {
+            let read = match queued.take() {
+                Some(frame) => frame,
+                None => watch.read()?,
+            };
+            let ServerFrame::StreamEvent {
+                payload: StreamPayload::BrowserStatus { event },
+                ..
+            } = read
+            else {
+                return Err("browser status".into());
+            };
+            let Some(frame) = event.latest_frame else {
+                continue;
+            };
+            let begin = Instant::now();
+            let seq = frame.frame_id.sequence;
+            let mut offset = 0;
+            loop {
+                let R::BrowserFrameChunk {
+                    mime_type,
+                    data_base64,
+                    total_bytes,
+                    next_offset,
+                    done,
+                    ..
+                } = image
+                    .query(chunk(&id, seq, offset, MAX_BROWSER_FRAME_CHUNK_BYTES)?)
+                    .map_err(|e| {
+                        format!(
+                            "frame {} offset {offset}, delivered {}: {e}",
+                            seq.get(),
+                            jpeg.len()
+                        )
+                    })?
+                else {
+                    return Err("missing chunk".into());
+                };
+                if jpeg.len() == 4 {
+                    if offset == 0 {
+                        // Hold a real transfer across one publication, then finish from previous.
+                        assert!(!done);
+                        let next = watch.read::<ServerFrame>()?;
+                        assert!(matches!(&next, ServerFrame::StreamEvent {
+                            payload: StreamPayload::BrowserStatus { event }, ..
+                        } if event.latest_frame.as_ref().is_some_and(|f| f.frame_id.sequence.get() == seq.get() + 1)));
+                        queued = Some(next);
+                    }
+                    writeln!(
+                        std::io::stderr(),
+                        "V44 seq={} {mime_type} offset={offset} elapsed={:?}",
+                        seq.get(),
+                        begin.elapsed()
+                    )?;
+                }
+                if mime_type == "image/png" && offset == 0 {
+                    break;
+                }
+                assert_eq!(mime_type, "image/jpeg");
+                assert!(total_bytes.get() <= 512 * 1024);
+                assert_eq!(total_bytes, frame.png_byte_len);
+                assert!(!data_base64.is_empty());
+                if offset == 0 {
+                    assert!(data_base64.starts_with("/9j/"));
+                }
+                if done {
+                    assert!(next_offset.is_none());
+                    jpeg.push(seq);
+                    delivered.push(Instant::now());
+                    break;
+                }
+                offset = next_offset.ok_or("truncated frame")?.get();
+            }
+            if delivered.len() == 3 {
+                assert!(
+                    matches!(image.query(chunk(&id, jpeg[1], 0, 3)?).map_err(|e| format!("previous: {e}"))?,
+                    R::BrowserFrameChunk { mime_type, .. } if mime_type == "image/jpeg")
+                );
+                refused(&d, chunk(&id, jpeg[0], 0, 3)?, ErrorCode::NotFound)?;
+            }
+            if delivered
+                .first()
+                .is_some_and(|start| start.elapsed() >= Duration::from_secs(4))
+            {
+                break;
+            }
+        }
+        assert!(jpeg.len() >= 7 && jpeg.windows(2).all(|s| s[1] > s[0]));
+        refused(&d, chunk(&id, jpeg[4], 32768, 1)?, ErrorCode::NotFound)?;
+        let elapsed = delivered[delivered.len() - 1]
+            .duration_since(delivered[0])
+            .as_secs_f64();
+        writeln!(
+            std::io::stderr(),
+            "V44 full JPEG frames={} seconds={elapsed:.3} FPS={:.2}",
+            jpeg.len(),
+            (jpeg.len() - 1) as f64 / elapsed
+        )?;
+        assert!((10.0..=15.0).contains(&((jpeg.len() - 1) as f64 / elapsed)));
+        let frozen = capture(&d, &id)?;
+        assert!(frozen.frame_id.sequence > *jpeg.last().ok_or("JPEG")?);
+        let summary = || -> Test<BrowserFrameSummary> {
+            match d.client()?.query(Q::GetBrowserFrameSummary {
+                session_id: id.clone(),
+            })? {
+                R::BrowserFrameSummary {
+                    frame: Some(frame), ..
+                } => Ok(frame),
+                _ => Err("no frame".into()),
+            }
+        };
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!(summary()?, frozen);
+        check_pixels(&d, &frozen, Some([0x12, 0x34, 0x56]))?;
+        let point = ImagePoint {
+            x: 25.,
+            y: 25.,
+            width: 1280.,
+            height: 750.,
+        };
+        let A::BrowserElementAnnotated { draft } = d.client()?.cmd(C::AnnotateBrowserElement {
+            session_id: id.clone(),
+            frame_id: frozen.frame_id.clone(),
+            point,
+            user_note: "inspect selection".into(),
+        })?
+        else {
+            return Err("annotation".into());
+        };
+        assert_eq!(draft.tag, "select");
+        assert_eq!(draft.annotation.viewport_dpr, 2.);
+        assert_eq!(draft.annotation.trust, ContentTrust::UntrustedWebContent);
+        assert!(draft.requires_human_confirmation);
+        assert_eq!(summary()?, frozen);
+        navigate("select")?;
+        std::thread::sleep(Duration::from_secs(2));
+        let idle = summary()?;
+        let data = h.path().canonicalize()?.join(".hexagon/v2");
+        let mut pids = bundle_processes(&data)?
+            .into_iter()
+            .map(|(pid, _)| pid.to_string())
+            .collect::<Vec<_>>();
+        assert!(!pids.is_empty());
+        pids.insert(0, d.0.id().to_string());
+        let start = Instant::now();
+        for sample in 0..=5 {
+            if sample != 0 {
+                std::thread::sleep(Duration::from_secs(2));
+            }
+            let out = Command::new("/bin/ps")
+                .args(["-p", &pids.join(","), "-o", "pid=,time="])
+                .output()?;
+            assert!(out.status.success());
+            assert_eq!(
+                std::str::from_utf8(&out.stdout)?.lines().count(),
+                pids.len()
+            );
+            writeln!(
+                std::io::stderr(),
+                "V44 idle sample={sample} t={:.3} daemon={}\n{}",
+                start.elapsed().as_secs_f64(),
+                d.0.id(),
+                String::from_utf8(out.stdout)?
+            )?;
+        }
+        assert_eq!(summary()?, idle);
+        let clicked = capture(&d, &id)?;
+        let input = |action| C::DispatchBrowserInput {
+            session_id: id.clone(),
+            action,
+        };
+        d.client()?.cmd(input(BrowserInputAction::Click {
+            frame_id: clicked.frame_id.clone(),
+            point,
+        }))?;
+        let before = capture(&d, &id)?;
+        let stale = input(BrowserInputAction::KeyPress {
+            frame_id: clicked.frame_id,
+            key: BrowserNavKey::ArrowDown,
+        });
+        assert_eq!(d.client()?.call(stale)?, Err(ErrorCode::Conflict));
+        let recovered = summary()?;
+        assert!(recovered.frame_id.sequence > before.frame_id.sequence);
+        check_pixels(&d, &capture(&d, &id)?, Some([0x12, 0x34, 0x56]))?;
+        for key in [BrowserNavKey::ArrowDown, BrowserNavKey::Enter] {
+            let frame_id = capture(&d, &id)?.frame_id;
+            assert!(matches!(
+                d.client()?
+                    .cmd(input(BrowserInputAction::KeyPress { frame_id, key }))?,
+                A::BrowserInputDispatched {
+                    dispatched: true,
+                    outcome_unknown: false,
+                    ..
+                }
+            ));
+        }
+        check_pixels(&d, &capture(&d, &id)?, Some([0x65, 0x43, 0x21]))?;
+        Ok(())
+    })();
+    drop(done);
+    let served = server.join();
+    let close = d
+        .client()
+        .and_then(|mut c| c.cmd(C::CloseBrowserSession { session_id: id }));
+    let stop = d.stop();
+    check?;
+    assert_eq!(served.map_err(|_| "http")??, ["/motion", "/select"]);
+    close?;
+    stop
 }

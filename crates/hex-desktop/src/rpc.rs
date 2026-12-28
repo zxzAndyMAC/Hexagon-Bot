@@ -1154,6 +1154,18 @@ pub fn valid(c: &C) -> bool {
                     }
                 }
         }
+        C::DeleteSkill { name, scope } => {
+            (1..=128).contains(&name.len())
+                && workspace::public_text(name)
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-".contains(&b))
+                && match scope {
+                    SkillScope::Global => true,
+                    SkillScope::Workspace { workspace_scope_id } => id(workspace_scope_id.as_str()),
+                    SkillScope::Bot { bot_id } => id(bot_id.as_str()),
+                }
+        }
         C::CreateSkill {
             name,
             trigger_description,
@@ -1356,6 +1368,9 @@ pub fn command(c: &C, a: &A) -> bool {
                 && slash_command == &s.slash_command
                 && lifecycle_hook == &s.lifecycle_hook
                 && sha256_hex(s.content_digest.as_str())
+        }
+        (C::DeleteSkill { name, scope }, A::SkillDeleted { name: n, scope: s }) => {
+            name == n && scope == s
         }
         (C::DedupeMemories { dry_run, .. }, A::MemoriesDeduped { dry_run: b, .. }) => dry_run == b,
         (

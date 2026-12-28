@@ -398,7 +398,7 @@ impl Active {
     // delayed wire ID fails frame() first, and Busy is transient.
     fn observed(&mut self, error: B) -> Error {
         if matches!(error, B::StaleFrame) {
-            self.visual.latest = None;
+            self.visual.clear_frames();
         }
         map(error)
     }
@@ -642,6 +642,34 @@ impl Kernel {
         id: &SessionId,
     ) -> Result<(SafeU64, BrowserStatusEvent)> {
         let owner = self.browser_owner(s, id)?;
+        // Pump callbacks only wake listeners. Drain under the same owner and write
+        // lease as commands, so queued damage cannot revive a closed generation.
+        let browser = &self.resources.browser;
+        {
+            let _reads = browser.readers.lock().map_err(|_| Error::Stopped)?;
+            if let Ok(mut slot) = browser.slot.try_lock()
+                && let Ok(mut sessions) = browser.dev_sessions.try_lock()
+                && let Some(a) = sessions
+                    .get_mut(id)
+                    .or(slot.active.as_mut())
+                    .filter(|a| a.owner == owner)
+                && let Ok(Some(shot)) = a.engine.take_latest_screencast()
+            {
+                match a.visual.install(&self.store, id.clone(), shot) {
+                    Ok(frame) => browser.publish(&owner, State::Ready, Some(frame), None, None)?,
+                    Err(_) => {
+                        a.visual.clear_frames();
+                        browser.publish(
+                            &owner,
+                            State::Ready,
+                            None,
+                            None,
+                            Some("capture_failed"),
+                        )?;
+                    }
+                }
+            }
+        }
         let view = self
             .resources
             .browser
@@ -1037,7 +1065,17 @@ impl Kernel {
             .or(slot.active.as_mut())
             .ok_or(Error::Stale)?;
         let had_frame = a.visual.latest.is_some();
-        let result = a.apply(c, &self.store);
+        let input = matches!(c, C::DispatchBrowserInput { .. });
+        let freeze = matches!(
+            c,
+            C::PickBrowserElement { .. } | C::AnnotateBrowserElement { .. }
+        );
+        let result = a.apply(c, &self.store).and_then(|response| {
+            if freeze {
+                a.freeze(&self.store)?;
+            }
+            Ok(response)
+        });
         // Commit the write before its optional observation. A lost write
         // receipt is unknown and drains the target. A failed screenshot
         // cannot change a known navigation or authorize redispatch.
@@ -1052,21 +1090,21 @@ impl Kernel {
             self.changes.notify();
             return Err(e);
         }
-        let refresh = matches!(
-            result,
-            Ok(A::BrowserNavigated { .. }
-                | A::BrowserInputDispatched { .. }
-                | A::BrowserCssEditsPreviewed { .. }
-                | A::BrowserCssEditsReverted { .. })
-        );
+        let stale_input = input && matches!(result, Err(Error::Stale));
+        let live = input || matches!(result, Ok(A::BrowserNavigated { .. }));
+        let refresh = stale_input
+            || matches!(
+                result,
+                Ok(A::BrowserNavigated { .. }
+                    | A::BrowserInputDispatched { .. }
+                    | A::BrowserCssEditsPreviewed { .. }
+                    | A::BrowserCssEditsReverted { .. })
+            );
         let authorized = || self.browser_owner(s, &id).is_ok_and(|o| o == owner);
         let mut current = authorized();
         let mut reason = None;
         if refresh && current {
-            if a.capture_settled(&self.store).is_err() {
-                a.visual.latest = None;
-                reason = Some("capture_failed");
-            }
+            reason = self.refresh_browser(a, live);
             current = authorized();
         }
         // A stream subscriber may read before the command socket sees
@@ -1077,77 +1115,60 @@ impl Kernel {
             } else {
                 browser.close(&mut slot)?;
             }
-        } else if result.is_ok() || (had_frame && a.visual.latest.is_none()) {
+        } else if result.is_ok() || stale_input || (had_frame && a.visual.latest.is_none()) {
             browser.publish(&owner, State::Ready, a.summary(), None, reason)?;
-            drop(slot);
         }
+        drop(sessions);
+        drop(slot);
         self.changes.notify();
         if !current {
             return Err(Error::Denied);
         }
         result
     }
-    // Caller holds the exclusive slot, from matching the wire frame through
-    // copying the response. Only the stored engine ID names the observation.
-    // A read can lose its link without proving that cleanup ever happened.
-    fn validate_snapshot(&self, active: &mut Active, key: br::FrameId) -> Result<()> {
-        active.engine.check_ready(&core(&active.id)?).map_err(map)?;
-        match active.engine.validate_frame(key) {
-            Ok(()) => Ok(()),
-            Err(B::StaleFrame) => {
-                active.visual.latest = None;
-                self.resources
-                    .browser
-                    .publish(&active.owner, State::Ready, None, None, None)?;
-                self.changes.notify();
-                Ok(())
+    fn refresh_browser(&self, a: &mut Active, live: bool) -> Option<&'static str> {
+        if a.capture_settled(&self.store, !live).is_err() {
+            a.visual.clear_frames();
+            return Some("capture_failed");
+        }
+        if live {
+            let changes = self.changes.clone();
+            if a.engine.start_screencast(move || changes.notify()).is_err() {
+                return Some("screencast_failed");
             }
-            Err(e) => Err(map(e)),
         }
+        None
     }
+
     pub(super) fn frame_summary(&self, s: &Session, id: SessionId) -> Result<R> {
-        let owner = self.browser_owner(s, &id)?;
-        if let Some(dev) = self
-            .resources
-            .browser
-            .dev_sessions
-            .lock()
-            .map_err(|_| Error::Stopped)?
-            .get_mut(&id)
-        {
-            require(owner == dev.owner)?;
-            let frame = dev.visual.current(&mut dev.engine)?.map(|(_, v)| v.clone());
-            require(self.browser_owner(s, &id)? == owner)?;
-            return Ok(R::BrowserFrameSummary {
-                session_id: id,
-                state: State::Ready,
-                frame,
-            });
-        }
         let (_, mut event) = self.browser_status(s, &id)?;
-        // Opening and Closing, and subscriptions to lifecycle changes, must
-        // remain observable while a command holds the driver.
-        if let Some(frame) = &event.latest_frame {
+        if event.latest_frame.is_some() {
             let owner = self.browser_owner(s, &id)?;
-            let _reads = self
-                .resources
-                .browser
-                .readers
-                .lock()
-                .map_err(|_| Error::Stopped)?;
-            let mut slot = self
-                .resources
-                .browser
-                .slot
-                .try_lock()
-                .map_err(|_| Error::Stale)?;
-            let active = slot
-                .active
-                .as_mut()
+            let browser = &self.resources.browser;
+            let _reads = browser.readers.lock().map_err(|_| Error::Stopped)?;
+            let mut slot = browser.slot.try_lock().map_err(|_| Error::Stale)?;
+            let mut sessions = browser.dev_sessions.lock().map_err(|_| Error::Stopped)?;
+            let active = sessions
+                .get_mut(&id)
+                .or(slot.active.as_mut())
                 .filter(|a| a.owner == owner)
                 .ok_or(Error::Stale)?;
-            let key = active.frame(&frame.frame_id)?;
-            self.validate_snapshot(active, key)?;
+            active.engine.check_ready(&core(&id)?).map_err(map)?;
+            if let Some((shot, _)) = &active.visual.latest {
+                let result = match shot.format {
+                    br::FrameFormat::Jpeg => active.engine.validate_frame_epoch(shot.id),
+                    br::FrameFormat::Png => active.engine.validate_frame(shot.id),
+                };
+                match result {
+                    Ok(()) => {}
+                    Err(B::StaleFrame) => {
+                        active.visual.clear_frames();
+                        browser.publish(&owner, State::Ready, None, None, None)?;
+                        self.changes.notify();
+                    }
+                    Err(e) => return Err(map(e)),
+                }
+            }
             event.latest_frame = active.summary();
             require(self.browser_owner(s, &id)? == owner)?;
         }
@@ -1167,61 +1188,33 @@ impl Kernel {
     ) -> Result<R> {
         let owner = self.browser_owner(s, &id)?;
         valid((1..=MAX_BROWSER_FRAME_CHUNK_BYTES).contains(&max.get()))?;
-        if let Some(dev) = self
-            .resources
-            .browser
-            .dev_sessions
-            .lock()
-            .map_err(|_| Error::Stopped)?
-            .get_mut(&id)
-        {
-            require(owner == dev.owner)?;
-            let (shot, frame) = dev
-                .visual
-                .current(&mut dev.engine)?
-                .filter(|(_, f)| f.frame_id.sequence == sequence)
-                .ok_or(Error::Stale)?;
-            require(self.browser_owner(s, &id)? == owner)?;
-            return Self::chunk(shot, frame, offset, max);
-        }
-        let _reads = self
-            .resources
-            .browser
-            .readers
-            .lock()
-            .map_err(|_| Error::Stopped)?;
-        let mut slot = self
-            .resources
-            .browser
-            .slot
-            .try_lock()
-            .map_err(|_| Error::Stale)?;
+        let browser = &self.resources.browser;
+        let _reads = browser.readers.lock().map_err(|_| Error::Stopped)?;
+        let slot = browser.slot.try_lock().map_err(|_| Error::Stale)?;
+        let sessions = browser.dev_sessions.lock().map_err(|_| Error::Stopped)?;
         let missing = || {
             Error::Public(
                 ErrorCode::NotFound,
                 "Frame unavailable. Check the current frame summary.",
             )
         };
-        if slot.driver.is_none() && slot.verification.is_none() {
+        if !sessions.contains_key(&id) && slot.driver.is_none() && slot.verification.is_none() {
             return Err(Error::Rpc(ErrorCode::BrowserUnavailable));
         }
-        // Close takes the active session out of the slot before draining.
-        // Never ask a closed engine to validate an old snapshot.
-        let active = slot
-            .active
-            .as_mut()
+        let active = sessions
+            .get(&id)
+            .or(slot.active.as_ref())
             .filter(|a| a.owner == owner)
             .ok_or_else(missing)?;
-        let (shot, summary) = active
-            .visual
-            .latest
-            .as_ref()
-            .filter(|(_, f)| f.frame_id.sequence == sequence)
-            .ok_or_else(missing)?;
-        valid(offset.get() <= summary.png_byte_len.get())?;
-        let key = shot.id;
-        self.validate_snapshot(active, key)?;
-        let (shot, frame) = active.visual.latest.as_ref().ok_or_else(missing)?;
+        let (shot, frame) = active.visual.read(sequence).ok_or_else(missing)?;
+        active.engine.check_ready(&core(&id)?).map_err(map)?;
+        active
+            .engine
+            .validate_frame_epoch(shot.id)
+            .map_err(|error| match error {
+                B::StaleFrame => missing(),
+                other => map(other),
+            })?;
         require(self.browser_owner(s, &id)? == owner)?;
         Self::chunk(shot, frame, offset, max)
     }
@@ -1235,19 +1228,19 @@ impl Kernel {
         let sequence = frame.frame_id.sequence;
         valid(offset.get() <= frame.png_byte_len.get())?;
         let start = offset.get() as usize;
-        let png = shot.host_png();
-        let end = png.len().min(start + max.get() as usize);
-        let done = end == png.len();
+        let bytes = shot.host_bytes();
+        let end = bytes.len().min(start + max.get() as usize);
+        let done = end == bytes.len();
         let data_base64 = if start == end {
             String::new()
         } else {
-            crate::assets::chunks::base64(&png[start..end])?
+            crate::assets::chunks::base64(&bytes[start..end])?
         };
 
         Ok(R::BrowserFrameChunk {
             session_id: id,
             sequence,
-            mime_type: "image/png".into(),
+            mime_type: shot.mime_type().into(),
             total_bytes: frame.png_byte_len,
             offset,
             data_base64,
@@ -1361,6 +1354,19 @@ impl Kernel {
         }
     }
 
+    fn publish_dev(&self, entry: &mut Active, refresh: Option<bool>) -> Result<()> {
+        let reason = refresh.and_then(|live| self.refresh_browser(entry, live));
+        self.resources.browser.publish(
+            &entry.owner,
+            State::Ready,
+            entry.summary(),
+            None,
+            reason,
+        )?;
+        self.changes.notify();
+        Ok(())
+    }
+
     pub(super) fn dev_browser_open(&self, session_id: &SessionId, url: &str) -> Result<()> {
         let (scope, generation) = self.dev_session_binding(session_id)?;
         let (origin, ws_origin) = parse_dev_origins(url).ok_or(Error::Denied)?;
@@ -1388,13 +1394,16 @@ impl Kernel {
                     if let Some(ref ws) = ws_origin {
                         let _ = entry.engine.register_dev_origin(ws);
                     }
-                    return entry.engine.navigate_dev(url).map_err(map);
+                    entry.engine.navigate_dev(url).map_err(map)?;
+                    entry.visual = Default::default();
+                    return self.publish_dev(entry, Some(true));
                 }
                 None
             }
         };
-        if let Some(mut old) = stale {
-            let _ = old.engine.close();
+        if let Some(old) = stale {
+            self.resources.browser.retire_dev(old);
+            self.changes.notify();
         }
         let connector = self.dev_connector();
         let core_sid = core(session_id)?;
@@ -1444,25 +1453,22 @@ impl Kernel {
             !sessions.contains_key(session_id)
                 && self.dev_session_binding(session_id)? == (scope.clone(), generation.clone()),
         )?;
-        sessions.insert(
-            session_id.clone(),
-            Active {
-                visual: Default::default(),
-                owner: Owner {
-                    app: self
-                        .gate
-                        .application(self.resources.principal.get().ok_or(Error::Denied)?)?,
-                    session: Some(session_id.clone()),
-                    scope: Some(scope),
-                    generation: Some(generation),
-                },
-                id: session_id.clone(),
-                viewport: BrowserViewport::default(),
-                engine: session,
-                human_origin: None,
+        let entry = sessions.entry(session_id.clone()).or_insert(Active {
+            visual: Default::default(),
+            owner: Owner {
+                app: self
+                    .gate
+                    .application(self.resources.principal.get().ok_or(Error::Denied)?)?,
+                session: Some(session_id.clone()),
+                scope: Some(scope),
+                generation: Some(generation),
             },
-        );
-        Ok(())
+            id: session_id.clone(),
+            viewport: BrowserViewport::default(),
+            engine: session,
+            human_origin: None,
+        });
+        self.publish_dev(entry, Some(true))
     }
 
     // A local gesture must never authorize an ADE tool to drive the same tab.
@@ -1486,8 +1492,9 @@ impl Kernel {
             e.owner.scope.as_ref() != Some(&scope)
                 || e.owner.generation.as_ref() != Some(&generation)
         }) {
-            if let Some(mut old) = sessions.remove(session_id) {
-                let _ = old.engine.close();
+            if let Some(old) = sessions.remove(session_id) {
+                self.resources.browser.retire_dev(old);
+                self.changes.notify();
             }
             return Err(Error::Denied);
         }
@@ -1518,7 +1525,9 @@ impl Kernel {
             "forward" => entry.engine.go_forward().map_err(map),
             "reload" => entry.engine.reload().map_err(map),
             _ => Err(Error::Invalid),
-        }
+        }?;
+        entry.visual = Default::default();
+        self.publish_dev(entry, Some(true))
     }
 
     pub(super) fn dev_browser_snapshot(
@@ -1532,6 +1541,7 @@ impl Kernel {
         let snap = entry.engine.dom_snapshot().map_err(map)?;
         let dom_summary = snap.to_json_string().map_err(map)?;
         let element_refs = snap.nodes.iter().map(|n| n.ref_id.clone()).collect();
+        self.publish_dev(entry, None)?;
         Ok(turns::live::tools::browser_tools::BrowserSnapshotSummary {
             url: snap.url,
             title: snap.title,
@@ -1576,6 +1586,7 @@ impl Kernel {
             }
             _ => return Err(Error::Invalid),
         };
+        self.publish_dev(entry, Some(action != "annotate_draft"))?;
         Ok(turns::live::tools::browser_tools::BrowserInteractResult {
             action: action.to_owned(),
             element_ref: element_ref.map(str::to_owned),
@@ -1587,8 +1598,8 @@ impl Kernel {
         &self,
         session_id: &SessionId,
     ) -> Result<Option<serde_json::Value>> {
-        let sessions = self.tool_sessions(session_id)?;
-        let Some(entry) = sessions.get(session_id) else {
+        let mut sessions = self.tool_sessions(session_id)?;
+        let Some(entry) = sessions.get_mut(session_id) else {
             return Ok(None);
         };
         entry.engine.check_ready(&core(session_id)?).map_err(map)?;
@@ -1634,6 +1645,7 @@ impl Kernel {
             console_capacity: 128,
             network_capacity: 128,
         };
+        self.publish_dev(entry, None)?;
         Ok(Some(
             serde_json::to_value(diagnostics).map_err(|_| Error::Invalid)?,
         ))
@@ -1643,25 +1655,38 @@ pub(super) fn summary(
     store: &Store,
     session_id: SessionId,
     shot: &br::Snapshot,
+    sequences: &mut std::ops::Range<u64>,
 ) -> Result<BrowserFrameSummary> {
+    // Reserve disjoint live sequence ranges so a FULL WAL sync per JPEG cannot
+    // stall a chunk read. Unused IDs are burned on document change or restart.
+    if sequences.is_empty() {
+        let count = if shot.format == br::FrameFormat::Jpeg {
+            256_i64
+        } else {
+            1
+        };
+        let end = store
+            .db
+            .write(move |db| {
+                let n: i64 = db.query_row(
+                    "INSERT INTO wire_records VALUES('BrowserFrameCounter','singleton',?1)
+                 ON CONFLICT(kind,id) DO UPDATE SET body=body+?1
+                 RETURNING CAST(body AS INTEGER)",
+                    [count],
+                    |r| r.get(0),
+                )?;
+                valid(n >= count)?;
+                safe(n as u64)
+            })?
+            .get();
+        *sequences = (end + 1 - count as u64)..(end + 1);
+    }
     let key = shot.id;
     let frame_id = FrameId {
         session_id,
         target_generation: safe(key.target_generation())?,
         document_epoch: safe(key.document_epoch())?,
-        // CDP sequence restarts at one on every open. The frozen
-        // query carries no target generation. Persist just a single
-        // high-water mark across opens and boots, never pixel data.
-        sequence: store.db.write(|db| {
-            let n: i64 = db.query_row(
-                "INSERT INTO wire_records VALUES('BrowserFrameCounter','singleton','1')
-                             ON CONFLICT(kind,id) DO UPDATE SET body=body+1
-                             RETURNING CAST(body AS INTEGER)",
-                [],
-                |r| r.get(0),
-            )?;
-            safe(n as u64)
-        })?,
+        sequence: safe(sequences.next().ok_or(Error::Invalid)?)?,
     };
     let viewport_box = ViewportBbox {
         x: 0.,
@@ -1680,26 +1705,43 @@ pub(super) fn summary(
         },
         viewport_box,
         origin: String::new(),
-        png_byte_len: safe(shot.host_png().len() as u64)?,
+        png_byte_len: safe(shot.host_bytes().len() as u64)?,
         captured_at_ms: now()?,
     };
     Ok(frame)
 }
 impl Active {
-    fn capture_settled(&mut self, store: &Store) -> Result<()> {
+    fn freeze(&mut self, store: &Store) -> Result<()> {
+        self.engine.stop_screencast().map_err(map)?;
+        let (shot, _) = self.visual.latest.as_ref().ok_or(Error::Stale)?;
+        if shot.format == br::FrameFormat::Jpeg || shot.viewport != shot.viewport.frozen() {
+            let frozen = self
+                .engine
+                .freeze_frame(shot.id)
+                .map_err(|e| self.observed(e))?;
+            self.visual.install(store, self.id.clone(), frozen)?;
+        }
+        Ok(())
+    }
+
+    fn capture_settled(&mut self, store: &Store, frozen: bool) -> Result<()> {
+        self.engine.stop_screencast().map_err(map)?;
         let mut retries = 3;
         loop {
-            let session_id = self.id.clone();
-            match self.visual.command(
-                &mut self.engine,
-                store,
-                C::CaptureBrowserFrame { session_id },
-            ) {
-                Err(Error::Stale) if retries > 0 => {
-                    retries -= 1;
-                    std::thread::sleep(Duration::from_millis(40));
+            // A CDP input acknowledgement can precede the next compositor paint.
+            std::thread::sleep(Duration::from_millis(40));
+            let shot = if frozen {
+                self.engine.capture_frozen()
+            } else {
+                self.engine.capture()
+            };
+            match shot {
+                Err(B::StaleFrame) if retries > 0 => retries -= 1,
+                result => {
+                    self.visual
+                        .install(store, self.id.clone(), result.map_err(map)?)?;
+                    return Ok(());
                 }
-                result => return result.map(|_| ()),
             }
         }
     }
@@ -1708,6 +1750,7 @@ impl Active {
         let session_id = self.id.clone();
         match c {
             C::NavigateBrowser { action, .. } => {
+                self.engine.stop_screencast().map_err(map)?;
                 use BrowserNavigationAction::*;
                 match action {
                     Navigate { url } => self.engine.navigate(&url),
@@ -1791,6 +1834,7 @@ impl Active {
                 use BrowserInputAction::*;
                 let id = match &action {
                     Click { frame_id, .. }
+                    | KeyPress { frame_id, .. }
                     | InsertText { frame_id, .. }
                     | Scroll { frame_id, .. } => frame_id.clone(),
                 };
@@ -1803,6 +1847,21 @@ impl Active {
                         delta_y,
                         ..
                     } => self.engine.scroll(key, point(p), delta_x, delta_y),
+                    KeyPress { key: nav, .. } => {
+                        use BrowserNavKey::*;
+                        let nav = match nav {
+                            ArrowDown => br::NavKey::ArrowDown,
+                            ArrowUp => br::NavKey::ArrowUp,
+                            ArrowLeft => br::NavKey::ArrowLeft,
+                            ArrowRight => br::NavKey::ArrowRight,
+                            Enter => br::NavKey::Enter,
+                            Escape => br::NavKey::Escape,
+                            Tab => br::NavKey::Tab,
+                            Space => br::NavKey::Space,
+                            Backspace => br::NavKey::Backspace,
+                        };
+                        self.engine.key_press(key, nav)
+                    }
                     InsertText { text, .. } => {
                         self.engine.insert_text(key, br::TextInput::new(text))
                     }

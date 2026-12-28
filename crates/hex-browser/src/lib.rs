@@ -136,16 +136,50 @@ impl FrameId {
     }
 }
 
-/// Memory-only. PNG may contain secrets even when every text field is clean.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameFormat {
+    Png,
+    Jpeg,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NavKey {
+    ArrowDown,
+    ArrowUp,
+    ArrowLeft,
+    ArrowRight,
+    Enter,
+    Escape,
+    Tab,
+    Space,
+    Backspace,
+}
+
+/// Memory-only. Pixels may contain secrets even when every text field is clean.
 /// Do not log, persist, forward to an agent, or expose as a generic wire value.
 pub struct Snapshot {
     pub id: FrameId,
     pub viewport: Viewport,
+    pub format: FrameFormat,
     pixels: Vec<u8>,
 }
 impl Snapshot {
-    pub fn host_png(&self) -> &[u8] {
+    pub fn mime_type(&self) -> &'static str {
+        match self.format {
+            FrameFormat::Png => "image/png",
+            FrameFormat::Jpeg => "image/jpeg",
+        }
+    }
+
+    pub fn host_bytes(&self) -> &[u8] {
         &self.pixels
+    }
+
+    pub fn host_png(&self) -> &[u8] {
+        match self.format {
+            FrameFormat::Png => self.host_bytes(),
+            FrameFormat::Jpeg => &[],
+        }
     }
 }
 

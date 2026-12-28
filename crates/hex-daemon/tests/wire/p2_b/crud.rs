@@ -118,12 +118,56 @@ fn mcp_registration_and_skill_are_approved_once_and_durable() -> Test {
         matches!(p.query(Q::ListSkills{workspace_scope_id:None,bot_id:Some(bot_id.clone())})?,R::SkillCatalog{manifests,..} if manifests.contains(&skill))
     );
     p.cmd(C::BindBotSkill {
-        bot_id,
-        skill_name: skill.name,
+        bot_id: bot_id.clone(),
+        skill_name: skill.name.clone(),
         content_digest: skill.content_digest,
         workspace_scope_id: None,
         credential_ref: None,
     })?;
+    let delete = C::DeleteSkill {
+        name: skill.name.clone(),
+        scope: SkillScope::Global,
+    };
+    assert_eq!(p.call(delete.clone())?, Err(ErrorCode::Conflict));
+    assert_eq!(
+        p.call(C::DeleteSkill {
+            name: skill.name.clone(),
+            scope: SkillScope::Bot {
+                bot_id: bot_id.clone()
+            },
+        })?,
+        Err(ErrorCode::NotFound)
+    );
+    p.cmd(C::UnbindBotSkill {
+        bot_id,
+        skill_name: skill.name.clone(),
+        workspace_scope_id: None,
+    })?;
+    assert_eq!(
+        p.cmd(delete.clone())?,
+        A::SkillDeleted {
+            name: skill.name,
+            scope: SkillScope::Global,
+        }
+    );
+    assert_eq!(p.call(delete)?, Err(ErrorCode::NotFound));
+    let dir = h.path().join(".hexagon/v2/skills/demo");
+    std::fs::create_dir_all(&dir)?;
+    let file = dir.join("SKILL.md");
+    let disk = "---\nname: demo\ndescription: Offline\n---\nOriginal text";
+    std::fs::write(&file, disk)?;
+    assert!(
+        matches!(p.query(Q::ListSkills { workspace_scope_id: None, bot_id: None })?,
+        R::SkillCatalog { manifests, .. } if manifests.len() == 1 && manifests[0].name == "demo")
+    );
+    assert_eq!(
+        p.call(C::DeleteSkill {
+            name: "demo".into(),
+            scope: SkillScope::Global,
+        })?,
+        Err(ErrorCode::NotFound)
+    );
+    assert_eq!(std::fs::read_to_string(file)?, disk);
     d.stop()
 }
 

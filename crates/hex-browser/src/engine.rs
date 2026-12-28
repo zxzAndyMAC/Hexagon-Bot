@@ -14,8 +14,8 @@ pub use visual::{BrushInput, TraceInput, VisualDraft};
 pub use dom::MAX_DOM_SNAPSHOT_BYTES;
 
 use crate::{
-    Annotation, BrowserBackend, BrowserError as Error, Diagnostics, FrameId, ImagePoint,
-    OpenCancel, Result, Snapshot, TextInput, Viewport,
+    Annotation, BrowserBackend, BrowserError as Error, Diagnostics, FrameFormat, FrameId,
+    ImagePoint, OpenCancel, Result, Snapshot, TextInput, Viewport,
     dev_proxy::DevProxy,
     diagnostics::Filter,
     egress::DevHop,
@@ -234,6 +234,7 @@ impl BrowserSession {
         if let Some(dev) = self.dev.as_mut() {
             dev.revoke();
         }
+        let _ = self.stop_screencast();
         self.link.close()
     }
 
@@ -353,6 +354,18 @@ impl BrowserSession {
 }
 
 impl Viewport {
+    // Preserve the four-megapixel ceiling without changing page layout or DPR.
+    pub fn frozen(self) -> Self {
+        if self.width.saturating_mul(self.height) <= 1_000_000 {
+            Self {
+                dpr_milli: 2000,
+                ..self
+            }
+        } else {
+            self
+        }
+    }
+
     fn parameters(self) -> Result<Value> {
         let Viewport {
             width,
@@ -548,20 +561,122 @@ impl BrowserSession {
         })
     }
 
+    pub fn start_screencast(
+        &mut self,
+        on_screencast_frame: impl Fn() + Send + Sync + 'static,
+    ) -> Result<()> {
+        self.stop_screencast()?;
+        let epoch = self.epoch()?;
+        self.link.shared.events()?.cast = Some(crate::transport::Screencast {
+            epoch,
+            on_screencast_frame: Arc::new(on_screencast_frame),
+            next_delivery: Instant::now(),
+            frames: [None, None],
+        });
+        let result = self.link.call(
+            "Page.startScreencast",
+            json!({
+                "format":"jpeg","quality":80,"everyNthFrame":3,
+                "maxWidth":self.viewport.width,"maxHeight":self.viewport.height
+            }),
+            Some(epoch),
+        );
+        if result.is_err() {
+            self.link.shared.events()?.cast = None;
+        }
+        result.map(|_| ())
+    }
+
+    pub fn stop_screencast(&mut self) -> Result<()> {
+        if self.link.shared.events()?.cast.take().is_some() {
+            self.link.call("Page.stopScreencast", json!({}), None)?;
+        }
+        Ok(())
+    }
+
+    pub fn take_latest_screencast(&mut self) -> Result<Option<Snapshot>> {
+        self.link.check()?;
+        let (epoch, pixels) = {
+            let mut events = self.link.shared.events()?;
+            let Some(cast) = events.cast.as_mut() else {
+                return Ok(None);
+            };
+            // Other subscriptions can wake the daemon too. Pace actual consumption,
+            // not the notification, so a delayed reader never drains a burst.
+            if Instant::now() < cast.next_delivery {
+                return Ok(None);
+            }
+            let Some(bytes) = cast.frames[0].take() else {
+                return Ok(None);
+            };
+            cast.next_delivery = Instant::now() + Duration::from_millis(72);
+            (cast.epoch, bytes)
+        };
+        let observation = match &self.current {
+            Some((_, obs)) if obs.epoch == epoch => obs.clone(),
+            _ => self.observe()?,
+        };
+        if observation.epoch != epoch || self.epoch()? != epoch {
+            return Err(Error::StaleFrame);
+        }
+        self.snapshot(observation, FrameFormat::Jpeg, pixels, self.viewport)
+            .map(Some)
+    }
+
+    /// Immutable host reads only. Mutations still require validate() on the latest ID.
+    pub fn validate_frame_epoch(&self, id: FrameId) -> Result<()> {
+        self.link.check()?;
+        if id.session != self.id
+            || id.target_generation != self.generation
+            || self.epoch()? != id.document_epoch
+        {
+            return Err(Error::StaleFrame);
+        }
+        Ok(())
+    }
+
     /// Capture atomically with respect to observed document and scroll changes.
     pub fn capture(&mut self) -> Result<Snapshot> {
+        self.capture_png(self.viewport)
+    }
+
+    pub fn freeze_frame(&mut self, id: FrameId) -> Result<Snapshot> {
+        let expected = self.validate(id)?;
+        let frozen = self.capture_frozen()?;
+        if self
+            .current
+            .as_ref()
+            .is_none_or(|(_, obs)| obs != &expected)
+        {
+            self.current = None;
+            return Err(Error::StaleFrame);
+        }
+        Ok(frozen)
+    }
+
+    pub fn capture_frozen(&mut self) -> Result<Snapshot> {
+        self.stop_screencast()?;
+        self.capture_png(self.viewport.frozen())
+    }
+
+    fn capture_png(&mut self, output: Viewport) -> Result<Snapshot> {
         self.current = None;
         let before = self.observe()?;
-        let png = self.link.call(
-            "Page.captureScreenshot",
-            json!({"format":"png","fromSurface":true,"captureBeyondViewport":false}),
-            Some(before.epoch),
-        )?;
+        let mut params = json!({"format":"png","fromSurface":true,"captureBeyondViewport":false});
+        if output != self.viewport {
+            params["clip"] = json!({
+                "x":before.x,"y":before.y,"width":output.width,"height":output.height,
+                "scale":f64::from(output.dpr_milli) / f64::from(self.viewport.dpr_milli)
+            });
+            params["captureBeyondViewport"] = json!(true);
+        }
+        let png = self
+            .link
+            .call("Page.captureScreenshot", params, Some(before.epoch))?;
         let pixels = BASE64_STANDARD
             .decode(field(&png["data"])?)
             .map_err(|_| Error::Protocol)?;
-        let dimension =
-            |value: u32| (f64::from(value * self.viewport.dpr_milli) / 1000.0).round() as u32;
+        let dimension = |value: u32| (f64::from(value * output.dpr_milli) / 1000.0).round() as u32;
         if !pixels.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR")
             || pixels.get(16..20) != Some(&dimension(self.viewport.width).to_be_bytes())
             || pixels.get(20..24) != Some(&dimension(self.viewport.height).to_be_bytes())
@@ -572,6 +687,16 @@ impl BrowserSession {
         if before != self.observe()? {
             return Err(Error::StaleFrame);
         }
+        self.snapshot(before, FrameFormat::Png, pixels, output)
+    }
+
+    fn snapshot(
+        &mut self,
+        before: Observation,
+        format: FrameFormat,
+        pixels: Vec<u8>,
+        viewport: Viewport,
+    ) -> Result<Snapshot> {
         self.sequence = self.sequence.checked_add(1).ok_or(Error::Protocol)?;
         let id = FrameId {
             session: self.id,
@@ -582,7 +707,8 @@ impl BrowserSession {
         self.current = Some((id, before));
         Ok(Snapshot {
             id,
-            viewport: self.viewport,
+            viewport,
+            format,
             pixels,
         })
     }

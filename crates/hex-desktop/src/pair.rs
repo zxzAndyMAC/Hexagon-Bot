@@ -91,7 +91,7 @@ pub fn query(q: &Q, s: &S) -> bool {
             session_id == id
                 && sequence == seq
                 && offset == start
-                && mime_type == "image/png"
+                && matches!(mime_type.as_str(), "image/png" | "image/jpeg")
                 && max_bytes.get() <= hex_protocol::MAX_BROWSER_FRAME_CHUNK_BYTES
                 && chunk_len(data_base64).is_some_and(|len| {
                     len <= max_bytes.get()
@@ -355,6 +355,7 @@ pub fn input_frame(action: &BrowserInputAction) -> &FrameId {
     match action {
         BrowserInputAction::Click { frame_id, .. }
         | BrowserInputAction::InsertText { frame_id, .. }
+        | BrowserInputAction::KeyPress { frame_id, .. }
         | BrowserInputAction::Scroll { frame_id, .. } => frame_id,
     }
 }

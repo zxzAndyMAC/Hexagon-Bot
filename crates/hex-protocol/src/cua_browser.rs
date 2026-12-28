@@ -182,7 +182,7 @@ impl Default for BrowserViewport {
     }
 }
 
-/// Position relative to the displayed PNG content rectangle, excluding letterboxing.
+/// Position relative to the displayed image content rectangle, excluding letterboxing.
 ///
 /// CSS projection uses the ratio within `[0, width) x [0, height)` and is never multiplied by DPR.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, Type)]
@@ -214,7 +214,7 @@ pub const MAX_BROWSER_FRAME_CHUNK_BYTES: u64 = crate::primitives::MAX_MEDIA_CHUN
 
 /// On-demand captured frame summary returned over the wire.
 ///
-/// Security boundary: summary and status frames stay metadata-only (`png_byte_len`). Raw PNG
+/// Security boundary: summary and status frames stay metadata-only (`png_byte_len`). Raw image
 /// bytes stay in memory-only authorized host surfaces and are fetched on demand in bounded
 /// slices via `QueryRequest::ReadBrowserFrameChunk` (`<= MAX_BROWSER_FRAME_CHUNK_BYTES`),
 /// never persisted to disk or forwarded to agents.
@@ -324,6 +324,20 @@ pub enum BrowserNavigationAction {
     SetViewport { viewport: BrowserViewport },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserNavKey {
+    ArrowDown,
+    ArrowUp,
+    ArrowLeft,
+    ArrowRight,
+    Enter,
+    Escape,
+    Tab,
+    Space,
+    Backspace,
+}
+
 /// CDP input mutation command bound to the caller's latest displayed [`FrameId`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -340,6 +354,10 @@ pub enum BrowserInputAction {
         point: ImagePoint,
         delta_x: i32,
         delta_y: i32,
+    },
+    KeyPress {
+        frame_id: FrameId,
+        key: BrowserNavKey,
     },
 }
 
