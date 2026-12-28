@@ -98,6 +98,11 @@ impl TurnRuntime {
     pub fn state(&self) -> &SwitchoverState {
         &self.state
     }
+    pub fn bind_switched_mode(&mut self, mode: Mode) -> Result<()> {
+        self.state
+            .bind_switched_mode(mode)
+            .map_err(|_| AgentError::Denied)
+    }
     pub fn billing_scope(&self, request: RequestId) -> Option<&BillingScope> {
         self.requests.get(&request)?.attribution.account.as_ref()
     }
@@ -197,6 +202,8 @@ impl TurnRuntime {
         }
         let slot = s.chain().slot(f.slot).ok_or(AgentError::Stale)?;
         if driver.mode() != s.execution_mode()
+            || spec.backend.execution_mode != s.execution_mode()
+            || spec.backend.id != f.backend_id
             || !spec.backend.is_dispatch_ready(h.now())
             || driver.model().is_some_and(|m| m != slot.model_id)
             || attribution.domain.is_empty()

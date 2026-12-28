@@ -58,17 +58,18 @@ for row in sys.stdin:
     out=dict(protocolVersion=1,agentCapabilities=dict(loadSession=True))
  if m in ('thread/start','thread/resume'):
     config=p['config']
-    sw=config['sandbox_workspace_write']
     ade=config['mcp_servers']['ade']['command']
-    assert sw==dict(exclude_tmpdir_env_var=True,exclude_slash_tmp=True,network_access=False)
-    assert p['sandbox']=='workspace-write' and p['approvalPolicy']=='on-request'
-    policy=dict(type='workspaceWrite',networkAccess=False,excludeTmpdirEnvVar=True,excludeSlashTmp=True,writableRoots=[os.getcwd().replace('/private/tmp/','/tmp/')])
+    assert config['mcp_servers']['ade']['enabled'] and p['approvalsReviewer']=='user'
+    assert p['sandbox']=='read-only' and p['approvalPolicy']=='on-request' and 'sandbox_workspace_write' not in config
+    policy=dict(type='readOnly',networkAccess=False)
     if mode=='sandbox': policy['networkAccess']=True
     if mode=='open':
         emit(id=v['id'],error=dict(code=-32001,message='service unavailable'))
         continue
-    out=dict(thread=dict(id='leader'),sandbox=policy)
+    emit(method='mcpServer/startupStatus/updated',params=dict(name='ade',status='ready'))
+    out=dict(thread=dict(id='leader'),approvalsReviewer='user',sandbox=policy)
  if m=='turn/start':
+    assert p['sandboxPolicy']==dict(type='readOnly',networkAccess=False) and p['approvalsReviewer']=='user'
     emit(id=v['id'],result=dict(turn=dict(id='active')))
     status='failed'
     if mode=='dispatch':

@@ -216,14 +216,30 @@ impl Lane {
         if local_demo {
             chain.slots = demo.clone();
         }
-        chain.slots.retain(|slot| {
-            providers.selectable(slot, online, &demo)
-                && match slot.health {
-                    FallbackSlotHealth::Ready => true,
-                    FallbackSlotHealth::CoolingDown { until_ms } => until_ms <= ts,
-                    _ => false,
-                }
+        let mut fallback_pruned = false;
+        let mut index = 0;
+        chain.slots.retain_mut(|slot| {
+            // An expired cooldown must not survive into the next readiness check.
+            if matches!(slot.health,FallbackSlotHealth::CoolingDown{until_ms} if until_ms<=ts) {
+                slot.health = FallbackSlotHealth::Ready;
+            }
+            let keep = matches!(slot.health, FallbackSlotHealth::Ready)
+                && providers.selectable(slot, online, &demo);
+            fallback_pruned |= online && index == 1 && !keep;
+            index += 1;
+            keep
         });
+        if fallback_pruned {
+            super::super::audit::append(
+                db,
+                AuditEventCategory::RecoveryDecision,
+                NeedsYouSeverity::Info,
+                Some(&s.session_id),
+                "Fallback skipped",
+                "Slot 2 is unavailable or cooling down",
+                "skipped",
+            )?;
+        }
         let key = format!("{}/{}", s.session_id, bot.bot_id);
         // A deliberate local demo neither bills nor consumes a pending live model selection.
         let mut chosen = None;

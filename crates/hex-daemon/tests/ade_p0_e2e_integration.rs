@@ -1560,13 +1560,13 @@ fn suite2_unified_host_turn_shadow_checkpoint_10_files_run_shell_and_memory_roll
             "call-shell-1",
             "run_shell",
             &json!({
-                "command": "printf 'shell-modified\\n' > README.md && printf 'from-shell\\n' > shell_file.txt && /usr/bin/python3 -c 'p=\"multi.txt\"; s=open(p).read().replace(\"line 03\",\"SHELL_HUNK_A\").replace(\"line 17\",\"SHELL_HUNK_B\"); open(p,\"w\").write(s)'"
+                "command": "printf '%s\\n' shell-modified > README.md && printf '%s\\n' from-shell > shell_file.txt && printf '%s\\n' 'line 01' 'line 02' SHELL_HUNK_A 'line 04' 'line 05' 'line 06' 'line 07' 'line 08' 'line 09' 'line 10' 'line 11' 'line 12' 'line 13' 'line 14' 'line 15' 'line 16' SHELL_HUNK_B DIRECT_HUNK_B 'line 19' 'line 20' > multi.txt"
             }),
             80,
         )?;
-        let (mut io, _) = accept_http_json(&listener)?;
+        let (mut io, frame) = accept_http_json(&listener)?;
         send_sse_text(&mut io, "Shell edit completed.", 100)?;
-        Ok(())
+        check_shell_result(&frame, "call-shell-1")
     });
 
     let (pre0, post0, _) = shadow_checkpoint_counters();
@@ -1696,6 +1696,13 @@ fn suite2_unified_host_turn_shadow_checkpoint_10_files_run_shell_and_memory_roll
         "from-shell\n"
     );
     assert!(shadow.has_turn(turn2_id.as_str())?);
+
+    assert_eq!(
+        fs::read_to_string(canonical_ws.join("multi.txt"))?,
+        after_direct_hunk
+            .replace("line 03", "SHELL_HUNK_A")
+            .replace("line 17", "SHELL_HUNK_B")
+    );
 
     // RevertTurnHunk on run_shell path: hunk 0 reverts line 03, hunk 1 keeps SHELL_HUNK_B!
     revert_first_hunk(&mut c, &session_id, &turn2_id, "multi.txt")?;
@@ -2550,7 +2557,17 @@ impl PendingShadowFixture {
             match Client::connect(&sock, &AppKey::new(TEST_KEY)) {
                 Ok(cli) => break cli,
                 Err(_) if Instant::now() < deadline => wait_ms(15),
-                Err(e) => return Err(e.into()),
+                Err(e) => {
+                    let note = format!(
+                        "suite2d startup status={:?} run={} socket={}",
+                        child.try_wait(),
+                        run_root.exists(),
+                        sock.exists()
+                    );
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("{note}: {e:?}").into());
+                }
             }
         };
         let bot_id = configure_live_bot(&mut client, &backend_id)?;
@@ -2803,9 +2820,8 @@ impl PendingShadowFixture {
         )?;
         drop(io2);
 
-        let (io3, _) = accept_http_json(&booted.listener)?;
-
-        Ok(Self {
+        let (io3, frame) = accept_http_json(&booted.listener)?;
+        let fixture = Self {
             _tmp: booted.tmp,
             child: booted.child,
             home: booted.home,
@@ -2818,7 +2834,9 @@ impl PendingShadowFixture {
             bot_id: booted.bot_id,
             listener: booted.listener,
             _held_io: Some(io3),
-        })
+        };
+        check_shell_result(&frame, "call_mix_2")?;
+        Ok(fixture)
     }
 
     fn hard_kill(&mut self) -> Test {
@@ -2837,6 +2855,33 @@ impl Drop for PendingShadowFixture {
     }
 }
 
+fn check_shell_result(frame: &Value, id: &str) -> Test {
+    let messages = frame["messages"].as_array().ok_or("missing messages")?;
+    let mut results = messages
+        .iter()
+        .filter(|v| v["role"] == "tool" && v["tool_call_id"] == id);
+    let result = results
+        .next()
+        .and_then(|v| v["content"].as_str())
+        .ok_or("missing run_shell result")?;
+    assert!(results.next().is_none(), "duplicate run_shell result");
+    if result.starts_with("[exit_code: 0]") {
+        return Ok(());
+    }
+    // Never print model history, shell arguments or output when the fixture fails.
+    let reason = [
+        "PrivacyShield",
+        "privacy policy",
+        "timed_out",
+        "exit_code",
+        "denied",
+    ]
+    .into_iter()
+    .find(|key| result.contains(key))
+    .unwrap_or("unrecognized response");
+    Err(format!("run_shell {id} failed ({reason})").into())
+}
+
 #[test]
 fn suite2d_shadow_reopen_hard_crash_attributed_clean_external_edit_and_inode_gen_mismatch() -> Test
 {
@@ -2846,7 +2891,8 @@ fn suite2d_shadow_reopen_hard_crash_attributed_clean_external_edit_and_inode_gen
     // leftover Pending record detected on reopen, unattributed partial write preserved untouched,
     // Conflict recorded, root isolation maintained!
     {
-        let mut fx = PendingShadowFixture::spawn_unattributed(("base.txt", "base content\n"))?;
+        let mut fx = PendingShadowFixture::spawn_unattributed(("base.txt", "base content\n"))
+            .map_err(|e| format!("suite2d stage b: {e}"))?;
         fs::write(
             fx.ws_dir.join("partial_crash.txt"),
             "unfinalized partial write\n",
@@ -3185,7 +3231,7 @@ fn suite2d_shadow_reopen_hard_crash_attributed_clean_external_edit_and_inode_gen
         let mut fx = PendingShadowFixture::spawn_with_mixed_patch_and_shell(
             ("attr.txt", "base attr\n"),
             "attributed write",
-            "printf 'shell write\\n' > shell.txt",
+            "printf '%s\\n' 'shell write' > shell.txt",
         )?;
         let pv = fx.read_pending_record()?;
         assert_eq!(pv["state"].as_str(), Some("Pending"));
@@ -4635,17 +4681,19 @@ fn suite4_full_16_cell_fork_permission_matrix_and_fail_closed_ancestors() -> Tes
         Arc::new(AdeBrowserGateway::new(None)),
     )?;
     let mcp_denied: Value = serde_json::from_str(
-        &mcp_srv.handle_jsonrpc_line(
-            &json!({
-                "jsonrpc": "2.0", "id": 99, "method": "tools/call",
-                "params": {
-                    "_meta": { "auth_token": mcp_srv.auth_token() },
-                    "name": TOOL_HEX_PROC_START,
-                    "arguments": { "command": "echo should-not-run" }
-                }
-            })
-            .to_string(),
-        ),
+        &mcp_srv
+            .handle_jsonrpc_line(
+                &json!({
+                    "jsonrpc": "2.0", "id": 99, "method": "tools/call",
+                    "params": {
+                        "_meta": { "auth_token": mcp_srv.auth_token() },
+                        "name": TOOL_HEX_PROC_START,
+                        "arguments": { "command": "echo should-not-run" }
+                    }
+                })
+                .to_string(),
+            )
+            .ok_or("missing response")?,
     )?;
     assert_eq!(
         mcp_denied["error"]["code"], -32003,

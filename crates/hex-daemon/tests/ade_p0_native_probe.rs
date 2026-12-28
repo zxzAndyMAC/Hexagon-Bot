@@ -801,8 +801,11 @@ recv initialize
 emit '{"id":1,"result":{"userAgent":"offline"}}'
 recv initialized
 recv thread/
+thread="$line"
 case "$line" in *thread/resume*) resumed=resume;; esac
-emit '{"id":2,"result":{"thread":{"id":"bound1"}}}'
+case "$line" in *'"sandbox":"workspace-write"'*) sb='{"type":"workspaceWrite","networkAccess":false,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true}';; *) sb='{"type":"readOnly","networkAccess":false}';; esac
+echo '{"method":"mcpServer/startupStatus/updated","params":{"name":"ade","status":"ready"}}'
+emit '{"id":2,"result":{"approvalsReviewer":"user","sandbox":'"$sb"',"thread":{"id":"bound1"}}}'
 recv turn/start
 emit '{"id":3,"result":{"turn":{"id":"t"}}}'
 case "$line" in
@@ -812,6 +815,12 @@ esac
 emit '{"method":"item/started","params":{"threadId":"bound1","turnId":"t","item":{"id":"file","type":"fileChange","changes":[{"path":"approved.rs","kind":{"type":"add"},"diff":"committed"}]}}}'
 emit '{"method":"item/fileChange/requestApproval","id":"write","params":{"threadId":"bound1","turnId":"t","itemId":"file"}}'
 answer
+case "$thread" in *mcp__ade__apply_patch*)
+    test "$result" = denied || exit 94
+    command=$(printf '%s' "$thread" | /usr/bin/python3 -IBc 'import json,sys; print(json.load(sys.stdin)["params"]["config"]["mcp_servers"]["ade"]["command"])')
+    reply=$(printf '%s\n' '{"id":1,"jsonrpc":"2.0","method":"tools/call","params":{"name":"apply_patch","arguments":{"op":"create","rel_path":"approved.rs","content":"committed"}}}' | "$command")
+    case "$reply" in *'"result"'*) result=allowed;; *'"error"'*) result=denied;; *) exit 95;; esac
+esac
 emit '{"method":"item/agentMessage/delta","params":{"threadId":"bound1","turnId":"t","delta":"sourceOK '"$resumed $result"'"}}'
 emit '{"method":"turn/completed","params":{"threadId":"bound1","turn":{"id":"t","status":"completed"}}}'
 "#;
@@ -832,8 +841,16 @@ recv initialize
 emit '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}'
 recv session/
 case "$line" in *session/load*) resumed=resume;; esac
-emit '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"bound1"}}'
-recv session/prompt
+emit '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"bound1","modes":{"currentModeId":"default","availableModes":["plan","default"]}}}'
+IFS= read -r line || exit 91
+case "$line" in
+  *session/set_mode*)
+    rid=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+    emit '{"jsonrpc":"2.0","id":'"$rid"',"result":{}}'
+    recv session/prompt;;
+  *session/prompt*) ;;
+  *) exit 91;;
+esac
 emit '{"jsonrpc":"2.0","id":"outside","method":"session/request_permission","params":{"sessionId":"bound1","toolCall":{"kind":"edit","toolCallId":"outside","rawInput":{"path":"../outside","content":"bad"}},"options":[{"kind":"allow_once","optionId":"once"}]}}'
 recv cancelled
 emit '{"jsonrpc":"2.0","id":"write","method":"session/request_permission","params":{"sessionId":"bound1","toolCall":{"kind":"edit","toolCallId":"change","rawInput":{"path":"approved.rs","content":"committed"}},"options":[{"kind":"allow_once","optionId":"once"}]}}'
@@ -2320,7 +2337,7 @@ IFS= read -r src < source.rs && test "$src" = sourceOK || exit 88
 recv initialize
 emit '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
 recv session/new
-emit '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"offline"}}'
+emit '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"offline","modes":{"currentModeId":"default"}}}'
 recv session/prompt
 emit '{"jsonrpc":"2.0","id":"edit","method":"session/request_permission","params":{"sessionId":"offline"}}'
 recv cancelled

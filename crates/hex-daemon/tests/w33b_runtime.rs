@@ -1378,6 +1378,7 @@ fn group6_sqlite_drafts_resend_token_anti_oracle_and_safe_orphan_gc() -> Test {
     let doc_sha = hex_core::sha256(doc_bytes).to_hex();
     let tok_a = stage_doc(&mut c, &sid_a, "notes.txt", doc_bytes)?;
     let A::SessionDraftSaved {
+        revision: before_send,
         attachment_count,
         cleared,
         ..
@@ -1529,7 +1530,13 @@ fn group6_sqlite_drafts_resend_token_anti_oracle_and_safe_orphan_gc() -> Test {
     else {
         return Err("expected SessionDraft".into());
     };
-    assert!(after_send.is_none(), "draft must be cleared on SendMessage");
+    // Clearing the draft publishes a new revision so stale windows cannot restore it.
+    let cleared = after_send.ok_or("missing cleared draft revision")?;
+    assert!(cleared.text.is_empty());
+    assert!(cleared.stashed_text.is_none());
+    assert!(cleared.attachments.is_empty());
+    assert!(cleared.writer_window_id.is_empty());
+    assert_eq!(cleared.revision.get(), before_send.get() + 1);
 
     // Create Session C with an exclusive blob, remove it via empty draft -> cleared=true & queued to GC.
     let sid_c = create_session(&mut c2, &bot, WorkspaceScope::Unbound)?;
@@ -2355,7 +2362,7 @@ fn r2_fix4_draft_atomic_token_precheck_and_lock_held_gc_unlink() -> Test {
                 stashed_text: None,
             },
         )?,
-        ErrorCode::Unauthorized
+        ErrorCode::ValidationFailed
     );
     assert!(
         !daemon.v2_root.join("attachments").join(&doc_sha).exists(),

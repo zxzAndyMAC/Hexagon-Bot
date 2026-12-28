@@ -8,9 +8,8 @@ use w3_work::files::Root;
 
 const MAX_PAYLOAD: usize = 512 * 1024;
 const MAX_CMD: usize = 4096;
-const ACP_PATHS: &str =
-    "file_path path file Path FilePath filePath directory Directory TargetFile AbsolutePath";
-const ACP_WRITE_TEXT: &str = "content Content new_string old_string diff Target Replacement CodeContent TargetContent ReplacementContent Instruction Description";
+const ACP_PATHS: &str = "file_path path file Path FilePath filePath directory Directory TargetFile AbsolutePath targetFile target_file absolutePath absolute_path";
+const ACP_WRITE_TEXT: &str = "content Content new_string old_string diff Target Replacement CodeContent TargetContent ReplacementContent Instruction Description target replacement codeContent code_content targetContent target_content replacementContent replacement_content instruction description";
 const ACP_READ_KEYS: &str = "DirectoryPath SearchPath SearchDirectory";
 
 pub(super) fn is_exact_session_control_mcp_tool(name: &str) -> bool {
@@ -28,6 +27,41 @@ pub(super) fn is_exact_session_control_mcp_tool(name: &str) -> bool {
 /// `work_root` is `None`. Verifies exact full tool name (no prefix wildcards), zero privilege
 /// expansion (`additionalPermissions`, `networkApprovalContext`, `grantRoot`), and redaction.
 pub(super) fn parse_unbound_session_control_mcp(r: &Value, red: &Red) -> Result<Option<Operation>> {
+    if let Some(tc) = r.get("toolCall") {
+        let Some(name) = tc["name"].as_str().filter(|n| n.starts_with("mcp__")) else {
+            return Ok(None);
+        };
+        require(
+            matches!(tc["kind"].as_str(), Some("other" | "mcp"))
+                && obj_all(r, |k, v| {
+                    matches!(k, "sessionId" | "options" | "toolCall")
+                        || k == "_meta" && acp_meta(v, red)
+                }),
+        )?;
+        let args = &tc["rawInput"];
+        require(obj_all(tc, |k, v| match k {
+            "kind" | "name" | "toolCallId" => v.is_string(),
+            "title" | "status" => v.is_string() || v.is_null(),
+            "sessionUpdate" => v == "tool_call",
+            "args" => v.is_null() || v == args,
+            "locations" | "content" => v.is_null() || v.as_array().is_some_and(Vec::is_empty),
+            "rawOutput" => v.is_null(),
+            "rawInput" => v.is_object(),
+            "_meta" => acp_meta(v, red),
+            _ => false,
+        }))?;
+        for m in [&tc["_meta"], &r["_meta"]] {
+            require(
+                ["tool_name", "toolName"]
+                    .iter()
+                    .all(|k| m.get(k).is_none_or(|v| v == name)),
+            )?;
+        }
+        let raw = tc.to_string();
+        require(raw.len() <= MAX_PAYLOAD && red.inspect_workspace_source(&raw).is_ok())?;
+        validate_control(name, args, red)?;
+        return Ok(Some(Operation::Read(vec![])));
+    }
     let Some(name) = r["tool_name"].as_str() else {
         return Ok(None);
     };
@@ -44,12 +78,37 @@ pub(super) fn parse_unbound_session_control_mcp(r: &Value, red: &Red) -> Result<
     require(no_expansion)?;
     if name == "mcp__ade__ask_question" {
         require(tools::schema::valid_question(&r["input"]))?;
+    } else {
+        validate_control(name, &r["input"], red)?;
     }
     let raw = serde_json::to_string(&r["input"]).map_err(|_| Error::Denied)?;
     require(raw.len() <= MAX_PAYLOAD)?;
     red.inspect_workspace_source(&raw)
         .map_err(|_| Error::Denied)?;
     Ok(Some(Operation::Read(vec![])))
+}
+
+pub(super) fn inspect_fields(value: &Value, red: &Red) -> Result<()> {
+    match value {
+        Value::String(s) => red
+            .inspect_workspace_source(s)
+            .map_err(|_| Error::Denied)
+            .map(drop),
+        Value::Object(m) => m.values().try_for_each(|v| inspect_fields(v, red)),
+        Value::Array(a) => a.iter().try_for_each(|v| inspect_fields(v, red)),
+        _ => Ok(()),
+    }
+}
+
+fn validate_control(name: &str, args: &Value, red: &Red) -> Result<()> {
+    let name = name.strip_prefix("mcp__ade__").ok_or(Error::Denied)?;
+    require(
+        tools::schema::group_tools()
+            .into_iter()
+            .chain(tools::session_control_tools())
+            .any(|t| t.name == name && tools::schema::matches_schema(&t.schema, args)),
+    )?;
+    inspect_fields(args, red)
 }
 
 pub(super) enum Operation {
@@ -72,14 +131,15 @@ impl Operation {
     }
     pub(super) fn parse(r: &Value, root: &Root, red: &Red, dir: bool, shell: bool) -> Result<Self> {
         let ctx = ParseCtx { root, red, shell };
-        if let Some(tc) = r.get("toolCall") {
-            require(obj_all(r, |k, v| {
-                matches!(k, "sessionId" | "options" | "toolCall") || (k == "_meta" && acp_meta(v))
-            }))?;
-            return ctx.parse_acp(tc, dir);
-        }
         if let Some(op) = parse_unbound_session_control_mcp(r, red)? {
             return Ok(op);
+        }
+        if let Some(tc) = r.get("toolCall") {
+            require(obj_all(r, |k, v| {
+                matches!(k, "sessionId" | "options" | "toolCall")
+                    || (k == "_meta" && acp_meta(v, red))
+            }))?;
+            return ctx.parse_acp(tc, dir);
         }
         if !dir {
             return ctx.parse_restricted(r);
@@ -125,14 +185,39 @@ pub(super) fn recheck_direct_paths(ps: &[String], root: &Root) -> Result<()> {
     ps.iter()
         .try_for_each(|p| validate_path(p, root, false).map(|_| ()))
 }
-fn acp_meta(v: &Value) -> bool {
-    obj_all(v, |key, value| {
-        matches!(key, "toolName" | "tool_name")
-            && value.as_str().is_some_and(|s| {
-                s.len() <= 128
-                    && s.bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
-            })
+fn valid_acp_tool_name(name: &str) -> bool {
+    (1..=128).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+}
+
+fn acp_meta(v: &Value, red: &Red) -> bool {
+    let text = |v: &Value, limit| {
+        v.as_str().is_some_and(|s| {
+            s.len() <= limit
+                && !s.chars().any(char::is_control)
+                && red.inspect_workspace_source(s).is_ok()
+        })
+    };
+    obj_all(v, |k, v| match k {
+        "toolName" | "tool_name" => v.as_str().is_some_and(valid_acp_tool_name) && text(v, 128),
+        "antigravity" => {
+            let r = &v["autoReview"];
+            v.as_object().is_some_and(|m| m.len() == 1)
+                && text(&r["decision"], 128)
+                && text(&r["mode"], 128)
+                && obj_all(r, |k, t| match k {
+                    "decision" | "mode" => true,
+                    "trigger" => {
+                        t.as_object().is_some_and(|m| m.len() == 2)
+                            && text(&t["type"], 128)
+                            && text(&t["detail"], 4096)
+                    }
+                    _ => false,
+                })
+        }
+        _ => false,
     })
 }
 fn obj_all(v: &Value, f: impl Fn(&str, &Value) -> bool) -> bool {
@@ -158,7 +243,7 @@ fn codex_hdr_ok(p: &Value) -> bool {
         && !has_additional_permissions(&p["additionalPermissions"])
         && p["networkApprovalContext"].is_null()
 }
-fn format_batch_approval_paths(paths: &[String]) -> String {
+pub(super) fn format_batch_approval_paths(paths: &[String]) -> String {
     const MAX_VISIBLE_APPROVAL_PATHS: usize = 8;
     const MAX_SUMMARY_BYTES: usize = 420;
     let mut shown = paths.len().min(MAX_VISIBLE_APPROVAL_PATHS);
@@ -271,6 +356,21 @@ fn recheck_direct_command_inner(cmd: &str, cwd: Option<&str>, root: &Root) -> Re
     let mut literals = None;
     for (kind, candidate) in cands {
         if tools::check_shell_candidate(kind, &candidate, &base, &canon, &sh) {
+            // The checked spelling must remain authoritative even for links inside the root.
+            let path: std::path::PathBuf = base.join(&candidate).components().collect();
+            if let Ok(rel) = path.strip_prefix(&canon)
+                && !rel.as_os_str().is_empty()
+            {
+                let path = super::super::validate_safe_rel_path(
+                    &canon,
+                    rel.to_str().ok_or(Error::Denied)?,
+                )?;
+                require(
+                    !path.symlink_metadata().is_ok_and(|m| {
+                        m.is_file() && std::os::unix::fs::MetadataExt::nlink(&m) > 1
+                    }),
+                )?;
+            }
             continue;
         }
         require(
@@ -418,10 +518,29 @@ impl ParseCtx<'_> {
             allowed(key)
                 || (tc["kind"] == "edit"
                     && match key {
-                        "Edits" | "ReplacementChunks" => value.is_array(),
+                        "Edits" | "edits" | "replacementChunks" | "replacement_chunks"
+                        | "ReplacementChunks" => value.is_array(),
+                        "TargetLintErrorIds" => value.as_array().is_some_and(|a| {
+                            a.len() <= 128
+                                && a.iter().all(|id| {
+                                    id.as_str().is_some_and(|s| {
+                                        s.len() <= 128
+                                            && !s.chars().any(char::is_control)
+                                            && self.red.inspect_workspace_source(s).is_ok()
+                                    })
+                                })
+                        }),
+                        "Classification" | "Importance" => {
+                            value.is_u64()
+                                || value.as_str().is_some_and(|s| {
+                                    s.len() <= 128 && !s.chars().any(char::is_control)
+                                })
+                        }
                         "Overwrite" | "overwrite" | "replace_all" | "Append" | "EmptyFile"
-                        | "AllowMultiple" => value.is_boolean(),
-                        "StartLine" | "EndLine" | "Complexity" => value.is_u64(),
+                        | "append" | "emptyFile" | "empty_file" | "allowMultiple"
+                        | "allow_multiple" | "AllowMultiple" => value.is_boolean(),
+                        "startLine" | "start_line" | "endLine" | "end_line" | "complexity"
+                        | "StartLine" | "EndLine" | "Complexity" => value.is_u64(),
                         _ => {
                             value.is_string() && ACP_WRITE_TEXT.split_whitespace().any(|k| k == key)
                         }
@@ -463,6 +582,9 @@ impl ParseCtx<'_> {
         let mut diffs = std::collections::HashSet::new();
         for (list, content) in [
             (&inp["Edits"], false),
+            (&inp["edits"], false),
+            (&inp["replacementChunks"], false),
+            (&inp["replacement_chunks"], false),
             (&inp["ReplacementChunks"], false),
             (&tc["content"], true),
         ] {
@@ -485,13 +607,26 @@ impl ParseCtx<'_> {
                     } else {
                         require(match key.as_str() {
                             "type" => value == "diff",
-                            "StartLine" | "EndLine" => value.is_u64(),
-                            "AllowMultiple" => value.is_boolean(),
-                            "oldText" | "newText" | "Target" | "Replacement" | "old_string"
-                            | "new_string" | "TargetContent" | "ReplacementContent" => {
-                                value.is_null() || value.is_string()
+                            "startLine" | "start_line" | "endLine" | "end_line" | "StartLine"
+                            | "EndLine" => value.is_u64(),
+                            "AllowMultiple" | "allowMultiple" | "allow_multiple" => {
+                                value.is_boolean()
                             }
-                            "_meta" => acp_meta(value),
+                            "target"
+                            | "replacement"
+                            | "targetContent"
+                            | "target_content"
+                            | "replacementContent"
+                            | "replacement_content"
+                            | "oldText"
+                            | "newText"
+                            | "Target"
+                            | "Replacement"
+                            | "old_string"
+                            | "new_string"
+                            | "TargetContent"
+                            | "ReplacementContent" => value.is_null() || value.is_string(),
+                            "_meta" => acp_meta(value, self.red),
                             _ => false,
                         })?;
                     }
@@ -516,15 +651,19 @@ impl ParseCtx<'_> {
         let kind = req_str(tc, "kind")?;
         let inp = &tc["rawInput"];
         require(obj_all(tc, |k, v| match k {
+            "sessionUpdate" => v == "tool_call",
+            "name" => v.as_str().is_some_and(valid_acp_tool_name),
+            // The duplicated input is never a second source of authority.
+            "args" => v.is_null() || v == inp,
             "kind" | "toolCallId" => v.is_string(),
             "title" | "status" => v.is_string() || v.is_null(),
             "rawInput" | "locations" => true,
             "content" => v.is_null() || v.is_array(),
-            "_meta" => acp_meta(v),
-            "rawOutput" => v.is_string() || acp_meta(v),
+            "_meta" => acp_meta(v, self.red),
+            "rawOutput" => v.is_string() || acp_meta(v, self.red),
             _ => false,
         }))?;
-        let locations = acp_locations(tc)?;
+        let locations = acp_locations(tc, self.red)?;
         let writing = matches!(kind, "edit" | "move" | "delete");
         self.body(&mut 0, &tc.to_string())?;
         // Check the original values as well as the envelope: escaping can mask secrets.
@@ -540,7 +679,7 @@ impl ParseCtx<'_> {
         for part in tc["content"].as_array().into_iter().flatten() {
             if part["type"] == "content" {
                 require(obj_all(part, |k, v| {
-                    matches!(k, "type" | "content") || k == "_meta" && acp_meta(v)
+                    matches!(k, "type" | "content") || k == "_meta" && acp_meta(v, self.red)
                 }))?;
                 let data = &part["content"];
                 self.body(&mut total, req_str(data, "text")?)?;
@@ -548,7 +687,7 @@ impl ParseCtx<'_> {
                     data["type"] == "text"
                         && data["text"].is_string()
                         && obj_all(data, |k, v| {
-                            matches!(k, "type" | "text") || k == "_meta" && acp_meta(v)
+                            matches!(k, "type" | "text") || k == "_meta" && acp_meta(v, self.red)
                         }),
                 )?;
             } else {
@@ -581,10 +720,16 @@ impl ParseCtx<'_> {
             }
             "execute" if direct => {
                 require(locations.is_empty())?;
-                let cmd = str_any(inp, "command cmd CommandLine").ok_or(Error::Denied)?;
+                let cmd = str_any(inp, "command cmd CommandLine commandLine command_line")
+                    .ok_or(Error::Denied)?;
                 let cwd = str_any(inp, "cwd Cwd");
                 require(obj_all(inp, |k, v| match k {
-                    "command" | "cmd" | "CommandLine" => v == cmd,
+                    "command" | "cmd" | "CommandLine" | "commandLine" | "command_line" => v == cmd,
+                    "RunPersistent" => v.is_boolean(),
+                    "RequestedTerminalID" | "SandboxAllocationID" => v
+                        .as_str()
+                        .is_some_and(|s| s.len() <= 128 && s.bytes().all(|b| b.is_ascii_graphic())),
+                    "BypassSandbox" => v == false,
                     "cwd" | "Cwd" => v.is_string() && v.as_str() == cwd,
                     "WaitMsBeforeAsync" | "NotificationTimeoutSeconds" | "timeout_ms" => v.is_u64(),
                     "SafeToAutoRun" | "IsDaemon" | "Blocking" => v.is_boolean(),
@@ -797,7 +942,16 @@ impl ParseCtx<'_> {
         Ok(Operation::DirectCommand(cmd.into(), display, c, r, h))
     }
 }
-fn acp_locations(tc: &Value) -> Result<&[Value]> {
+pub(super) fn controlled_command(root: &Root, red: &Red, cmd: &str) -> Result<Operation> {
+    ParseCtx {
+        root,
+        red,
+        shell: true,
+    }
+    .parse_cmd(cmd, None)
+}
+
+fn acp_locations<'a>(tc: &'a Value, red: &Red) -> Result<&'a [Value]> {
     let Some(v) = tc.get("locations").filter(|v| !v.is_null()) else {
         return Ok(&[]);
     };
@@ -808,7 +962,7 @@ fn acp_locations(tc: &Value) -> Result<&[Value]> {
                 && obj_all(loc, |k, v| {
                     k == "path"
                         || (k == "line" && (v.is_u64() || v.is_null()))
-                        || k == "_meta" && acp_meta(v)
+                        || k == "_meta" && acp_meta(v, red)
                 }),
         )?;
     }
@@ -990,7 +1144,7 @@ fn validate_path(raw: &str, root: &Root, dot: bool) -> Result<Option<String>> {
     require(!tools::is_protected_workspace_metadata_path(rel))?;
     let bad = rel.split('/').any(|s| s.is_empty() || s.starts_with('.'));
     require(!rel.is_empty() && rel.len() <= 240 && !rel.chars().any(char::is_control) && !bad)?;
-    let j = c.join(rel);
+    let j = super::super::validate_safe_rel_path(&c, rel)?;
     check_contained(&j, &c, &sh)?;
     tools::check_ancestors_and_file(&sh, rel, dot && j.is_dir()).map_err(|_| Error::Denied)?;
     Ok(Some(rel.to_owned()))
@@ -1004,6 +1158,109 @@ mod d84_tests {
         test_runner::{RngSeed, TestRunner},
     };
     use serde_json::json;
+    #[test]
+    fn v44_agy_envelope_preserves_one_authorized_input() -> Result<()> {
+        let (_tmp, root) = fixture()?;
+        let mut red = Red::new();
+        red.register_canary("secret-marker");
+        let meta = json!({"antigravity":{"autoReview":{"mode":"auto","decision":"allow","trigger":{"type":"edit","detail":"safe"}}}});
+        let parse = |kind: &str, name: &str, args: Value| json!({"_meta":meta,"toolCall":{"_meta":meta,"kind":kind,"name":name,"toolCallId":"a","sessionUpdate":"tool_call","rawInput":args,"args":args}});
+        let op = |r: &Value| Operation::parse(r, &root, &red, true, true);
+        for (name, params) in [
+            ("group_list_members", json!({})),
+            ("group_list_tasks", json!({})),
+            ("group_create_task", json!({"title":"Build"})),
+            (
+                "group_delegate_bot",
+                json!({"task_id":"a","target_bot_id":"b","instruction":"Go"}),
+            ),
+            ("group_update_task", json!({"task_id":"a","rev":1})),
+            ("hex_session_rotate", json!({"scope":"single_bot"})),
+            ("hex_session_policy_set", json!({"threshold_pct":70})),
+        ] {
+            let tool = format!("mcp__ade__{name}");
+            let mut r = parse("other", &tool, params);
+            assert!(matches!(op(&r), Ok(Operation::Read(_))), "{name}");
+            r["toolCall"]["args"]["extra"] = json!(true);
+            assert!(op(&r).is_err());
+            r["toolCall"]["rawInput"]["extra"] = json!(true);
+            assert!(op(&r).is_err());
+        }
+        for name in [
+            "mcp__unknown__group_list_tasks",
+            "mcp__ade__apply_patch",
+            "mcp__ade__group_delete_task",
+        ] {
+            assert!(op(&parse("other", name, json!({}))).is_err());
+        }
+        assert!(
+            op(&parse(
+                "other",
+                "mcp__ade__group_create_task",
+                json!({"title":"x","linked_rel_paths":["secret-marker"]})
+            ))
+            .is_err()
+        );
+        let edit = parse(
+            "edit",
+            "write_to_file",
+            json!({"targetFile":"ok","codeContent":"ok","Classification":"code","Importance":1,"TargetLintErrorIds":["a"]}),
+        );
+        assert!(matches!(op(&edit),Ok(Operation::DirectWrite(p,_,false)) if p==["ok"]));
+        let cmd = parse(
+            "execute",
+            "run_command",
+            json!({"commandLine":"ls","RunPersistent":false,"BypassSandbox":false,"RequestedTerminalID":"term","SandboxAllocationID":"id"}),
+        );
+        assert!(op(&cmd).is_ok());
+        for (key, v) in [
+            ("BypassSandbox", json!(true)),
+            ("CommandLine", json!("rm x")),
+            ("RunPersistent", json!(1)),
+        ] {
+            let mut r = cmd.clone();
+            for k in ["args", "rawInput"] {
+                r["toolCall"][k][key] = v.clone();
+            }
+            assert!(op(&r).is_err());
+        }
+        for (key, v) in [
+            ("targetFile", json!(".hexagon/hooks.json")),
+            ("target_file", json!("other")),
+            ("ArtifactMetadata", json!({})),
+            ("TargetLintErrorIds", json!(["secret-marker"])),
+        ] {
+            let mut r = edit.clone();
+            for k in ["args", "rawInput"] {
+                r["toolCall"][k][key] = v.clone();
+            }
+            assert!(op(&r).is_err());
+        }
+        for key in ["detail", "extra"] {
+            let mut r = edit.clone();
+            r["_meta"]["antigravity"]["autoReview"]["trigger"][key] = json!(if key == "detail" {
+                "secret-marker"
+            } else {
+                "extra"
+            });
+            assert!(op(&r).is_err());
+        }
+        TestRunner::new(ProptestConfig {
+            cases: 128,
+            rng_seed: RngSeed::Fixed(0x4401),
+            failure_persistence: None,
+            ..Default::default()
+        })
+        .run(&("[a-z]{1,20}", any::<bool>()), |(suffix, is_cmd)| {
+            let mut r = if is_cmd { cmd.clone() } else { edit.clone() };
+            r["toolCall"]["args"][if is_cmd { "commandLine" } else { "targetFile" }] =
+                json!(format!("different-{suffix}"));
+            prop_assert!(op(&r).is_err());
+            Ok(())
+        })
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+        Ok(())
+    }
 
     fn fixture() -> Result<(tempfile::TempDir, Root)> {
         let tmp = tempfile::tempdir_in("/tmp")?;
@@ -1019,6 +1276,27 @@ mod d84_tests {
             dir.clone(),
         )?;
         Ok((tmp, root))
+    }
+
+    #[test]
+    fn v44_direct_command_operands_are_checked() -> Result<()> {
+        let (_tmp, root) = fixture()?;
+        std::fs::write(root.path().join("README.md"), "initial readme\n")?;
+        std::fs::write(root.path().join("multi.txt"), "line 03\nline 17\n")?;
+        // Preserve the original ADE requests as privacy negatives, including the inline script.
+        for command in [
+            "printf 'shell-modified\\n' > README.md && printf 'from-shell\\n' > shell_file.txt && /usr/bin/python3 -c 'p=\"multi.txt\"; s=open(p).read().replace(\"line 03\",\"SHELL_HUNK_A\").replace(\"line 17\",\"SHELL_HUNK_B\"); open(p,\"w\").write(s)'",
+            "printf 'shell write\\n' > shell.txt",
+        ] {
+            assert!(recheck_direct_command(command, None, &root).is_err());
+        }
+        for command in [
+            "printf '%s\\n' shell-modified > README.md",
+            "printf '%s\\n' 'shell write' > shell.txt",
+        ] {
+            recheck_direct_command(command, None, &root)?;
+        }
+        Ok(())
     }
 
     #[test]

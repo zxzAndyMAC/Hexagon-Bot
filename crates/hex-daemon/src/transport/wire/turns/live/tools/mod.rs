@@ -1312,6 +1312,87 @@ pub(super) fn before(
     Ok((Some(req), true))
 }
 
+pub(super) enum ControlledRequest {
+    Patch(patch_tool::ParsedPatch),
+    Shell(bash_tool::RunShellArgs, Risk, bool),
+}
+
+/// L1 never enters the autonomous or model-reviewed branch of the direct tool dispatcher.
+pub(super) fn execute_controlled(
+    ctx: ToolExecCtx<'_>,
+    call_id: &str,
+    request: ControlledRequest,
+    authorize: impl FnOnce(Option<SessionGrantBucket>, &dyn Fn() -> Result<()>) -> Result<()>,
+) -> Result<ToolCallExecution> {
+    let check = || {
+        require(!ctx.cancel.is_cancelled())?;
+        let root = ctx.root.clone();
+        ctx.rt.store.db.call(move |db| root.check(db))?;
+        let (name, risk, hook) = match &request {
+            ControlledRequest::Patch(p) => {
+                require(preflight_apply_patch_paths(&ctx, p))?;
+                let mut seen = std::collections::HashSet::new();
+                for op in &p.ops {
+                    require(seen.insert(op.rel_path()))?;
+                    let path = super::validate_safe_rel_path(ctx.root.path(), op.rel_path())?;
+                    require(!path.symlink_metadata().is_ok_and(|m| {
+                        !m.is_file() || std::os::unix::fs::MetadataExt::nlink(&m) > 1
+                    }))?;
+                }
+                (
+                    TOOL_APPLY_PATCH,
+                    if p.has_delete() {
+                        Risk::DestructiveMutation
+                    } else {
+                        Risk::WorkspaceWrite
+                    },
+                    false,
+                )
+            }
+            ControlledRequest::Shell(p, risk, hook) => {
+                require(ctx.private_shell(&p.command, None))?;
+                (TOOL_RUN_SHELL, *risk, *hook)
+            }
+        };
+        let (_, _, mode, verdict, allowed) = evaluate_policy(ctx.rt, ctx.active, name, risk, hook)?;
+        require(
+            allowed && mode >= CoreMode::ControlledApproval && verdict != Verdict::DenyReadOnlyPlan,
+        )?;
+        Ok::<_, Error>(())
+    };
+    check()?;
+    let mode = CoreMode::ControlledApproval;
+    let bucket = match &request {
+        ControlledRequest::Patch(p) if !p.has_delete() => {
+            Some(SessionGrantBucket::WorkspaceWriteNonDestructive)
+        }
+        ControlledRequest::Shell(p, risk, hook)
+            if is_safe_workspace_shell_for_bucket(
+                ctx.root, ctx.secret, mode, &p.command, None, *risk, *hook, false,
+            ) =>
+        {
+            Some(SessionGrantBucket::WorkspaceSafeCommand)
+        }
+        _ => None,
+    };
+    authorize(bucket, &check)?;
+    check()?;
+    match request {
+        ControlledRequest::Patch(p) => Ok(execute_apply_patch(
+            &ctx,
+            call_id,
+            &p,
+            mode,
+            if p.has_delete() {
+                PatchApproval::Human
+            } else {
+                PatchApproval::Scoped
+            },
+        )),
+        ControlledRequest::Shell(p, ..) => run_shell_with_shadow_taint(&ctx, call_id, &p),
+    }
+}
+
 /// Dispatches one of the trusted DirectLlm ADE primitives with full security gating.
 ///
 /// Called by `LiveHost::execute_tool` after `LiveTurn::http` has already dropped the HTTP

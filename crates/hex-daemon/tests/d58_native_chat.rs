@@ -743,7 +743,7 @@ case "$TMPDIR" in /private/tmp/hx-n-*) ;; *) exit 89;; esac
 recv initialize
 echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
 recv session/new
-echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"offline","models":{},"modes":{"availableModes":["plan"]}}}'
+echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"offline","models":{},"modes":{"currentModeId":"default","availableModes":["plan"]}}}'
 if test -e "$HOME/low"; then recv neon-low; else recv neon-high; fi
 echo '{"jsonrpc":"2.0","id":4,"result":{}}'
 recv session/prompt
@@ -771,7 +771,7 @@ esac
 read -r _init || exit 91
 echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
 read -r _new || exit 91
-echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"echo-sess","models":{},"modes":{"availableModes":["plan"]}}}'
+echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"echo-sess","models":{},"modes":{"currentModeId":"default","availableModes":["plan"]}}}'
 read -r model_line || exit 91
 selected=$(printf '%s' "$model_line" | sed -n 's/.*"modelId":"\([^"]*\)".*/\1/p')
 echo '{"jsonrpc":"2.0","id":4,"result":{}}'
@@ -1515,11 +1515,15 @@ while IFS= read -r line; do
       if [ -f "$count_file" ]; then n=$(( $(cat "$count_file") + 1 )); fi
       printf '%s' "$n" > "$count_file"
       tid="codex-th-$n"
-      printf '{"id":%s,"result":{"thread":{"id":"%s"}}}\n' "$id" "$tid"
+      case "$line" in *'"sandbox":"workspace-write"'*) sb='{"type":"workspaceWrite","networkAccess":false,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true}';; *) sb='{"type":"readOnly","networkAccess":false}';; esac
+      echo '{"method":"mcpServer/startupStatus/updated","params":{"name":"ade","status":"ready"}}'
+      printf '{"id":%s,"result":{"approvalsReviewer":"user","sandbox":'"$sb"',"thread":{"id":"%s"}}}\n' "$id" "$tid"
       ;;
     *'"method":"thread/resume"'*)
       tid=$(printf '%s' "$line" | sed -n 's/.*"threadId":"\([^"]*\)".*/\1/p')
-      printf '{"id":%s,"result":{"thread":{"id":"%s"}}}\n' "$id" "$tid"
+      case "$line" in *'"sandbox":"workspace-write"'*) sb='{"type":"workspaceWrite","networkAccess":false,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true}';; *) sb='{"type":"readOnly","networkAccess":false}';; esac
+      echo '{"method":"mcpServer/startupStatus/updated","params":{"name":"ade","status":"ready"}}'
+      printf '{"id":%s,"result":{"approvalsReviewer":"user","sandbox":'"$sb"',"thread":{"id":"%s"}}}\n' "$id" "$tid"
       ;;
     *'"method":"turn/start"'*)
       tid=$(printf '%s' "$line" | sed -n 's/.*"threadId":"\([^"]*\)".*/\1/p')
@@ -1567,10 +1571,10 @@ while IFS= read -r line; do
       fi
       ;;
     *'"method":"session/new"'*)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"agy-s1","models":{},"modes":{"availableModes":["plan","default"]}}}\n' "$id"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"agy-s1","models":{},"modes":{"currentModeId":"default","availableModes":["plan","default"]}}}\n' "$id"
       ;;
     *'"method":"session/load"'*)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"agy-s1","models":{},"modes":{"availableModes":["plan","default"]}}}\n' "$id"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"agy-s1","models":{},"modes":{"currentModeId":"default","availableModes":["plan","default"]}}}\n' "$id"
       ;;
     *'"method":"session/set_model"'*|*'"method":"session/set_mode"'*)
       printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"

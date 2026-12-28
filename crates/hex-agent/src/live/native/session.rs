@@ -5,54 +5,14 @@ use super::{
     *,
 };
 use hex_core::{
-    BotId, ContentDigest, SessionId, SessionPermissionMode as Mode, ToolPermissionVerdict as Verdict,
-    ToolRiskClass as Risk, sha256,
+    BotId, ContentDigest, SessionId, SessionPermissionMode as Mode,
+    ToolPermissionVerdict as Verdict, ToolRiskClass as Risk, sha256,
 };
 use std::{collections::HashSet, process::Child, time::Instant};
 use tokio::sync::mpsc;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum NativeProtocol {
-    CodexAppServer,
-    ClaudeStream,
-    GeminiAcp,
-    AgyAcp,
-    OpenCodeAcp,
-    /// Positive installation evidence for an older build only. No runtime retry.
-    LegacyCodex,
-}
-
-#[derive(Clone, PartialEq, Eq)]
-pub struct LinkedNativeRoot {
-    pub alias: String,
-    pub root: PathBuf,
-    pub identity: (u64, u64),
-    pub read_only: bool,
-}
-
-#[derive(Clone, PartialEq, Eq)]
-pub struct NativeBinding {
-    pub linked_roots: Vec<LinkedNativeRoot>,
-    pub account_home_override: Option<PathBuf>,
-    pub subject: BotId,
-    pub session: SessionId,
-    pub generation: u64,
-    pub root: PathBuf,
-    pub identity: (u64, u64),
-    pub private_home: PathBuf,
-    pub protocol: NativeProtocol,
-    pub binary: ContentDigest,
-    pub requested: Mode,
-    pub ancestor: Mode,
-    pub organization: Mode,
-    pub capability: Mode,
-    pub workspace_bound: bool,
-    pub expires: Instant,
-    /// Host-pinned local ADE stdio launcher. Never accept model-supplied config.
-    pub ade: Option<(PathBuf, ContentDigest)>,
-}
-
-mod binding;
+pub(super) mod binding;
+pub use binding::{LinkedNativeRoot, NativeBinding, NativeProtocol};
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct NativeCall {
@@ -102,6 +62,9 @@ pub trait NativeHost: Sync {
     ) -> impl Future<Output = Result<Option<NativeReceipt>>> + Send;
     fn consume(&self, receipt: NativeReceipt) -> Result<()>;
     fn finish(&self, binding: &NativeBinding, exit: Option<GroupExit>, unresolved: bool);
+    fn on_tool_observed(&self) {}
+    fn revoke_output(&self) {}
+    fn ade_not_ready(&self, _: AgentError) {}
     fn set_unresolved_direct_effects(&self, _unresolved: bool) {}
     fn on_direct_effect_settled(&self, _effect_key: &str) {}
     /// A correlated terminal tool result. Permission and turn completion are not results.
@@ -110,7 +73,9 @@ pub trait NativeHost: Sync {
     }
 }
 
-pub use super::process::{NativeMailbox, NativeReply, NativeResult, NativeSteer, NativeTurn, native_mailbox};
+pub use super::process::{
+    NativeMailbox, NativeReply, NativeResult, NativeSteer, NativeTurn, native_mailbox,
+};
 pub use super::{devin_acp, opencode_acp};
 
 struct Lease<'a, H: NativeHost> {
@@ -148,7 +113,9 @@ pub(super) struct Run<'a, H: NativeHost> {
 
 pub(super) fn identifier(v: &Value) -> Result<&str> {
     let id = acp_identifier(v)?;
-    (!id.contains(':')).then_some(id).ok_or(AgentError::InvalidFrame)
+    (!id.contains(':'))
+        .then_some(id)
+        .ok_or(AgentError::InvalidFrame)
 }
 
 pub(super) fn acp_identifier(v: &Value) -> Result<&str> {
@@ -161,8 +128,19 @@ pub(super) fn acp_identifier(v: &Value) -> Result<&str> {
 }
 
 impl<'a, H: NativeHost> Run<'a, H> {
+    pub(super) fn failed_signal<T>(&mut self, signal: &hex_core::FailureSignal) -> Result<T> {
+        use hex_core::FailureKind::*;
+        let err = match hex_core::classify_failure(signal).kind {
+            BackendUnavailable | TransientError => Unavailable,
+            RateLimited | QuotaExhausted => AgentError::Budget,
+            ContextOverflow => AgentError::TooLarge,
+            _ => AgentError::Denied,
+        };
+        self.transport_failure(err)
+    }
+
     // A terminal reply can settle the transport, never an outstanding tool.
-    pub(super) fn codex_failure<T>(&mut self, error: AgentError) -> Result<T> {
+    pub(super) fn transport_failure<T>(&mut self, error: AgentError) -> Result<T> {
         if !self.tool_observed && self.in_flight_direct_effects.is_empty() {
             // A short final token can still be buffered by the stream redactor.
             if error == Unavailable && !self.text.is_empty() {
@@ -213,7 +191,12 @@ impl<'a, H: NativeHost> Run<'a, H> {
             return Ok(None);
         };
         let risk = floor.max(classified);
-        if mode == Mode::ReadOnlyPlan && (hook || risk != Risk::ReadOnlyProbe) {
+        // A native Codex approval can lift its OS sandbox. Only the ADE host may execute L1 mutations.
+        if (mode == Mode::ReadOnlyPlan
+            || (mode == Mode::ControlledApproval
+                && self.binding().protocol == NativeProtocol::CodexAppServer))
+            && (hook || risk != Risk::ReadOnlyProbe)
+        {
             return Ok(None);
         }
         let mut verdict = mode.evaluate_tool_risk(risk, hook);
@@ -237,8 +220,10 @@ impl<'a, H: NativeHost> Run<'a, H> {
             || receipt.expires <= Instant::now()
             || receipt.expires > self.binding().expires
             || verdict == Verdict::DenyReadOnlyPlan
-            || verdict == Verdict::RequireHumanApproval && receipt.authority != NativeAuthority::Human
-            || verdict == Verdict::RequireScopedApproval && receipt.authority == NativeAuthority::Policy
+            || verdict == Verdict::RequireHumanApproval
+                && receipt.authority != NativeAuthority::Human
+            || verdict == Verdict::RequireScopedApproval
+                && receipt.authority == NativeAuthority::Policy
         {
             return Ok(None);
         }
@@ -292,8 +277,14 @@ impl<'a, H: NativeHost> Run<'a, H> {
             match protocol {
                 CodexAppServer => self.codex_turn(&mut turn).await?,
                 ClaudeStream => self.claude_turn(&turn).await?,
-                GeminiAcp | AgyAcp => self.acp_turn(&mut turn, acp.as_mut().ok_or(Denied)?).await?,
-                OpenCodeAcp => self.opencode_turn(&mut turn, oc.as_mut().ok_or(Denied)?).await?,
+                GeminiAcp | AgyAcp => {
+                    self.acp_turn(&mut turn, acp.as_mut().ok_or(Denied)?)
+                        .await?
+                }
+                OpenCodeAcp => {
+                    self.opencode_turn(&mut turn, oc.as_mut().ok_or(Denied)?)
+                        .await?
+                }
                 LegacyCodex => self.exec_turn(&turn.prompt).await?,
             }
             self.host().quiesce(self.binding(), self.turn)?;
@@ -345,7 +336,11 @@ impl Installation {
             return Err(Denied);
         }
         let spec = self.verified.as_ref().ok_or(Denied)?;
-        let home = spec.home.clone().or_else(std::env::home_dir).ok_or(Denied)?;
+        let home = spec
+            .home
+            .clone()
+            .or_else(std::env::home_dir)
+            .ok_or(Denied)?;
         let home = home.as_path();
         if binding.binary != spec.expected_sha256 || self.selection.iter().any(|a| a == "--image") {
             return Err(Denied);
@@ -380,7 +375,7 @@ impl Installation {
             trust::verify_path(home, path, *digest, None)?;
         }
         let (mut cmd, _policy) = self.persistent_command(home, &binding, resume)?;
-        if binding.protocol == CodexAppServer && binding.mode() != Mode::ReadOnlyPlan {
+        if binding.protocol == CodexAppServer && binding.mode() > Mode::ControlledApproval {
             super::codex_app_server::configure_workspace_write(&mut cmd);
         }
         cmd.env("HOME", home).env("TMPDIR", private);
@@ -430,6 +425,16 @@ impl Installation {
                 }
             } => Err(err),
         };
+        if result.is_err() && !run.text.is_empty() {
+            // Never replay an output that was still buffered by the streaming redactor.
+            if matches!(result, Err(Denied)) || run.finish_stream().is_err() {
+                host.revoke_output();
+                run.tool_observed = true;
+            }
+        }
+        if run.tool_observed {
+            host.on_tool_observed();
+        }
         let unresolved = run.lease.unresolved;
         host.set_unresolved_direct_effects(!run.in_flight_direct_effects.is_empty());
         drop(run);

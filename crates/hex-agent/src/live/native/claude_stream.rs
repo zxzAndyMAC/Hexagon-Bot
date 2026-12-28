@@ -145,6 +145,13 @@ impl<H: NativeHost> Run<'_, H> {
                     return Err(Stale);
                 }
             }
+            self.tool_observed |= event["type"] == "control_request"
+                || event["event"]["content_block"]["type"] == "tool_use"
+                || event["message"]["content"].as_array().is_some_and(|items| {
+                    items
+                        .iter()
+                        .any(|c| matches!(c["type"].as_str(), Some("tool_use" | "tool_result")))
+                });
             match event["type"].as_str() {
                 Some("control_request") => {
                     if !self.text.is_empty() {
@@ -185,7 +192,20 @@ impl<H: NativeHost> Run<'_, H> {
                         || event["subtype"] != "success"
                         || event["is_error"] != false
                     {
-                        return Err(Unavailable);
+                        if !self.id.is_empty()
+                            && event["session_id"] == self.id
+                            && event["is_error"] == true
+                        {
+                            // Do not turn a budget, policy or authentication failure into a transient outage.
+                            let status = event["api_error_status"].as_u64();
+                            let reason = match status {
+                                Some(429) => AgentError::Budget,
+                                Some(408 | 500..=599) => Unavailable,
+                                _ => Denied,
+                            };
+                            return self.transport_failure(reason);
+                        }
+                        return Err(Stale);
                     }
                     if self.text.is_empty() {
                         self.delta(&event["result"])?;

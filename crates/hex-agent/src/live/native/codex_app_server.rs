@@ -1,10 +1,18 @@
+use super::session::binding::{has_additional_permissions, is_readonly_command_actions};
 use super::{session::*, *};
 use hex_core::{SessionPermissionMode as Mode, ToolRiskClass as Risk};
 use serde_json::json;
 
 pub(super) fn configure(command: &mut Command, selection: &[String]) {
     command.args(["app-server", "--listen", "stdio://"]);
-    command.args(["--disable", "plugins", "--disable", "apps"]);
+    command.args([
+        "--disable",
+        "plugins",
+        "--disable",
+        "apps",
+        "--disable",
+        "unbounded_connection_retries",
+    ]);
     if let [flag, model, options @ ..] = selection
         && flag == "--model"
     {
@@ -27,18 +35,53 @@ pub(super) fn configure_workspace_write(command: &mut Command) {
     }
 }
 
-fn same_root(actual: &Value, expected: &Path) -> bool {
-    actual
-        .as_str()
-        .map(Path::new)
-        .is_some_and(|p| p.is_absolute() && (p == expected || p.canonicalize().is_ok_and(|real| real == expected)))
-}
-
-fn service_error(error: &Value) -> AgentError {
-    if error["codexErrorInfo"] == "contextWindowExceeded" {
-        AgentError::TooLarge
-    } else {
-        Unavailable
+// CodexErrorInfo is a tagged union. Quota, policy and credential errors are never a 503.
+pub(super) fn service_error(error: &Value) -> AgentError {
+    let info = &error["codexErrorInfo"];
+    if error["code"] == 429 || error["httpStatusCode"] == 429 {
+        return AgentError::Budget;
+    }
+    // Explicit client errors override a missing or contradictory availability tag.
+    for key in ["code", "httpStatusCode"] {
+        if let Some(status) = error.get(key).filter(|v| !v.is_null())
+            && !matches!(status.as_u64(), Some(408 | 500..=599))
+        {
+            return Denied;
+        }
+    }
+    match info.as_str() {
+        Some("contextWindowExceeded") => AgentError::TooLarge,
+        Some(
+            "sessionBudgetExceeded"
+            | "usageLimitExceeded"
+            | "rateLimitExceeded"
+            | "apiKeySpendLimitExceeded"
+            | "projectSpendLimitExceeded"
+            | "organizationSpendLimitExceeded"
+            | "gatewaySpendLimitExceeded",
+        ) => AgentError::Budget,
+        Some("modelNotFound" | "flexUnavailable" | "serverOverloaded" | "internalServerError") => {
+            Unavailable
+        }
+        None if info.is_null() => Unavailable,
+        None if info.as_object().is_some_and(|m| m.len() == 1) => {
+            for tag in [
+                "httpConnectionFailed",
+                "responseStreamConnectionFailed",
+                "responseStreamDisconnected",
+                "responseTooManyFailedAttempts",
+            ] {
+                if let Some(data) = info.get(tag).filter(|d| d.is_object()) {
+                    return match data["httpStatusCode"].as_u64() {
+                        Some(429) => AgentError::Budget,
+                        None | Some(408 | 500..=599) => Unavailable,
+                        _ => Denied,
+                    };
+                }
+            }
+            Denied
+        }
+        _ => Denied,
     }
 }
 
@@ -53,52 +96,6 @@ fn input(text: &str) -> Value {
     json!([{"type":"text","text":text,"text_elements":[]}])
 }
 
-fn obj_all(v: &Value, f: impl Fn(&str, &Value) -> bool) -> bool {
-    v.is_null() || v.as_object().is_some_and(|m| m.iter().all(|(k, x)| f(k, x)))
-}
-
-fn has_additional_permissions(v: &Value) -> bool {
-    let ea = |x: &Value| x.is_null() || x.as_array().is_some_and(Vec::is_empty);
-    !obj_all(v, |k, x| match k {
-        "fileSystem" => obj_all(x, |fk, fv| match fk {
-            "read" | "write" | "entries" => ea(fv),
-            "globScanMaxDepth" => fv.is_null(),
-            _ => false,
-        }),
-        "network" => obj_all(x, |nk, nv| nk == "enabled" && (nv.is_null() || nv == false)),
-        _ => false,
-    })
-}
-
-fn is_readonly_command_actions(params: &Value, item: &Value) -> bool {
-    let (pa, ia) = (&params["commandActions"], &item["commandActions"]);
-    if !(pa.is_null() || pa.is_array()) || !(ia.is_null() || ia.is_array()) {
-        return false;
-    }
-    if pa.as_array().is_some_and(Vec::is_empty) {
-        return false;
-    }
-    let sub = !params["approvalId"].is_null() && params["approvalId"].as_str() != Some("");
-    let pc = params["command"].as_str().filter(|s| !s.is_empty());
-    let ic = item["command"].as_str().filter(|s| !s.is_empty());
-    if pc.or(ic).is_some_and(super::gemini::status_probe) && (pc.is_none() || ic.is_none() || pc == ic) {
-        return true;
-    }
-    if sub && pa.is_null() && pc.is_some() && pc != ic {
-        return false;
-    }
-    let mut non_empty = 0usize;
-    let ok = [pa, ia]
-        .into_iter()
-        .filter_map(|v| v.as_array().filter(|a| !a.is_empty()))
-        .all(|arr| {
-            non_empty += 1;
-            arr.iter()
-                .all(|a| matches!(a["type"].as_str(), Some("read" | "listFiles" | "search")))
-        });
-    ok && non_empty > 0
-}
-
 impl<H: NativeHost> Run<'_, H> {
     fn settle_tool(&mut self, v: &Value, active: &str) -> Result<()> {
         let p = &v["params"];
@@ -109,11 +106,13 @@ impl<H: NativeHost> Run<'_, H> {
         {
             let status = p["item"]["status"].as_str();
             let exit = p["item"]["exitCode"].as_i64().unwrap_or(0);
-            if self.in_flight_direct_effects.remove(key) && status == Some("completed") && exit == 0 {
+            if self.in_flight_direct_effects.remove(key) && status == Some("completed") && exit == 0
+            {
                 self.host().on_direct_effect_settled(key);
             }
             if matches!(status, Some("completed" | "failed")) {
-                self.host().on_tool_result(key, status == Some("failed") || exit != 0)?;
+                self.host()
+                    .on_tool_result(key, status == Some("failed") || exit != 0)?;
             }
         }
         Ok(())
@@ -126,37 +125,6 @@ impl<H: NativeHost> Run<'_, H> {
         Ok(self.sequence)
     }
 
-    async fn response(&mut self, id: u64) -> Result<Value> {
-        loop {
-            let mut v = self.read().await?;
-            if v.get("method").is_some() {
-                if v.get("id").is_some() {
-                    self.send(json!({"id":v["id"],"error":{"code":-32601,"message":"Unavailable"}}))
-                        .await?;
-                }
-                continue;
-            }
-            if v["id"] != id {
-                return Err(AgentError::Incompatible);
-            }
-            if let Some(error) = v.get("error") {
-                let code = error["code"].as_i64().ok_or(AgentError::Incompatible)?;
-                if code == -32601 || !error["message"].is_string() || v.get("result").is_some() {
-                    return Err(AgentError::Incompatible);
-                }
-                let reason = service_error(&error["data"]);
-                if self.turn > 0 {
-                    return self.codex_failure(reason);
-                }
-                return Err(reason);
-            }
-            if !v["result"].is_object() {
-                return Err(AgentError::Incompatible);
-            }
-            return Ok(v["result"].take());
-        }
-    }
-
     pub(super) async fn codex_open(&mut self, resume: Option<&str>) -> Result<()> {
         let init = self
             .request(
@@ -167,24 +135,31 @@ impl<H: NativeHost> Run<'_, H> {
                 }),
             )
             .await?;
-        self.response(init).await?;
-        self.send(json!({"method":"initialized","params":{}})).await?;
+        self.codex_response(init, None).await?;
+        self.send(json!({"method":"initialized","params":{}}))
+            .await?;
         let binding = self.binding();
         let mode = binding.mode();
         let expected_approval = approval(binding);
+        let readonly = mode <= Mode::ControlledApproval;
         let mut params = json!({
             "cwd":binding.root, "approvalPolicy":expected_approval,
-            "sandbox":if mode == Mode::ReadOnlyPlan {"read-only"} else {"workspace-write"}
+            "sandbox":if readonly {"read-only"} else {"workspace-write"}
         });
-        if mode != Mode::ReadOnlyPlan {
+        if !readonly {
             params["config"]["sandbox_workspace_write"] = json!({
                 "exclude_tmpdir_env_var":true,"exclude_slash_tmp":true,"network_access":false
             });
         }
         if let Some((path, _)) = &binding.ade {
-            params["config"]["mcp_servers"] = json!({"ade":{"command":path,"args":[]}});
+            params["config"]["mcp_servers"] =
+                json!({"ade":{"command":path,"args":[],"enabled":true}});
+        }
+        if binding.workspace_bound {
+            params["approvalsReviewer"] = json!("user");
         }
         let method = if let Some(id) = resume {
+            // Resume retains the pinned thread instructions. Only the safety envelope is renewed.
             params["threadId"] = json!(id);
             "thread/resume"
         } else {
@@ -193,8 +168,13 @@ impl<H: NativeHost> Run<'_, H> {
                 .as_ref()
                 .and_then(|p| p.system_instructions.as_deref());
             if binding.workspace_bound {
+                let controlled = if mode == Mode::ControlledApproval {
+                    " This workspace is read-only. Submit edits through mcp__ade__apply_patch and commands through mcp__ade__run_shell for host approval."
+                } else {
+                    ""
+                };
                 params["developerInstructions"] = json!(format!(
-                    "{}\nDo not create, modify, rename or delete .hexagon/** workspace metadata.",
+                    "{}\nDo not create, modify, rename or delete .hexagon/** workspace metadata.{controlled}",
                     sys.unwrap_or_default()
                 ));
             } else if let Some(sys) = sys {
@@ -203,37 +183,22 @@ impl<H: NativeHost> Run<'_, H> {
             "thread/start"
         };
         let rpc = self.request(method, params).await?;
-        let result = self.response(rpc).await?;
+        // Startup may race the thread response. Keep only the last ADE status.
+        let mut startup = None;
+        let result = self.codex_response(rpc, Some(&mut startup)).await?;
         let id = identifier(&result["thread"]["id"])?;
-        let binding = self.binding();
-        if resume.is_some_and(|old| old != id)
-            || result.get("cwd").is_some_and(|v| !same_root(v, &binding.root))
-            || result.get("approvalPolicy").is_some_and(|v| *v != expected_approval)
-        {
+        if resume.is_some_and(|old| old != id) {
             return Err(Stale);
         }
-        if let Some(policy) = result.get("sandbox") {
-            let expected = binding.codex_sandbox();
-            for key in ["type", "networkAccess", "excludeTmpdirEnvVar", "excludeSlashTmp"] {
-                if policy[key] != expected[key] {
-                    return Err(Stale);
-                }
-            }
-            let allowed = expected["writableRoots"].as_array();
-            if !policy["writableRoots"].is_null() {
-                for root in policy["writableRoots"].as_array().ok_or(Stale)? {
-                    let roots = allowed.ok_or(Stale)?;
-                    if !roots
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .any(|p| same_root(root, Path::new(p)))
-                    {
-                        return Err(Stale);
-                    }
-                }
-            }
-        }
+        self.binding()
+            .verify_codex_thread(&result, &expected_approval)?;
         self.id = id.into();
+        if self.binding().ade.is_some() {
+            tokio::time::timeout(Duration::from_millis(3000), self.await_ade(startup))
+                .await
+                .unwrap_or(Err(AgentError::Timeout))
+                .inspect_err(|err| self.host().ade_not_ready(*err))?;
+        }
         Ok(())
     }
 
@@ -242,18 +207,24 @@ impl<H: NativeHost> Run<'_, H> {
             "threadId":self.id, "cwd":self.binding().root,"input":input(&turn.prompt),
             "approvalPolicy":approval(self.binding()),"sandboxPolicy":self.binding().codex_sandbox()
         });
+        if self.binding().workspace_bound {
+            params["approvalsReviewer"] = json!("user");
+        }
         turn.append_images(&mut params["input"], NativeProtocol::CodexAppServer, true)?;
         let rpc = self.request("turn/start", params).await?;
-        let result = self.response(rpc).await?;
+        let result = self.codex_response(rpc, None).await?;
         let active = identifier(&result["turn"]["id"])?;
         let mut pending: Option<(u64, String)> = None;
         let mut items = std::collections::HashMap::<String, Value>::new();
         let mut active_msg_id: Option<String> = None;
         let mut msg_boundary = false;
         let mut listen = true;
+        let mut retries = 0;
+        let mut retry_deadline = None;
         loop {
             let v = tokio::select! {
                 biased;
+                ()=async {if let Some(t)=retry_deadline {tokio::time::sleep_until(t).await}},if retry_deadline.is_some()=>return self.transport_failure(Unavailable),
                 steer = turn.steer.recv(), if listen && pending.is_none() => {
                     let Some(s) = steer else {
                         listen = false;
@@ -277,7 +248,8 @@ impl<H: NativeHost> Run<'_, H> {
             if let Err(err) = self.check() {
                 if self.binding_ok().is_ok() {
                     for _ in 0..64 {
-                        let Ok(Ok(rem)) = tokio::time::timeout(Duration::from_millis(50), self.pipe.read()).await
+                        let Ok(Ok(rem)) =
+                            tokio::time::timeout(Duration::from_millis(50), self.pipe.read()).await
                         else {
                             break;
                         };
@@ -295,14 +267,15 @@ impl<H: NativeHost> Run<'_, H> {
                 self.steering.push((name, SteerDisposition::Injected));
                 continue;
             };
-            if matches!(method, "item/started" | "item/completed") {
-                self.tool_observed |= !matches!(
-                    p["item"]["type"].as_str(),
-                    Some("userMessage" | "reasoning" | "agentMessage" | "plan")
-                );
-            }
+            self.tool_observed |= Self::codex_tool_event(method, p);
             if let Some(id) = v.get("id") {
                 self.tool_observed = true;
+                if method == "mcpServer/elicitation/request"
+                    && let Some(result) = self.ade_elicitation(p, active)
+                {
+                    self.send(json!({"id":id,"result":result})).await?;
+                    continue;
+                }
                 let is_cmd = match method {
                     "item/commandExecution/requestApproval" => true,
                     "item/fileChange/requestApproval" => false,
@@ -332,7 +305,8 @@ impl<H: NativeHost> Run<'_, H> {
                     } else {
                         Risk::CommandExec
                     };
-                    if p["threadId"] == self.id && p["turnId"] == active && no_escalation && type_ok {
+                    if p["threadId"] == self.id && p["turnId"] == active && no_escalation && type_ok
+                    {
                         self.permit_with_risk(id, &json!({"item":item,"request":v}), floor)
                             .await?
                     } else {
@@ -350,14 +324,22 @@ impl<H: NativeHost> Run<'_, H> {
                     );
                     self.in_flight_direct_effects.insert(key);
                 }
-                let decision = if approved_risk.is_some() { "accept" } else { "decline" };
-                self.send(json!({"id":id,"result":{"decision":decision}})).await?;
+                let decision = if approved_risk.is_some() {
+                    "accept"
+                } else {
+                    "decline"
+                };
+                self.send(json!({"id":id,"result":{"decision":decision}}))
+                    .await?;
             } else if method == "item/started" {
                 let item = &p["item"];
                 let kind = item["type"].as_str();
                 if p["threadId"] == self.id
                     && p["turnId"] == active
-                    && matches!(kind, Some("commandExecution" | "fileChange" | "agentMessage"))
+                    && matches!(
+                        kind,
+                        Some("commandExecution" | "fileChange" | "agentMessage")
+                    )
                     && !self.text.is_empty()
                 {
                     msg_boundary = true;
@@ -394,28 +376,34 @@ impl<H: NativeHost> Run<'_, H> {
                 self.push_delta(&p["delta"], &mut msg_boundary)?;
             } else if method == "turn/completed" {
                 if p["threadId"] != self.id || p["turn"]["id"] != active {
-                    return self.codex_failure(Stale);
+                    return self.transport_failure(Stale);
                 }
                 match p["turn"]["status"].as_str() {
                     Some("completed") => {}
-                    Some("failed" | "interrupted") => {
-                        return self.codex_failure(service_error(&p["turn"]["error"]));
+                    Some("interrupted") => return self.transport_failure(Stale),
+                    Some("failed") => {
+                        return self.transport_failure(service_error(&p["turn"]["error"]));
                     }
-                    _ => return self.codex_failure(AgentError::Incompatible),
+                    _ => return self.transport_failure(AgentError::Incompatible),
                 }
                 if let Some((_, id)) = pending {
                     self.steering.push((id, SteerDisposition::Unknown));
                 }
                 return Ok(());
             } else if method == "error" {
-                if p.get("threadId").is_some_and(|id| *id != self.id)
-                    || p.get("turnId").is_some_and(|id| *id != active)
+                if p["threadId"] != self.id
+                    || p.get("turnId")
+                        .is_none_or(|id| !id.is_null() && *id != active)
                 {
-                    return self.codex_failure(Stale);
+                    return self.transport_failure(Stale);
                 }
-                if p["willRetry"] != true {
-                    return self.codex_failure(service_error(&p["error"]));
+                let reason = service_error(&p["error"]);
+                if p["willRetry"] != true || reason != Unavailable || retries >= 3 {
+                    return self.transport_failure(reason);
                 }
+                retries += 1;
+                retry_deadline
+                    .get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_secs(15));
             }
         }
     }

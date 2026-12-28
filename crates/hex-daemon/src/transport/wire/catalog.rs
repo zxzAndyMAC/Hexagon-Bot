@@ -80,7 +80,7 @@ fn estimate(text: &str) -> u32 {
     (text.chars().count() as u32).div_ceil(4)
 }
 fn soul(markdown: String, old: Option<&Soul>) -> Result<Soul> {
-    clean_optional_catalog_text(&markdown, 8192, true)?;
+    clean_optional_catalog_text(&markdown, 32 * 1024, true)?;
     Ok(Soul {
         estimated_tokens: estimate(&markdown),
         markdown,
@@ -375,7 +375,7 @@ pub(super) fn command(db: &Connection, c: C) -> Result<A> {
                     .join("\n"),
                 SoulPolishMode::CustomInstruction { .. } => return Err(Error::Exhausted),
             };
-            clean_catalog_text(&proposed_markdown, 8192, true)?;
+            clean_catalog_text(&proposed_markdown, 32 * 1024, true)?;
             A::BotSoulPolished {
                 result: SoulPolishResult {
                     bot_id,
@@ -431,5 +431,39 @@ fn d84_seed_identity_is_created_once_and_never_reassigned() -> Result<()> {
     seed(&db)?;
     assert!(Bot::all(&db)?.is_empty());
     assert_eq!(identity()?, json(&old.bot_id)?);
+    Ok(())
+}
+
+#[test]
+fn v44_agy_catalog_preserves_hired_soul_and_reopened_readonly_mode() -> Result<()> {
+    let db = Connection::open_in_memory()?;
+    init(&db)?;
+    turns::prepare(&db)?;
+    seed(&db)?;
+    let b = Bot::all(&db)?.pop().ok_or(Error::Invalid)?;
+    let save = |markdown| {
+        command(
+            &db,
+            C::UpsertBot {
+                bot_id: Some(b.bot_id.clone()),
+                display_name: b.display_name.clone(),
+                color_token: b.color_token.clone(),
+                soul_markdown: markdown,
+                fallback_chain_id: b.fallback_chain_id.clone(),
+                tool_permissions: ToolPermissionProfile::ReadOnly,
+                default_workspace_id: None,
+                capability_overrides: None,
+                look_around: None,
+            },
+        )
+    };
+    let full = "x".repeat(32 * 1024);
+    save(full.clone())?;
+    assert!(save(format!("{full}x")).is_err());
+    let R::BotDetail { bot } = query(&db, Q::GetBot { bot_id: b.bot_id })? else {
+        return Err(Error::Invalid);
+    };
+    assert_eq!(bot.soul.markdown, full);
+    assert_eq!(bot.tool_permissions, ToolPermissionProfile::ReadOnly);
     Ok(())
 }
