@@ -7,15 +7,21 @@ import {
   MAX_STEER_ATTACHMENT_TOKENS,
   MAX_STEER_TEXT_BYTES,
   type AttachmentToken,
+  type BackendId,
   type BotId,
+  type CanonicalSessionSnapshot,
+  type ProtocolError,
+  type SafeU64,
   type SessionId,
   type SteerDisposition,
   type StreamDeltaEvent,
+  type ToolReceiptSummary,
   type TurnId,
 } from '@hexagon/protocol-ts'
 import i18n from '@/i18n'
 import { composeOutgoingMessage } from '@/lib/markdownComposer'
 import { normalizeProtocolError } from '@/transport'
+import { canAutoDrainAfterSnapshot, hasUnresolvedTrailingFailure } from './activeRunsSlice'
 import {
   createDraftPersistenceHandlers,
   readPersistedDrafts,
@@ -25,6 +31,67 @@ import { readW3Storage, writeW3Storage } from './storage'
 import type { ComposerQueueSlice, ComposerSendSnapshot, QueuedComposerMessage, SteerOutcomeRecord, W3Slice, W3SliceHost } from './w3Types'
 
 export { readPersistedDrafts, writePersistedDraft }
+
+export type QueuePausedReason = 'previous_turn_failed' | 'restored_after_restart'
+
+export interface LiveTurnSlot {
+  session_id: SessionId
+  turn_id: TurnId
+  bot_id: BotId
+  attempt_epoch: SafeU64
+  last_seq: SafeU64
+  backend_id: BackendId
+  model_id: string
+  text: string
+  reasoning: string
+  reasoning_elapsed_ms: SafeU64
+  live_tok_per_sec: number | null
+  tool_receipts: ToolReceiptSummary[]
+  status: 'streaming' | 'completed' | 'failed' | 'cancelled'
+  error: ProtocolError | null
+}
+
+export interface ComposerQueueV45Extensions {
+  queuePausedReasonBySession: Record<SessionId, QueuePausedReason | null>
+  liveTurnsBySession: Record<SessionId, Record<TurnId, LiveTurnSlot>>
+  setQueuePausedReason: (sessionId: SessionId, reason: QueuePausedReason | null) => void
+  continueQueuedMessages: (sessionId: SessionId) => Promise<boolean>
+  flushAllPendingDraftSaves: () => Promise<void>
+  onSessionQueueMutated: (sessionId: SessionId) => void
+  cancelPendingDraftSaveForRetire: (sessionId: SessionId) => Promise<void>
+  onQueuedItemRetiredBySend: (sessionId: SessionId, retiredItemId: string) => void
+  getPendingRetireQueuedItemId: (sessionId: SessionId) => string | null
+  recordInitialSnapshotHeadSeq: (sessionId: SessionId, headSeq: SafeU64) => void
+  isStaleReplayedTurnCompleted: (
+    sessionId: SessionId,
+    turnId: TurnId,
+    committedSeq: SafeU64 | null | undefined,
+  ) => boolean
+  noteWaveTurnStarted: (sessionId: SessionId, turnId: TurnId, fresh: LiveTurnSlot) => void
+  noteWaveTurnSettled: (
+    sessionId: SessionId,
+    turnId: TurnId,
+    outcome: 'completed' | 'failed' | 'cancelled',
+    opts?: { errorCode?: string | null },
+  ) => { remainingCount: number; waveHadFailure: boolean }
+  reconcileSessionQueueAfterSnapshot: (
+    sessionId: SessionId,
+    snapshot: CanonicalSessionSnapshot | null,
+    opts?: { autoDrain?: boolean; recordInitialHeadSeq?: boolean },
+  ) => void
+}
+
+export function projectPrimaryLiveTurn(
+  turns: Record<TurnId, LiveTurnSlot> | undefined,
+): LiveTurnSlot | undefined {
+  if (!turns) return undefined
+  const values = Object.values(turns)
+  if (values.length === 0) return undefined
+  for (let i = values.length - 1; i >= 0; i -= 1) {
+    if (values[i].status === 'streaming') return values[i]
+  }
+  return values[values.length - 1]
+}
 
 const MAX_PROMPT_HISTORY_PER_SESSION = 50
 const PROMPT_HISTORY_KEY = 'promptHistoryBySession'
@@ -37,19 +104,35 @@ function utf8ByteLength(text: string): number {
 export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
   set: (partial: Partial<T> | ((state: T) => Partial<T>)) => void,
   get: () => T,
-): ComposerQueueSlice {
+): ComposerQueueSlice & ComposerQueueV45Extensions {
   let qSeq = 0
   const inFlightQueueDispatch = new Set<SessionId>()
   const activeSendLockBySession = new Set<SessionId>()
   const completedTurnWhileSteeringBySession = new Map<SessionId, TurnId>()
+  const pendingRetireQueuedItemIdBySession = new Map<SessionId, string>()
+  const waveHadFailureBySession = new Map<SessionId, boolean>()
+  const initialSnapshotHeadSeqBySession = new Map<SessionId, SafeU64>()
   const nextQueueId = () => {
     qSeq += 1
     return `qmsg_${Date.now()}_${qSeq}`
   }
   const draftHandlers = createDraftPersistenceHandlers(set, get)
+  const getExt = () => get() as unknown as T & ComposerQueueV45Extensions
+
+  const setPaused = (sessionId: SessionId, reason: QueuePausedReason | null) => {
+    set((s) => {
+      const prev = (s as unknown as Partial<ComposerQueueV45Extensions>).queuePausedReasonBySession ?? {}
+      if ((prev[sessionId] ?? null) === reason) return {} as Partial<T>
+      return {
+        queuePausedReasonBySession: { ...prev, [sessionId]: reason },
+      } as unknown as Partial<T>
+    })
+  }
 
   return {
     queuedMessagesBySession: {},
+    queuePausedReasonBySession: {},
+    liveTurnsBySession: {},
     promptHistoryBySession: readW3Storage<Record<SessionId, string[]>>(PROMPT_HISTORY_KEY, {}),
     promptHistoryCursorBySession: {},
     stashedDraftBySession: {},
@@ -62,6 +145,158 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
     lastSteerOutcomeBySession: {},
     steeringInFlightBySession: {},
     ...draftHandlers,
+
+    setQueuePausedReason: setPaused,
+
+    getPendingRetireQueuedItemId: (sessionId: SessionId) =>
+      pendingRetireQueuedItemIdBySession.get(sessionId) ?? null,
+
+    recordInitialSnapshotHeadSeq: (sessionId: SessionId, headSeq: SafeU64) => {
+      initialSnapshotHeadSeqBySession.set(sessionId, headSeq)
+    },
+
+    isStaleReplayedTurnCompleted: (
+      sessionId: SessionId,
+      turnId: TurnId,
+      committedSeq: SafeU64 | null | undefined,
+    ) => {
+      const ext = getExt()
+      if (ext.liveTurnsBySession?.[sessionId]?.[turnId]) return false
+      if ((ext.liveTurns[sessionId] as LiveTurnSlot | undefined)?.turn_id === turnId) return false
+      const initHead = initialSnapshotHeadSeqBySession.get(sessionId)
+      return committedSeq != null && initHead != null && committedSeq <= initHead
+    },
+
+    noteWaveTurnStarted: (sessionId: SessionId, turnId: TurnId, fresh: LiveTurnSlot) => {
+      const prevMap = getExt().liveTurnsBySession?.[sessionId]
+      if (!prevMap || Object.keys(prevMap).length === 0) {
+        waveHadFailureBySession.set(sessionId, false)
+      }
+      set((s) => {
+        const curBySess = (s as unknown as Partial<ComposerQueueV45Extensions>).liveTurnsBySession ?? {}
+        const nextSessTurns = { ...(curBySess[sessionId] ?? {}), [turnId]: fresh }
+        const projected = projectPrimaryLiveTurn(nextSessTurns)
+        const nextLive = { ...s.liveTurns }
+        if (projected) nextLive[sessionId] = projected
+        else delete nextLive[sessionId]
+        return {
+          liveTurnsBySession: { ...curBySess, [sessionId]: nextSessTurns },
+          liveTurns: nextLive,
+          sessions: s.sessions.map((x) => (x.session_id === sessionId ? { ...x, is_running: true } : x)),
+        } as unknown as Partial<T>
+      })
+    },
+
+    noteWaveTurnSettled: (
+      sessionId: SessionId,
+      turnId: TurnId,
+      outcome: 'completed' | 'failed' | 'cancelled',
+      opts?: { errorCode?: string | null },
+    ) => {
+      if (outcome === 'failed' || outcome === 'cancelled' || opts?.errorCode === 'unknown_side_effect_in_flight') {
+        waveHadFailureBySession.set(sessionId, true)
+      }
+      let remainingCount = 0
+      set((s) => {
+        const curBySess = (s as unknown as Partial<ComposerQueueV45Extensions>).liveTurnsBySession ?? {}
+        const sessTurns = curBySess[sessionId]
+        const nextSessTurns: Record<TurnId, LiveTurnSlot> = sessTurns ? { ...sessTurns } : {}
+        delete nextSessTurns[turnId]
+        remainingCount = Object.keys(nextSessTurns).length
+        const nextBySess = { ...curBySess }
+        if (remainingCount === 0) delete nextBySess[sessionId]
+        else nextBySess[sessionId] = nextSessTurns
+        const projected = projectPrimaryLiveTurn(nextSessTurns)
+        const nextLive = { ...s.liveTurns }
+        if (projected) nextLive[sessionId] = projected
+        else if (!nextLive[sessionId] || (nextLive[sessionId] as LiveTurnSlot).turn_id === turnId) {
+          delete nextLive[sessionId]
+        }
+        return {
+          liveTurnsBySession: nextBySess,
+          liveTurns: nextLive,
+          ...(remainingCount === 0
+            ? {
+                sessions: s.sessions.map((x) =>
+                  x.session_id === sessionId ? { ...x, is_running: false } : x,
+                ),
+              }
+            : {}),
+        } as unknown as Partial<T>
+      })
+      const waveHadFailure = Boolean(waveHadFailureBySession.get(sessionId))
+      if (remainingCount === 0 && waveHadFailure && (get().queuedMessagesBySession[sessionId]?.length ?? 0) > 0) {
+        setPaused(sessionId, 'previous_turn_failed')
+      }
+      return { remainingCount, waveHadFailure }
+    },
+
+    reconcileSessionQueueAfterSnapshot: (
+      sessionId: SessionId,
+      snapshot: CanonicalSessionSnapshot | null,
+      opts?: { autoDrain?: boolean; recordInitialHeadSeq?: boolean },
+    ) => {
+      if (snapshot && opts?.recordInitialHeadSeq) {
+        initialSnapshotHeadSeqBySession.set(sessionId, snapshot.head_seq)
+      }
+      if (!snapshot) return
+      const daemonIdle = !snapshot.summary.is_running && (snapshot.active_turns?.length ?? 0) === 0
+      if (!daemonIdle) return
+      // Reconcile stale local live turns against authoritative idle daemon snapshot.
+      const ext = getExt()
+      if (ext.liveTurns[sessionId] || ext.liveTurnsBySession?.[sessionId]) {
+        set((s) => {
+          const curBySess = { ...((s as unknown as Partial<ComposerQueueV45Extensions>).liveTurnsBySession ?? {}) }
+          delete curBySess[sessionId]
+          const nextLive = { ...s.liveTurns }
+          delete nextLive[sessionId]
+          return {
+            liveTurnsBySession: curBySess,
+            liveTurns: nextLive,
+            sessions: s.sessions.map((x) =>
+              x.session_id === sessionId ? { ...x, is_running: false } : x,
+            ),
+          } as unknown as Partial<T>
+        })
+      }
+      const queuedCount = get().queuedMessagesBySession[sessionId]?.length ?? 0
+      if (queuedCount === 0) return
+      const curPaused = getExt().queuePausedReasonBySession?.[sessionId] ?? null
+      if (curPaused != null) return
+      const sessionErrCode = (
+        get() as unknown as {
+          sessionErrors?: Record<SessionId, { error?: { code?: string | null } } | null | undefined>
+        }
+      ).sessionErrors?.[sessionId]?.error?.code
+      const hadFailure =
+        Boolean(waveHadFailureBySession.get(sessionId)) ||
+        sessionErrCode === 'unknown_side_effect_in_flight' ||
+        hasUnresolvedTrailingFailure(snapshot)
+      if (hadFailure) {
+        setPaused(sessionId, 'previous_turn_failed')
+        return
+      }
+      if (
+        opts?.autoDrain &&
+        canAutoDrainAfterSnapshot({
+          snapshot,
+          queuedCount,
+          pausedReason: curPaused,
+          hasLiveTurns: false,
+          dispatchInFlight: get().isQueueDispatchInFlight(sessionId),
+          sessionErrorCode: sessionErrCode,
+          waveHadFailure: false,
+        })
+      ) {
+        void get().relayNextQueuedMessage(sessionId)
+      }
+    },
+
+    continueQueuedMessages: async (sessionId: SessionId) => {
+      waveHadFailureBySession.set(sessionId, false)
+      setPaused(sessionId, null)
+      return await get().relayNextQueuedMessage(sessionId)
+    },
 
     isQueueDispatchInFlight: (sessionId: SessionId) =>
       inFlightQueueDispatch.has(sessionId) || Boolean(get().steeringInFlightBySession[sessionId]),
@@ -86,17 +321,23 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
       inFlightQueueDispatch.clear()
       activeSendLockBySession.clear()
       completedTurnWhileSteeringBySession.clear()
+      pendingRetireQueuedItemIdBySession.clear()
     },
 
     resetComposerQueueTransient: () => {
       inFlightQueueDispatch.clear()
       activeSendLockBySession.clear()
       completedTurnWhileSteeringBySession.clear()
+      pendingRetireQueuedItemIdBySession.clear()
+      waveHadFailureBySession.clear()
+      initialSnapshotHeadSeqBySession.clear()
       draftHandlers.resetDraftPersistenceTransient()
       set({
+        queuePausedReasonBySession: {},
+        liveTurnsBySession: {},
         lastSteerOutcomeBySession: {},
         steeringInFlightBySession: {},
-      } as Partial<T>)
+      } as unknown as Partial<T>)
     },
 
     enqueueComposerMessage: (sessionId: SessionId, text: string, mentions: BotId[] = []) => {
@@ -114,15 +355,21 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
           ...s.queuedMessagesBySession,
           [sessionId]: [...(s.queuedMessagesBySession[sessionId] ?? []), item],
         },
+        draftsBySession: { ...s.draftsBySession, [sessionId]: '' },
       }) as Partial<T>)
-      get().setSessionDraft(sessionId, '')
+      if (get().client.mode === 'demo') {
+        writePersistedDraft(sessionId, '')
+      } else {
+        draftHandlers.onSessionQueueMutated(sessionId)
+      }
       return item
     },
 
     submitComposerMessage: async (sessionId: SessionId, opts?: { explicitText?: string; mentions?: BotId[] }) => {
-      // INV-V44-07: Synchronously snapshot composer state BEFORE any `await` and read authoritative
-      // store busy state (never stale React closures) so turn-boundary Enter never loses input.
+      // INV-V44-07 + INV-V45-07: Synchronously snapshot composer state BEFORE any `await` and split
+      // `isSessionExecuting` vs `hasQueuedItems` so idle sessions with residual queued items NEVER self-lock.
       const s = get()
+      const ext = getExt()
       const explicitText = opts?.explicitText
       const mentions = opts?.mentions ?? []
       const rawDraft = explicitText === undefined ? (s.draftsBySession[sessionId] ?? '') : explicitText
@@ -143,15 +390,19 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
       const isPlainTextOnly = composedText.length > 0 && attachments.length === 0 && !hasSendableRich
       const sessionRunning = Boolean(
         s.sessions.find((x) => x.session_id === sessionId)?.is_running ||
-          s.snapshots[sessionId]?.summary.is_running,
+          s.snapshots[sessionId]?.summary.is_running ||
+          (s.snapshots[sessionId]?.active_turns?.length ?? 0) > 0,
       )
-      const isBusy = Boolean(
-        s.liveTurns[sessionId] ||
+      const hasLiveTurns = Boolean(
+        s.liveTurns[sessionId] || Object.keys(ext.liveTurnsBySession?.[sessionId] ?? {}).length > 0,
+      )
+      const isSessionExecuting = Boolean(
+        hasLiveTurns ||
           s.isQueueDispatchInFlight(sessionId) ||
           activeSendLockBySession.has(sessionId) ||
-          (s.queuedMessagesBySession[sessionId]?.length ?? 0) > 0 ||
           sessionRunning,
       )
+      const hasQueuedItems = (s.queuedMessagesBySession[sessionId]?.length ?? 0) > 0
 
       const enqueuePlainText = (preserveCurrentDraft: boolean) => {
         if (!preserveCurrentDraft) {
@@ -176,11 +427,22 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
             [sessionId]: [...(cur.queuedMessagesBySession[sessionId] ?? []), item],
           },
         }) as Partial<T>)
+        draftHandlers.onSessionQueueMutated(sessionId)
         return true
       }
 
-      if (isBusy && isPlainTextOnly) {
+      if (isSessionExecuting && isPlainTextOnly) {
         return enqueuePlainText(explicitText !== undefined) ? 'queued' : 'noop'
+      }
+
+      // INV-V45-07: Idle session with residual queued items -> append FIFO, clear paused reason,
+      // and immediately drain `#1` via `relayNextQueuedMessage` (0 self-lock!).
+      if (!isSessionExecuting && hasQueuedItems && isPlainTextOnly) {
+        if (!enqueuePlainText(explicitText !== undefined)) return 'noop'
+        waveHadFailureBySession.set(sessionId, false)
+        setPaused(sessionId, null)
+        await get().relayNextQueuedMessage(sessionId)
+        return 'queued'
       }
 
       const snapshot: ComposerSendSnapshot = {
@@ -231,12 +493,19 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
     },
 
     removeQueuedMessage: (sessionId: SessionId, id: string) => {
-      set((s) => ({
-        queuedMessagesBySession: {
-          ...s.queuedMessagesBySession,
-          [sessionId]: (s.queuedMessagesBySession[sessionId] ?? []).filter((m) => m.id !== id),
-        },
-      }) as Partial<T>)
+      set((s) => {
+        const nextList = (s.queuedMessagesBySession[sessionId] ?? []).filter((m) => m.id !== id)
+        return {
+          queuedMessagesBySession: {
+            ...s.queuedMessagesBySession,
+            [sessionId]: nextList,
+          },
+        } as Partial<T>
+      })
+      if ((get().queuedMessagesBySession[sessionId]?.length ?? 0) === 0) {
+        setPaused(sessionId, null)
+      }
+      draftHandlers.onSessionQueueMutated(sessionId)
     },
 
     editQueuedMessage: (sessionId: SessionId, id: string) => {
@@ -248,8 +517,16 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
           ...s.queuedMessagesBySession,
           [sessionId]: (s.queuedMessagesBySession[sessionId] ?? []).filter((m) => m.id !== id),
         },
+        draftsBySession: { ...s.draftsBySession, [sessionId]: target.text },
       }) as Partial<T>)
-      get().setSessionDraft(sessionId, target.text)
+      if ((get().queuedMessagesBySession[sessionId]?.length ?? 0) === 0) {
+        setPaused(sessionId, null)
+      }
+      if (get().client.mode === 'demo') {
+        writePersistedDraft(sessionId, target.text)
+      } else {
+        draftHandlers.onSessionQueueMutated(sessionId)
+      }
       return target.text
     },
 
@@ -260,6 +537,7 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
       const [head, ...rest] = list
       const client = get().client
       inFlightQueueDispatch.add(sessionId)
+      setPaused(sessionId, null)
       set((s) => ({
         queuedMessagesBySession: {
           ...s.queuedMessagesBySession,
@@ -267,6 +545,9 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
         },
       }) as Partial<T>)
       try {
+        await draftHandlers.cancelPendingDraftSaveForRetire(sessionId)
+        if (get().client !== client) return false
+        pendingRetireQueuedItemIdBySession.set(sessionId, head.id)
         const ok = await get().sendMessage(sessionId, head.text, head.mentions, { isolateComposer: true })
         if (get().client !== client) return false
         if (!ok) {
@@ -276,11 +557,14 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
               [sessionId]: [head, ...(s.queuedMessagesBySession[sessionId] ?? [])],
             },
           }) as Partial<T>)
+          draftHandlers.onSessionQueueMutated(sessionId)
           get().pushToast({ tone: 'err', text: i18n.t('chat.queuedRelayFailed') })
           return false
         }
+        draftHandlers.onQueuedItemRetiredBySend(sessionId, head.id)
         return true
       } finally {
+        pendingRetireQueuedItemIdBySession.delete(sessionId)
         inFlightQueueDispatch.delete(sessionId)
       }
     },
@@ -366,6 +650,9 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
               }
             : {}),
         }) as Partial<T>)
+        if (shouldRemoveQueued) {
+          draftHandlers.onSessionQueueMutated(sessionId)
+        }
       } catch (err) {
         if (get().client === client) {
           const pe = normalizeProtocolError(err)
@@ -427,6 +714,9 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
           }) as Partial<T>)
           return false
         }
+        await draftHandlers.cancelPendingDraftSaveForRetire(sessionId)
+        if (get().client !== client) return false
+        pendingRetireQueuedItemIdBySession.set(sessionId, target.id)
         const ok = await get().sendMessage(sessionId, target.text, target.mentions, { isolateComposer: true })
         if (get().client !== client) return false
         if (!ok) {
@@ -436,11 +726,14 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
               [sessionId]: [target, ...(s.queuedMessagesBySession[sessionId] ?? [])],
             },
           }) as Partial<T>)
+          draftHandlers.onSessionQueueMutated(sessionId)
           get().pushToast({ tone: 'err', text: i18n.t('chat.queuedRelayFailed') })
           return false
         }
+        draftHandlers.onQueuedItemRetiredBySend(sessionId, target.id)
         return true
       } finally {
+        pendingRetireQueuedItemIdBySession.delete(sessionId)
         inFlightQueueDispatch.delete(sessionId)
         completedTurnWhileSteeringBySession.delete(sessionId)
         if (get().client === client) {

@@ -294,8 +294,16 @@ export async function readInlineReceiptContent(
   opts: { absPath: string | null; relPath: string | null; sessionId: SessionId | null; workspaceScopeId: WorkspaceScopeId | null; isStillValid: () => boolean },
 ): Promise<{ text: string | null; errorKey: 'inlineLoadFailed' | 'inlineTooLarge' | null }> {
   try {
+    const previewCtx =
+      opts.sessionId && opts.workspaceScopeId
+        ? { sessionId: opts.sessionId, scopeId: opts.workspaceScopeId }
+        : undefined
     const text = opts.absPath && client.readLocalPreviewFile
-      ? (await client.readLocalPreviewFile(opts.absPath)).content_utf8
+      ? (
+          previewCtx
+            ? await client.readLocalPreviewFile(opts.absPath, previewCtx)
+            : await client.readLocalPreviewFile(opts.absPath)
+        ).content_utf8
       : opts.relPath && opts.sessionId && opts.workspaceScopeId
         ? (await readWorkspaceFileChunked(client, opts.sessionId, opts.workspaceScopeId, opts.relPath, opts.isStillValid))?.contentUtf8 ?? null
         : null

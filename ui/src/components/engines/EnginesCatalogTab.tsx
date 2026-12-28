@@ -122,7 +122,7 @@ export function EnginesCatalogTab({
               data-dispatch-disabled={upstreamUnsupported ? 'true' : undefined}
               className={[
                 'flex flex-col',
-                upstreamUnsupported ? 'bg-inset opacity-75' : '',
+                upstreamUnsupported ? 'bg-inset' : '',
               ].join(' ')}
             >
               <CardHeader className="flex flex-row items-center justify-between gap-2 pb-2">

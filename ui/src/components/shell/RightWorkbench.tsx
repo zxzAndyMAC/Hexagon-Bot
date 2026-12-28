@@ -50,6 +50,7 @@ export function RightWorkbench({ clearMacTrafficLights = false }: { clearMacTraf
   const activateWorkbenchTab = useAppStore((s) => s.activateWorkbenchTab)
   const closeWorkbenchTab = useAppStore((s) => s.closeWorkbenchTab)
   const addLauncherWorkbenchTab = useAppStore((s) => s.addLauncherWorkbenchTab)
+  const sidecarOpen = useAppStore((s) => s.sidecarOpen)
   const sidecarFullWidth = useAppStore((s) => s.sidecarFullWidth)
   const toggleSidecarFullWidth = useAppStore((s) => s.toggleSidecarFullWidth)
   const toggleBrowserSidecar = useAppStore((s) => s.toggleBrowserSidecar)
@@ -366,7 +367,7 @@ export function RightWorkbench({ clearMacTrafficLights = false }: { clearMacTraf
             aria-hidden={!isBrowserActive || undefined}
             className={isBrowserActive ? 'h-full min-h-0 w-full overflow-hidden' : 'hidden'}
           >
-            <BrowserCuaSidecar />
+            <BrowserCuaSidecar isVisible={isBrowserActive && sidecarOpen} />
           </div>
         )}
         {isBrowserActive ? null : !activeTab || activeTab.kind === 'launcher' ? (

@@ -19,12 +19,20 @@ export function resolveEntityAvatarMeta(
   const stored = getCustomAvatar(customAvatars, kind, id)
   const daemonUrl = daemonAvatarHash ? avatarBlobUrlsByHash[daemonAvatarHash] : undefined
   const dataUrl = daemonUrl ?? stored?.dataUrl
-  if (!dataUrl) return undefined
-  return {
-    dataUrl,
-    shape: stored?.shape,
-    zoom: stored?.zoom,
+  if (dataUrl) {
+    return {
+      dataUrl,
+      shape: stored?.shape,
+      zoom: stored?.zoom,
+    }
   }
+  if (stored?.emoji) {
+    return {
+      emoji: stored.emoji,
+      shape: stored.shape,
+    }
+  }
+  return undefined
 }
 
 export function useEnsureAvatarHashesLoaded(hashes: (Sha256Hex | null | undefined)[]): void {

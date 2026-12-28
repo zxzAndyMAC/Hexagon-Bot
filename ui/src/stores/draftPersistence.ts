@@ -8,11 +8,21 @@ import {
   type CommandRequest, type DraftConflict, type SafeU64, type SessionDraftAttachment,
   type SessionId, type StreamDeltaEvent,
 } from '@hexagon/protocol-ts'
+import {
+  MAX_QUEUED_MESSAGE_ID_BYTES,
+  MAX_QUEUED_MESSAGE_MENTIONS,
+  MAX_QUEUED_MESSAGE_TEXT_BYTES,
+  MAX_SESSION_DRAFT_QUEUED_MESSAGES,
+  type DraftConflictV45,
+  type PersistedQueuedMessageCompat,
+  type SaveSessionDraftCommandV45,
+  type SessionDraftV45,
+} from '@/lib/v45AdditiveProtocol'
 import { revokeAttachmentObjectUrls, type RichComposerAttachment } from '@/lib/attachments'
 import { formatBytes } from '@/lib/formatBytes'
 import { generateCanonicalUuidV7 } from './workspaceWorkbenchSlice'
 import { readW3Storage, writeW3Storage } from './storage'
-import type { DraftConflictChoice, DraftSaveWarning, W3Slice, W3SliceHost } from './w3Types'
+import type { DraftConflictChoice, DraftSaveWarning, QueuedComposerMessage, W3Slice, W3SliceHost } from './w3Types'
 
 export const DRAFT_DEBOUNCE_MS = 250
 export const PERSISTED_DRAFTS_KEY = 'persistedSessionDrafts'
@@ -79,8 +89,41 @@ export function partitionDraftAttachments(attachments: readonly RichComposerAtta
   return { retainedAttachmentIds: [...retained], newAttachmentTokens: [...tokens] }
 }
 
+export function toPersistedQueuedMessages(
+  items: readonly QueuedComposerMessage[] | undefined,
+): PersistedQueuedMessageCompat[] {
+  if (!items || items.length === 0) return []
+  return items.map((m) => ({
+    id: m.id,
+    text: m.text,
+    mentions: [...m.mentions],
+    created_at_ms: m.createdAtMs,
+  }))
+}
+
+export function fromPersistedQueuedMessages(
+  sessionId: SessionId,
+  items: readonly PersistedQueuedMessageCompat[] | undefined,
+): QueuedComposerMessage[] {
+  if (!items || items.length === 0) return []
+  return items
+    .filter((q) => typeof q.id === 'string' && q.id.length > 0 && typeof q.text === 'string' && q.text.trim().length > 0)
+    .slice(0, MAX_SESSION_DRAFT_QUEUED_MESSAGES)
+    .map((q) => ({
+      id: q.id,
+      sessionId,
+      text: q.text,
+      mentions: Array.isArray(q.mentions) ? q.mentions.slice(0, MAX_QUEUED_MESSAGE_MENTIONS) : [],
+      createdAtMs: typeof q.created_at_ms === 'number' && Number.isFinite(q.created_at_ms) ? q.created_at_ms : 0,
+    }))
+}
+
 export function validateDraftForSave(
-  text: string, stashedText: string | null, tokens: readonly string[], retained: readonly string[],
+  text: string,
+  stashedText: string | null,
+  tokens: readonly string[],
+  retained: readonly string[],
+  queuedMessages: readonly PersistedQueuedMessageCompat[] = [],
 ): DraftSaveWarning | null {
   if (hasIllegalDraftControlChar(text) || (stashedText !== null && hasIllegalDraftControlChar(stashedText))) {
     return { code: 'invalid_control_chars', messageKey: 'composerDraft.invalidControlCharsWarning' }
@@ -89,7 +132,31 @@ export function validateDraftForSave(
   if (textBytes > MAX_SESSION_DRAFT_TEXT_BYTES) return { code: 'text_too_large', messageKey: 'composerDraft.textTooLargeWarning', maxBytes: MAX_SESSION_DRAFT_TEXT_BYTES }
   const stashedBytes = stashedText !== null ? draftUtf8Bytes(stashedText) : 0
   if (stashedBytes > MAX_SESSION_DRAFT_STASHED_BYTES) return { code: 'stashed_too_large', messageKey: 'composerDraft.stashedTooLargeWarning', maxBytes: MAX_SESSION_DRAFT_STASHED_BYTES }
-  if (textBytes + stashedBytes > MAX_SESSION_DRAFT_COMBINED_BYTES) return { code: 'combined_too_large', messageKey: 'composerDraft.combinedTooLargeWarning', maxBytes: MAX_SESSION_DRAFT_COMBINED_BYTES }
+  if (queuedMessages.length > MAX_SESSION_DRAFT_QUEUED_MESSAGES) {
+    return { code: 'combined_too_large', messageKey: 'composerDraft.combinedTooLargeWarning', maxBytes: MAX_SESSION_DRAFT_COMBINED_BYTES }
+  }
+  let queuedBytes = 0
+  for (const item of queuedMessages) {
+    if (
+      !item.id ||
+      draftUtf8Bytes(item.id) > MAX_QUEUED_MESSAGE_ID_BYTES ||
+      hasIllegalDraftControlChar(item.id) ||
+      hasIllegalDraftControlChar(item.text)
+    ) {
+      return { code: 'invalid_control_chars', messageKey: 'composerDraft.invalidControlCharsWarning' }
+    }
+    const itemBytes = draftUtf8Bytes(item.text)
+    if (itemBytes === 0 || itemBytes > MAX_QUEUED_MESSAGE_TEXT_BYTES) {
+      return { code: 'text_too_large', messageKey: 'composerDraft.textTooLargeWarning', maxBytes: MAX_QUEUED_MESSAGE_TEXT_BYTES }
+    }
+    if ((item.mentions?.length ?? 0) > MAX_QUEUED_MESSAGE_MENTIONS) {
+      return { code: 'combined_too_large', messageKey: 'composerDraft.combinedTooLargeWarning', maxBytes: MAX_SESSION_DRAFT_COMBINED_BYTES }
+    }
+    queuedBytes += itemBytes
+  }
+  if (textBytes + stashedBytes + queuedBytes > MAX_SESSION_DRAFT_COMBINED_BYTES) {
+    return { code: 'combined_too_large', messageKey: 'composerDraft.combinedTooLargeWarning', maxBytes: MAX_SESSION_DRAFT_COMBINED_BYTES }
+  }
   if (tokens.length + retained.length > MAX_SESSION_DRAFT_ATTACHMENTS) return { code: 'too_many_attachments', messageKey: 'composerDraft.tooManyAttachmentsWarning', maxAttachments: MAX_SESSION_DRAFT_ATTACHMENTS }
   if (tokens.some((tok) => tok.length === 0 || draftUtf8Bytes(tok) > MAX_SESSION_DRAFT_TOKEN_BYTES || hasInvalidTokenChar(tok))) {
     return { code: 'invalid_control_chars', messageKey: 'composerDraft.invalidControlCharsWarning' }
@@ -135,16 +202,19 @@ export function createDraftPersistenceHandlers<T extends W3Slice & W3SliceHost>(
   const selfWindowId = generateCanonicalUuidV7()
   const timers = new Map<SessionId, ReturnType<typeof setTimeout>>()
   const dirtyGen = new Map<SessionId, number>()
+  const saveGen = new Map<SessionId, number>()
   const hydrationSeq = new Map<SessionId, number>()
   const inFlightSave = new Map<SessionId, Promise<void>>()
   const resaveQueued = new Set<SessionId>()
   const unsyncedSessions = new Set<SessionId>()
+  const serverHadQueuedSessions = new Set<SessionId>()
   const tombstoneRebased = new Set<SessionId>()
   const pendingUserSendSessions = new Set<SessionId>()
   const sessionEpoch = new Map<SessionId, number>()
 
   const clearTimer = (sid: SessionId) => { const t = timers.get(sid); if (t !== undefined) { clearTimeout(t); timers.delete(sid) } }
   const bumpDirty = (sid: SessionId) => { dirtyGen.set(sid, (dirtyGen.get(sid) ?? 0) + 1) }
+  const bumpSaveGen = (sid: SessionId) => { saveGen.set(sid, (saveGen.get(sid) ?? 0) + 1) }
   const bumpEpoch = (sid: SessionId) => { sessionEpoch.set(sid, (sessionEpoch.get(sid) ?? 0) + 1) }
   const hasUnsavedLocalDraft = (sid: SessionId) =>
     timers.has(sid) ||
@@ -163,13 +233,30 @@ export function createDraftPersistenceHandlers<T extends W3Slice & W3SliceHost>(
   const setConflict = (sid: SessionId, conflict: DraftConflict | null) => {
     set((s) => ({ draftConflictBySession: { ...s.draftConflictBySession, [sid]: conflict } }) as Partial<T>)
   }
+  const setPausedRestored = (sid: SessionId) => {
+    set((s) => {
+      const prev = (s as unknown as { queuePausedReasonBySession?: Record<SessionId, string | null> })
+        .queuePausedReasonBySession ?? {}
+      return {
+        queuePausedReasonBySession: { ...prev, [sid]: 'restored_after_restart' },
+      } as unknown as Partial<T>
+    })
+  }
   const readDraft = (sid: SessionId) => {
     const s = get()
     const text = s.draftsBySession[sid] ?? ''
     const rawStashed = s.stashedDraftBySession[sid] ?? null
     const stashedText = rawStashed && rawStashed.length > 0 ? rawStashed : null
     const { retainedAttachmentIds, newAttachmentTokens } = partitionDraftAttachments(s.richAttachmentsBySession[sid] ?? [])
-    return { text, stashedText, retainedAttachmentIds, newAttachmentTokens, warning: validateDraftForSave(text, stashedText, newAttachmentTokens, retainedAttachmentIds) }
+    const queuedMessages = toPersistedQueuedMessages(s.queuedMessagesBySession[sid])
+    return {
+      text,
+      stashedText,
+      retainedAttachmentIds,
+      newAttachmentTokens,
+      queuedMessages,
+      warning: validateDraftForSave(text, stashedText, newAttachmentTokens, retainedAttachmentIds, queuedMessages),
+    }
   }
 
   const dispatchSave = (sid: SessionId): Promise<void> => {
@@ -178,14 +265,16 @@ export function createDraftPersistenceHandlers<T extends W3Slice & W3SliceHost>(
     if (client.mode === 'demo') return Promise.resolve()
     const existing = inFlightSave.get(sid)
     if (existing) { resaveQueued.add(sid); return existing }
-    const { text, stashedText, retainedAttachmentIds, newAttachmentTokens, warning } = readDraft(sid)
+    const { text, stashedText, retainedAttachmentIds, newAttachmentTokens, queuedMessages, warning } = readDraft(sid)
     if (warning) { setWarning(sid, warning); return Promise.resolve() }
     setWarning(sid, null)
     const epochAtStart = sessionEpoch.get(sid) ?? 0
     const dirtyAtStart = dirtyGen.get(sid) ?? 0
+    const saveGenAtStart = saveGen.get(sid) ?? 0
     const retainedAtSend = new Set(retainedAttachmentIds)
     const baseRevision: SafeU64 = get().draftRevisionBySession[sid] ?? 0
-    const cmd: Extract<CommandRequest, { op: 'save_session_draft' }> = {
+    const includeQueued = queuedMessages.length > 0 || serverHadQueuedSessions.has(sid)
+    const cmd: SaveSessionDraftCommandV45 = {
       op: 'save_session_draft',
       session_id: sid,
       text,
@@ -194,20 +283,29 @@ export function createDraftPersistenceHandlers<T extends W3Slice & W3SliceHost>(
       ...(newAttachmentTokens.length > 0 ? { attachment_tokens: newAttachmentTokens } : {}),
       ...(retainedAttachmentIds.length > 0 ? { retained_attachment_ids: retainedAttachmentIds } : {}),
       ...(stashedText !== null ? { stashed_text: stashedText } : {}),
+      ...(includeQueued ? { queued_messages: queuedMessages } : {}),
     }
     const consumed = new Set(newAttachmentTokens)
-    const cmdPromise = client.command(cmd)
+    const cmdPromise = client.command(cmd as CommandRequest)
     let task: Promise<void> | null = null
     const run = (async () => {
       try {
         const res = await cmdPromise
-        if (get().client !== client || (sessionEpoch.get(sid) ?? 0) !== epochAtStart) return
+        if (
+          get().client !== client ||
+          (sessionEpoch.get(sid) ?? 0) !== epochAtStart ||
+          (saveGen.get(sid) ?? 0) !== saveGenAtStart
+        ) {
+          return
+        }
         if (res.op === 'session_draft_conflict') {
-          const serverRev = res.conflict.server_revision ?? 0
-          const serverWriter = res.conflict.server_writer_window_id ?? ''
+          const conflictV45 = res.conflict as DraftConflictV45
+          const serverRev = conflictV45.server_revision ?? 0
+          const serverWriter = conflictV45.server_writer_window_id ?? ''
           const isEmptyServerTombstone =
-            !(res.conflict.server_text ?? '').trim() &&
-            !(res.conflict.server_stashed_text ?? '').trim() &&
+            !(conflictV45.server_text ?? '').trim() &&
+            !(conflictV45.server_stashed_text ?? '').trim() &&
+            !(conflictV45.server_queued_messages?.length) &&
             (!serverWriter || serverWriter === selfWindowId)
           if (isEmptyServerTombstone && serverRev !== baseRevision && !tombstoneRebased.has(sid)) {
             tombstoneRebased.add(sid)
@@ -224,11 +322,19 @@ export function createDraftPersistenceHandlers<T extends W3Slice & W3SliceHost>(
         }
         if (res.op !== 'session_draft_saved') { unsyncedSessions.add(sid); return }
         tombstoneRebased.delete(sid)
+        if (queuedMessages.length > 0) serverHadQueuedSessions.add(sid)
+        else serverHadQueuedSessions.delete(sid)
         setRevision(sid, res.revision ?? baseRevision + 1)
         setConflict(sid, null)
         if (consumed.size > 0 && !res.cleared) {
           const draftRes = await client.query({ op: 'get_session_draft', session_id: sid })
-          if (get().client !== client || (sessionEpoch.get(sid) ?? 0) !== epochAtStart) return
+          if (
+            get().client !== client ||
+            (sessionEpoch.get(sid) ?? 0) !== epochAtStart ||
+            (saveGen.get(sid) ?? 0) !== saveGenAtStart
+          ) {
+            return
+          }
           if (draftRes.op !== 'session_draft') { unsyncedSessions.add(sid); return }
           if (draftRes.draft?.revision != null) setRevision(sid, draftRes.draft.revision)
           const hydrated = (draftRes.draft?.attachments ?? []).map(mapSessionDraftAttachmentToRich)
@@ -243,19 +349,76 @@ export function createDraftPersistenceHandlers<T extends W3Slice & W3SliceHost>(
           if (toRevoke.length > 0) revokeAttachmentObjectUrls(toRevoke)
           if (droppedInFlight) resaveQueued.add(sid)
         }
-        if (get().client === client && (sessionEpoch.get(sid) ?? 0) === epochAtStart && (dirtyGen.get(sid) ?? 0) === dirtyAtStart && !resaveQueued.has(sid)) {
+        if (
+          get().client === client &&
+          (sessionEpoch.get(sid) ?? 0) === epochAtStart &&
+          (saveGen.get(sid) ?? 0) === saveGenAtStart &&
+          (dirtyGen.get(sid) ?? 0) === dirtyAtStart &&
+          !resaveQueued.has(sid)
+        ) {
           unsyncedSessions.delete(sid)
         }
       } catch {
-        if (get().client === client && (sessionEpoch.get(sid) ?? 0) === epochAtStart) unsyncedSessions.add(sid)
+        if (
+          get().client === client &&
+          (sessionEpoch.get(sid) ?? 0) === epochAtStart &&
+          (saveGen.get(sid) ?? 0) === saveGenAtStart
+        ) {
+          unsyncedSessions.add(sid)
+        }
       } finally {
         if (task && inFlightSave.get(sid) === task) inFlightSave.delete(sid)
-        if (get().client === client && (sessionEpoch.get(sid) ?? 0) === epochAtStart && resaveQueued.delete(sid)) void dispatchSave(sid)
+        if (
+          get().client === client &&
+          (sessionEpoch.get(sid) ?? 0) === epochAtStart &&
+          (saveGen.get(sid) ?? 0) === saveGenAtStart &&
+          resaveQueued.delete(sid)
+        ) {
+          void dispatchSave(sid)
+        }
       }
     })()
     task = run
     inFlightSave.set(sid, run)
     return run
+  }
+
+  const flushAllPendingDraftSaves = async (): Promise<void> => {
+    if (get().client.mode === 'demo') return
+    const sids = new Set<SessionId>([
+      ...timers.keys(),
+      ...unsyncedSessions.values(),
+      ...inFlightSave.keys(),
+    ])
+    if (sids.size === 0) return
+    const tasks: Promise<void>[] = []
+    for (const sid of sids) {
+      if (timers.has(sid) || unsyncedSessions.has(sid)) {
+        tasks.push(dispatchSave(sid))
+      } else {
+        const cur = inFlightSave.get(sid)
+        if (cur) tasks.push(cur)
+      }
+    }
+    await Promise.allSettled(tasks)
+  }
+
+  if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') void flushAllPendingDraftSaves()
+    }
+    const onFlushSignal = () => {
+      void flushAllPendingDraftSaves()
+    }
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    window.addEventListener('pagehide', onFlushSignal)
+    window.addEventListener('beforeunload', onFlushSignal)
+    window.addEventListener('hex://flush-drafts', onFlushSignal)
+    if ('__TAURI_INTERNALS__' in window) {
+      void import('@tauri-apps/api/event')
+        .then(({ listen }) => listen('hex://flush-drafts', onFlushSignal))
+        .catch(() => {})
+    }
   }
 
   const hydrateSessionDraft = async (sid: SessionId) => {
@@ -270,18 +433,45 @@ export function createDraftPersistenceHandlers<T extends W3Slice & W3SliceHost>(
     try {
       const res = await client.query({ op: 'get_session_draft', session_id: sid })
       if (get().client !== client || hydrationSeq.get(sid) !== seq || (dirtyGen.get(sid) ?? 0) !== startDirty || hasUnsavedLocalDraft(sid) || res.op !== 'session_draft') return
-      const draft = res.draft ?? null
+      const draft = (res.draft ?? null) as SessionDraftV45 | null
       const rev: SafeU64 = draft ? (draft.revision ?? 1) : 0
+      const hydratedQueue = fromPersistedQueuedMessages(sid, draft?.queued_messages)
+      const localQueueEmpty = (get().queuedMessagesBySession[sid]?.length ?? 0) === 0
+      const shouldHydrateQueue = hydratedQueue.length > 0 && localQueueEmpty
+      if (shouldHydrateQueue) serverHadQueuedSessions.add(sid)
       revokeAttachmentObjectUrls(get().richAttachmentsBySession[sid])
       set((s) => ({
         draftsBySession: { ...s.draftsBySession, [sid]: draft?.text ?? '' },
         stashedDraftBySession: { ...s.stashedDraftBySession, [sid]: draft?.stashed_text ?? null },
         richAttachmentsBySession: { ...s.richAttachmentsBySession, [sid]: (draft?.attachments ?? []).map(mapSessionDraftAttachmentToRich) },
+        ...(shouldHydrateQueue
+          ? {
+              queuedMessagesBySession: { ...s.queuedMessagesBySession, [sid]: hydratedQueue },
+            }
+          : {}),
         draftSaveWarningBySession: { ...s.draftSaveWarningBySession, [sid]: null },
         draftRevisionBySession: { ...s.draftRevisionBySession, [sid]: rev },
         draftConflictBySession: { ...s.draftConflictBySession, [sid]: null },
       }) as Partial<T>)
+      // INV-V45-08: Warm-restart hydration ALWAYS marks non-empty queue as paused (`restored_after_restart`),
+      // strictly 0 automatic SendMessage calls on startup.
+      if (shouldHydrateQueue) {
+        setPausedRestored(sid)
+      }
     } catch { /* non-fatal hydration error */ }
+  }
+
+  const onSessionQueueMutated = (sid: SessionId) => {
+    const s = get()
+    // INV-V45-08: Strictly 0 localStorage queue persistence.
+    if (s.client.mode === 'demo') return
+    bumpDirty(sid)
+    const { warning } = readDraft(sid)
+    clearTimer(sid)
+    if (warning) { resaveQueued.delete(sid); setWarning(sid, warning); return }
+    setWarning(sid, null)
+    // Immediate single-flight SQLite flush (delayMs = 0) on enqueue/edit/delete/reorder.
+    void dispatchSave(sid)
   }
 
   const onSessionDraftMutated = (sid: SessionId, source: 'text' | 'stash' | 'attachments' | 'blur' = 'text') => {
@@ -309,13 +499,32 @@ export function createDraftPersistenceHandlers<T extends W3Slice & W3SliceHost>(
     selfWindowId,
     hydrateSessionDraft,
     onSessionDraftMutated,
+    onSessionQueueMutated,
     flushPendingDraftSave: (sid: SessionId) =>
       get().client.mode !== 'demo' && (timers.has(sid) || unsyncedSessions.has(sid)) ? dispatchSave(sid) : Promise.resolve(),
+    flushAllPendingDraftSaves,
     prepareSessionDraftForSend: async (sid: SessionId) => {
       clearTimer(sid); resaveQueued.delete(sid)
       if (get().client.mode === 'demo') return
       bumpDirty(sid)
       while (inFlightSave.has(sid)) { resaveQueued.delete(sid); await inFlightSave.get(sid)?.catch(() => {}) }
+    },
+    cancelPendingDraftSaveForRetire: async (sid: SessionId) => {
+      clearTimer(sid); resaveQueued.delete(sid)
+      if (get().client.mode === 'demo') return
+      bumpDirty(sid)
+      bumpSaveGen(sid)
+      while (inFlightSave.has(sid)) { resaveQueued.delete(sid); await inFlightSave.get(sid)?.catch(() => {}) }
+    },
+    onQueuedItemRetiredBySend: (sid: SessionId, _retiredItemId: string) => {
+      clearTimer(sid); resaveQueued.delete(sid); unsyncedSessions.delete(sid); tombstoneRebased.delete(sid)
+      bumpDirty(sid); bumpSaveGen(sid); bumpEpoch(sid)
+      if ((get().queuedMessagesBySession[sid]?.length ?? 0) === 0) {
+        serverHadQueuedSessions.delete(sid)
+      }
+      const nextRev = (get().draftRevisionBySession[sid] ?? 0) + 1
+      setRevision(sid, nextRev)
+      setConflict(sid, null)
     },
     beginPendingUserSend: (sid: SessionId) => {
       pendingUserSendSessions.add(sid)
@@ -324,12 +533,12 @@ export function createDraftPersistenceHandlers<T extends W3Slice & W3SliceHost>(
       pendingUserSendSessions.delete(sid)
     },
     onSessionDraftSendOptimisticClear: (sid: SessionId) => {
-      clearTimer(sid); resaveQueued.delete(sid); bumpEpoch(sid)
+      clearTimer(sid); resaveQueued.delete(sid); bumpEpoch(sid); bumpSaveGen(sid)
       if (get().client.mode === 'demo') writePersistedDraft(sid, '')
       else { setWarning(sid, null); setConflict(sid, null) }
     },
     onSessionDraftSendAccepted: (sid: SessionId) => {
-      clearTimer(sid); resaveQueued.delete(sid); unsyncedSessions.delete(sid); tombstoneRebased.delete(sid); bumpEpoch(sid)
+      clearTimer(sid); resaveQueued.delete(sid); unsyncedSessions.delete(sid); tombstoneRebased.delete(sid); bumpEpoch(sid); bumpSaveGen(sid)
       setWarning(sid, null); setConflict(sid, null)
       if (get().client.mode !== 'demo' && (get().stashedDraftBySession[sid] ?? '').length > 0) onSessionDraftMutated(sid, 'stash')
     },
@@ -338,7 +547,7 @@ export function createDraftPersistenceHandlers<T extends W3Slice & W3SliceHost>(
       else onSessionDraftMutated(sid, 'text')
     },
     clearSessionDraftPersistence: (sid: SessionId) => {
-      clearTimer(sid); resaveQueued.delete(sid); unsyncedSessions.delete(sid); tombstoneRebased.delete(sid); pendingUserSendSessions.delete(sid); bumpEpoch(sid); dirtyGen.delete(sid); hydrationSeq.delete(sid)
+      clearTimer(sid); resaveQueued.delete(sid); unsyncedSessions.delete(sid); serverHadQueuedSessions.delete(sid); tombstoneRebased.delete(sid); pendingUserSendSessions.delete(sid); bumpEpoch(sid); bumpSaveGen(sid); dirtyGen.delete(sid); saveGen.delete(sid); hydrationSeq.delete(sid)
       inFlightSave.delete(sid); setWarning(sid, null); setConflict(sid, null); setRevision(sid, 0)
       if (get().client.mode === 'demo') {
         writePersistedDraft(sid, '')
@@ -347,7 +556,7 @@ export function createDraftPersistenceHandlers<T extends W3Slice & W3SliceHost>(
       }
     },
     migrateSessionDraftPersistence: (fromSid: SessionId, toSid: SessionId, carriedDraft: string) => {
-      clearTimer(fromSid); resaveQueued.delete(fromSid); unsyncedSessions.delete(fromSid); bumpEpoch(fromSid); dirtyGen.delete(fromSid); hydrationSeq.delete(fromSid)
+      clearTimer(fromSid); resaveQueued.delete(fromSid); unsyncedSessions.delete(fromSid); serverHadQueuedSessions.delete(fromSid); bumpEpoch(fromSid); bumpSaveGen(fromSid); dirtyGen.delete(fromSid); saveGen.delete(fromSid); hydrationSeq.delete(fromSid)
       setWarning(fromSid, null); setConflict(fromSid, null); setRevision(fromSid, 0)
       if (get().client.mode === 'demo') { writePersistedDraft(fromSid, ''); if (carriedDraft) writePersistedDraft(toSid, carriedDraft) }
       else if (carriedDraft) onSessionDraftMutated(toSid, 'text')
@@ -447,16 +656,25 @@ export function createDraftPersistenceHandlers<T extends W3Slice & W3SliceHost>(
 
       if (choice === 'use_latest') {
         unsyncedSessions.delete(sid)
+        const conflictV45 = conflict as DraftConflictV45
+        const serverQueue = conflictV45.server_queued_messages
+          ? fromPersistedQueuedMessages(sid, conflictV45.server_queued_messages)
+          : null
+        if (serverQueue && serverQueue.length > 0) serverHadQueuedSessions.add(sid)
         set((s) => ({
           draftsBySession: { ...s.draftsBySession, [sid]: serverText },
           stashedDraftBySession: {
             ...s.stashedDraftBySession,
             [sid]: conflict.server_stashed_text ?? null,
           },
+          ...(serverQueue !== null
+            ? { queuedMessagesBySession: { ...s.queuedMessagesBySession, [sid]: serverQueue } }
+            : {}),
           draftRevisionBySession: { ...s.draftRevisionBySession, [sid]: serverRev },
           draftConflictBySession: { ...s.draftConflictBySession, [sid]: null },
           draftSaveWarningBySession: { ...s.draftSaveWarningBySession, [sid]: null },
         }) as Partial<T>)
+        if (serverQueue && serverQueue.length > 0) setPausedRestored(sid)
         return
       }
 
@@ -477,8 +695,8 @@ export function createDraftPersistenceHandlers<T extends W3Slice & W3SliceHost>(
     },
     resetDraftPersistenceTransient: () => {
       for (const t of timers.values()) clearTimeout(t)
-      timers.clear(); dirtyGen.clear(); hydrationSeq.clear(); inFlightSave.clear()
-      resaveQueued.clear(); unsyncedSessions.clear(); tombstoneRebased.clear(); pendingUserSendSessions.clear(); sessionEpoch.clear()
+      timers.clear(); dirtyGen.clear(); saveGen.clear(); hydrationSeq.clear(); inFlightSave.clear()
+      resaveQueued.clear(); unsyncedSessions.clear(); serverHadQueuedSessions.clear(); tombstoneRebased.clear(); pendingUserSendSessions.clear(); sessionEpoch.clear()
       set({
         draftSaveWarningBySession: {},
         draftRevisionBySession: {},

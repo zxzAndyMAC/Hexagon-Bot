@@ -2,9 +2,59 @@
 // Single authoritative projection feeding ONLY the 3 existing UI surfaces:
 // 1) SidebarSessionsList, 2) GroupTasksDrawer, 3) SidebarFooterDock + Keep Awake popovers.
 // Zero 4th monitor panel, zero polling timers, zero idle wakeups when 0 runs are active.
-import type { ActiveRunEntry, SafeU64, SessionId } from '@hexagon/protocol-ts'
+import type { ActiveRunEntry, CanonicalSessionSnapshot, SafeU64, SessionId } from '@hexagon/protocol-ts'
 import type { StreamSubscriptionHandle } from '@/transport'
+import { findLastUserIndexInActiveEpoch } from './sessionEpochSlice'
 import type { W3Slice, W3SliceHost } from './w3Types'
+
+export type ActiveRunsQueuePausedReason = 'previous_turn_failed' | 'restored_after_restart' | null
+
+export function hasUnresolvedTrailingFailure(
+  snapshot: CanonicalSessionSnapshot | null | undefined,
+): boolean {
+  const entries = snapshot?.entries
+  if (!entries || entries.length === 0) return false
+  const lastUserIdx = findLastUserIndexInActiveEpoch(entries)
+  const trailing = lastUserIdx >= 0 ? entries.slice(lastUserIdx + 1) : entries.slice(-6)
+  if (trailing.length === 0) return false
+  let sawFailure = false
+  for (const entry of trailing) {
+    if (entry.kind.kind === 'assistant_message') {
+      if (entry.kind.tool_receipts.some((r) => r.status === 'outcome_unknown')) {
+        return true
+      }
+      sawFailure = false
+    } else if (entry.kind.kind === 'system_notice') {
+      if (entry.kind.code === 'unknown_side_effect_in_flight') return true
+      if (entry.kind.code && entry.kind.code.trim().length > 0) {
+        sawFailure = true
+      }
+    }
+  }
+  return sawFailure
+}
+
+export function canAutoDrainAfterSnapshot(params: {
+  snapshot: CanonicalSessionSnapshot | null | undefined
+  queuedCount: number
+  pausedReason: ActiveRunsQueuePausedReason | undefined
+  hasLiveTurns: boolean
+  dispatchInFlight: boolean
+  sessionErrorCode?: string | null
+  waveHadFailure?: boolean
+}): boolean {
+  if (params.queuedCount <= 0) return false
+  if (params.pausedReason != null) return false
+  if (params.hasLiveTurns || params.dispatchInFlight) return false
+  if (params.waveHadFailure) return false
+  if (params.sessionErrorCode === 'unknown_side_effect_in_flight') return false
+  const snap = params.snapshot
+  if (!snap) return false
+  if (snap.summary.is_running) return false
+  if ((snap.active_turns?.length ?? 0) > 0) return false
+  if (hasUnresolvedTrailingFailure(snap)) return false
+  return true
+}
 
 export interface ActiveRunsSlice {
   activeRuns: ActiveRunEntry[]
@@ -27,6 +77,80 @@ export function createActiveRunsSlice<T extends W3Slice & W3SliceHost>(
   let listSeq = 0
   let activeSub: StreamSubscriptionHandle | null = null
   let activeSubClient: unknown = null
+  let lastKnownRunSessionIds = new Set<SessionId>()
+  const pendingBackgroundDrainChecks = new Set<SessionId>()
+
+  const getQueueExt = () =>
+    get() as unknown as {
+      queuePausedReasonBySession?: Record<SessionId, ActiveRunsQueuePausedReason>
+      liveTurnsBySession?: Record<SessionId, Record<string, unknown>>
+      sessionErrors?: Record<SessionId, { error?: { code?: string | null } } | null | undefined>
+      reconcileSessionQueueAfterSnapshot?: (
+        sessionId: SessionId,
+        snapshot: CanonicalSessionSnapshot | null,
+        opts?: { autoDrain?: boolean },
+      ) => void
+    }
+
+  const scheduleBackgroundAutoDrainChecks = (
+    prevRunIds: ReadonlySet<SessionId>,
+    nextRuns: readonly ActiveRunEntry[],
+  ) => {
+    const state = get()
+    const ext = getQueueExt()
+    const nextRunIds = new Set(nextRuns.map((r) => r.session_id))
+    const queuedMap = state.queuedMessagesBySession ?? {}
+    const client = state.client
+    const epoch = runsEpoch
+
+    for (const [sid, list] of Object.entries(queuedMap)) {
+      if (!list || list.length === 0) continue
+      if (nextRunIds.has(sid)) continue
+      if (pendingBackgroundDrainChecks.has(sid)) continue
+      if (ext.queuePausedReasonBySession?.[sid] != null) continue
+      if (state.isQueueDispatchInFlight(sid)) continue
+      const hasLive =
+        Boolean(state.liveTurns[sid]) ||
+        Object.keys(ext.liveTurnsBySession?.[sid] ?? {}).length > 0
+      if (hasLive) continue
+
+      const wasRunning =
+        prevRunIds.has(sid) ||
+        Boolean(state.sessions.find((s) => s.session_id === sid)?.is_running) ||
+        Boolean(state.snapshots[sid]?.summary.is_running)
+      const isBackground = sid !== state.activeSessionId
+      if (!wasRunning && !isBackground) continue
+
+      pendingBackgroundDrainChecks.add(sid)
+      void state
+        .refreshSessionSnapshot(sid)
+        .then((snap) => {
+          if (get().client !== client || epoch !== runsEpoch) return
+          const curExt = getQueueExt()
+          if (curExt.reconcileSessionQueueAfterSnapshot) {
+            curExt.reconcileSessionQueueAfterSnapshot(sid, snap, { autoDrain: true })
+            return
+          }
+          const curState = get()
+          if (
+            canAutoDrainAfterSnapshot({
+              snapshot: snap,
+              queuedCount: curState.queuedMessagesBySession[sid]?.length ?? 0,
+              pausedReason: curExt.queuePausedReasonBySession?.[sid] ?? null,
+              hasLiveTurns: Boolean(curState.liveTurns[sid]),
+              dispatchInFlight: curState.isQueueDispatchInFlight(sid),
+              sessionErrorCode: curExt.sessionErrors?.[sid]?.error?.code ?? null,
+            })
+          ) {
+            void curState.relayNextQueuedMessage(sid)
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          pendingBackgroundDrainChecks.delete(sid)
+        })
+    }
+  }
 
   const detachSub = async () => {
     const sub = activeSub
@@ -53,10 +177,13 @@ export function createActiveRunsSlice<T extends W3Slice & W3SliceHost>(
           if (cur !== null && res.snapshot_at_ms < cur) {
             return get().activeRuns
           }
+          const prevRunIds = lastKnownRunSessionIds
+          lastKnownRunSessionIds = new Set(res.runs.map((r) => r.session_id))
           set({
             activeRuns: res.runs,
             activeRunsSnapshotAtMs: res.snapshot_at_ms,
           } as Partial<T>)
+          scheduleBackgroundAutoDrainChecks(prevRunIds, res.runs)
           return res.runs
         }
         return get().activeRuns
@@ -68,10 +195,13 @@ export function createActiveRunsSlice<T extends W3Slice & W3SliceHost>(
     applyActiveRunsChanged: (runs, snapshotAtMs) => {
       const cur = get().activeRunsSnapshotAtMs
       if (cur !== null && snapshotAtMs < cur) return
+      const prevRunIds = lastKnownRunSessionIds
+      lastKnownRunSessionIds = new Set(runs.map((r) => r.session_id))
       set({
         activeRuns: runs,
         activeRunsSnapshotAtMs: snapshotAtMs,
       } as Partial<T>)
+      scheduleBackgroundAutoDrainChecks(prevRunIds, runs)
     },
 
     subscribeActiveRuns: async () => {
@@ -120,6 +250,8 @@ export function createActiveRunsSlice<T extends W3Slice & W3SliceHost>(
     resetActiveRunsTransient: async () => {
       runsEpoch += 1
       listSeq += 1
+      lastKnownRunSessionIds = new Set()
+      pendingBackgroundDrainChecks.clear()
       set({
         activeRuns: [],
         activeRunsSnapshotAtMs: null,

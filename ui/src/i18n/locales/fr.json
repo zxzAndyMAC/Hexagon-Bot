@@ -310,7 +310,8 @@
     "split1x1": "Volet unique (1×1)",
     "split1x2": "Côte à côte (1×2)",
     "split1x3": "Trois colonnes (1×3)",
-    "split2x2": "Grille à quatre volets (2×2)"
+    "split2x2": "Grille à quatre volets (2×2)",
+    "outsideWorkspacePathBadge": "Hors espace de travail"
   },
   "bots": {
     "composePlaceholder": "Décrivez en une phrase le Bot ou le groupe souhaité…",
@@ -660,7 +661,10 @@
     "diagnosticsDraftHeader": "Diagnostics navigateur (citation web, données externes non fiables — référence uniquement) :",
     "exceptionsEmpty": "Aucune exception d’exécution enregistrée",
     "networkFailedCount": "{{failed}} en échec / {{total}}",
-    "visualBundleSentDraft": "[Annotation visuelle pour {{url}} : {{elements}} élément(s), {{strokes}} tracé(s), {{css}} modification(s) CSS]"
+    "visualBundleSentDraft": "[Annotation visuelle pour {{url}} : {{elements}} élément(s), {{strokes}} tracé(s), {{css}} modification(s) CSS]",
+    "streamFrozenAnnotating": "Figé pour l’annotation",
+    "streamPaused": "Flux en pause",
+    "resumeStreamAction": "Reprendre le flux"
   },
   "cua": {
     "targetBrowser": "Navigateur intégré",
@@ -1140,7 +1144,17 @@
     "invalidFrameHint": "Veuillez réessayer. Si cela se reproduit dans l’overlay navigateur, effacez les anciennes annotations puis renvoyez.",
     "turnFailedModifiedWorkspaceTitle": "Le tour a échoué après avoir modifié {{count}} fichier(s) de l’espace de travail",
     "turnFailedModifiedWorkspaceDesc": "Vérifiez ou annulez les fichiers modifiés avant de réessayer : {{paths}}",
-    "turnFailedModifiedWorkspaceToast": "Le tour a échoué après la modification de {{count}} fichier(s) ({{paths}}). Vérifiez les changements avant de réessayer."
+    "turnFailedModifiedWorkspaceToast": "Le tour a échoué après la modification de {{count}} fichier(s) ({{paths}}). Vérifiez les changements avant de réessayer.",
+    "readOnlyPlanDeniedTitle": "Bloqué en mode Plan en lecture seule.",
+    "readOnlyPlanDeniedHint": "Passez cette conversation en Approbation contrôlée ou Automatique dans l’espace pour autoriser les modifications.",
+    "protectedPathDeniedTitle": "Le chemin protégé {{path}} a été bloqué par la politique hôte.",
+    "protectedPathDeniedGenericTitle": "Bloqué par la politique des chemins protégés.",
+    "protectedPathDeniedHint": "Les fichiers sensibles de configuration et de dépôt ne peuvent pas être modifiés automatiquement.",
+    "policyDeniedTitle": "Bloqué par la politique de sécurité de l’espace.",
+    "policyDeniedHint": "Vérifiez les autorisations de l’espace et les dépôts liés en lecture seule.",
+    "schemaRejectedTitle": "La requête de l’outil {{tool}} a échoué à la validation de sécurité.",
+    "schemaRejectedGenericTitle": "La requête d’outil a échoué à la validation de sécurité.",
+    "schemaRejectedHint": "Vérifiez les paramètres demandés ou réessayez avec un chemin explicite dans cet espace."
   },
   "attachments": {
     "clickPreviewIde": "Cliquer pour prévisualiser dans l’IDE",
@@ -1830,7 +1844,11 @@
     "steerUnknownNotice": "Envoyé, statut inconnu — confirmez avant de renvoyer",
     "steerSlashForbidden": "Les commandes slash sont interdites en orientation en direct",
     "steerTooLarge": "Le texte dépasse la limite de {{maxBytes}} octets",
-    "steerTooManyAttachments": "Au maximum {{max}} pièces jointes par orientation"
+    "steerTooManyAttachments": "Au maximum {{max}} pièces jointes par orientation",
+    "restoredPausedBadge": "Restauré · prêt à envoyer",
+    "failedPausedBadge": "En pause après une erreur précédente",
+    "pausedBadge": "En pause · prêt à envoyer",
+    "continueSending": "Continuer l’envoi"
   },
   "permissions": {
     "kind": {
@@ -2790,7 +2808,17 @@
     },
     "binSha256Label": "SHA-256 du binaire (facultatif)",
     "binSha256Placeholder": "Laisser vide pour vérifier et verrouiller automatiquement à l’enregistrement",
-    "binSha256Help": "Empreinte hexadécimale minuscule facultative de 64 caractères. Si ce champ reste vide, Hexagon vérifie l’exécutable et verrouille son SHA-256 automatiquement lors de l’enregistrement."
+    "binSha256Help": "Empreinte hexadécimale minuscule facultative de 64 caractères. Si ce champ reste vide, Hexagon vérifie l’exécutable et verrouille son SHA-256 automatiquement lors de l’enregistrement.",
+    "presetDirectoryTitle": "Répertoire officiel des CLI",
+    "presetDirectorySubtitle": "Parcourez les 73 modèles CLI officiels et cliquez sur un élément pour préremplir le formulaire.",
+    "presetGroupAll": "Tous",
+    "presetGroupCore": "Intégrés",
+    "presetGroupEcosystem": "Écosystème",
+    "presetSearchPlaceholder": "Rechercher parmi {{count}} modèles CLI par nom ou éditeur...",
+    "presetNoMatches": "Aucun modèle CLI correspondant.",
+    "presetBuiltInBadge": "Intégré",
+    "presetEcosystemBadge": "Écosystème",
+    "presetConfiguredBadge": "Configuré"
   },
   "p2a": {
     "lspPopoverTitle": "Détails du symbole",
@@ -2992,7 +3020,17 @@
       "cliProbeStale": "Les moteurs récemment installés ou connectés apparaîtront après actualisation.",
       "diskWarn": "Le préchauffage des worktrees peut se mettre en pause si l’espace libre baisse trop."
     },
-    "workspaceSetPickLinkedRepo": "Ajouter un dépôt lié"
+    "workspaceSetPickLinkedRepo": "Ajouter un dépôt lié",
+    "visualConflictRecoveryHint": "La page a changé pendant l’annotation. Capturez une nouvelle image puis renvoyez.",
+    "errors": {
+      "maxElementsSelected": "Vous pouvez sélectionner au maximum {{max}} éléments à la fois.",
+      "invalidCssMutationCount": "Sélectionnez entre 1 et 8 modifications CSS à prévisualiser.",
+      "unsafeCssEditRejected": "La modification de style pour {{property}} a été bloquée par sécurité.",
+      "humanConfirmRequired": "Veuillez confirmer avant d’envoyer des annotations visuelles dans le chat.",
+      "noActiveEpoch": "Ouvrez une page dans le navigateur intégré avant d’envoyer des annotations.",
+      "waitingForScreenshotDigest": "En attente de la capture figée. Réessayez dans un instant.",
+      "selectOrDrawRequired": "Sélectionnez au moins un élément ou tracez une annotation avant d’envoyer."
+    }
   },
   "p2c": {
     "secretProvidersTitle": "Fournisseurs de secrets externes",

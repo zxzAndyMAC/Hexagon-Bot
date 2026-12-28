@@ -27,6 +27,7 @@ import {
   mapOverlayClickToCssPixel,
 } from '@/lib/browserViewport'
 import { readableWorkspaceName } from '@/lib/workspaceScope'
+import { formatProtocolErrorMessage } from '@/lib/formatProtocolError'
 import { Icon } from '@/components/Icon'
 import { Button } from '@/components/ui/button'
 import { IconButton } from '@/components/ui/icon-button'
@@ -115,23 +116,35 @@ const DEMO_PREVIEW_ELEMENTS: DemoPreviewElement[] = [
 
 function lifecycleBadgeMeta(
   state: BrowserSessionLifecycleState,
+  opts: {
+    annotateMode: boolean
+    screencastActive: boolean | null
+    shouldStreamLive: boolean
+    isAboutBlankOrigin: boolean
+  },
   t: (k: string) => string,
-): { dot: 'on' | 'info' | 'warn' | 'err' | 'off'; label: string } {
+): { dot: 'on' | 'info' | 'warn' | 'err' | 'off'; label: string; streamState: 'live' | 'frozen' | 'paused' | 'other' } {
   switch (state) {
     case 'ready':
-      return { dot: 'on', label: t('browser.stateReady') }
+      if (opts.annotateMode) {
+        return { dot: 'info', label: t('browser.streamFrozenAnnotating'), streamState: 'frozen' }
+      }
+      if (opts.screencastActive === false || (opts.screencastActive === null && !opts.shouldStreamLive && !opts.isAboutBlankOrigin)) {
+        return { dot: 'warn', label: t('browser.streamPaused'), streamState: 'paused' }
+      }
+      return { dot: 'on', label: t('browser.stateReady'), streamState: 'live' }
     case 'opening':
-      return { dot: 'info', label: t('browser.stateOpening') }
+      return { dot: 'info', label: t('browser.stateOpening'), streamState: 'other' }
     case 'closing':
-      return { dot: 'warn', label: t('browser.stateClosing') }
+      return { dot: 'warn', label: t('browser.stateClosing'), streamState: 'other' }
     case 'quarantined_cleanup_unconfirmed':
-      return { dot: 'err', label: t('browser.stateQuarantined') }
+      return { dot: 'err', label: t('browser.stateQuarantined'), streamState: 'other' }
     case 'closed':
-      return { dot: 'off', label: t('browser.stateClosed') }
+      return { dot: 'off', label: t('browser.stateClosed'), streamState: 'other' }
   }
 }
 
-export function BrowserCuaSidecar() {
+export function BrowserCuaSidecar({ isVisible = true }: { isVisible?: boolean } = {}) {
   const { t } = useTranslation()
   const clientMode = useAppStore((s) => s.client.mode)
   const activeSessionId = useAppStore((s) => s.activeSessionId)
@@ -149,6 +162,7 @@ export function BrowserCuaSidecar() {
   const toggleFullWidth = useAppStore((s) => s.toggleSidecarFullWidth)
   const setSidecarOpen = useAppStore((s) => s.setSidecarOpen)
   const browserLifecycle = useAppStore((s) => s.browserLifecycle)
+  const browserScreencastActive = useAppStore((s) => s.browserScreencastActive)
   const browserAttemptGen = useAppStore((s) => s.browserAttemptGen)
   const browserNavigatedInGen = useAppStore((s) => s.browserNavigatedInGen)
   const browserClosingPending = useAppStore((s) => s.browserClosingPending)
@@ -162,6 +176,7 @@ export function BrowserCuaSidecar() {
   const syncVisualDocumentEpoch = useAppStore((s) => s.syncVisualDocumentEpoch)
   const openBrowserSession = useAppStore((s) => s.openBrowserSession)
   const closeBrowserSession = useAppStore((s) => s.closeBrowserSession)
+  const setBrowserScreencastActive = useAppStore((s) => s.setBrowserScreencastActive)
   const navigateBrowser = useAppStore((s) => s.navigateBrowser)
   const captureBrowserFrame = useAppStore((s) => s.captureBrowserFrame)
   const fetchBrowserFrameBlob = useAppStore((s) => s.fetchBrowserFrameBlob)
@@ -211,8 +226,20 @@ export function BrowserCuaSidecar() {
   const [overlayTool, setOverlayTool] = useState<OverlayTool>('select')
   const [overlayTextLabel, setOverlayTextLabel] = useState('')
   const [brokenBlobUrl, setBrokenBlobUrl] = useState<string | null>(null)
+  const [documentHidden, setDocumentHidden] = useState<boolean>(
+    () => typeof document !== 'undefined' && document.visibilityState === 'hidden',
+  )
+  const prevAnnotateModeRef = useRef(false)
+  const lastScreencastKeyRef = useRef<string | null>(null)
 
   useEffect(() => registerBrowserFrameSurface(), [registerBrowserFrameSurface])
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return
+    const onVis = () => setDocumentHidden(document.visibilityState === 'hidden')
+    document.addEventListener('visibilitychange', onVis)
+    return () => document.removeEventListener('visibilitychange', onVis)
+  }, [])
 
   // Lifecycle invariant (W2-QA-FIX-UI B1):
   // - NEVER fabricate a fake session ID ('sess-browser-default' is banned by daemon UUIDv7 validation).
@@ -520,7 +547,49 @@ export function BrowserCuaSidecar() {
     setSidecarOpen(false)
   }
 
-  const lifecycleMeta = lifecycleBadgeMeta(browserLifecycle, t)
+  const trimmedOrigin = browserFrame?.origin?.trim() ?? ''
+  const isAboutBlankOrigin =
+    !browserFrame ||
+    !trimmedOrigin ||
+    trimmedOrigin === 'about:blank' ||
+    trimmedOrigin === 'null'
+  const shouldStreamLive = Boolean(
+    isReady && activeSessionId && !annotateMode && isVisible && !documentHidden && !isAboutBlankOrigin,
+  )
+
+  // INV-V45-09: Entering annotation mode on a loaded page automatically freezes a crisp PNG frame so brush/pick never drift.
+  useEffect(() => {
+    const wasAnnotating = prevAnnotateModeRef.current
+    prevAnnotateModeRef.current = annotateMode
+    if (annotateMode && !wasAnnotating && isReady && activeSessionId && !isAboutBlankOrigin) {
+      void captureBrowserFrame(activeSessionId)
+    }
+  }, [annotateMode, isReady, activeSessionId, isAboutBlankOrigin, captureBrowserFrame])
+
+  // INV-V45-10: Single declarative live-stream synchronizer:
+  // - Exiting annotation mode immediately resumes screencast
+  // - Hiding/switching away from browser tab stops screencast (0% background CPU)
+  useEffect(() => {
+    if (!isReady || !activeSessionId) {
+      lastScreencastKeyRef.current = null
+      return
+    }
+    const syncKey = `${activeSessionId}:${browserAttemptGen}:${shouldStreamLive ? '1' : '0'}`
+    if (lastScreencastKeyRef.current === syncKey) return
+    lastScreencastKeyRef.current = syncKey
+    void setBrowserScreencastActive(activeSessionId, shouldStreamLive)
+  }, [isReady, activeSessionId, browserAttemptGen, shouldStreamLive, setBrowserScreencastActive])
+
+  const lifecycleMeta = lifecycleBadgeMeta(
+    browserLifecycle,
+    {
+      annotateMode,
+      screencastActive: browserScreencastActive,
+      shouldStreamLive,
+      isAboutBlankOrigin,
+    },
+    t,
+  )
   const diagnosticIssueCount = countBrowserDiagnosticIssues(browserDiagnostics)
   const diagElements: BrowserDiagnosticsElementItem[] =
     pins.length > 0
@@ -552,12 +621,6 @@ export function BrowserCuaSidecar() {
     toastOk(t('browser.devtoolsSent'))
   }
 
-  const trimmedOrigin = browserFrame?.origin?.trim() ?? ''
-  const isAboutBlankOrigin =
-    !browserFrame ||
-    !trimmedOrigin ||
-    trimmedOrigin === 'about:blank' ||
-    trimmedOrigin === 'null'
   const headerOriginLabel =
     trimmedOrigin || (browserNavigatedInGen === browserAttemptGen ? browserUrl : 'about:blank')
   const isFrameImgBroken = Boolean(browserFrameBlobUrl && brokenBlobUrl === browserFrameBlobUrl)
@@ -810,7 +873,7 @@ export function BrowserCuaSidecar() {
           {cuaError && (
             <InlineError
               data-sidecar-cua-error
-              title={cuaError.message}
+              title={formatProtocolErrorMessage(cuaError)}
               code={cuaError.code}
               details={cuaError.details}
               actions={
@@ -863,7 +926,11 @@ export function BrowserCuaSidecar() {
             <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-sm)] bg-inset px-3 py-2 text-[12px] text-ink-2">
               <span className="flex items-center gap-1.5">
                 <Icon name="web" size={14} className="text-ink-3" />
-                <Badge variant="neutral" data-browser-lifecycle={browserLifecycle}>
+                <Badge
+                  variant="neutral"
+                  data-browser-lifecycle={browserLifecycle}
+                  data-browser-stream-state={lifecycleMeta.streamState}
+                >
                   <Dot tone={lifecycleMeta.dot} />
                   {lifecycleMeta.label}
                 </Badge>
@@ -883,6 +950,17 @@ export function BrowserCuaSidecar() {
                     <Dot tone="info" />
                     {t('browser.annotateActive')}
                   </Badge>
+                )}
+                {isReady && lifecycleMeta.streamState === 'paused' && !annotateMode && (
+                  <Button
+                    size="xs"
+                    variant="default"
+                    data-browser-resume-stream-btn
+                    onClick={() => void setBrowserScreencastActive(activeSessionId, true)}
+                  >
+                    <Icon name="refresh" size={11} />
+                    {t('browser.resumeStreamAction')}
+                  </Button>
                 )}
                 {isReady ? (
                   <Button

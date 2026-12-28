@@ -494,6 +494,12 @@ export interface ExportArtifactResult {
   file_name?: string
 }
 
+/** Optional session/workspace scope context forwarded to `hex_read_local_preview_file` (INV-V45-05). */
+export interface LocalPreviewFileContext {
+  sessionId?: SessionId
+  scopeId?: WorkspaceScopeId
+}
+
 /** D68-UI / INV-D68-03 bounded read-only local preview result (`hex_read_local_preview_file`). */
 export interface LocalPreviewFileResult {
   file_name: string
@@ -574,8 +580,8 @@ export interface HexClient {
   openExternalHttps?(url: string): Promise<void>
   /** P1-3 desktop loopback OAuth 2.1 launcher (`hex_mcp_oauth_start({ serverId, extraScopes })`). */
   startMcpOAuth?(args: McpOAuthStartArgs): Promise<McpOAuthStartOutcome>
-  /** D68-UI bounded read-only local preview file read (`hex_read_local_preview_file({ path })`). */
-  readLocalPreviewFile?(path: string): Promise<LocalPreviewFileResult>
+  /** D68-UI + INV-V45-05 bounded read-only local preview file read (`hex_read_local_preview_file`). */
+  readLocalPreviewFile?(path: string, ctx?: LocalPreviewFileContext): Promise<LocalPreviewFileResult>
   /** Wave 3.4B native zero-JS-audio voice capture & transcription invokes (`hex_voice_*` + `hex://voice-level`). */
   startVoiceCapture?(): Promise<VoiceCaptureStarted>
   stopAndTranscribeVoice?(args: VoiceStopAndTranscribeArgs): Promise<VoiceTranscriptionResult>

@@ -75,6 +75,9 @@ import { formatBytes } from './lib/formatBytes'
 import { enrichTurnFailedProtocolError, formatProtocolErrorMessage } from './lib/formatProtocolError'
 import { inlineArtifactPool } from './components/artifacts/inlineArtifactPool'
 import { createStreamDeltaCoalescer, pickPreferredDefaultBot, upsertSnapshotWithLru } from './stores/streamDeltaCoalescer'
+import type { ComposerQueueV45Extensions } from './stores/composerQueueSlice'
+import { projectPrimaryLiveTurn } from './stores/composerQueueSlice'
+import type { SendMessageCommandV45 } from './lib/v45AdditiveProtocol'
 import { resolveAuthoritativeDefaultEffort, toDaemonWireEffort } from './lib/vendorReasoning'
 import {
   isBackendDispatchReady,
@@ -348,7 +351,7 @@ function pruneInvalidOverrides(
   return changed ? next : overrides
 }
 
-export interface AppState extends ThemeSlice, Omit<W3Slice, 'reviewProposedPlan'>, BrowserCuaSlice, WorktreeGitHubSlice, AdeP0Slice, WorkbenchIdeExtensions, IdeWorkspaceSlice, GitSearchSlice, SessionEpochSlice, McpHooksSlice, AskCollabSlice, EnginesD61Slice, CodeIntelPulseSlice, VisualOverlaySlice, WorkspaceWorkbenchSlice, AccountsSecretsSlice {
+export interface AppState extends ThemeSlice, Omit<W3Slice, 'reviewProposedPlan'>, ComposerQueueV45Extensions, BrowserCuaSlice, WorktreeGitHubSlice, AdeP0Slice, WorkbenchIdeExtensions, IdeWorkspaceSlice, GitSearchSlice, SessionEpochSlice, McpHooksSlice, AskCollabSlice, EnginesD61Slice, CodeIntelPulseSlice, VisualOverlaySlice, WorkspaceWorkbenchSlice, AccountsSecretsSlice {
   // Transport & connection readiness (no undefined events; probed via protocol_info)
   client: HexClient
   connected: boolean
@@ -884,6 +887,7 @@ export const useAppStore = create<AppState>((set, get) => {
         }
       })
       if (activeSessionId && get().client === client) {
+        if (activeSessSnap) get().reconcileSessionQueueAfterSnapshot(activeSessionId, activeSessSnap, { autoDrain: true, recordInitialHeadSeq: true })
         void get().refreshAskWizards(activeSessionId, true)
         void get().refreshQuestionBubbles(activeSessionId, false)
       }
@@ -924,12 +928,12 @@ export const useAppStore = create<AppState>((set, get) => {
 
   const streamCoalescer = createStreamDeltaCoalescer((batches) => {
     set((s) => {
+      let nextBySess = s.liveTurnsBySession
       let nextLive = s.liveTurns
       for (const b of batches) {
-        const cur = nextLive[b.sessionId]
-        if (!cur || cur.turn_id !== b.turnId || b.attemptEpoch < cur.attempt_epoch) continue
-        if (nextLive === s.liveTurns) nextLive = { ...s.liveTurns }
-        nextLive[b.sessionId] = {
+        const cur = nextBySess[b.sessionId]?.[b.turnId] ?? (nextLive[b.sessionId]?.turn_id === b.turnId ? nextLive[b.sessionId] : undefined)
+        if (!cur || b.attemptEpoch < cur.attempt_epoch) continue
+        const updated: LiveTurnState = {
           ...cur,
           attempt_epoch: b.attemptEpoch,
           last_seq: b.lastSeq,
@@ -938,8 +942,12 @@ export const useAppStore = create<AppState>((set, get) => {
           reasoning_elapsed_ms: b.reasoningElapsedMs ?? cur.reasoning_elapsed_ms,
           live_tok_per_sec: b.liveTokPerSec ?? cur.live_tok_per_sec,
         }
+        if (nextBySess === s.liveTurnsBySession) nextBySess = { ...s.liveTurnsBySession }
+        nextBySess[b.sessionId] = { ...(nextBySess[b.sessionId] ?? {}), [b.turnId]: updated }
+        if (nextLive === s.liveTurns) nextLive = { ...s.liveTurns }
+        nextLive[b.sessionId] = nextLive[b.sessionId]?.turn_id === b.turnId ? updated : (projectPrimaryLiveTurn(nextBySess[b.sessionId]) ?? updated)
       }
-      return nextLive === s.liveTurns ? s : { liveTurns: nextLive }
+      return nextLive === s.liveTurns ? s : { liveTurns: nextLive, liveTurnsBySession: nextBySess }
     })
   })
 
@@ -954,7 +962,7 @@ export const useAppStore = create<AppState>((set, get) => {
     ...(createW3Slice(
       (partial) => set(partial),
       () => get(),
-    ) as W3Slice & WorkbenchIdeExtensions),
+    ) as W3Slice & WorkbenchIdeExtensions & ComposerQueueV45Extensions),
     ...browserCua.slice,
     ...worktreeGitHub,
     ...adeP0,
@@ -1121,6 +1129,8 @@ export const useAppStore = create<AppState>((set, get) => {
         activeSessionId: null,
         snapshots: {},
         liveTurns: {},
+        liveTurnsBySession: {},
+        queuePausedReasonBySession: {},
         sessionErrors: {},
         draftsBySession: client.mode === 'demo' ? readPersistedDrafts() : {},
         stashedDraftBySession: client.mode === 'demo' ? readPersistedStashedDrafts() : {},
@@ -2124,6 +2134,7 @@ export const useAppStore = create<AppState>((set, get) => {
               : s.permissionModeBySession,
           }
         })
+        get().reconcileSessionQueueAfterSnapshot(sessionId, snap, { autoDrain: true, recordInitialHeadSeq: true })
         void get().refreshAskWizards(sessionId, true)
         void get().refreshQuestionBubbles(sessionId, false)
 
@@ -2525,7 +2536,8 @@ export const useAppStore = create<AppState>((set, get) => {
     }
 
     try {
-      const res = await state.client.command({
+      const retireQueuedItemId = get().getPendingRetireQueuedItemId(sessionId)
+      const sendCmd: SendMessageCommandV45 = {
         op: 'send_message',
         session_id: sessionId,
         text,
@@ -2537,7 +2549,9 @@ export const useAppStore = create<AppState>((set, get) => {
         ...(attachmentTokens.length > 0 ? { attachment_tokens: attachmentTokens } : {}),
         ...(wireReplyTarget ? { reply_target: wireReplyTarget } : {}),
         ...(pendingDiffAnnotations.length > 0 ? { diff_annotations: pendingDiffAnnotations.map((a) => a.ref) } : {}),
-      })
+        ...(retireQueuedItemId ? { retire_queued_item_id: retireQueuedItemId } : {}),
+      }
+      const res = await state.client.command(sendCmd)
       if (res.op === 'message_accepted') {
         set((s) => ({ sessionErrors: clearSessionError(s.sessionErrors, sessionId) }))
         if (text.trim()) {
@@ -2740,13 +2754,13 @@ export const useAppStore = create<AppState>((set, get) => {
     }
 
     if (delta.kind === 'reasoning_delta' || delta.kind === 'text_delta') {
-      const existing = state.liveTurns[sessionId]
+      const existing = state.liveTurnsBySession[sessionId]?.[delta.turn_id] ?? state.liveTurns[sessionId]
       if (!existing || existing.turn_id !== delta.turn_id) return
       streamCoalescer.enqueue(delta, existing.attempt_epoch, existing.last_seq)
       return
     }
     streamCoalescer.flush(sessionId)
-    const freshLive = get().liveTurns[sessionId]
+    const freshLive = get().liveTurnsBySession[sessionId]?.[delta.turn_id] ?? get().liveTurns[sessionId]
     if (freshLive && freshLive.turn_id === delta.turn_id) {
       if (delta.attempt_epoch < freshLive.attempt_epoch) return
       if (delta.attempt_epoch === freshLive.attempt_epoch && delta.seq <= freshLive.last_seq) return
@@ -2771,10 +2785,7 @@ export const useAppStore = create<AppState>((set, get) => {
           status: 'streaming',
           error: null,
         }
-        set((s) => ({
-          liveTurns: { ...s.liveTurns, [sessionId]: fresh },
-          sessions: s.sessions.map((x) => (x.session_id === sessionId ? { ...x, is_running: true } : x)),
-        }))
+        get().noteWaveTurnStarted(sessionId, delta.turn_id, fresh)
         get().dismissSteerOutcome(sessionId)
         get().clearCompletedWhileSteering(sessionId)
         break
@@ -2784,7 +2795,7 @@ export const useAppStore = create<AppState>((set, get) => {
         let shouldBumpTree = false
         let transitionedToPendingApproval = false
         set((s) => {
-          const cur = s.liveTurns[sessionId]
+          const cur = s.liveTurnsBySession[sessionId]?.[delta.turn_id] ?? s.liveTurns[sessionId]
           if (!cur || cur.turn_id !== delta.turn_id) return s
           if (delta.attempt_epoch < cur.attempt_epoch) return s
           const idx = cur.tool_receipts.findIndex((r) => r.call_id === delta.receipt.call_id)
@@ -2812,16 +2823,11 @@ export const useAppStore = create<AppState>((set, get) => {
           const receipts = [...cur.tool_receipts]
           if (idx >= 0) receipts[idx] = delta.receipt
           else receipts.push(delta.receipt)
+          const updatedTurn = { ...cur, attempt_epoch: delta.attempt_epoch, last_seq: delta.seq, tool_receipts: receipts }
+          const nextSessTurns = { ...(s.liveTurnsBySession[sessionId] ?? {}), [delta.turn_id]: updatedTurn }
           return {
-            liveTurns: {
-              ...s.liveTurns,
-              [sessionId]: {
-                ...cur,
-                attempt_epoch: delta.attempt_epoch,
-                last_seq: delta.seq,
-                tool_receipts: receipts,
-              },
-            },
+            liveTurnsBySession: { ...s.liveTurnsBySession, [sessionId]: nextSessTurns },
+            liveTurns: s.liveTurns[sessionId]?.turn_id === delta.turn_id ? { ...s.liveTurns, [sessionId]: updatedTurn } : s.liveTurns,
           }
         })
         if (shouldBumpTree) {
@@ -2836,8 +2842,9 @@ export const useAppStore = create<AppState>((set, get) => {
       }
 
       case 'turn_completed': {
+        if (get().isStaleReplayedTurnCompleted(sessionId, delta.turn_id, delta.committed_seq)) break
         const blockedByInFlightDispatch = get().isQueueDispatchInFlight(sessionId)
-        const currentLive = get().liveTurns[sessionId]
+        const currentLive = get().liveTurnsBySession[sessionId]?.[delta.turn_id] ?? get().liveTurns[sessionId]
         const matchesActiveLive = !currentLive || currentLive.turn_id === delta.turn_id
         if (blockedByInFlightDispatch && matchesActiveLive) {
           get().markTurnCompletedWhileSteering(sessionId, delta.turn_id)
@@ -2847,37 +2854,32 @@ export const useAppStore = create<AppState>((set, get) => {
           const ws = st.snapshots[sessionId]?.summary.workspace ?? st.sessions.find((x) => x.session_id === sessionId)?.workspace
           if (ws && ws.kind !== 'unbound') st.bumpWorkspaceTreeVersion(ws.scope_id)
         }
-        set((s) => {
-          const activeLive = s.liveTurns[sessionId]
-          if (activeLive && activeLive.turn_id !== delta.turn_id) return s
-          const sessions = s.sessions.map((x) =>
-            x.session_id === sessionId ? { ...x, is_running: false } : x,
-          )
-          const nextSessionErrors = clearSessionError(s.sessionErrors, sessionId)
-          if (blockedByInFlightDispatch) {
-            const nextLive = { ...s.liveTurns }
-            delete nextLive[sessionId]
-            return { liveTurns: nextLive, sessions, sessionErrors: nextSessionErrors }
-          }
-          return {
-            sessions,
-            sessionErrors: nextSessionErrors,
-            ...(activeLive
-              ? {
-                  liveTurns: {
-                    ...s.liveTurns,
-                    [sessionId]: { ...activeLive, status: 'completed' },
-                  },
-                }
-              : {}),
-          }
-        })
+        if (blockedByInFlightDispatch) {
+          get().noteWaveTurnSettled(sessionId, delta.turn_id, 'completed')
+          set((s) => ({ sessionErrors: clearSessionError(s.sessionErrors, sessionId) }))
+        } else {
+          set((s) => {
+            const activeTurn = s.liveTurnsBySession[sessionId]?.[delta.turn_id] ?? (s.liveTurns[sessionId]?.turn_id === delta.turn_id ? s.liveTurns[sessionId] : undefined)
+            const nextSessTurns = activeTurn ? { ...(s.liveTurnsBySession[sessionId] ?? {}), [delta.turn_id]: { ...activeTurn, status: 'completed' as const } } : s.liveTurnsBySession[sessionId]
+            const anyStreaming = Object.values(nextSessTurns ?? {}).some((t) => t.status === 'streaming')
+            return {
+              sessions: anyStreaming ? s.sessions : s.sessions.map((x) => (x.session_id === sessionId ? { ...x, is_running: false } : x)),
+              sessionErrors: clearSessionError(s.sessionErrors, sessionId),
+              ...(nextSessTurns ? { liveTurnsBySession: { ...s.liveTurnsBySession, [sessionId]: nextSessTurns } } : {}),
+              ...(activeTurn && s.liveTurns[sessionId]?.turn_id === delta.turn_id
+                ? { liveTurns: { ...s.liveTurns, [sessionId]: { ...activeTurn, status: 'completed' as const } } }
+                : {}),
+            }
+          })
+        }
         const expectedClient = get().client
+        let latestSnap: CanonicalSessionSnapshot | null = null
         void get()
           .refreshSessionSnapshot(sessionId)
           .then((snap) => {
-            if (get().client !== expectedClient) return
-            const stillAwaitingTurn = get().liveTurns[sessionId]?.turn_id === delta.turn_id
+            latestSnap = snap
+            if (get().client !== expectedClient) return undefined
+            const stillAwaitingTurn = Boolean(get().liveTurnsBySession[sessionId]?.[delta.turn_id] ?? (get().liveTurns[sessionId]?.turn_id === delta.turn_id))
             const hasCommittedEntry =
               snap != null &&
               snap.entries.some(
@@ -2890,27 +2892,16 @@ export const useAppStore = create<AppState>((set, get) => {
               !hasCommittedEntry &&
               ((delta.committed_seq != null && snap.head_seq < delta.committed_seq) || snap.truncated)
             if (stillAwaitingTurn && missingCommittedTurn) {
-              return get().refreshSessionSnapshot(sessionId)
+              return get().refreshSessionSnapshot(sessionId).then((s2) => { latestSnap = s2 ?? latestSnap })
             }
             return undefined
           })
           .catch(() => undefined)
           .finally(() => {
             if (get().client !== expectedClient) return
-            set((s) => {
-              if (s.liveTurns[sessionId]?.turn_id !== delta.turn_id) return s
-              const nextLive = { ...s.liveTurns }
-              delete nextLive[sessionId]
-              return { liveTurns: nextLive }
-            })
-            // D42-1 / B1: Auto-relay next queued message once active turn completes, guarded against concurrent steer/relay.
-            if (
-              !blockedByInFlightDispatch &&
-              (get().queuedMessagesBySession[sessionId]?.length ?? 0) > 0 &&
-              !get().liveTurns[sessionId] &&
-              !get().isQueueDispatchInFlight(sessionId)
-            ) {
-              void get().relayNextQueuedMessage(sessionId)
+            const { remainingCount, waveHadFailure } = get().noteWaveTurnSettled(sessionId, delta.turn_id, 'completed')
+            if (!blockedByInFlightDispatch && remainingCount === 0 && !waveHadFailure) {
+              get().reconcileSessionQueueAfterSnapshot(sessionId, latestSnap ?? get().snapshots[sessionId] ?? null, { autoDrain: true })
             }
           })
         break
@@ -2918,7 +2909,8 @@ export const useAppStore = create<AppState>((set, get) => {
 
       case 'turn_failed': {
         const currentState = get()
-        const isLiveMatchingTurn = currentState.liveTurns[sessionId]?.turn_id === delta.turn_id
+        const activeLive = currentState.liveTurnsBySession[sessionId]?.[delta.turn_id] ?? (currentState.liveTurns[sessionId]?.turn_id === delta.turn_id ? currentState.liveTurns[sessionId] : undefined)
+        const isLiveMatchingTurn = Boolean(activeLive)
         if (!isLiveMatchingTurn && hasAssistantAfterLastUser(currentState.snapshots[sessionId])) {
           break
         }
@@ -2939,7 +2931,6 @@ export const useAppStore = create<AppState>((set, get) => {
         const failedWs = currentState.snapshots[sessionId]?.summary.workspace ?? currentState.sessions.find((x) => x.session_id === sessionId)?.workspace
         if (failedWs && failedWs.kind !== 'unbound') currentState.bumpWorkspaceTreeVersion(failedWs.scope_id)
         get().clearCompletedWhileSteering(sessionId)
-        const activeLive = currentState.liveTurns[sessionId]
         const fallbackSlot =
           currentState.overrideBackendBySession[sessionId] ??
           currentState.fallbackChains.find(
@@ -2950,23 +2941,13 @@ export const useAppStore = create<AppState>((set, get) => {
           modelId: activeLive?.model_id ?? fallbackSlot?.model_id,
           committedToolCount: activeLive?.tool_receipts.filter((r) => r.status === 'committed').length ?? 0,
         })
-        set((s) => {
-          const nextLive = { ...s.liveTurns }
-          delete nextLive[sessionId]
-          return {
-            liveTurns: nextLive,
-            sessionErrors: {
-              ...s.sessionErrors,
-              [sessionId]: {
-                session_id: sessionId,
-                turn_id: delta.turn_id,
-                bot_id: delta.bot_id,
-                error: enrichedError,
-              },
-            },
-            sessions: s.sessions.map((x) => (x.session_id === sessionId ? { ...x, is_running: false } : x)),
-          }
-        })
+        get().noteWaveTurnSettled(sessionId, delta.turn_id, 'failed', { errorCode: delta.error.code })
+        set((s) => ({
+          sessionErrors: {
+            ...s.sessionErrors,
+            [sessionId]: { session_id: sessionId, turn_id: delta.turn_id, bot_id: delta.bot_id, error: enrichedError },
+          },
+        }))
         if (delta.error.code === 'unknown_side_effect_in_flight') {
           void get().refreshNeedsYou(null)
           void get().refreshRecoveryCheckpoints(false)
@@ -2987,14 +2968,7 @@ export const useAppStore = create<AppState>((set, get) => {
         const ws = st.snapshots[sessionId]?.summary.workspace ?? st.sessions.find((x) => x.session_id === sessionId)?.workspace
         if (ws && ws.kind !== 'unbound') st.bumpWorkspaceTreeVersion(ws.scope_id)
         get().clearCompletedWhileSteering(sessionId)
-        set((s) => {
-          const nextLive = { ...s.liveTurns }
-          delete nextLive[sessionId]
-          return {
-            liveTurns: nextLive,
-            sessions: s.sessions.map((x) => (x.session_id === sessionId ? { ...x, is_running: false } : x)),
-          }
-        })
+        get().noteWaveTurnSettled(sessionId, delta.turn_id, 'cancelled')
         break
       }
 

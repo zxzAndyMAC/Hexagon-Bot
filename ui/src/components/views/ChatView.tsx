@@ -4,7 +4,7 @@ import { useTranslation } from 'react-i18next'
 import type { AgentBackendStatus, BotId, FallbackSlot, MidTurnSwitchPolicy, TimelineEntry } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
 import { findLastUserIndexInActiveEpoch } from '@/stores/sessionEpochSlice'
-import { pickPreferredDefaultBot } from '@/stores/streamDeltaCoalescer'
+import { pickPreferredDefaultBot, formatBotDisplayNameForUi } from '@/stores/streamDeltaCoalescer'
 import { paneCountForLayout } from '@/stores/splitPaneSlice'
 import { toastError, toastInfo } from '@/toast'
 import { formatBytes } from '@/lib/formatBytes'
@@ -347,10 +347,19 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
   )
 
   const targetName = useMemo(() => {
-    if (!target) return defaultPreferredBot?.display_name ?? 'Bot'
-    if (target.kind === 'direct_bot') return bots.find((b) => b.bot_id === target.bot_id)?.display_name ?? target.bot_id
+    if (!target) {
+      return defaultPreferredBot
+        ? formatBotDisplayNameForUi(defaultPreferredBot, fallbackChains, backends, 'Hexagon')
+        : 'Hexagon'
+    }
+    if (target.kind === 'direct_bot') {
+      const bot = bots.find((b) => b.bot_id === target.bot_id)
+      return bot
+        ? formatBotDisplayNameForUi(bot, fallbackChains, backends, 'Hexagon')
+        : target.bot_id
+    }
     return groups.find((g) => g.group_id === target.group_id)?.display_name ?? target.group_id
-  }, [target, defaultPreferredBot, bots, groups])
+  }, [target, defaultPreferredBot, bots, groups, fallbackChains, backends])
 
   const rawSessionSelection = activeSessionId ? activeModelSelectionBySession[activeSessionId] ?? null : null
   const effectiveTargetBot = activeGroup ? focusedGroupBot : activeBot

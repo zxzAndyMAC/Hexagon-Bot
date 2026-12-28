@@ -17,12 +17,12 @@ import {
 import { useTranslation } from 'react-i18next'
 import ReactMarkdown, { type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
-import { FileCode2 } from 'lucide-react'
+import { FileCode2, ShieldAlert } from 'lucide-react'
 import type { SessionId, WorkspaceScopeId } from '@hexagon/protocol-ts'
 import i18n from '@/i18n'
 import { Icon } from '@/components/Icon'
 import { normalizeCodeLang, tokenizeCode } from '@/lib/codeHighlight'
-import { normalizeProtocolError } from '@/transport/client'
+import { normalizeProtocolError, type LocalPreviewFileContext } from '@/transport/client'
 import { useAppStore } from '@/store'
 import type { ArtifactKind } from '@/stores/artifactsSlice'
 import { InlineArtifactPreviewCard } from '@/components/artifacts/InlineArtifactPreviewCard'
@@ -421,7 +421,15 @@ function pushBlockedPreviewToast(cleanedPath: string, code = 'validation_failed'
   })
 }
 
-async function openLocalPreviewFileFromLink(absPath: string): Promise<void> {
+function isPathInsideRoot(absPath: string, normalizedRoot: string): boolean {
+  if (absPath === normalizedRoot) return true
+  return normalizedRoot === '/' ? absPath.startsWith('/') : absPath.startsWith(`${normalizedRoot}/`)
+}
+
+async function openLocalPreviewFileFromLink(
+  absPath: string,
+  ctx?: LocalPreviewFileContext,
+): Promise<void> {
   const seq = ++localPreviewSeq
   const state = useAppStore.getState()
   const client = state.client
@@ -434,7 +442,13 @@ async function openLocalPreviewFileFromLink(absPath: string): Promise<void> {
     return
   }
   try {
-    const res = await client.readLocalPreviewFile(absPath)
+    const res =
+      ctx?.sessionId && ctx?.scopeId
+        ? await client.readLocalPreviewFile(absPath, {
+            sessionId: ctx.sessionId,
+            scopeId: ctx.scopeId,
+          })
+        : await client.readLocalPreviewFile(absPath)
     if (seq !== localPreviewSeq || useAppStore.getState().client !== client) return
     if (/\.(?:md|markdown)$/i.test(res.file_name)) {
       useAppStore.getState().openArtifactPreview({
@@ -475,6 +489,7 @@ async function openLocalPreviewFileFromLink(absPath: string): Promise<void> {
 
 interface MarkdownRenderContextValue {
   workspaceRootPath?: string | null
+  linkedRootPaths?: readonly string[]
   onOpenFile?: (path: string, line?: number) => void
   onOpenLocalPreviewFile?: (href: string) => void | Promise<void>
   allowInlineArtifactCard: boolean
@@ -487,6 +502,7 @@ interface MarkdownRenderContextValue {
 
 const DEFAULT_MARKDOWN_RENDER_CONTEXT: MarkdownRenderContextValue = Object.freeze({
   workspaceRootPath: null,
+  linkedRootPaths: undefined,
   onOpenFile: undefined,
   onOpenLocalPreviewFile: undefined,
   allowInlineArtifactCard: false,
@@ -576,9 +592,52 @@ function MarkdownTable({ children }: { children?: ReactNode }) {
 }
 
 function MarkdownAnchor({ href, children }: { href?: string; children?: ReactNode }) {
-  const { workspaceRootPath, onOpenFile, onOpenLocalPreviewFile } = useContext(MarkdownRenderContext)
+  const { t } = useTranslation()
+  const {
+    workspaceRootPath,
+    linkedRootPaths,
+    onOpenFile,
+    onOpenLocalPreviewFile,
+    inlineSessionId,
+    inlineWorkspaceScopeId,
+  } = useContext(MarkdownRenderContext)
   const safeHref = href ? markdownUrlTransform(href) : ''
   const isExternalHttps = /^https:\/\//i.test(safeHref)
+  const isFileOrAbsHref = /^file:/i.test(safeHref) || safeHref.startsWith('/')
+  const parsedAbs = isFileOrAbsHref ? normalizeAbsoluteFileHref(safeHref) : null
+  const normalizedRoot = normalizeRootPath(workspaceRootPath)
+  const inPrimaryRoot = Boolean(parsedAbs && normalizedRoot && isPathInsideRoot(parsedAbs.absPath, normalizedRoot))
+  const inLinkedRoot = Boolean(
+    parsedAbs &&
+      !inPrimaryRoot &&
+      linkedRootPaths?.some((root) => isPathInsideRoot(parsedAbs.absPath, root)),
+  )
+  const isOutOfWorkspaceBlocked = Boolean(
+    isFileOrAbsHref && parsedAbs && !inPrimaryRoot && !inLinkedRoot,
+  )
+
+  if (isOutOfWorkspaceBlocked && parsedAbs) {
+    return (
+      <button
+        type="button"
+        data-out-of-workspace-link={parsedAbs.absPath}
+        title={parsedAbs.absPath}
+        aria-label={`${t('chat.outsideWorkspacePathBadge')}: ${parsedAbs.absPath}`}
+        onClick={(e) => {
+          e.preventDefault()
+          pushBlockedPreviewToast(parsedAbs.absPath, 'validation_failed')
+        }}
+        className="hx-focus inline-flex max-w-full cursor-pointer items-center gap-1 rounded-full bg-inset px-2 py-0.5 align-baseline text-[11.5px] font-medium text-ink-2 ring-1 ring-line transition-colors hover:bg-hover hover:text-ink"
+      >
+        <ShieldAlert className="size-3 shrink-0 text-orange-ink" aria-hidden="true" />
+        <span className="truncate">{children}</span>
+        <span className="shrink-0 rounded bg-surface px-1 py-px text-[10px] text-ink-3 ring-1 ring-line-soft">
+          {t('chat.outsideWorkspacePathBadge')}
+        </span>
+      </button>
+    )
+  }
+
   const handleClick = (e: MouseEvent<HTMLAnchorElement>) => {
     e.preventDefault()
     if (!safeHref) return
@@ -629,29 +688,21 @@ function MarkdownAnchor({ href, children }: { href?: string; children?: ReactNod
     }
 
     // Branch 3 & 4: file:// or absolute path vs scheme-less relative path
-    if (/^file:/i.test(safeHref) || safeHref.startsWith('/')) {
-      const parsed = normalizeAbsoluteFileHref(safeHref)
-      if (!parsed) {
+    if (isFileOrAbsHref) {
+      if (!parsedAbs) {
         pushBlockedPreviewToast(safeHref, 'validation_failed')
         return
       }
-      const normalizedRoot = normalizeRootPath(workspaceRootPath)
-      if (
-        normalizedRoot &&
-        (parsed.absPath === normalizedRoot ||
-          (normalizedRoot === '/'
-            ? parsed.absPath.startsWith('/')
-            : parsed.absPath.startsWith(`${normalizedRoot}/`)))
-      ) {
+      if (inPrimaryRoot && normalizedRoot) {
         const relPath =
-          parsed.absPath === normalizedRoot
+          parsedAbs.absPath === normalizedRoot
             ? ''
             : normalizedRoot === '/'
-              ? parsed.absPath.slice(1)
-              : parsed.absPath.slice(normalizedRoot.length + 1)
+              ? parsedAbs.absPath.slice(1)
+              : parsedAbs.absPath.slice(normalizedRoot.length + 1)
         if (relPath) {
           if (onOpenFile) {
-            onOpenFile(relPath, parsed.line)
+            onOpenFile(relPath, parsedAbs.line)
           } else {
             useAppStore.getState().pushToast({
               tone: 'info',
@@ -659,22 +710,30 @@ function MarkdownAnchor({ href, children }: { href?: string; children?: ReactNod
             })
           }
         } else {
-          pushBlockedPreviewToast(parsed.absPath, 'validation_failed')
+          pushBlockedPreviewToast(parsedAbs.absPath, 'validation_failed')
         }
         return
       }
-      if (onOpenLocalPreviewFile) {
-        void Promise.resolve(onOpenLocalPreviewFile(safeHref)).catch((err) => {
-          const pe = normalizeProtocolError(err)
-          useAppStore.getState().pushToast({
-            tone: 'err',
-            text: i18n.t('chat.localPreviewFailed'),
-            code: pe.code,
+      if (inLinkedRoot) {
+        const previewCtx: LocalPreviewFileContext | undefined =
+          inlineSessionId && inlineWorkspaceScopeId
+            ? { sessionId: inlineSessionId, scopeId: inlineWorkspaceScopeId }
+            : undefined
+        if (onOpenLocalPreviewFile) {
+          void Promise.resolve(onOpenLocalPreviewFile(safeHref)).catch((err) => {
+            const pe = normalizeProtocolError(err)
+            useAppStore.getState().pushToast({
+              tone: 'err',
+              text: i18n.t('chat.localPreviewFailed'),
+              code: pe.code,
+            })
           })
-        })
-      } else {
-        void openLocalPreviewFileFromLink(parsed.absPath)
+        } else {
+          void openLocalPreviewFileFromLink(parsedAbs.absPath, previewCtx)
+        }
+        return
       }
+      pushBlockedPreviewToast(parsedAbs.absPath, 'validation_failed')
       return
     }
 
@@ -742,9 +801,38 @@ export const MarkdownBody = memo(function MarkdownBody({
   inlineMergedFileByFingerprint?: Record<string, string>
 }) {
   const plugins = preserveLineBreaks ? REMARK_PLUGINS_SOFT_BREAKS : REMARK_PLUGINS_DEFAULT
+  const workspaceSets = useAppStore((s) => s.workspaceSets)
+  const boundWorkspaces = useAppStore((s) => s.boundWorkspaces)
+  const linkedRootPaths = useMemo(() => {
+    if (!inlineWorkspaceScopeId && !workspaceRootPath) return undefined
+    const matchedSets = workspaceSets.filter((set) => {
+      if (inlineWorkspaceScopeId && set.primary_scope_id === inlineWorkspaceScopeId) return true
+      if (workspaceRootPath) {
+        const primaryWs = boundWorkspaces.find((b) => b.scope_id === set.primary_scope_id)
+        const normWs = normalizeRootPath(primaryWs?.display_name)
+        const normRoot = normalizeRootPath(workspaceRootPath)
+        if (normWs && normRoot && normWs === normRoot) return true
+      }
+      return false
+    })
+    if (matchedSets.length === 0) return undefined
+    const roots: string[] = []
+    for (const set of matchedSets) {
+      for (const lr of set.linked_roots ?? []) {
+        const candidate =
+          lr.display_name ??
+          boundWorkspaces.find((b) => b.scope_id === lr.workspace_scope_id)?.display_name
+        const norm = normalizeRootPath(candidate)
+        if (norm && !roots.includes(norm)) roots.push(norm)
+      }
+    }
+    return roots.length > 0 ? roots : undefined
+  }, [workspaceSets, boundWorkspaces, inlineWorkspaceScopeId, workspaceRootPath])
+
   const renderCtx = useMemo<MarkdownRenderContextValue>(
     () => ({
       workspaceRootPath,
+      linkedRootPaths,
       onOpenFile,
       onOpenLocalPreviewFile,
       allowInlineArtifactCard,
@@ -756,6 +844,7 @@ export const MarkdownBody = memo(function MarkdownBody({
     }),
     [
       workspaceRootPath,
+      linkedRootPaths,
       onOpenFile,
       onOpenLocalPreviewFile,
       allowInlineArtifactCard,

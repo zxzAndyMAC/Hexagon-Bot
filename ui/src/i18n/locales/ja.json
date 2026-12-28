@@ -310,7 +310,8 @@
     "split1x1": "単一ペイン (1×1)",
     "split1x2": "左右2分割 (1×2)",
     "split1x3": "3列表示 (1×3)",
-    "split2x2": "4分割グリッド (2×2)"
+    "split2x2": "4分割グリッド (2×2)",
+    "outsideWorkspacePathBadge": "ワークスペース外パス"
   },
   "bots": {
     "composePlaceholder": "作りたい Bot やグループを一文で説明してください…",
@@ -660,7 +661,10 @@
     "diagnosticsDraftHeader": "ブラウザ診断（Web 引用・信頼できない外部データ — 参考のみ）:",
     "exceptionsEmpty": "未捕捉の実行時例外はありません",
     "networkFailedCount": "{{failed}} 件失敗 / {{total}}",
-    "visualBundleSentDraft": "【画面注釈 {{url}}：要素 {{elements}} 件・描画 {{strokes}} 件・CSS {{css}} 件】"
+    "visualBundleSentDraft": "【画面注釈 {{url}}：要素 {{elements}} 件・描画 {{strokes}} 件・CSS {{css}} 件】",
+    "streamFrozenAnnotating": "注釈のため静止中",
+    "streamPaused": "ライブ表示を一時停止中",
+    "resumeStreamAction": "ライブ表示を再開"
   },
   "cua": {
     "targetBrowser": "内蔵ブラウザ",
@@ -1140,7 +1144,17 @@
     "invalidFrameHint": "もう一度お試しください。ブラウザ注釈で繰り返す場合は、古い注釈をクリアして再送信してください。",
     "turnFailedModifiedWorkspaceTitle": "{{count}} 件のワークスペースファイル変更後にターンが失敗しました",
     "turnFailedModifiedWorkspaceDesc": "再試行する前に変更ファイルを確認または復元してください: {{paths}}",
-    "turnFailedModifiedWorkspaceToast": "{{count}} 件のファイル（{{paths}}）変更後に失敗しました。再試行前に変更を確認してください。"
+    "turnFailedModifiedWorkspaceToast": "{{count}} 件のファイル（{{paths}}）変更後に失敗しました。再試行前に変更を確認してください。",
+    "readOnlyPlanDeniedTitle": "読み取り専用プランモードのためブロックされました。",
+    "readOnlyPlanDeniedHint": "ファイルやコマンドの変更を許可するには、承認制御またはワークスペース自動モードに切り替えてください。",
+    "protectedPathDeniedTitle": "保護パス {{path}} への操作はホストポリシーによりブロックされました。",
+    "protectedPathDeniedGenericTitle": "保護パスポリシーによりブロックされました。",
+    "protectedPathDeniedHint": "機密設定やリポジトリ管理ファイルは自動変更できません。",
+    "policyDeniedTitle": "ワークスペースのセキュリティポリシーによりブロックされました。",
+    "policyDeniedHint": "ワークスペース権限および読み取り専用の連携リポジトリ設定を確認してください。",
+    "schemaRejectedTitle": "ツール {{tool}} の呼び出しは安全検証で拒否されました。",
+    "schemaRejectedGenericTitle": "ツール呼び出しが安全検証で拒否されました。",
+    "schemaRejectedHint": "パラメータを確認するか、このワークスペース内の明示的なパスで再試行してください。"
   },
   "attachments": {
     "clickPreviewIde": "クリックして IDE でプレビュー",
@@ -1830,7 +1844,11 @@
     "steerUnknownNotice": "送信済み・結果不明 — 再送前に状態を確認してください",
     "steerSlashForbidden": "スラッシュコマンドはライブステアでは使用できません",
     "steerTooLarge": "ステア指示は {{maxBytes}} バイト以内にしてください",
-    "steerTooManyAttachments": "ステアで添付できるのは最大 {{max}} 件までです"
+    "steerTooManyAttachments": "ステアで添付できるのは最大 {{max}} 件までです",
+    "restoredPausedBadge": "復元済み・送信待ち",
+    "failedPausedBadge": "前回のエラーにより一時停止",
+    "pausedBadge": "一時停止中・送信待ち",
+    "continueSending": "送信を続ける"
   },
   "permissions": {
     "kind": {
@@ -2790,7 +2808,17 @@
     },
     "binSha256Label": "バイナリ SHA-256（任意）",
     "binSha256Placeholder": "空欄のまま保存すると自動検証してロックします",
-    "binSha256Help": "任意の64文字小文字16進ダイジェスト。空欄の場合、保存時に実行ファイルを検証し SHA-256 を自動でロックします。"
+    "binSha256Help": "任意の64文字小文字16進ダイジェスト。空欄の場合、保存時に実行ファイルを検証し SHA-256 を自動でロックします。",
+    "presetDirectoryTitle": "公式 CLI ディレクトリ",
+    "presetDirectorySubtitle": "対応する 73 種類の公式 CLI プリセットを一覧表示し、クリックでアダプタ設定を自動入力します。",
+    "presetGroupAll": "すべて",
+    "presetGroupCore": "内蔵",
+    "presetGroupEcosystem": "エコシステム",
+    "presetSearchPlaceholder": "{{count}} 件の CLI プリセットを名前や提供元で検索...",
+    "presetNoMatches": "一致する CLI プリセットはありません。",
+    "presetBuiltInBadge": "内蔵",
+    "presetEcosystemBadge": "エコシステム",
+    "presetConfiguredBadge": "設定済み"
   },
   "p2a": {
     "lspPopoverTitle": "シンボル詳細",
@@ -2992,7 +3020,17 @@
       "cliProbeStale": "新しく導入またはログインしたエンジンは更新後に反映されます。",
       "diskWarn": "空き容量が不足するとワークツリー事前準備が自動一時停止します。"
     },
-    "workspaceSetPickLinkedRepo": "関連リポジトリを追加"
+    "workspaceSetPickLinkedRepo": "関連リポジトリを追加",
+    "visualConflictRecoveryHint": "注釈中にページが更新されました。最新フレームを取得してから再送信してください。",
+    "errors": {
+      "maxElementsSelected": "一度に選択できる要素は最大 {{max}} 件です。",
+      "invalidCssMutationCount": "プレビューする CSS 変更は 1〜8 件の範囲で指定してください。",
+      "unsafeCssEditRejected": "{{property}} のスタイル変更は安全検証によりブロックされました。",
+      "humanConfirmRequired": "ビジュアル注釈をチャットへ送信する前に確認してください。",
+      "noActiveEpoch": "注釈を送信する前に内蔵ブラウザでページを開いてください。",
+      "waitingForScreenshotDigest": "静止フレームの検証を待っています。少し待ってから再試行してください。",
+      "selectOrDrawRequired": "送信する前に要素を 1 つ以上選択するか、ブラシで注釈を描いてください。"
+    }
   },
   "p2c": {
     "secretProvidersTitle": "外部シークレットプロバイダー",

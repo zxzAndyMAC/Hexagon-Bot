@@ -310,7 +310,8 @@
     "split1x1": "Single pane (1×1)",
     "split1x2": "Side by side (1×2)",
     "split1x3": "Three columns (1×3)",
-    "split2x2": "Four-pane grid (2×2)"
+    "split2x2": "Four-pane grid (2×2)",
+    "outsideWorkspacePathBadge": "Outside workspace"
   },
   "bots": {
     "composePlaceholder": "Describe the Bot or Group you want in one sentence…",
@@ -660,7 +661,10 @@
     "diagnosticsDraftHeader": "Browser diagnostics (web quote, untrusted external data — reference only):",
     "exceptionsEmpty": "No uncaught runtime exceptions recorded yet",
     "networkFailedCount": "{{failed}} failed / {{total}}",
-    "visualBundleSentDraft": "[Visual annotation for {{url}}: {{elements}} element(s), {{strokes}} brush stroke(s), {{css}} CSS edit(s)]"
+    "visualBundleSentDraft": "[Visual annotation for {{url}}: {{elements}} element(s), {{strokes}} brush stroke(s), {{css}} CSS edit(s)]",
+    "streamFrozenAnnotating": "Frozen for annotation",
+    "streamPaused": "Stream paused",
+    "resumeStreamAction": "Resume stream"
   },
   "cua": {
     "targetBrowser": "Built-in Browser",
@@ -1140,7 +1144,17 @@
     "invalidFrameHint": "Please retry the action. If this repeats in the browser overlay, clear old annotations and try again.",
     "turnFailedModifiedWorkspaceTitle": "Turn failed after modifying {{count}} workspace file(s)",
     "turnFailedModifiedWorkspaceDesc": "Review or revert modified files before retrying: {{paths}}",
-    "turnFailedModifiedWorkspaceToast": "Turn failed after modifying {{count}} file(s) ({{paths}}). Inspect changes before retrying."
+    "turnFailedModifiedWorkspaceToast": "Turn failed after modifying {{count}} file(s) ({{paths}}). Inspect changes before retrying.",
+    "readOnlyPlanDeniedTitle": "Blocked in Read-Only Plan mode.",
+    "readOnlyPlanDeniedHint": "Switch this chat to Controlled Approval or Workspace Auto to allow file or command changes.",
+    "protectedPathDeniedTitle": "Protected path {{path}} was blocked by host policy.",
+    "protectedPathDeniedGenericTitle": "Blocked by protected-path policy.",
+    "protectedPathDeniedHint": "Sensitive configuration and repository control files cannot be modified automatically.",
+    "policyDeniedTitle": "Blocked by workspace security policy.",
+    "policyDeniedHint": "Check your workspace permissions and linked repository write settings.",
+    "schemaRejectedTitle": "Tool request for {{tool}} failed safety validation.",
+    "schemaRejectedGenericTitle": "Tool request failed safety validation.",
+    "schemaRejectedHint": "Review the requested parameters or retry with an explicit path inside this workspace."
   },
   "attachments": {
     "clickPreviewIde": "Click to preview in IDE",
@@ -1830,7 +1844,11 @@
     "steerUnknownNotice": "Sent, outcome unknown — confirm before resending",
     "steerSlashForbidden": "Slash commands cannot be used for live steering",
     "steerTooLarge": "Steer text exceeds {{maxBytes}} bytes",
-    "steerTooManyAttachments": "At most {{max}} attachments allowed per steer"
+    "steerTooManyAttachments": "At most {{max}} attachments allowed per steer",
+    "restoredPausedBadge": "Restored · ready to send",
+    "failedPausedBadge": "Paused after previous error",
+    "pausedBadge": "Paused · ready to send",
+    "continueSending": "Continue sending"
   },
   "permissions": {
     "kind": {
@@ -2790,7 +2808,17 @@
     },
     "binSha256Label": "Binary SHA-256 (optional)",
     "binSha256Placeholder": "Leave blank to verify and lock automatically on save",
-    "binSha256Help": "Optional 64-character lowercase hex digest. When left blank, Hexagon verifies the executable and locks its SHA-256 automatically on save."
+    "binSha256Help": "Optional 64-character lowercase hex digest. When left blank, Hexagon verifies the executable and locks its SHA-256 automatically on save.",
+    "presetDirectoryTitle": "Official CLI Directory",
+    "presetDirectorySubtitle": "Browse all 73 supported coding CLI presets and click any item to prefill a custom adapter.",
+    "presetGroupAll": "All",
+    "presetGroupCore": "Built-in",
+    "presetGroupEcosystem": "Ecosystem",
+    "presetSearchPlaceholder": "Search {{count}} CLI presets by name or vendor...",
+    "presetNoMatches": "No matching CLI presets found.",
+    "presetBuiltInBadge": "Built-in",
+    "presetEcosystemBadge": "Ecosystem",
+    "presetConfiguredBadge": "Configured"
   },
   "p2a": {
     "lspPopoverTitle": "Symbol Details",
@@ -2992,7 +3020,17 @@
       "cliProbeStale": "Recently installed or signed-in engines may not appear until refreshed.",
       "diskWarn": "Worktree pre-warming may pause automatically if free space drops too low."
     },
-    "workspaceSetPickLinkedRepo": "Add linked repository"
+    "workspaceSetPickLinkedRepo": "Add linked repository",
+    "visualConflictRecoveryHint": "The page updated while annotating. Capture a fresh frame and send again.",
+    "errors": {
+      "maxElementsSelected": "You can select at most {{max}} elements at a time.",
+      "invalidCssMutationCount": "Please select between 1 and 8 CSS edits to preview.",
+      "unsafeCssEditRejected": "Style edit for {{property}} was blocked by safety validation.",
+      "humanConfirmRequired": "Please confirm before sending visual annotations to the chat.",
+      "noActiveEpoch": "Open a page in the built-in browser before sending annotations.",
+      "waitingForScreenshotDigest": "Waiting for the frozen screenshot to finish loading. Try again in a moment.",
+      "selectOrDrawRequired": "Select at least one element or draw an annotation before sending."
+    }
   },
   "p2c": {
     "secretProvidersTitle": "External Secret Providers",
