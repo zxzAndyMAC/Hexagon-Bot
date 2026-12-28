@@ -571,7 +571,7 @@ export function ChatMessageList({
     }
     if (!scrollHost.resolved) return
 
-    const targetIdx = visibleRows.findIndex((r) => r.entry.seq === highlightedSeq)
+    const targetIdx = visibleRows.findIndex((r) => r?.entry?.seq === highlightedSeq)
     if (targetIdx < 0) return
 
     // Phase 3: Center target with bounded 2-3 frame settle correction for virtualized/async height drift.
@@ -668,17 +668,29 @@ export function ChatMessageList({
     return out
   }, [entries])
 
-  const computeItemKey = useCallback((_idx: number, row: { entry: TimelineEntry }) => {
-    const entry = row.entry
+  const computeItemKey = useCallback((idx: number, row?: { entry?: TimelineEntry }) => {
+    const entry = row?.entry
+    if (!entry) return `missing-${idx}`
     return entry.kind.kind === 'switchover_notice'
       ? `sw-${entry.kind.trace.turn_id}-${entry.kind.trace.from_attempt_epoch}-${entry.kind.trace.to_attempt_epoch}`
       : String(entry.seq)
   }, [])
 
   const renderItem = useCallback(
-    (idx: number, row: { entry: TimelineEntry; origIdx: number; prevSegmentCount: number; prevSegmentLastSeq: number | null; isPrevExpanded: boolean; regionId: string | undefined }) => {
+    (
+      idx: number,
+      row?: {
+        entry?: TimelineEntry
+        origIdx: number
+        prevSegmentCount: number
+        prevSegmentLastSeq: number | null
+        isPrevExpanded: boolean
+        regionId: string | undefined
+      },
+    ) => {
+      if (!row?.entry) return null
       const { entry, origIdx, prevSegmentCount, prevSegmentLastSeq, isPrevExpanded, regionId } = row
-      const prevEntry = idx > 0 ? visibleRows[idx - 1].entry : null
+      const prevEntry = idx > 0 ? visibleRows[idx - 1]?.entry ?? null : null
       const curSpeaker = speakerKeyForEntry(entry)
       const prevSpeaker = prevEntry ? speakerKeyForEntry(prevEntry) : null
       const isSameSpeaker = Boolean(curSpeaker && prevSpeaker && curSpeaker === prevSpeaker)
@@ -851,6 +863,11 @@ export function ChatMessageList({
     !isTestDom && highlightedSeq == null && visibleRows.length > 0
       ? visibleRows.length - 1
       : undefined
+  // react-virtuoso@4.x treats `initialItemCount` + `initialTopMostItemIndex` together as an
+  // unbounded range `[topMost .. topMost + initialItemCount - 1]`, indexing `data[N] === undefined`
+  // when `2 <= N <= 46`. Keep `initialItemCount` strictly for layout-less test DOMs and anchor real
+  // browsers/WKWebView to the bottom solely via `initialTopMostItemIndex`.
+  const virtuosoInitialItemCount = isTestDom ? initialItemCount : undefined
 
   return (
     <div
@@ -888,7 +905,7 @@ export function ChatMessageList({
             components={VIRTUOSO_COMPONENTS}
             customScrollParent={scrollParent}
             useWindowScroll={false}
-            initialItemCount={initialItemCount}
+            initialItemCount={virtuosoInitialItemCount}
             initialTopMostItemIndex={initialTopMostItemIndex}
             computeItemKey={computeItemKey}
             itemContent={renderItem}
