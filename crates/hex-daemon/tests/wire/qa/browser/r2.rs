@@ -808,6 +808,68 @@ fn r2_navigation() -> Test {
 }
 
 #[test]
+fn r2_default_viewport_freezes_without_replacing_the_picked_png() -> Test {
+    let Some(app) = std::env::var_os("HEX_WAVE_BROWSER") else {
+        return Ok(());
+    };
+    let _slot = cold_browser_slot()?;
+    let h = tempfile::tempdir()?;
+    let d = installed(&h, &app)?;
+    let id = session(&d, WorkspaceScope::Unbound)?;
+    let live = BrowserViewport::default();
+    open(&d, &id, live)?;
+    page(&d, &id)?;
+    let summary = Q::GetBrowserFrameSummary {
+        session_id: id.clone(),
+    };
+    let R::BrowserFrameSummary {
+        frame: Some(first), ..
+    } = d.client()?.query(summary.clone())?
+    else {
+        return Err("missing settled PNG".into());
+    };
+    assert_eq!(
+        first.viewport,
+        BrowserViewport {
+            dpr_milli: 2000,
+            ..live
+        }
+    );
+    let point = ImagePoint {
+        x: 160.,
+        y: 18.,
+        width: 800.,
+        height: 600.,
+    };
+    d.client()?.cmd(C::PickBrowserElement {
+        session_id: id.clone(),
+        frame_id: first.frame_id.clone(),
+        point,
+    })?;
+    let A::BrowserElementAnnotated { draft } = d.client()?.cmd(C::AnnotateBrowserElement {
+        session_id: id.clone(),
+        frame_id: first.frame_id.clone(),
+        point,
+        user_note: String::new(),
+    })?
+    else {
+        return Err("missing annotation".into());
+    };
+    assert_eq!(draft.annotation.viewport_dpr, 2.);
+    assert_eq!((draft.page_x, draft.page_y), (160, 18));
+    assert_eq!(draft.tag, "button");
+    assert!(
+        matches!(d.client()?.query(summary)?, R::BrowserFrameSummary { frame: Some(f), .. } if f == first)
+    );
+    let next = capture(&d, &id)?;
+    assert_eq!(next.frame_id.document_epoch, first.frame_id.document_epoch);
+    assert!(next.frame_id.sequence > first.frame_id.sequence);
+    assert_eq!(next.viewport, first.viewport);
+    check_pixels(&d, &next, None)?;
+    d.stop()
+}
+
+#[test]
 fn r2_damage_select_and_stale_input_recovery() -> Test {
     let Some(app) = std::env::var_os("HEX_WAVE_BROWSER") else {
         return Ok(());

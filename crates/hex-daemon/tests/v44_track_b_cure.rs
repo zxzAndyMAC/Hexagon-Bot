@@ -43,6 +43,8 @@ struct Trace {
     packets: Vec<Value>,
     sensitive: bool,
     change_focus: bool,
+    wrong_size: bool,
+    resize: bool,
     lost_up: bool,
     closed: bool,
 }
@@ -79,8 +81,16 @@ impl DevCdpTransport for Fake {
                 json!({"cssLayoutViewport":{"pageX":0,"pageY":0},"cssVisualViewport":{"offsetX":0,"offsetY":0,"scale":1}})
             }
             "Page.captureScreenshot" => {
+                assert_eq!(params["captureBeyondViewport"], false);
+                if trace.resize {
+                    self.replies.push_back(
+                        json!({"sessionId":"tab","method":"Page.frameResized","params":{}}),
+                    );
+                }
                 if params.get("clip").is_some() {
                     assert_eq!(params["clip"]["scale"], 2.0);
+                }
+                if params.get("clip").is_some() && !trace.wrong_size {
                     json!({"data":"iVBORw0KGgoAAAANSUhEUgAABkAAAASwSUVORK5CYII="})
                 } else {
                     json!({"data":"iVBORw0KGgoAAAANSUhEUgAAAyAAAAJYSUVORK5CYII="})
@@ -244,6 +254,54 @@ fn independent_acks_bounded_jpeg_and_lossless_freeze() -> Test {
         1
     );
     Ok(())
+}
+
+#[test]
+fn frozen_scale_is_scoped_to_the_png_and_real_resizes_still_invalidate() -> Test {
+    let Fixture {
+        mut browser, trace, ..
+    } = open()?;
+    let live = browser.capture()?;
+    let frozen = browser.freeze_frame(live.id)?;
+    assert_eq!(frozen.viewport.dpr_milli, 2000);
+    assert_eq!(browser.capture()?.viewport, live.viewport);
+    trace.lock().map_err(|_| "trace")?.wrong_size = true;
+    assert_eq!(browser.capture_frozen().err(), Some(Error::Protocol));
+    trace.lock().map_err(|_| "trace")?.wrong_size = false;
+    let restored = browser.capture()?;
+    assert_eq!(restored.viewport, live.viewport);
+    trace.lock().map_err(|_| "trace")?.resize = true;
+    assert_eq!(
+        browser.freeze_frame(restored.id).err(),
+        Some(Error::StaleFrame)
+    );
+    assert_eq!(
+        browser.validate_frame_epoch(restored.id),
+        Err(Error::StaleFrame)
+    );
+    trace.lock().map_err(|_| "trace")?.resize = false;
+    assert_eq!(browser.capture()?.viewport, live.viewport);
+    let (wake, ready) = mpsc::channel();
+    browser.start_screencast(move || {
+        let _ = wake.send(());
+    })?;
+    ready.recv_timeout(WAIT)?;
+    let resumed = browser.take_latest_screencast()?.ok_or("missing JPEG")?;
+    assert_eq!(resumed.viewport, live.viewport);
+    browser.close()?;
+    Ok(())
+}
+
+#[test]
+fn frozen_png_respects_four_megapixel_limit() {
+    let mut edge = hex_browser::Viewport {
+        width: 1250,
+        height: 800,
+        dpr_milli: 1000,
+    };
+    assert_eq!(edge.frozen().dpr_milli, 2000);
+    edge.width += 1;
+    assert_eq!(edge.frozen(), edge);
 }
 
 #[test]

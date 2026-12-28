@@ -114,6 +114,8 @@ pub struct BrowserSession {
     link: Link,
     id: SessionId,
     generation: u64,
+    // CDP stays at the requested DPR. Hit tests describe the displayed raster.
+    live_viewport: Viewport,
     viewport: Viewport,
     sequence: u64,
     current: Option<(FrameId, Observation)>,
@@ -203,6 +205,7 @@ impl BrowserSession {
             link,
             id,
             generation: GENERATION.fetch_add(1, Ordering::Relaxed),
+            live_viewport: Viewport::default(),
             viewport: Viewport::default(),
             sequence: 0,
             current: None,
@@ -210,7 +213,7 @@ impl BrowserSession {
         };
         session.link.call(
             "Emulation.setDeviceMetricsOverride",
-            session.viewport.parameters()?,
+            session.live_viewport.parameters()?,
             None,
         )?;
         let initial = session.document()?;
@@ -348,6 +351,7 @@ impl BrowserSession {
             viewport.parameters()?,
             None,
         )?;
+        self.live_viewport = viewport;
         self.viewport = viewport;
         Ok(())
     }
@@ -577,7 +581,7 @@ impl BrowserSession {
             "Page.startScreencast",
             json!({
                 "format":"jpeg","quality":80,"everyNthFrame":3,
-                "maxWidth":self.viewport.width,"maxHeight":self.viewport.height
+                "maxWidth":self.live_viewport.width,"maxHeight":self.live_viewport.height
             }),
             Some(epoch),
         );
@@ -619,7 +623,7 @@ impl BrowserSession {
         if observation.epoch != epoch || self.epoch()? != epoch {
             return Err(Error::StaleFrame);
         }
-        self.snapshot(observation, FrameFormat::Jpeg, pixels, self.viewport)
+        self.snapshot(observation, FrameFormat::Jpeg, pixels, self.live_viewport)
             .map(Some)
     }
 
@@ -637,7 +641,7 @@ impl BrowserSession {
 
     /// Capture atomically with respect to observed document and scroll changes.
     pub fn capture(&mut self) -> Result<Snapshot> {
-        self.capture_png(self.viewport)
+        self.capture_png(self.live_viewport)
     }
 
     pub fn freeze_frame(&mut self, id: FrameId) -> Result<Snapshot> {
@@ -656,19 +660,19 @@ impl BrowserSession {
 
     pub fn capture_frozen(&mut self) -> Result<Snapshot> {
         self.stop_screencast()?;
-        self.capture_png(self.viewport.frozen())
+        self.capture_png(self.live_viewport.frozen())
     }
 
     fn capture_png(&mut self, output: Viewport) -> Result<Snapshot> {
         self.current = None;
         let before = self.observe()?;
         let mut params = json!({"format":"png","fromSurface":true,"captureBeyondViewport":false});
-        if output != self.viewport {
+        // Beyond-viewport capture resizes Chromium twice and invalidates the document epoch.
+        if output != self.live_viewport {
             params["clip"] = json!({
                 "x":before.x,"y":before.y,"width":output.width,"height":output.height,
-                "scale":f64::from(output.dpr_milli) / f64::from(self.viewport.dpr_milli)
+                "scale":f64::from(output.dpr_milli) / f64::from(self.live_viewport.dpr_milli)
             });
-            params["captureBeyondViewport"] = json!(true);
         }
         let png = self
             .link
@@ -678,8 +682,8 @@ impl BrowserSession {
             .map_err(|_| Error::Protocol)?;
         let dimension = |value: u32| (f64::from(value * output.dpr_milli) / 1000.0).round() as u32;
         if !pixels.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR")
-            || pixels.get(16..20) != Some(&dimension(self.viewport.width).to_be_bytes())
-            || pixels.get(20..24) != Some(&dimension(self.viewport.height).to_be_bytes())
+            || pixels.get(16..20) != Some(&dimension(output.width).to_be_bytes())
+            || pixels.get(20..24) != Some(&dimension(output.height).to_be_bytes())
             || !pixels.ends_with(b"IEND\xaeB\x60\x82")
         {
             return Err(Error::Protocol);
@@ -704,6 +708,7 @@ impl BrowserSession {
             document_epoch: before.epoch,
             sequence: self.sequence,
         };
+        self.viewport = viewport;
         self.current = Some((id, before));
         Ok(Snapshot {
             id,

@@ -1127,7 +1127,7 @@ impl Kernel {
         result
     }
     fn refresh_browser(&self, a: &mut Active, live: bool) -> Option<&'static str> {
-        if a.capture_settled(&self.store, !live).is_err() {
+        if a.capture_settled(&self.store).is_err() {
             a.visual.clear_frames();
             return Some("capture_failed");
         }
@@ -1724,18 +1724,14 @@ impl Active {
         Ok(())
     }
 
-    fn capture_settled(&mut self, store: &Store, frozen: bool) -> Result<()> {
+    fn capture_settled(&mut self, store: &Store) -> Result<()> {
         self.engine.stop_screencast().map_err(map)?;
         let mut retries = 3;
         loop {
             // A CDP input acknowledgement can precede the next compositor paint.
             std::thread::sleep(Duration::from_millis(40));
-            let shot = if frozen {
-                self.engine.capture_frozen()
-            } else {
-                self.engine.capture()
-            };
-            match shot {
+            // Publish an annotation-ready PNG so the first pick keeps its frame ID.
+            match self.engine.capture_frozen() {
                 Err(B::StaleFrame) if retries > 0 => retries -= 1,
                 result => {
                     self.visual
