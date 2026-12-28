@@ -5,7 +5,7 @@ import { useEffect } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useAppStore } from './store'
 import { resolveActiveWorkspaceScopeId } from './stores/ideWorkspaceSlice'
-import { bindingFor, isComposingEvent, isMac, matches } from './keymap'
+import { bindingFor, isComposingEvent, isMac, matches, shouldExpandIdeSearchOnShortcut } from './keymap'
 import { isMacDesktopTauri } from './transport'
 import { AppShell } from './components/shell/AppShell'
 import { ChatView } from './components/views/ChatView'
@@ -57,8 +57,30 @@ export function App({ autoBootstrap = true, macOverride }: { autoBootstrap?: boo
 
       if (matches(e, bindingFor('searchHistory'), mac)) {
         e.preventDefault()
-        const cur = useAppStore.getState().searchModalOpen
-        useAppStore.getState().setSearchModalOpen(!cur)
+        const st = useAppStore.getState()
+        const hasGlobalModal =
+          st.commandPaletteOpen ||
+          st.searchModalOpen ||
+          st.settingsOpen ||
+          Boolean(
+            document.querySelector(
+              '[data-slot="dialog-overlay"], [data-slot="alert-dialog-overlay"], [data-slot="dialog-content"], [data-slot="alert-dialog-content"], [aria-modal="true"], [data-slot="ide-drop-conflict-modal"], [data-slot="ide-trash-confirm-modal"]',
+            ),
+          )
+        const activeTab =
+          st.workbenchTabs.find((tb) => tb.id === st.activeWorkbenchTabId) ?? st.workbenchTabs[0] ?? null
+        if (
+          !st.searchModalOpen &&
+          shouldExpandIdeSearchOnShortcut(document.activeElement, hasGlobalModal, {
+            sidecarOpen: st.sidecarOpen,
+            activeWorkbenchTabKind: activeTab?.kind ?? null,
+            hasWorkspaceScope: Boolean(resolveActiveWorkspaceScopeId(st)),
+          })
+        ) {
+          st.requestIdeWorkspaceSearch()
+          return
+        }
+        st.setSearchModalOpen(!st.searchModalOpen)
         return
       }
 

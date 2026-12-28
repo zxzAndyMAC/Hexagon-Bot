@@ -258,6 +258,41 @@ export function isIdeWorkbenchSearchFocus(
   return false
 }
 
+/**
+ * INV-V44-12 + INV-V38-KEY-01: When the workbench is collapsed (`!sidecarOpen`) and a workspace is bound,
+ * pressing `shift+mod+F` outside sidebar search / composer / editable inputs expands the IDE workbench
+ * directly into Workspace Search (matching `mod+P` and `shift+mod+E`), while preserving global chat
+ * search whenever focus sits inside sidebar/composer/inputs or no workspace is bound.
+ */
+export function shouldExpandIdeSearchOnShortcut(
+  activeEl: Element | null = typeof document !== 'undefined' ? document.activeElement : null,
+  hasGlobalModal?: boolean,
+  ideCtx?: IdeWorkbenchSearchContext,
+): boolean {
+  if (!ideCtx || !ideCtx.hasWorkspaceScope) return false
+  if (isIdeWorkbenchSearchFocus(activeEl, hasGlobalModal, ideCtx)) return true
+  const modalOpen =
+    hasGlobalModal ??
+    (typeof document !== 'undefined' &&
+      Boolean(
+        document.querySelector(
+          '[data-slot="dialog-content"], [data-slot="alert-dialog-content"], [data-slot="ide-drop-conflict-modal"], [data-slot="ide-trash-confirm-modal"]',
+        ),
+      ))
+  if (modalOpen) return false
+  if (!ideCtx.sidecarOpen) {
+    if (!activeEl || activeEl === document.body || activeEl === document.documentElement) {
+      return true
+    }
+    if (typeof (activeEl as HTMLElement).closest === 'function' && activeEl.closest(NON_IDE_SEARCH_FOCUS_SELECTOR)) {
+      return false
+    }
+    if (isEditableTarget(activeEl)) return false
+    return true
+  }
+  return false
+}
+
 export function isComposingEvent(e: KeyboardEvent | React.KeyboardEvent): boolean {
   const native = 'nativeEvent' in e ? e.nativeEvent : e
   return Boolean(native.isComposing || (native as KeyboardEvent).keyCode === 229)

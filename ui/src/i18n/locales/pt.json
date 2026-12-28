@@ -451,7 +451,12 @@
     "permStandardWorkspace": "Workspace padrão (com aprovação)",
     "permReadOnly": "Planejamento somente leitura",
     "permStandardBadge": "Workspace padrão",
-    "permReadOnlyBadge": "Somente leitura"
+    "permReadOnlyBadge": "Somente leitura",
+    "privateChainSuffix": "Dedicada",
+    "permissionSaved": "Perfil de permissões salvo.",
+    "permissionSaveFailed": "Não foi possível salvar o perfil de permissões.",
+    "defaultWorkspaceSaved": "Espaço de trabalho padrão salvo.",
+    "defaultWorkspaceSaveFailed": "Não foi possível salvar o espaço de trabalho padrão."
   },
   "engines": {
     "sectionBackends": "Detecção e integração de motores",
@@ -997,7 +1002,11 @@
     "createdToast": "Skill {{name}} criada",
     "namePlaceholder": "nome-skill (sem ':')",
     "triggerPlaceholder": "Quando esta skill deve ser acionada?",
-    "scopeSelectLabel": "Escopo da habilidade"
+    "scopeSelectLabel": "Escopo da habilidade",
+    "deletedToast": "Habilidade \"{{name}}\" excluída.",
+    "deleteConflictBound": "Não é possível excluir \"{{name}}\" enquanto estiver vinculada a um bot. Desvincule primeiro.",
+    "deleteNotFound": "Não é possível excluir \"{{name}}\" aqui (não encontrada ou descoberta em disco).",
+    "confirmDeleteBtn": "Confirmar exclusão"
   },
   "pty": {
     "title": "Terminal gerenciado",
@@ -1128,7 +1137,10 @@
     "staleAttemptHint": "Clique em Tentar novamente para executar no estado atual, ou troque para outro motor pronto.",
     "actionRejectedTitle": "A ação solicitada foi cancelada.",
     "actionRejectedHint": "Aprove a ação ou ajuste o modo de permissão da sessão se quiser continuar e tente novamente.",
-    "invalidFrameHint": "Tente novamente. Se isso se repetir nas anotações do navegador, limpe as anotações antigas e envie outra vez."
+    "invalidFrameHint": "Tente novamente. Se isso se repetir nas anotações do navegador, limpe as anotações antigas e envie outra vez.",
+    "turnFailedModifiedWorkspaceTitle": "O turno falhou após modificar {{count}} arquivo(s) do espaço de trabalho",
+    "turnFailedModifiedWorkspaceDesc": "Revise ou reverta os arquivos modificados antes de tentar novamente: {{paths}}",
+    "turnFailedModifiedWorkspaceToast": "O turno falhou após modificar {{count}} arquivo(s) ({{paths}}). Verifique as alterações antes de tentar novamente."
   },
   "attachments": {
     "clickPreviewIde": "Clique para visualizar no IDE",
@@ -1177,7 +1189,9 @@
     "aiRouteUnconfiguredHint": "Nenhuma rota dedicada de geração de imagem foi configurada.",
     "configureImageRouteBtn": "Configurar em Provedores",
     "deletedToast": "Avatar removido",
-    "generatedToast": "Avatar de IA gerado"
+    "generatedToast": "Avatar de IA gerado",
+    "emojiPickerTitle": "Escolher um emoji",
+    "emojiCustomPlaceholder": "Outro"
   },
   "connectors": {
     "title": "Conectores",
@@ -1509,7 +1523,11 @@
     },
     "toolPermissionTitle": "Permissão de ferramenta",
     "recoveryReviewTitle": "Revisão de recuperação",
-    "externalWriteReconciliationSummary": "Uma escrita externa requer reconciliação manual"
+    "externalWriteReconciliationSummary": "Uma escrita externa requer reconciliação manual",
+    "patrolReviewProjectRulesTitle": "Revisar as regras do projeto",
+    "patrolReviewProjectRulesSummary": "O projeto selecionado não tem regras salvas.",
+    "patrolReviewWorkspaceTitle": "Revisar o espaço de trabalho",
+    "patrolReviewWorkspaceSummary": "Este bot não tem um espaço de trabalho padrão."
   },
   "permission": {
     "title": "Modo de permissão",
@@ -2063,7 +2081,14 @@
     "manageCustomLink": "Gerenciar comandos",
     "skillsSectionTitle": "Comandos Slash personalizados",
     "skillsSectionHint": "Digite / no chat para expandir",
-    "skillsSectionEmpty": "Nenhum comando personalizado encontrado."
+    "skillsSectionEmpty": "Nenhum comando personalizado encontrado.",
+    "builtinDesc": {
+      "new": "Iniciar um novo segmento de contexto sem sair da sala",
+      "clear": "Limpar o rascunho ou abrir um novo segmento reversível",
+      "compact": "Compactar o histórico atual para liberar contexto",
+      "model": "Trocar o modelo ativo ou o nível de esforço da sessão",
+      "epochs": "Abrir a gaveta de histórico de segmentos de contexto"
+    }
   },
   "cascader": {
     "dialogAria": "Selecionar motor, modelo e esforço de raciocínio",
@@ -2717,7 +2742,9 @@
     "ptyOwnerBadge": "CLI nativo ativo",
     "claudeEpochRecommendedTitle": "Recomendado iniciar nova etapa de contexto",
     "startNewEpochBtn": "Iniciar nova etapa de contexto",
-    "claudeEpochRotateHint": "Atualizar regras e permissões após edições no CLI nativo"
+    "claudeEpochRotateHint": "Atualizar regras e permissões após edições no CLI nativo",
+    "returnedZeroTurns": "Retornou de {{engine}}. Nenhum novo turno registrado.",
+    "returnedWithTurns": "Retornou de {{engine}} com {{count}} novos turnos sincronizados."
   },
   "tier0Manifest": {
     "sectionTitle": "Adaptadores CLI personalizados",
@@ -2923,7 +2950,7 @@
     },
     "safeCloneSubmit": "Iniciar clonagem segura",
     "doctorTitle": "Diagnóstico do ambiente",
-    "doctorSubtitle": "Verificações em linguagem clara apenas com correções permitidas.",
+    "doctorSubtitle": "Verificações em linguagem clara com ações guiadas seguras.",
     "doctorRerun": "Verificar novamente",
     "doctorRunning": "Verificando ambiente…",
     "doctorEmpty": "Nenhum resultado disponível ainda.",
@@ -2933,7 +2960,7 @@
     "doctorDomain": {
       "runtime_and_sandbox": "Execução e isolamento",
       "git_ssh_auth": "Autenticação Git e SSH",
-      "cli_acp_engines": "Motores CLI e ACP",
+      "cli_acp_engines": "Motores de IA locais",
       "keychain_and_secrets": "Chaveiro e segredos",
       "disk_and_build_cache": "Disco e cache de build",
       "network_connectivity": "Conectividade de rede"
@@ -2949,7 +2976,7 @@
       "open_keychain_access_guide": "Abrir guia do chaveiro",
       "reinit_worktree_pool_slot": "Redefinir slot de worktree",
       "reset_stale_socket": "Redefinir conexão local",
-      "open_cli_login_escape_hatch": "Abrir login CLI"
+      "open_cli_login_escape_hatch": "Abrir login do motor"
     },
     "doctorCause": {
       "runtimeOk": "O isolamento do espaço de trabalho e o runtime funcionam normalmente.",

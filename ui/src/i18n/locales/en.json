@@ -451,7 +451,12 @@
     "permStandardWorkspace": "Standard workspace (approval-guarded)",
     "permReadOnly": "Read-only planning",
     "permStandardBadge": "Standard workspace",
-    "permReadOnlyBadge": "Read-only"
+    "permReadOnlyBadge": "Read-only",
+    "privateChainSuffix": "Dedicated",
+    "permissionSaved": "Permission profile saved.",
+    "permissionSaveFailed": "Failed to save permission profile.",
+    "defaultWorkspaceSaved": "Default workspace saved.",
+    "defaultWorkspaceSaveFailed": "Failed to save default workspace."
   },
   "engines": {
     "sectionBackends": "Engine Probe & Onboarding",
@@ -997,7 +1002,11 @@
     "createdToast": "Created skill {{name}}",
     "namePlaceholder": "skill-name (no ':')",
     "triggerPlaceholder": "When should this skill trigger?",
-    "scopeSelectLabel": "Skill scope"
+    "scopeSelectLabel": "Skill scope",
+    "deletedToast": "Deleted skill \"{{name}}\".",
+    "deleteConflictBound": "Cannot delete \"{{name}}\" while it is still enabled on a bot. Unbind it first.",
+    "deleteNotFound": "Skill \"{{name}}\" cannot be deleted here (not found or discovered from disk).",
+    "confirmDeleteBtn": "Confirm Delete"
   },
   "pty": {
     "title": "Managed Terminal",
@@ -1128,7 +1137,10 @@
     "staleAttemptHint": "Click Retry to run again on the latest session state, or switch to another ready engine.",
     "actionRejectedTitle": "The requested tool action was cancelled.",
     "actionRejectedHint": "Approve the action or adjust session permission mode if you want the assistant to proceed, then retry.",
-    "invalidFrameHint": "Please retry the action. If this repeats in the browser overlay, clear old annotations and try again."
+    "invalidFrameHint": "Please retry the action. If this repeats in the browser overlay, clear old annotations and try again.",
+    "turnFailedModifiedWorkspaceTitle": "Turn failed after modifying {{count}} workspace file(s)",
+    "turnFailedModifiedWorkspaceDesc": "Review or revert modified files before retrying: {{paths}}",
+    "turnFailedModifiedWorkspaceToast": "Turn failed after modifying {{count}} file(s) ({{paths}}). Inspect changes before retrying."
   },
   "attachments": {
     "clickPreviewIde": "Click to preview in IDE",
@@ -1177,7 +1189,9 @@
     "aiRouteUnconfiguredHint": "No dedicated image generation route is configured yet.",
     "configureImageRouteBtn": "Configure in Providers",
     "deletedToast": "Avatar removed",
-    "generatedToast": "AI avatar generated"
+    "generatedToast": "AI avatar generated",
+    "emojiPickerTitle": "Choose an Emoji",
+    "emojiCustomPlaceholder": "Custom"
   },
   "connectors": {
     "title": "Connectors",
@@ -1509,7 +1523,11 @@
     },
     "toolPermissionTitle": "Tool permission",
     "recoveryReviewTitle": "Recovery review",
-    "externalWriteReconciliationSummary": "External write requires reconciliation"
+    "externalWriteReconciliationSummary": "External write requires reconciliation",
+    "patrolReviewProjectRulesTitle": "Review project rules",
+    "patrolReviewProjectRulesSummary": "The selected project has no saved rules.",
+    "patrolReviewWorkspaceTitle": "Review workspace selection",
+    "patrolReviewWorkspaceSummary": "This bot has no default workspace."
   },
   "permission": {
     "title": "Session Permission Mode",
@@ -2063,7 +2081,14 @@
     "manageCustomLink": "Manage custom commands",
     "skillsSectionTitle": "Custom Slash Commands",
     "skillsSectionHint": "Type / in chat composer to expand",
-    "skillsSectionEmpty": "No custom slash commands discovered yet."
+    "skillsSectionEmpty": "No custom slash commands discovered yet.",
+    "builtinDesc": {
+      "new": "Start a fresh context segment in place without leaving the room",
+      "clear": "Clear draft or open a reversible fresh context segment",
+      "compact": "Compact current conversation history to free context window",
+      "model": "Switch active model or effort level for this session",
+      "epochs": "Open the context segment history drawer"
+    }
   },
   "cascader": {
     "dialogAria": "Select engine, model, and reasoning effort",
@@ -2717,7 +2742,9 @@
     "ptyOwnerBadge": "Native CLI active",
     "claudeEpochRecommendedTitle": "Start New Context Epoch recommended",
     "startNewEpochBtn": "Start New Context Epoch",
-    "claudeEpochRotateHint": "Refresh workspace rules and permissions after native CLI edits"
+    "claudeEpochRotateHint": "Refresh workspace rules and permissions after native CLI edits",
+    "returnedZeroTurns": "Returned from {{engine}}. No new turns were recorded.",
+    "returnedWithTurns": "Returned from {{engine}} with {{count}} new turns synced."
   },
   "tier0Manifest": {
     "sectionTitle": "Custom CLI Adapters",
@@ -2923,7 +2950,7 @@
     },
     "safeCloneSubmit": "Start Safe Clone",
     "doctorTitle": "Environment Doctor",
-    "doctorSubtitle": "Plain-language environment health checks with safe allowlisted actions.",
+    "doctorSubtitle": "Plain-language environment health checks with safe guided actions.",
     "doctorRerun": "Re-check",
     "doctorRunning": "Checking environment…",
     "doctorEmpty": "No check results available yet.",
@@ -2933,7 +2960,7 @@
     "doctorDomain": {
       "runtime_and_sandbox": "Runtime & Isolation",
       "git_ssh_auth": "Git & SSH Auth",
-      "cli_acp_engines": "CLI & ACP Engines",
+      "cli_acp_engines": "Local AI Engines",
       "keychain_and_secrets": "Keychain & Secrets",
       "disk_and_build_cache": "Disk & Build Cache",
       "network_connectivity": "Network Connectivity"
@@ -2949,7 +2976,7 @@
       "open_keychain_access_guide": "Open Keychain Guide",
       "reinit_worktree_pool_slot": "Reset Worktree Slot",
       "reset_stale_socket": "Reset Local Connection",
-      "open_cli_login_escape_hatch": "Open CLI Sign-In"
+      "open_cli_login_escape_hatch": "Open Engine Sign-In"
     },
     "doctorCause": {
       "runtimeOk": "Workspace isolation and runtime helpers are operating normally.",

@@ -2,7 +2,7 @@
 // Wires native `pick_avatar_image({})` -> `UploadAvatar`, `DeleteAvatar`, chunked `ReadAvatar` Blob URL cache,
 // and AI Avatar Generation (`GenerateAvatar` with honest explicit guidance when `image_generation_route` is unset).
 import { useEffect, useRef, useState } from 'react'
-import { RotateCcw, Sparkles, Upload } from 'lucide-react'
+import { RotateCcw, Smile, Sparkles, Upload } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import type { AvatarTarget, Sha256Hex } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
@@ -10,7 +10,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Button } from './button'
 import { Input } from './input'
 import { SelectableOptionCard } from './SelectableOptionCard'
-import { isEphemeralBlobUrl } from '@/lib/customAvatars'
+import { CURATED_AVATAR_EMOJIS, isEphemeralBlobUrl, normalizeAvatarEmoji } from '@/lib/customAvatars'
 import { BotAvatarWithPresence, type CustomAvatarMeta } from './BotAvatarWithPresence'
 import { GroupAvatar, type GroupAvatarMember } from './GroupAvatar'
 import { toastError, toastOk } from '@/toast'
@@ -57,11 +57,29 @@ export function AvatarSetupDialog({
 
   const cachedDaemonUrl = avatarHash ? avatarBlobUrlsByHash[avatarHash] : undefined
   const [dataUrl, setDataUrl] = useState<string | undefined>(currentAvatar?.dataUrl ?? cachedDaemonUrl)
+  const [emoji, setEmoji] = useState<string | undefined>(normalizeAvatarEmoji(currentAvatar?.emoji))
+  const [customEmojiDraft, setCustomEmojiDraft] = useState<string>(normalizeAvatarEmoji(currentAvatar?.emoji) ?? '')
   const [shape, setShape] = useState<'rounded' | 'circle'>(currentAvatar?.shape ?? 'rounded')
   const [zoom, setZoom] = useState<number>(currentAvatar?.zoom ?? 1)
   const [aiPrompt, setAiPrompt] = useState('')
   const [pendingReset, setPendingReset] = useState(false)
   const [hasDaemonBackedAvatar, setHasDaemonBackedAvatar] = useState(Boolean(avatarHash))
+  const [syncedKey, setSyncedKey] = useState(`${open ? '1' : '0'}:${entityId}:${currentAvatar?.emoji ?? ''}:${currentAvatar?.dataUrl ?? ''}`)
+
+  const nextSyncKey = `${open ? '1' : '0'}:${entityId}:${currentAvatar?.emoji ?? ''}:${currentAvatar?.dataUrl ?? ''}`
+  if (open && nextSyncKey !== syncedKey) {
+    setSyncedKey(nextSyncKey)
+    const nextEmoji = normalizeAvatarEmoji(currentAvatar?.emoji)
+    setEmoji(nextEmoji)
+    setCustomEmojiDraft(nextEmoji ?? '')
+    setDataUrl(nextEmoji ? undefined : (currentAvatar?.dataUrl ?? cachedDaemonUrl))
+    setShape(currentAvatar?.shape ?? 'rounded')
+    setZoom(currentAvatar?.zoom ?? 1)
+    setPendingReset(false)
+    setHasDaemonBackedAvatar(Boolean(avatarHash))
+  } else if (!open && nextSyncKey !== syncedKey) {
+    setSyncedKey(nextSyncKey)
+  }
 
   const target: AvatarTarget =
     mode === 'group' ? { kind: 'group', group_id: entityId } : { kind: 'bot', bot_id: entityId }
@@ -73,7 +91,18 @@ export function AvatarSetupDialog({
     }
   }, [open, avatarHash, avatarBlobUrlsByHash, loadAvatarUrl])
 
-  const effectivePreviewUrl = pendingReset ? undefined : dataUrl ?? cachedDaemonUrl
+  const effectivePreviewUrl = pendingReset || emoji ? undefined : dataUrl ?? cachedDaemonUrl
+
+  const handleSelectEmoji = (nextRaw: string) => {
+    const normalized = normalizeAvatarEmoji(nextRaw)
+    if (!normalized) return
+    setEmoji(normalized)
+    setCustomEmojiDraft(normalized)
+    setDataUrl(undefined)
+    if (avatarHash || hasDaemonBackedAvatar) {
+      setPendingReset(true)
+    }
+  }
 
   const handleNativeUpload = async () => {
     const picked = await pickAvatarImage()
@@ -81,6 +110,8 @@ export function AvatarSetupDialog({
     const spec = await uploadAvatar(target, picked.attachment_token, { x: 0, y: 0, size: 1 })
     if (spec) {
       setPendingReset(false)
+      setEmoji(undefined)
+      setCustomEmojiDraft('')
       setHasDaemonBackedAvatar(true)
       const url = await loadAvatarUrl(spec.hash)
       if (url) {
@@ -105,6 +136,8 @@ export function AvatarSetupDialog({
     reader.onload = () => {
       if (typeof reader.result === 'string') {
         setPendingReset(false)
+        setEmoji(undefined)
+        setCustomEmojiDraft('')
         setDataUrl(reader.result)
       }
     }
@@ -116,6 +149,8 @@ export function AvatarSetupDialog({
     const spec = await generateAvatar(target, aiPrompt.trim() || `${entityName} minimal geometric avatar`)
     if (spec) {
       setPendingReset(false)
+      setEmoji(undefined)
+      setCustomEmojiDraft('')
       setHasDaemonBackedAvatar(true)
       const url = await loadAvatarUrl(spec.hash)
       if (url) {
@@ -125,6 +160,18 @@ export function AvatarSetupDialog({
   }
 
   const handleApply = async () => {
+    if (emoji) {
+      if (pendingReset && (avatarHash || hasDaemonBackedAvatar)) {
+        const deleted = await deleteAvatar(target)
+        if (!deleted) return
+        setHasDaemonBackedAvatar(false)
+        setPendingReset(false)
+      }
+      onSave({ emoji, shape })
+      toastOk(t('avatar.saved'))
+      onOpenChange(false)
+      return
+    }
     if (pendingReset) {
       if (avatarHash || hasDaemonBackedAvatar) {
         const deleted = await deleteAvatar(target)
@@ -153,13 +200,17 @@ export function AvatarSetupDialog({
     // B2: Stage reset locally so Cancel keeps both daemon avatar & localStorage intact; delete runs only on Save.
     setPendingReset(true)
     setDataUrl(undefined)
+    setEmoji(undefined)
+    setCustomEmojiDraft('')
     setZoom(1)
     setShape('rounded')
   }
 
-  const previewMeta: CustomAvatarMeta | undefined = effectivePreviewUrl
-    ? { dataUrl: effectivePreviewUrl, shape, zoom }
-    : undefined
+  const previewMeta: CustomAvatarMeta | undefined = emoji
+    ? { emoji, shape }
+    : effectivePreviewUrl
+      ? { dataUrl: effectivePreviewUrl, shape, zoom }
+      : undefined
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -218,12 +269,68 @@ export function AvatarSetupDialog({
               <Upload className="size-3.5" />
               {t('avatar.uploadBtn')}
             </Button>
-            {(effectivePreviewUrl || (!pendingReset && (avatarHash || hasDaemonBackedAvatar))) && (
+            {(emoji || effectivePreviewUrl || (!pendingReset && (avatarHash || hasDaemonBackedAvatar))) && (
               <Button size="sm" variant="ghost" data-avatar-reset-btn onClick={handleReset}>
                 <RotateCcw className="size-3.5" />
                 {mode === 'group' ? t('avatar.resetMosaic') : t('avatar.resetDefault')}
               </Button>
             )}
+          </div>
+
+          {/* Emoji Picker Grid (28 curated + custom single-grapheme input · INV-V44-11) */}
+          <div
+            data-slot="avatar-emoji-section"
+            className="w-full rounded-[var(--r-card)] bg-inset p-3 shadow-[inset_0_0_0_1px_var(--line-soft)]"
+          >
+            <div className="mb-2 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-[12px] font-medium text-ink">
+                <Smile className="size-3.5 text-ink-2" />
+                <span>{t('avatar.emojiPickerTitle')}</span>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <Input
+                  value={customEmojiDraft}
+                  onChange={(e) => {
+                    const raw = e.target.value
+                    setCustomEmojiDraft(raw)
+                    const norm = normalizeAvatarEmoji(raw)
+                    if (norm) handleSelectEmoji(norm)
+                  }}
+                  placeholder={t('avatar.emojiCustomPlaceholder')}
+                  aria-label={t('avatar.emojiCustomPlaceholder')}
+                  data-avatar-emoji-input
+                  className="h-6 w-24 text-center text-[12px]"
+                />
+              </div>
+            </div>
+            <div
+              role="listbox"
+              aria-label={t('avatar.emojiPickerTitle')}
+              data-slot="avatar-emoji-grid"
+              className="grid grid-cols-7 gap-1"
+            >
+              {CURATED_AVATAR_EMOJIS.map((em) => {
+                const selected = emoji === em
+                return (
+                  <button
+                    key={em}
+                    type="button"
+                    role="option"
+                    aria-selected={selected}
+                    data-avatar-emoji-option={em}
+                    onClick={() => handleSelectEmoji(em)}
+                    className={[
+                      'hx-focus flex h-8 cursor-pointer items-center justify-center rounded-[var(--r-sm)] text-[17px] transition-colors',
+                      selected
+                        ? 'bg-accent-tint ring-2 ring-[var(--accent)]'
+                        : 'bg-surface hover:bg-hover',
+                    ].join(' ')}
+                  >
+                    {em}
+                  </button>
+                )
+              })}
+            </div>
           </div>
 
           {/* Dedicated AI Avatar Generation (Fail-Closed when image_generation_route is unset) */}

@@ -12,6 +12,7 @@ import { StyledSelect } from '@/components/ui/native-select'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Dot } from '@/components/ui/dot'
+import { toastError, toastOk } from '@/toast'
 
 export function BotCapabilitiesTab({
   bot,
@@ -37,6 +38,7 @@ export function BotCapabilitiesTab({
 
   const [savingWs, setSavingWs] = useState(false)
   const [savingPerm, setSavingPerm] = useState(false)
+  const [permFeedback, setPermFeedback] = useState<{ tone: 'ok' | 'err'; text: string } | null>(null)
   const prevSettingsOpenRef = useRef(settingsOpen)
 
   const effectiveWorkspaceScopeId =
@@ -71,9 +73,19 @@ export function BotCapabilitiesTab({
   const handlePermissionChange = async (nextKind: 'standard_workspace' | 'read_only') => {
     if (savingPerm || bot.tool_permissions.kind === nextKind) return
     setSavingPerm(true)
+    setPermFeedback(null)
     try {
       const nextProfile: ToolPermissionProfile = { kind: nextKind }
-      await updateBotSettings(bot, { tool_permissions: nextProfile })
+      const saved = await updateBotSettings(bot, { tool_permissions: nextProfile })
+      if (saved) {
+        const msg = t('bots.permissionSaved')
+        setPermFeedback({ tone: 'ok', text: msg })
+        toastOk(msg)
+      } else {
+        const msg = t('bots.permissionSaveFailed')
+        setPermFeedback({ tone: 'err', text: msg })
+        toastError(msg)
+      }
     } finally {
       setSavingPerm(false)
     }
@@ -82,10 +94,15 @@ export function BotCapabilitiesTab({
   const handleDefaultWorkspaceChange = async (nextScopeId: string) => {
     setSavingWs(true)
     try {
-      await updateBotSettings(bot, {
+      const saved = await updateBotSettings(bot, {
         default_workspace_id_changed: true,
         default_workspace_id: nextScopeId ? (nextScopeId as WorkspaceScopeId) : null,
       })
+      if (saved) {
+        toastOk(t('bots.defaultWorkspaceSaved'))
+      } else {
+        toastError(t('bots.defaultWorkspaceSaveFailed'))
+      }
     } finally {
       setSavingWs(false)
     }
@@ -133,6 +150,15 @@ export function BotCapabilitiesTab({
               </Button>
             )
           })}
+          {permFeedback && (
+            <span
+              role={permFeedback.tone === 'err' ? 'alert' : 'status'}
+              data-bot-permission-feedback={permFeedback.tone}
+              className={permFeedback.tone === 'err' ? 'text-[11.5px] text-red-ink' : 'text-[11.5px] text-green-ink'}
+            >
+              {permFeedback.text}
+            </span>
+          )}
         </CardContent>
       </Card>
 

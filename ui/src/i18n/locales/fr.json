@@ -451,7 +451,12 @@
     "permStandardWorkspace": "Espace standard (avec validation)",
     "permReadOnly": "Planification en lecture seule",
     "permStandardBadge": "Espace standard",
-    "permReadOnlyBadge": "Lecture seule"
+    "permReadOnlyBadge": "Lecture seule",
+    "privateChainSuffix": "Dédiée",
+    "permissionSaved": "Profil d’autorisations enregistré.",
+    "permissionSaveFailed": "Impossible d’enregistrer le profil d’autorisations.",
+    "defaultWorkspaceSaved": "Espace de travail par défaut enregistré.",
+    "defaultWorkspaceSaveFailed": "Impossible d’enregistrer l’espace de travail par défaut."
   },
   "engines": {
     "sectionBackends": "Détection et configuration des moteurs",
@@ -997,7 +1002,11 @@
     "createdToast": "Skill {{name}} créé",
     "namePlaceholder": "nom-skill (sans ':')",
     "triggerPlaceholder": "Quand ce skill doit-il se déclencher ?",
-    "scopeSelectLabel": "Portée de la compétence"
+    "scopeSelectLabel": "Portée de la compétence",
+    "deletedToast": "Compétence « {{name}} » supprimée.",
+    "deleteConflictBound": "Impossible de supprimer « {{name}} » tant qu’elle reste active sur un bot. Détachez-la d’abord.",
+    "deleteNotFound": "Impossible de supprimer « {{name}} » ici (introuvable ou découverte sur disque).",
+    "confirmDeleteBtn": "Confirmer la suppression"
   },
   "pty": {
     "title": "Terminal géré",
@@ -1128,7 +1137,10 @@
     "staleAttemptHint": "Cliquez sur Réessayer pour relancer sur l’état actuel, ou changez vers un autre moteur prêt.",
     "actionRejectedTitle": "L’action demandée a été annulée.",
     "actionRejectedHint": "Approuvez l’action ou ajustez les permissions de la session si vous souhaitez continuer, puis réessayez.",
-    "invalidFrameHint": "Veuillez réessayer. Si cela se reproduit dans l’overlay navigateur, effacez les anciennes annotations puis renvoyez."
+    "invalidFrameHint": "Veuillez réessayer. Si cela se reproduit dans l’overlay navigateur, effacez les anciennes annotations puis renvoyez.",
+    "turnFailedModifiedWorkspaceTitle": "Le tour a échoué après avoir modifié {{count}} fichier(s) de l’espace de travail",
+    "turnFailedModifiedWorkspaceDesc": "Vérifiez ou annulez les fichiers modifiés avant de réessayer : {{paths}}",
+    "turnFailedModifiedWorkspaceToast": "Le tour a échoué après la modification de {{count}} fichier(s) ({{paths}}). Vérifiez les changements avant de réessayer."
   },
   "attachments": {
     "clickPreviewIde": "Cliquer pour prévisualiser dans l’IDE",
@@ -1177,7 +1189,9 @@
     "aiRouteUnconfiguredHint": "Aucune route dédiée de génération d'images n'est configurée.",
     "configureImageRouteBtn": "Configurer dans Fournisseurs",
     "deletedToast": "Avatar supprimé",
-    "generatedToast": "Avatar IA généré"
+    "generatedToast": "Avatar IA généré",
+    "emojiPickerTitle": "Choisir un emoji",
+    "emojiCustomPlaceholder": "Perso"
   },
   "connectors": {
     "title": "Connecteurs",
@@ -1509,7 +1523,11 @@
     },
     "toolPermissionTitle": "Autorisation d’outil",
     "recoveryReviewTitle": "Vérification de reprise",
-    "externalWriteReconciliationSummary": "Une écriture externe nécessite une vérification manuelle"
+    "externalWriteReconciliationSummary": "Une écriture externe nécessite une vérification manuelle",
+    "patrolReviewProjectRulesTitle": "Vérifier les règles du projet",
+    "patrolReviewProjectRulesSummary": "Le projet sélectionné n’a aucune règle enregistrée.",
+    "patrolReviewWorkspaceTitle": "Vérifier l’espace de travail",
+    "patrolReviewWorkspaceSummary": "Ce bot n’a pas d’espace de travail par défaut."
   },
   "permission": {
     "title": "Mode d’autorisation",
@@ -2063,7 +2081,14 @@
     "manageCustomLink": "Gérer les commandes",
     "skillsSectionTitle": "Commandes Slash personnalisées",
     "skillsSectionHint": "Tapez / dans le chat pour développer",
-    "skillsSectionEmpty": "Aucune commande personnalisée détectée."
+    "skillsSectionEmpty": "Aucune commande personnalisée détectée.",
+    "builtinDesc": {
+      "new": "Démarrer un nouveau segment de contexte sur place",
+      "clear": "Effacer le brouillon ou ouvrir un nouveau segment réversible",
+      "compact": "Compacter l’historique actuel pour libérer du contexte",
+      "model": "Changer le modèle actif ou le niveau d’effort de la session",
+      "epochs": "Ouvrir le tiroir d’historique des segments de contexte"
+    }
   },
   "cascader": {
     "dialogAria": "Choisir un moteur, un modèle et un niveau de raisonnement",
@@ -2717,7 +2742,9 @@
     "ptyOwnerBadge": "CLI native active",
     "claudeEpochRecommendedTitle": "Nouvelle phase de contexte recommandée",
     "startNewEpochBtn": "Démarrer une nouvelle phase",
-    "claudeEpochRotateHint": "Actualiser les règles et permissions après modification dans la CLI native"
+    "claudeEpochRotateHint": "Actualiser les règles et permissions après modification dans la CLI native",
+    "returnedZeroTurns": "Retour depuis {{engine}}. Aucun nouveau tour détecté.",
+    "returnedWithTurns": "Retour depuis {{engine}} avec {{count}} nouveaux tours synchronisés."
   },
   "tier0Manifest": {
     "sectionTitle": "Adaptateurs CLI personnalisés",
@@ -2923,7 +2950,7 @@
     },
     "safeCloneSubmit": "Lancer le clonage sécurisé",
     "doctorTitle": "Diagnostic de l’environnement",
-    "doctorSubtitle": "Contrôles en langage clair avec actions correctives autorisées uniquement.",
+    "doctorSubtitle": "Contrôles en langage clair avec actions guidées sécurisées.",
     "doctorRerun": "Relancer",
     "doctorRunning": "Vérification de l’environnement…",
     "doctorEmpty": "Aucun résultat de diagnostic pour le moment.",
@@ -2933,7 +2960,7 @@
     "doctorDomain": {
       "runtime_and_sandbox": "Exécution et isolation",
       "git_ssh_auth": "Authentification Git et SSH",
-      "cli_acp_engines": "Moteurs CLI et ACP",
+      "cli_acp_engines": "Moteurs d’IA locaux",
       "keychain_and_secrets": "Trousseau et secrets",
       "disk_and_build_cache": "Disque et cache de build",
       "network_connectivity": "Connectivité réseau"
@@ -2949,7 +2976,7 @@
       "open_keychain_access_guide": "Ouvrir le guide trousseau",
       "reinit_worktree_pool_slot": "Réinitialiser l’emplacement worktree",
       "reset_stale_socket": "Réinitialiser la connexion locale",
-      "open_cli_login_escape_hatch": "Ouvrir la connexion CLI"
+      "open_cli_login_escape_hatch": "Ouvrir la connexion moteur"
     },
     "doctorCause": {
       "runtimeOk": "L’isolation de l’espace et les composants d’exécution fonctionnent normalement.",

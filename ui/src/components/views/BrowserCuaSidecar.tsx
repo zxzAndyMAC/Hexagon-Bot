@@ -18,6 +18,7 @@ import type {
   ImagePoint,
 } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
+import type { BrowserNavKeyCompat } from '@/stores/browserCuaSlice'
 import { bindingFor, isComposingEvent } from '@/keymap'
 import { toastOk } from '@/toast'
 import {
@@ -52,6 +53,20 @@ import {
 import { CssLiveTweakDrawer } from '@/components/browser/CssLiveTweakDrawer'
 import { CursorReplayBar } from '@/components/browser/CursorReplayBar'
 import { countBrowserDiagnosticIssues } from '@/stores/adeP0Slice'
+
+const WHEEL_THROTTLE_MS = 60
+
+const BROWSER_NAV_KEY_MAP: Readonly<Record<string, BrowserNavKeyCompat>> = {
+  ArrowDown: 'arrow_down',
+  ArrowUp: 'arrow_up',
+  ArrowLeft: 'arrow_left',
+  ArrowRight: 'arrow_right',
+  Enter: 'enter',
+  Escape: 'escape',
+  Tab: 'tab',
+  ' ': 'space',
+  Backspace: 'backspace',
+}
 
 interface DemoPreviewElement {
   id: string
@@ -153,6 +168,8 @@ export function BrowserCuaSidecar() {
   const refreshBrowserDiagnostics = useAppStore((s) => s.refreshBrowserDiagnostics)
   const annotateBrowserElement = useAppStore((s) => s.annotateBrowserElement)
   const dispatchBrowserInput = useAppStore((s) => s.dispatchBrowserInput)
+  const registerBrowserFrameSurface = useAppStore((s) => s.registerBrowserFrameSurface)
+  const ackBrowserFrameBlobRendered = useAppStore((s) => s.ackBrowserFrameBlobRendered)
   const attachElementAnnotation = useAppStore((s) => s.attachElementAnnotation)
   const insertComposerText = useAppStore((s) => s.insertComposerText)
   const openWorkspaceFile = useAppStore((s) => s.openWorkspaceFile)
@@ -187,11 +204,15 @@ export function BrowserCuaSidecar() {
   const [pins, setPins] = useState<OverlayPin[]>([])
   const [note, setNote] = useState('')
   const annotateNoteRef = useRef<HTMLInputElement | null>(null)
+  const frameStageRef = useRef<HTMLDivElement | null>(null)
+  const lastWheelDispatchAtRef = useRef<number>(0)
   const [pageInputDraft, setPageInputDraft] = useState('')
   const [replayCursorIdx, setReplayCursorIdx] = useState(0)
   const [overlayTool, setOverlayTool] = useState<OverlayTool>('select')
   const [overlayTextLabel, setOverlayTextLabel] = useState('')
   const [brokenBlobUrl, setBrokenBlobUrl] = useState<string | null>(null)
+
+  useEffect(() => registerBrowserFrameSurface(), [registerBrowserFrameSurface])
 
   // Lifecycle invariant (W2-QA-FIX-UI B1):
   // - NEVER fabricate a fake session ID ('sess-browser-default' is banned by daemon UUIDv7 validation).
@@ -362,12 +383,56 @@ export function BrowserCuaSidecar() {
         recordPinFromDraft(draft, hit.cssX, hit.cssY)
       }
     } else {
+      frameStageRef.current?.focus({ preventScroll: true })
       await dispatchBrowserInput(activeSessionId, {
         kind: 'click',
         frame_id: frameId,
         point,
       })
     }
+  }
+
+  const handleStageWheel = (e: React.WheelEvent<HTMLDivElement>) => {
+    const frameId = activeFrameId()
+    if (annotateMode || !activeSessionId || !isReady || !frameId) return
+    const now = Date.now()
+    if (now - lastWheelDispatchAtRef.current < WHEEL_THROTTLE_MS) return
+    lastWheelDispatchAtRef.current = now
+    const rect = e.currentTarget.getBoundingClientRect()
+    const hit =
+      rect.width > 0 && rect.height > 0
+        ? mapOverlayClickToCssPixel(e.clientX, e.clientY, rect, { width: viewportWidth, height: viewportHeight })
+        : null
+    const point: ImagePoint = hit
+      ? { x: hit.cssX + 0.5, y: hit.cssY + 0.5, width: hit.width, height: hit.height }
+      : {
+          x: Math.floor(viewportWidth / 2) + 0.5,
+          y: Math.floor(viewportHeight / 2) + 0.5,
+          width: viewportWidth,
+          height: viewportHeight,
+        }
+    void dispatchBrowserInput(activeSessionId, {
+      kind: 'scroll',
+      frame_id: frameId,
+      point,
+      delta_x: Number.isFinite(e.deltaX) ? e.deltaX : 0,
+      delta_y: Number.isFinite(e.deltaY) ? e.deltaY : 0,
+    })
+  }
+
+  const handleStageKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const frameId = activeFrameId()
+    if (annotateMode || !activeSessionId || !isReady || !frameId) return
+    if (isComposingEvent(e) || e.metaKey || e.ctrlKey || e.altKey) return
+    const mappedKey = BROWSER_NAV_KEY_MAP[e.key]
+    if (!mappedKey) return
+    e.preventDefault()
+    e.stopPropagation()
+    void dispatchBrowserInput(activeSessionId, {
+      kind: 'key_press',
+      frame_id: frameId,
+      key: mappedKey,
+    })
   }
 
   const handleDemoElementClick = async (el: DemoPreviewElement) => {
@@ -390,6 +455,7 @@ export function BrowserCuaSidecar() {
         recordPinFromDraft(draft, cssX, cssY)
       }
     } else {
+      frameStageRef.current?.focus({ preventScroll: true })
       await dispatchBrowserInput(activeSessionId, {
         kind: 'click',
         frame_id: frameId,
@@ -920,11 +986,18 @@ export function BrowserCuaSidecar() {
                 </div>
               ) : (
                 <>
-                  {/* Captured Real PNG Frame + 1:1 CSS Viewport Host-Side Transparent SVG Overlay */}
+                  {/* Captured Real Frame (PNG/JPEG) + 1:1 CSS Viewport Host-Side Transparent SVG Overlay */}
                   <div
+                    ref={frameStageRef}
+                    tabIndex={0}
                     data-slot="browser-frame-stage"
+                    onClick={() => {
+                      if (!annotateMode) frameStageRef.current?.focus({ preventScroll: true })
+                    }}
+                    onWheel={handleStageWheel}
+                    onKeyDown={handleStageKeyDown}
                     style={{ aspectRatio: `${viewportWidth} / ${viewportHeight}` }}
-                    className="relative w-full overflow-hidden rounded-[var(--r-sm)] bg-canvas ring-1 ring-line"
+                    className="relative w-full overflow-hidden rounded-[var(--r-sm)] bg-canvas ring-1 ring-line outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
                   >
                     {browserFrameBlobUrl && !isFrameImgBroken ? (
                       <img
@@ -932,6 +1005,7 @@ export function BrowserCuaSidecar() {
                         src={browserFrameBlobUrl}
                         alt={headerOriginLabel}
                         draggable={false}
+                        onLoad={() => ackBrowserFrameBlobRendered(browserFrameBlobUrl)}
                         onError={() => {
                           setBrokenBlobUrl(browserFrameBlobUrl)
                           if (activeSessionId && browserFrame) {

@@ -57,6 +57,7 @@ const OUTPUT_TRUNCATED_OVERFLOW_RE =
   /max\s+token\s+limit|output\s+reached\s+max\s+token|output\s+truncat|continuing\s+in\s+a\s+follow-up\s+turn/i
 
 const REJECTED_ACTION_RE = /requested\s+action\s+was\s+rejected\.?/i
+const WORKSPACE_MODIFIED_FAILURE_RE = /Turn failed after modifying workspace files \((\d+)\):\s*(.+)/i
 const UNEXPECTED_PROTOCOL_FRAME_RE = /unexpected\s+protocol\s+frame/i
 const STALE_ATTEMPT_EPOCH_RE = /\bstale[_\s-]?attempt[_\s-]?epoch\b/i
 
@@ -234,7 +235,11 @@ export function isStructuredSystemNoticeError(
   if (code != null && String(code).trim().length > 0) return true
   const msg = (message ?? '').trim()
   if (!msg) return false
-  if (/^(?:backend_blocked|cli_unauthenticated|workspace_required|backend_transient)\b/i.test(msg)) {
+  if (
+    /^(?:backend_blocked|cli_unauthenticated|workspace_required|backend_transient)\b/i.test(msg) ||
+    REJECTED_ACTION_RE.test(msg) ||
+    WORKSPACE_MODIFIED_FAILURE_RE.test(msg)
+  ) {
     return true
   }
   return BARE_ENUM_RE.test(msg)
@@ -453,6 +458,21 @@ export function parseStructuredChatError(input: {
     }
   }
 
+  const wsModifiedMatch = WORKSPACE_MODIFIED_FAILURE_RE.exec(combined)
+  if (wsModifiedMatch) {
+    const count = Number.parseInt(wsModifiedMatch[1], 10)
+    const paths = wsModifiedMatch[2].trim()
+    return {
+      category: 'generic',
+      title: i18n.t('errors.turnFailedModifiedWorkspaceTitle', { count: Number.isFinite(count) ? count : 1 }),
+      reason: i18n.t('errors.turnFailedModifiedWorkspaceDesc', { paths }),
+      primaryAction: null,
+      secondaryAction: null,
+      rawCode: code ?? 'internal',
+      rawDetails,
+    }
+  }
+
   if (REJECTED_ACTION_RE.test(combined)) {
     return {
       category: 'generic',
@@ -583,6 +603,16 @@ export function formatProtocolErrorMessage(error: ProtocolError): string {
 
   if (STALE_ATTEMPT_EPOCH_RE.test(raw)) {
     return i18n.t('errors.staleAttempt')
+  }
+
+  const wsModifiedToastMatch = WORKSPACE_MODIFIED_FAILURE_RE.exec(raw)
+  if (wsModifiedToastMatch) {
+    const count = Number.parseInt(wsModifiedToastMatch[1], 10)
+    const paths = wsModifiedToastMatch[2].trim()
+    return i18n.t('errors.turnFailedModifiedWorkspaceToast', {
+      count: Number.isFinite(count) ? count : 1,
+      paths,
+    })
   }
 
   if (REJECTED_ACTION_RE.test(raw)) {

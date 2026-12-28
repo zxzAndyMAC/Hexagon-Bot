@@ -105,6 +105,7 @@ import { createVisualOverlaySlice, type VisualOverlaySlice } from './stores/visu
 import { createWorkspaceWorkbenchSlice, type WorkspaceWorkbenchSlice } from './stores/workspaceWorkbenchSlice'
 import { createAccountsSecretsSlice, type AccountsSecretsSlice } from './stores/accountsSecretsSlice'
 import type { WorkbenchIdeExtensions } from './stores/workbenchSlice'
+import type { ComposerSendSnapshot } from './stores/w3Types'
 import { readPersistedDrafts, readPersistedStashedDrafts } from './stores/draftPersistence'
 import {
   bindDesktopClientEventHandlers,
@@ -530,7 +531,7 @@ export interface AppState extends ThemeSlice, Omit<W3Slice, 'reviewProposedPlan'
     sessionId: SessionId,
     text?: string,
     mentions?: BotId[],
-    opts?: { isolateComposer?: boolean },
+    opts?: { isolateComposer?: boolean; snapshot?: ComposerSendSnapshot },
   ) => Promise<boolean>
   cancelActiveTurn: (sessionId: SessionId) => Promise<boolean>
   switchTurnBackend: (
@@ -2427,21 +2428,22 @@ export const useAppStore = create<AppState>((set, get) => {
 
   sendMessage: async (sessionId, explicitText, mentions = [], opts) => {
     const isolateComposer = Boolean(opts?.isolateComposer)
-    if (!isolateComposer) await get().prepareSessionDraftForSend(sessionId)
-    const state = get()
+    const pre = get()
     const useComposerState = explicitText === undefined && !isolateComposer
-    const rawDraft = isolateComposer ? '' : (state.draftsBySession[sessionId] ?? '')
-    const snippets = useComposerState ? (state.pastedSnippetsBySession[sessionId] ?? []) : []
+    // INV-V44-07: Snapshot composer payload synchronously BEFORE any `await` so mid-flight `session_draft_updated(cleared)` cannot zero out input.
+    const snapIn = opts?.snapshot
+    const rawDraft = isolateComposer ? '' : (snapIn?.rawDraft ?? pre.draftsBySession[sessionId] ?? '')
+    const snippets = useComposerState ? (snapIn?.snippets ?? pre.pastedSnippetsBySession[sessionId] ?? []) : []
     const text = useComposerState
-      ? snippets.length > 0
-        ? composeOutgoingMessage(rawDraft, snippets)
-        : rawDraft.trim()
+      ? (snapIn?.composedText ?? (snippets.length > 0 ? composeOutgoingMessage(rawDraft, snippets) : rawDraft.trim()))
       : (explicitText ?? '').trim()
     // B1 strict isolation: background queue/steer sends (isolateComposer === true) MUST NOT read or mutate active composer draft/attachments/replyTo.
-    const attachments = isolateComposer ? [] : (state.attachmentsBySession[sessionId] ?? [])
-    const richAttachments = isolateComposer ? [] : (state.richAttachmentsBySession[sessionId] ?? [])
-    const replyTo = isolateComposer ? null : (state.replyToBySession[sessionId] ?? null)
-    const pendingDiffAnnotations = isolateComposer ? [] : (state.pendingDiffAnnotationsBySession[sessionId] ?? [])
+    const attachments = isolateComposer ? [] : (snapIn?.attachments ?? pre.attachmentsBySession[sessionId] ?? [])
+    const richAttachments = isolateComposer ? [] : (snapIn?.richAttachments ?? pre.richAttachmentsBySession[sessionId] ?? [])
+    const replyTo = isolateComposer ? null : (pre.replyToBySession[sessionId] ?? null)
+    const pendingDiffAnnotations = isolateComposer ? [] : (pre.pendingDiffAnnotationsBySession[sessionId] ?? [])
+    if (!isolateComposer) await get().prepareSessionDraftForSend(sessionId)
+    const state = get()
     const attachmentTokens = richAttachments
       .filter((att) => !att.missingOnDisk && Boolean(att.attachmentToken))
       .map((att) => att.attachmentToken!)
@@ -2500,6 +2502,26 @@ export const useAppStore = create<AppState>((set, get) => {
             ? s.sessionErrors
             : { ...s.sessionErrors, [sessionId]: null },
       }))
+    }
+    const restoreComposerDraft = (sessionErr?: { session_id: SessionId; error: ProtocolError }) => {
+      const restored = useComposerState ? rawDraft : text
+      set((s) => {
+        const cur = s.draftsBySession[sessionId] ?? ''
+        const merged = cur && cur !== restored ? `${restored}\n${cur}` : restored
+        return {
+          draftsBySession: { ...s.draftsBySession, [sessionId]: merged },
+          pastedSnippetsBySession: useComposerState ? { ...s.pastedSnippetsBySession, [sessionId]: snippets } : s.pastedSnippetsBySession,
+          attachmentsBySession: { ...s.attachmentsBySession, [sessionId]: attachments },
+          richAttachmentsBySession: { ...s.richAttachmentsBySession, [sessionId]: richAttachments },
+          replyToBySession: { ...s.replyToBySession, [sessionId]: replyTo },
+          pendingDiffAnnotationsBySession: {
+            ...s.pendingDiffAnnotationsBySession,
+            [sessionId]: [...pendingDiffAnnotations, ...(s.pendingDiffAnnotationsBySession[sessionId] ?? []).filter((x) => !pendingDiffAnnotations.some((p) => p.id === x.id))].slice(0, MAX_DIFF_ANNOTATIONS_PER_MESSAGE),
+          },
+          ...(sessionErr && s.sessionErrors[sessionId]?.error.code !== 'unknown_side_effect_in_flight' ? { sessionErrors: { ...s.sessionErrors, [sessionId]: sessionErr } } : {}),
+        }
+      })
+      get().onSessionDraftSendFailed(sessionId, get().draftsBySession[sessionId] ?? restored)
     }
 
     try {
@@ -2579,37 +2601,14 @@ export const useAppStore = create<AppState>((set, get) => {
         }
         return true
       }
+      if (!isolateComposer) restoreComposerDraft()
       return false
     } catch (err) {
       const error = normalizeProtocolError(err)
       const preserveUnknownError =
         get().sessionErrors[sessionId]?.error.code === 'unknown_side_effect_in_flight'
       if (!isolateComposer) {
-        // Restore draft & pasted snippets on send failure (and re-persist via Live/Demo path) so user never loses text.
-        const restoredDraft = useComposerState ? rawDraft : text
-        set((s) => ({
-          draftsBySession: { ...s.draftsBySession, [sessionId]: restoredDraft },
-          pastedSnippetsBySession: useComposerState
-            ? { ...s.pastedSnippetsBySession, [sessionId]: snippets }
-            : s.pastedSnippetsBySession,
-          attachmentsBySession: { ...s.attachmentsBySession, [sessionId]: attachments },
-          richAttachmentsBySession: { ...s.richAttachmentsBySession, [sessionId]: richAttachments },
-          replyToBySession: { ...s.replyToBySession, [sessionId]: replyTo },
-          pendingDiffAnnotationsBySession: {
-            ...s.pendingDiffAnnotationsBySession,
-            [sessionId]: [
-              ...pendingDiffAnnotations,
-              ...(s.pendingDiffAnnotationsBySession[sessionId] ?? []).filter(
-                (x) => !pendingDiffAnnotations.some((p) => p.id === x.id),
-              ),
-            ].slice(0, MAX_DIFF_ANNOTATIONS_PER_MESSAGE),
-          },
-          sessionErrors:
-            s.sessionErrors[sessionId]?.error.code === 'unknown_side_effect_in_flight'
-              ? s.sessionErrors
-              : { ...s.sessionErrors, [sessionId]: { session_id: sessionId, error } },
-        }))
-        get().onSessionDraftSendFailed(sessionId, restoredDraft)
+        restoreComposerDraft({ session_id: sessionId, error })
       } else {
         set((s) => ({
           sessionErrors:

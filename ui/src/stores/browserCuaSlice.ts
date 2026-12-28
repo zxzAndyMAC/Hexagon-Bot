@@ -4,7 +4,7 @@ import {
   MAX_BROWSER_FRAME_CHUNK_BYTES,
   type BrowserAnnotationDraft, type BrowserDiagnosticsSnapshot, type BrowserFrameSummary,
   type BrowserInputAction, type BrowserNavigationAction, type BrowserSessionLifecycleState,
-  type BrowserViewport, type CuaControlAction, type CuaEmergencyStopAck, type CuaGlobalSnapshot,
+  type BrowserViewport, type CommandRequest, type CuaControlAction, type CuaEmergencyStopAck, type CuaGlobalSnapshot,
   type CuaRunSnapshot, type FrameId, type ImagePoint, type ProtocolError, type SafeU64,
   type SessionId, type SessionSummary, type Sha256Hex,
 } from '@hexagon/protocol-ts'
@@ -13,8 +13,52 @@ import { clampBrowserViewport } from '@/lib/browserViewport'
 import { formatProtocolErrorMessage } from '@/lib/formatProtocolError'
 import { normalizeProtocolError, type CuaStopTriggerSource, type HexClient, type StreamSubscriptionHandle } from '@/transport'
 
+export type BrowserNavKeyCompat =
+  | 'arrow_down'
+  | 'arrow_up'
+  | 'arrow_left'
+  | 'arrow_right'
+  | 'enter'
+  | 'escape'
+  | 'tab'
+  | 'space'
+  | 'backspace'
+
+export type BrowserInputActionCompat =
+  | BrowserInputAction
+  | { kind: 'key_press'; frame_id: FrameId; key: BrowserNavKeyCompat }
+
 const MAX_BROWSER_FRAME_TOTAL_BYTES = 16 * 1024 * 1024
+const EMPTY_FRAME_SELF_HEAL_MAX_RETRIES = 2
+const EMPTY_FRAME_SELF_HEAL_COOLDOWN_MS = 250
+const MAX_PENDING_REVOKE_BLOBS = 4
 type BrowserCloseOutcome = 'pending' | 'confirmed' | 'not_closed_preemptive' | 'unknown' | 'quarantined'
+
+function matchesImageMagicBytes(mimeType: 'image/png' | 'image/jpeg', firstChunk: Uint8Array): boolean {
+  if (mimeType === 'image/png') {
+    return (
+      firstChunk.byteLength >= 4 &&
+      firstChunk[0] === 0x89 &&
+      firstChunk[1] === 0x50 &&
+      firstChunk[2] === 0x4e &&
+      firstChunk[3] === 0x47
+    )
+  }
+  return firstChunk.byteLength >= 2 && firstChunk[0] === 0xff && firstChunk[1] === 0xd8
+}
+
+async function preDecodeBlobUrl(blobUrl: string): Promise<void> {
+  if (typeof Image !== 'function') return
+  try {
+    const img = new Image()
+    img.src = blobUrl
+    if (typeof img.decode === 'function') {
+      await img.decode()
+    }
+  } catch {
+    // Best-effort pre-decode; <img onError> handles genuinely broken blobs.
+  }
+}
 
 interface BrowserAttempt {
   gen: number; sessionId: SessionId; client: HexClient
@@ -94,7 +138,9 @@ export interface BrowserCuaSlice {
   captureBrowserFrame: (sessionId: SessionId) => Promise<BrowserFrameSummary | null>
   refreshBrowserDiagnostics: (sessionId: SessionId) => Promise<void>
   annotateBrowserElement: (sessionId: SessionId, frameId: FrameId, point: ImagePoint, userNote: string) => Promise<BrowserAnnotationDraft | null>
-  dispatchBrowserInput: (sessionId: SessionId, action: BrowserInputAction) => Promise<boolean>
+  dispatchBrowserInput: (sessionId: SessionId, action: BrowserInputActionCompat) => Promise<boolean>
+  registerBrowserFrameSurface: () => () => void
+  ackBrowserFrameBlobRendered: (loadedUrl: string | null) => void
   openUrlInBrowserSidecar: (url: string) => Promise<void>
   emergencyStopCua: () => Promise<{ ok: boolean; frozenMs?: SafeU64; ack?: CuaEmergencyStopAck; error?: ProtocolError }>
   applyCuaEmergencyStopAck: (ack: CuaEmergencyStopAck, source: CuaStopTriggerSource) => { ok: boolean; frozenMs?: SafeU64; ack?: CuaEmergencyStopAck; error?: ProtocolError }
@@ -127,6 +173,47 @@ export function createBrowserCuaSlice<T extends BrowserCuaHostState>(
   let activeBrowserFrameFetchKey: string | null = null; let loadedBrowserFrameKey: string | null = null
   let currentBrowserAttempt: BrowserAttempt | null = null; let pendingBrowserTeardown: Promise<void> | null = null
   const unconfirmedBrowserCleanupBySession = new Map<SessionId, BrowserSessionLifecycleState>()
+  const pendingRevokeBlobUrls = new Set<string>()
+  let mountedBrowserSurfaceCount = 0
+  const emptyFrameSelfHealByGen = new Map<number, { count: number; lastAtMs: number; timer: ReturnType<typeof setTimeout> | null }>()
+  let pendingOpenUrlTarget: string | null = null
+  let openUrlInFlight: Promise<void> | null = null
+
+  const clearEmptyFrameSelfHealTimers = () => {
+    for (const entry of emptyFrameSelfHealByGen.values()) {
+      if (entry.timer !== null) clearTimeout(entry.timer)
+    }
+    emptyFrameSelfHealByGen.clear()
+  }
+
+  const flushPendingRevokeBlobs = (keepUrl?: string | null) => {
+    const activeUrl = get().browserFrameBlobUrl
+    for (const url of [...pendingRevokeBlobUrls]) {
+      if (url === keepUrl || url === activeUrl) continue
+      pendingRevokeBlobUrls.delete(url)
+      revokeBrowserBlobUrl(url)
+    }
+  }
+
+  const scheduleEmptyFrameSelfHeal = (sessionId: SessionId, openGen: number, client: HexClient) => {
+    const entry = emptyFrameSelfHealByGen.get(openGen) ?? { count: 0, lastAtMs: 0, timer: null }
+    if (entry.count >= EMPTY_FRAME_SELF_HEAL_MAX_RETRIES || entry.timer !== null) return
+    const elapsed = entry.lastAtMs > 0 ? Date.now() - entry.lastAtMs : EMPTY_FRAME_SELF_HEAL_COOLDOWN_MS
+    const waitMs = Math.max(EMPTY_FRAME_SELF_HEAL_COOLDOWN_MS, EMPTY_FRAME_SELF_HEAL_COOLDOWN_MS - elapsed)
+    entry.timer = setTimeout(() => {
+      entry.timer = null
+      if (openGen !== browserOpenGen || get().client !== client) return
+      const cur = get()
+      if (cur.browserLifecycle !== 'ready' || cur.browserSessionId !== sessionId) return
+      if (cur.browserFrame || cur.browserFrameBlobUrl) return
+      if (entry.count >= EMPTY_FRAME_SELF_HEAL_MAX_RETRIES) return
+      entry.count += 1
+      entry.lastAtMs = Date.now()
+      emptyFrameSelfHealByGen.set(openGen, entry)
+      void get().captureBrowserFrame(sessionId)
+    }, waitMs)
+    emptyFrameSelfHealByGen.set(openGen, entry)
+  }
 
   const dropSub = async (targetSub?: StreamSubscriptionHandle | null, matchSessionId?: SessionId | null) => {
     const sub = targetSub ?? (deps.subRef.browserSub && (!matchSessionId || deps.subRef.browserSubSessionId === matchSessionId) ? deps.subRef.browserSub : null)
@@ -139,9 +226,9 @@ export function createBrowserCuaSlice<T extends BrowserCuaHostState>(
     browserFrameFetchToken += 1
     activeBrowserFrameFetchKey = null
     loadedBrowserFrameKey = null
-    if (opts?.bumpOpenGen) { browserOpenGen += 1; browserOpGen += 1 }
+    if (opts?.bumpOpenGen) { browserOpenGen += 1; browserOpGen += 1; clearEmptyFrameSelfHealTimers() }
     if (opts?.clearFrame) get().setBrushScreenshotRef?.(null)
-    revokeBrowserBlobUrl(get().browserFrameBlobUrl)
+    const curBlob = get().browserFrameBlobUrl
     set((s) => ({
       browserFrameBlobUrl: null, browserFrameLoading: false, browserFrameError: null,
       browserFrame: opts?.clearFrame ? null : s.browserFrame,
@@ -149,13 +236,18 @@ export function createBrowserCuaSlice<T extends BrowserCuaHostState>(
       browserLastOpenError: opts?.clearOpenError ? null : s.browserLastOpenError,
       browserFrameResetSeq: opts?.bumpResetSeq ? s.browserFrameResetSeq + 1 : s.browserFrameResetSeq,
     }) as Partial<T>)
+    revokeBrowserBlobUrl(curBlob)
+    flushPendingRevokeBlobs(null)
   }
 
   const resetBrowserState = () => {
     if (currentBrowserAttempt) currentBrowserAttempt.closeRequested = true
     currentBrowserAttempt = null
     pendingBrowserTeardown = null
+    pendingOpenUrlTarget = null
+    openUrlInFlight = null
     unconfirmedBrowserCleanupBySession.clear()
+    clearEmptyFrameSelfHealTimers()
     invalidateBrowserSurface({ clearFrame: true, clearOpenError: true, bumpOpenGen: true, bumpResetSeq: true })
   }
 
@@ -357,8 +449,12 @@ export function createBrowserCuaSlice<T extends BrowserCuaHostState>(
               }
               if (ev.state === 'ready') {
                 if (!ev.latest_frame) {
-                  // V43-TRACK-C (INV-V43-08): Preserve double-buffered frame on transient empty frame push.
+                  // V43-TRACK-C (INV-V43-08) + V44 (INV-V44-08): Preserve double-buffered frame on transient empty push;
+                  // if no frame is displayed yet, schedule bounded self-heal (<= 2 retries, 250ms cooldown).
                   set({ browserLifecycle: 'ready' } as Partial<T>)
+                  if (!get().browserFrame && !get().browserFrameBlobUrl) {
+                    scheduleEmptyFrameSelfHeal(sessionId, openGen, client)
+                  }
                   return
                 }
                 set({ browserLifecycle: 'ready', browserFrame: ev.latest_frame } as Partial<T>)
@@ -449,6 +545,7 @@ export function createBrowserCuaSlice<T extends BrowserCuaHostState>(
       }
       const chunks: Uint8Array[] = []
       let offset = 0; let assembled = 0; let expectedTotal: number | null = null
+      let expectedMime: 'image/png' | 'image/jpeg' | null = null
       const maxIter = Math.ceil(MAX_BROWSER_FRAME_TOTAL_BYTES / MAX_BROWSER_FRAME_CHUNK_BYTES) + 2
       const failFrame = () => new Error(i18n.t('browser.frameLoadFailed'))
       try {
@@ -456,25 +553,46 @@ export function createBrowserCuaSlice<T extends BrowserCuaHostState>(
           if (!isFenceValid()) return null
           const res = await client.query({ op: 'read_browser_frame_chunk', session_id: sessionId, sequence: frame.frame_id.sequence, offset, max_bytes: MAX_BROWSER_FRAME_CHUNK_BYTES })
           if (!isFenceValid()) return null
-          if (res.op !== 'browser_frame_chunk' || res.mime_type !== 'image/png' || res.session_id !== sessionId || res.sequence !== frame.frame_id.sequence || res.offset !== offset || !Number.isInteger(res.total_bytes) || res.total_bytes <= 0 || res.total_bytes > MAX_BROWSER_FRAME_TOTAL_BYTES) throw failFrame()
+          const isValidMime = res.op === 'browser_frame_chunk' && (res.mime_type === 'image/png' || res.mime_type === 'image/jpeg')
+          if (!isValidMime || res.session_id !== sessionId || res.sequence !== frame.frame_id.sequence || res.offset !== offset || !Number.isInteger(res.total_bytes) || res.total_bytes <= 0 || res.total_bytes > MAX_BROWSER_FRAME_TOTAL_BYTES) throw failFrame()
+          const chunkMime: 'image/png' | 'image/jpeg' = res.mime_type === 'image/jpeg' ? 'image/jpeg' : 'image/png'
+          if (expectedMime === null) expectedMime = chunkMime
+          else if (chunkMime !== expectedMime) throw failFrame()
           if (expectedTotal === null) expectedTotal = res.total_bytes
           else if (res.total_bytes !== expectedTotal) throw failFrame()
           const bytes = decodeBase64Strict(res.data_base64)
           if (!bytes) throw failFrame()
+          if (iter === 0 && !matchesImageMagicBytes(expectedMime, bytes)) throw failFrame()
           chunks.push(bytes); assembled += bytes.byteLength
           if (assembled > expectedTotal) throw failFrame()
           if (res.done) {
             if (assembled !== expectedTotal) throw failFrame()
             if (!isFenceValid()) return null
-            const blobUrl = URL.createObjectURL(new Blob(chunks as BlobPart[], { type: 'image/png' }))
-            const sha256Hex = await computeChunksSha256Hex(chunks, assembled)
+            const blobUrl = URL.createObjectURL(new Blob(chunks as BlobPart[], { type: expectedMime }))
+            const [sha256Hex] = await Promise.all([
+              computeChunksSha256Hex(chunks, assembled),
+              preDecodeBlobUrl(blobUrl),
+            ])
             if (!isFenceValid()) { revokeBrowserBlobUrl(blobUrl); return null }
             const latestPrev = get().browserFrameBlobUrl
-            if (activeBrowserFrameFetchKey === fetchKey) activeBrowserFrameFetchKey = null
             loadedBrowserFrameKey = fetchKey
             if (sha256Hex) get().setBrushScreenshotRef?.(sha256Hex)
+            if (latestPrev && latestPrev !== blobUrl) {
+              if (mountedBrowserSurfaceCount > 0) {
+                pendingRevokeBlobUrls.add(latestPrev)
+                if (pendingRevokeBlobUrls.size > MAX_PENDING_REVOKE_BLOBS) {
+                  const oldest = pendingRevokeBlobUrls.values().next().value
+                  if (oldest && oldest !== latestPrev && oldest !== blobUrl) {
+                    pendingRevokeBlobUrls.delete(oldest)
+                    revokeBrowserBlobUrl(oldest)
+                  }
+                }
+              }
+            }
             set({ browserFrameBlobUrl: blobUrl, browserFrameLoading: false, browserFrameError: null } as Partial<T>)
-            if (latestPrev && latestPrev !== blobUrl) revokeBrowserBlobUrl(latestPrev)
+            if (latestPrev && latestPrev !== blobUrl && mountedBrowserSurfaceCount === 0) {
+              revokeBrowserBlobUrl(latestPrev)
+            }
             return blobUrl
           }
           if (typeof res.next_offset !== 'number' || !Number.isInteger(res.next_offset) || res.next_offset <= offset || res.next_offset > expectedTotal || res.next_offset !== assembled) throw failFrame()
@@ -482,12 +600,23 @@ export function createBrowserCuaSlice<T extends BrowserCuaHostState>(
         }
         throw failFrame()
       } catch (err) {
-        if (activeBrowserFrameFetchKey === fetchKey) activeBrowserFrameFetchKey = null
         if (!isFenceValid()) return null
-        const msg = err instanceof Error && err.message === i18n.t('browser.frameLoadFailed') ? err.message : formatProtocolErrorMessage(normalizeProtocolError(err))
-        revokeBrowserBlobUrl(get().browserFrameBlobUrl); loadedBrowserFrameKey = null
+        const pe = normalizeProtocolError(err)
+        const isTransientEviction = pe.code === 'conflict' || pe.code === 'not_found'
+        if (isTransientEviction && get().browserFrameBlobUrl) {
+          // INV-V44-08: Preserve previous rendered frame on transient ring-buffer eviction (zero white flash).
+          set({ browserFrameLoading: false, browserFrameError: null } as Partial<T>)
+          return null
+        }
+        const msg = err instanceof Error && err.message === i18n.t('browser.frameLoadFailed') ? err.message : formatProtocolErrorMessage(pe)
+        const prevBlob = get().browserFrameBlobUrl
+        loadedBrowserFrameKey = null
         set({ browserFrameBlobUrl: null, browserFrameLoading: false, browserFrameError: msg } as Partial<T>)
+        revokeBrowserBlobUrl(prevBlob)
+        flushPendingRevokeBlobs(null)
         return null
+      } finally {
+        if (activeBrowserFrameFetchKey === fetchKey) activeBrowserFrameFetchKey = null
       }
     },
 
@@ -544,19 +673,58 @@ export function createBrowserCuaSlice<T extends BrowserCuaHostState>(
 
     dispatchBrowserInput: (sessionId, action) =>
       runReadyOp(sessionId, false, async (client) => {
-        const res = await client.command({ op: 'dispatch_browser_input', session_id: sessionId, action })
+        const req = { op: 'dispatch_browser_input' as const, session_id: sessionId, action } as unknown as CommandRequest
+        const res = await client.command(req)
         return res.op === 'browser_input_dispatched' ? res.dispatched : false
       }),
+
+    registerBrowserFrameSurface: () => {
+      mountedBrowserSurfaceCount += 1
+      let active = true
+      return () => {
+        if (!active) return
+        active = false
+        mountedBrowserSurfaceCount = Math.max(0, mountedBrowserSurfaceCount - 1)
+        if (mountedBrowserSurfaceCount === 0) {
+          flushPendingRevokeBlobs(get().browserFrameBlobUrl)
+        }
+      }
+    },
+
+    ackBrowserFrameBlobRendered: (loadedUrl) => {
+      flushPendingRevokeBlobs(loadedUrl)
+    },
 
     openUrlInBrowserSidecar: async (url) => {
       const targetUrl = url.trim()
       if (!targetUrl) return
       set({ browserUrl: targetUrl, sidecarTab: 'browser', sidecarOpen: true } as Partial<T>)
       get().openWorkbenchTab('browser')
-      const sid = get().activeSessionId
-      if (!sid) return
-      if (get().browserLifecycle !== 'ready' || get().browserSessionId !== sid) await get().openBrowserSession(sid)
-      if (get().browserLifecycle === 'ready' && get().browserSessionId === sid) await get().navigateBrowser(sid, { kind: 'navigate', url: targetUrl })
+      pendingOpenUrlTarget = targetUrl
+      if (openUrlInFlight) return openUrlInFlight
+      let run: Promise<void> | null = null
+      run = (async () => {
+        try {
+          while (pendingOpenUrlTarget !== null) {
+            const nextUrl = pendingOpenUrlTarget
+            pendingOpenUrlTarget = null
+            const sid = get().activeSessionId
+            if (!sid) break
+            if (get().browserLifecycle !== 'ready' || get().browserSessionId !== sid) {
+              await get().openBrowserSession(sid)
+            }
+            // If a newer URL arrived while opening, skip navigating to the stale URL.
+            if (pendingOpenUrlTarget !== null) continue
+            if (get().browserLifecycle === 'ready' && get().browserSessionId === sid) {
+              await get().navigateBrowser(sid, { kind: 'navigate', url: nextUrl })
+            }
+          }
+        } finally {
+          if (openUrlInFlight === run) openUrlInFlight = null
+        }
+      })()
+      openUrlInFlight = run
+      return run
     },
 
     applyCuaEmergencyStopAck: (ack, source) => {

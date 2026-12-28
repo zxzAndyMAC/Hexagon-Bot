@@ -136,8 +136,10 @@ export function GroupAvatar({
   const hasWorking = isStreaming || members.some((m) => m.status === 'working')
   const statusKind: 'needs_you' | 'working' | null = hasNeedsYou ? 'needs_you' : hasWorking ? 'working' : null
 
+  const hasCustomImage = Boolean(customAvatar?.dataUrl)
+  const hasCustomEmoji = Boolean(!hasCustomImage && customAvatar?.emoji)
   const customRadius =
-    customAvatar?.dataUrl && customAvatar.shape === 'circle' && (variant === 'detail' || variant === 'preview')
+    (hasCustomImage || hasCustomEmoji) && customAvatar?.shape === 'circle' && (variant === 'detail' || variant === 'preview')
       ? 'rounded-full'
       : spec.radiusClass
 
@@ -159,7 +161,7 @@ export function GroupAvatar({
           <img src={member.customAvatar.dataUrl} alt="" draggable={false} className="size-full object-cover" />
         ) : (
           <span className={isSingle ? spec.singleFontClass : spec.cellFontClass}>
-            {firstGrapheme(member.name, 'B').toUpperCase()}
+            {member.customAvatar?.emoji || firstGrapheme(member.name, 'B').toUpperCase()}
           </span>
         )}
       </span>
@@ -203,23 +205,30 @@ export function GroupAvatar({
   return (
     <div
       data-slot="group-avatar"
-      data-group-avatar-mode={customAvatar?.dataUrl ? 'custom' : 'mosaic'}
+      data-group-avatar-mode={hasCustomImage ? 'custom' : hasCustomEmoji ? 'emoji' : 'mosaic'}
       style={{ width: spec.px, height: spec.px }}
       className={`relative inline-flex shrink-0 items-center justify-center ${className}`}
     >
       <div
         className={`relative size-full overflow-hidden bg-inset ring-1 ring-line-strong ${customRadius} ${
-          customAvatar?.dataUrl ? '' : spec.padClass
+          hasCustomImage || hasCustomEmoji ? '' : spec.padClass
         }`}
       >
-        {customAvatar?.dataUrl ? (
+        {hasCustomImage ? (
           <img
-            src={customAvatar.dataUrl}
+            src={customAvatar!.dataUrl}
             alt={name}
             draggable={false}
-            style={{ transform: `scale(${customAvatar.zoom ?? 1})` }}
+            style={{ transform: `scale(${customAvatar!.zoom ?? 1})` }}
             className="size-full object-cover transition-transform duration-150"
           />
+        ) : hasCustomEmoji ? (
+          <span
+            data-avatar-emoji={customAvatar!.emoji}
+            className={`grid size-full place-items-center select-none ${spec.singleFontClass}`}
+          >
+            {customAvatar!.emoji}
+          </span>
         ) : (
           renderCollage()
         )}
@@ -240,7 +249,7 @@ export function GroupAvatar({
         )}
       </div>
 
-      {customAvatar?.dataUrl && variant !== 'preview' && (
+      {(hasCustomImage || hasCustomEmoji) && variant !== 'preview' && (
         <span
           aria-hidden="true"
           data-group-custom-badge

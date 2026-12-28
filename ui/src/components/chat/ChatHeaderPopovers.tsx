@@ -3,6 +3,7 @@ import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { BotId, SessionId, WorkspaceScope } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
+import { stripLeadingEmoji } from '@/lib/grapheme'
 import { makeDemoWorkspaceFromPath, readableWorkspaceName, type BoundWorkspaceScope } from '@/lib/workspaceScope'
 import { Icon } from '@/components/Icon'
 import { Avatar } from '@/components/ui/avatar'
@@ -80,7 +81,7 @@ export function ChatTargetPopover({
               ].join(' ')}
             >
               <Avatar agentId={b.bot_id} name={b.display_name} size={18} />
-              <span className="min-w-0 flex-1 truncate">{b.display_name}</span>
+              <span className="min-w-0 flex-1 truncate">{stripLeadingEmoji(b.display_name)}</span>
               {isCurrent ? (
                 <Icon name="check" size={13} className="shrink-0 text-ink" />
               ) : !isColdStart ? (

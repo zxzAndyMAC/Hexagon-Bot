@@ -144,7 +144,7 @@ export function BotAvatarWithPresence({
     )
   }
 
-  const initial = firstGrapheme(name, 'H').toUpperCase()
+  const initial = customAvatar?.emoji || firstGrapheme(name, 'H').toUpperCase()
 
   return (
     <div
@@ -172,7 +172,12 @@ export function BotAvatarWithPresence({
             className="size-full object-cover transition-transform duration-150"
           />
         ) : (
-          <span className={spec.fontClass}>{initial}</span>
+          <span
+            data-avatar-emoji={customAvatar?.emoji || undefined}
+            className={spec.fontClass}
+          >
+            {initial}
+          </span>
         )}
         {editable && onEditAvatar && (
           <button

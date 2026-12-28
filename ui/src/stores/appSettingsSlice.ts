@@ -7,6 +7,7 @@ import type {
   AppSettings,
   AppSettingsPatch,
   BotId,
+  CommandRequest,
   LifecycleHookSpecSummary,
   McpServerId,
   McpServerTransportSpec,
@@ -28,6 +29,26 @@ import {
 } from '@/transport'
 import { nextW3CommandId, readW3Storage, writeW3Storage } from './storage'
 import type { AppSettingsSlice, NotificationPrefs, W3Slice, W3SliceHost } from './w3Types'
+
+// Local narrow compat types aligned byte-for-byte with W_B `CommandRequest::DeleteSkill` / `CommandResponse::SkillDeleted`.
+export interface DeleteSkillCommandCompat {
+  op: 'delete_skill'
+  name: string
+  scope: SkillScope
+}
+
+export interface SkillDeletedResponseCompat {
+  op: 'skill_deleted'
+  name: string
+  scope: SkillScope
+}
+
+function isSameSkillScope(a: SkillScope, b: SkillScope): boolean {
+  if (a.kind !== b.kind) return false
+  if (a.kind === 'workspace' && b.kind === 'workspace') return a.workspace_scope_id === b.workspace_scope_id
+  if (a.kind === 'bot' && b.kind === 'bot') return a.bot_id === b.bot_id
+  return true
+}
 
 const DEFAULT_APP_SETTINGS: AppSettings = {
   default_autonomy_tier: 'l1',
@@ -345,6 +366,55 @@ export function createAppSettingsSlice<T extends W3Slice & W3SliceHost>(
         return null
       } finally {
         get().endNativePrompt()
+      }
+    },
+
+    deleteSkill: async (name: string, scope: SkillScope) => {
+      const trimmedName = name.trim()
+      if (!trimmedName) return 'failed'
+      const client = get().client
+      try {
+        const req: DeleteSkillCommandCompat = {
+          op: 'delete_skill',
+          name: trimmedName,
+          scope,
+        }
+        const res = (await client.command(req as unknown as CommandRequest)) as
+          | SkillDeletedResponseCompat
+          | { op?: string }
+          | null
+        if (get().client !== client) return 'failed'
+        if (res?.op === 'skill_deleted') {
+          set((s) => ({
+            skillManifests: (s.skillManifests ?? []).filter(
+              (sk) => !(sk.name === trimmedName && isSameSkillScope(sk.scope, scope)),
+            ),
+          }) as Partial<T>)
+          await get().refreshSkills()
+          get().pushToast({ tone: 'ok', text: i18n.t('skills.deletedToast', { name: trimmedName }) })
+          return 'deleted'
+        }
+        return 'failed'
+      } catch (err) {
+        const pe = normalizeProtocolError(err)
+        if (pe.code === 'conflict') {
+          get().pushToast({
+            tone: 'err',
+            code: 'conflict',
+            text: i18n.t('skills.deleteConflictBound', { name: trimmedName }),
+          })
+          return 'conflict'
+        }
+        if (pe.code === 'not_found') {
+          get().pushToast({
+            tone: 'err',
+            code: 'not_found',
+            text: i18n.t('skills.deleteNotFound', { name: trimmedName }),
+          })
+          return 'not_found'
+        }
+        notifyErr(err)
+        return 'failed'
       }
     },
 

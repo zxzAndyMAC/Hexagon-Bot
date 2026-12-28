@@ -15,6 +15,7 @@ import {
   type GroupTaskStatus,
 } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
+import { stripLeadingEmoji } from '@/lib/grapheme'
 import { EMPTY_GROUP_TASK_IDS } from '@/stores/groupTasksSlice'
 import { toastOk, toastUndo } from '@/toast'
 import { customAvatarKey } from '@/lib/customAvatars'
@@ -380,7 +381,7 @@ export function BotsGroupsView() {
                           variant="menu"
                           cutoutBg="page"
                         />
-                        <span className="min-w-0 flex-1 truncate">{b.display_name}</span>
+                        <span className="min-w-0 flex-1 truncate">{stripLeadingEmoji(b.display_name)}</span>
                         {b.tool_permissions.kind === 'read_only' && (
                           <Badge
                             variant="neutral"
@@ -458,7 +459,7 @@ export function BotsGroupsView() {
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-2">
                       <h2 className="truncate text-[16px] font-semibold tracking-[-.01em] text-ink">
-                        {selectedBot.display_name}
+                        {stripLeadingEmoji(selectedBot.display_name)}
                       </h2>
                       {selectedBot.tool_permissions.kind === 'read_only' && (
                         <Badge variant="neutral" data-bot-readonly-badge={selectedBot.bot_id}>

@@ -107,6 +107,7 @@ export type IdeWorkspaceSliceHost = W3Slice &
     activeSessionId: SessionId | null
     sessions: SessionSummary[]
     snapshots: Record<string, CanonicalSessionSnapshot>
+    focusMode?: boolean
   }
 
 const isVirtualPath = (p: string): boolean => p.startsWith('attached/')
@@ -470,12 +471,14 @@ export function createIdeWorkspaceSlice<T extends IdeWorkspaceSliceHost>(
       if (!resolveActiveWorkspaceScopeId(s)) return
       const activeTab =
         s.workbenchTabs.find((tb) => tb.id === s.activeWorkbenchTabId) ?? s.workbenchTabs[0] ?? null
-      const isIdeOpen = s.sidecarOpen && activeTab?.kind === 'ide'
+      const isIdeOpen = s.sidecarOpen && activeTab?.kind === 'ide' && !s.focusMode && s.activeView === 'chat'
 
       if (!isIdeOpen) {
+        if (s.activeView !== 'chat') s.setActiveView('chat')
         s.openWorkbenchTab('ide')
         writeStoredIdeTreeCollapsed(false)
         set((cur) => ({
+          focusMode: false,
           ideTreeCollapsed: false,
           ideSidebarTab: 'files',
           ideTreeFocusNonce: cur.ideTreeFocusNonce + 1,
@@ -486,6 +489,7 @@ export function createIdeWorkspaceSlice<T extends IdeWorkspaceSliceHost>(
       if (s.ideTreeCollapsed) {
         writeStoredIdeTreeCollapsed(false)
         set((cur) => ({
+          focusMode: false,
           ideTreeCollapsed: false,
           ideSidebarTab: 'files',
           ideTreeFocusNonce: cur.ideTreeFocusNonce + 1,
@@ -495,6 +499,7 @@ export function createIdeWorkspaceSlice<T extends IdeWorkspaceSliceHost>(
 
       if (s.ideSidebarTab !== 'files') {
         set((cur) => ({
+          focusMode: false,
           ideTreeCollapsed: false,
           ideSidebarTab: 'files',
           ideTreeFocusNonce: cur.ideTreeFocusNonce + 1,
@@ -510,17 +515,37 @@ export function createIdeWorkspaceSlice<T extends IdeWorkspaceSliceHost>(
     },
 
     requestIdeWorkspaceSearch: () => {
+      const s = get()
+      if (resolveActiveWorkspaceScopeId(s)) {
+        const activeTab =
+          s.workbenchTabs.find((tb) => tb.id === s.activeWorkbenchTabId) ?? s.workbenchTabs[0] ?? null
+        if (s.activeView !== 'chat') s.setActiveView('chat')
+        if (!s.sidecarOpen || activeTab?.kind !== 'ide') {
+          s.openWorkbenchTab('ide')
+        }
+      }
       if (get().ideTreeCollapsed) writeStoredIdeTreeCollapsed(false)
-      set((s) => ({
+      set((cur) => ({
+        focusMode: false,
         ideSidebarTab: 'search',
         ideTreeCollapsed: false,
-        ideConsumedTreeFocusNonce: s.ideTreeFocusNonce,
-        ideSearchFocusNonce: s.ideSearchFocusNonce + 1,
+        ideConsumedTreeFocusNonce: cur.ideTreeFocusNonce,
+        ideSearchFocusNonce: cur.ideSearchFocusNonce + 1,
       }) as Partial<T>)
     },
 
-    requestIdeQuickOpen: () =>
-      set((s) => ({ ideQuickOpenNonce: s.ideQuickOpenNonce + 1 }) as Partial<T>),
+    requestIdeQuickOpen: () => {
+      const s = get()
+      if (resolveActiveWorkspaceScopeId(s)) {
+        const activeTab =
+          s.workbenchTabs.find((tb) => tb.id === s.activeWorkbenchTabId) ?? s.workbenchTabs[0] ?? null
+        if (s.activeView !== 'chat') s.setActiveView('chat')
+        if (!s.sidecarOpen || activeTab?.kind !== 'ide') {
+          s.openWorkbenchTab('ide')
+        }
+      }
+      set((cur) => ({ focusMode: false, ideQuickOpenNonce: cur.ideQuickOpenNonce + 1 }) as Partial<T>)
+    },
 
     markIdeQuickOpenConsumed: (nonce) =>
       set((s) => {

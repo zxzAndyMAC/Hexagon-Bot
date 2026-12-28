@@ -16,6 +16,9 @@ export interface RepoMapDrawerProps {
   workspaceScopeId: WorkspaceScopeId | null
   sessionId?: SessionId | null
   mentionedPaths?: string[]
+  /** Preferred explicit layout mode: `'bottom'` dock on narrow (<720px) panes, `'inline'` right pane on wide (>=720px). */
+  layout?: 'inline' | 'bottom' | 'overlay'
+  /** Legacy prop preserved for backward compatibility (`overlayMode={true}` -> `'overlay'`, `false` -> `'inline'`). */
   overlayMode?: boolean
   onOpenPath: (relPath: string, line?: number) => void
 }
@@ -74,6 +77,7 @@ export function RepoMapDrawer({
   workspaceScopeId,
   sessionId,
   mentionedPaths,
+  layout,
   overlayMode,
   onOpenPath,
 }: RepoMapDrawerProps) {
@@ -95,7 +99,7 @@ export function RepoMapDrawer({
   const [measuredNarrow, setMeasuredNarrow] = useState<boolean | null>(null)
 
   useEffect(() => {
-    if (!open || overlayMode !== undefined) return
+    if (!open || layout !== undefined || overlayMode !== undefined) return
     const parent = drawerRef.current?.parentElement
     if (!parent) return
     const check = () => {
@@ -107,7 +111,7 @@ export function RepoMapDrawer({
     const ro = new ResizeObserver(check)
     ro.observe(parent)
     return () => ro.disconnect()
-  }, [open, overlayMode])
+  }, [open, layout, overlayMode])
 
   useEffect(() => {
     if (!open || !workspaceScopeId) return
@@ -122,18 +126,28 @@ export function RepoMapDrawer({
   }, [snapshot])
 
   if (!open) return null
-  const isOverlay = overlayMode ?? measuredNarrow ?? !sidecarFullWidth
+  const resolvedLayout: 'inline' | 'bottom' | 'overlay' =
+    layout ??
+    (overlayMode !== undefined
+      ? overlayMode
+        ? 'overlay'
+        : 'inline'
+      : (measuredNarrow ?? !sidecarFullWidth)
+        ? 'bottom'
+        : 'inline')
 
   return (
     <aside
       ref={drawerRef}
       data-slot="repo-map-drawer"
-      data-repomap-layout={isOverlay ? 'overlay' : 'inline'}
+      data-repomap-layout={resolvedLayout}
       aria-label={t('p2a.repoMapTitle')}
       className={
-        isOverlay
-          ? 'absolute inset-y-0 right-0 z-20 flex w-[min(320px,calc(100%-16px))] flex-col border-l border-line bg-surface shadow-[var(--shadow-overlay)]'
-          : 'flex w-[320px] shrink-0 flex-col border-l border-line-soft bg-surface'
+        resolvedLayout === 'bottom'
+          ? 'flex max-h-[38%] min-h-[160px] w-full shrink-0 flex-col border-t border-line bg-surface'
+          : resolvedLayout === 'overlay'
+            ? 'absolute inset-y-0 right-0 z-20 flex w-[min(320px,calc(100%-16px))] flex-col border-l border-line bg-surface shadow-[var(--shadow-overlay)]'
+            : 'flex w-[320px] shrink-0 flex-col border-l border-line-soft bg-surface'
       }
     >
       <div className="flex items-center justify-between gap-2 border-b border-line-soft px-3 py-2.5">
