@@ -1089,6 +1089,7 @@ fn group5_fyi_coalesce_dedupe_caps_and_urgent_break() -> Test {
     // Dedupe by (bot_id, normalized_title) within 2000ms window, tracking occurrences & latest timestamp.
     let out1 = c.push(
         FyiNotice {
+            bot_display_name: "Inspector".into(),
             bot_id: "bot-a".into(),
             title: "  Review   Project Rules ".into(),
             detail: "first".into(),
@@ -1106,6 +1107,7 @@ fn group5_fyi_coalesce_dedupe_caps_and_urgent_break() -> Test {
     );
     let out2 = c.push(
         FyiNotice {
+            bot_display_name: "Inspector".into(),
             bot_id: "bot-a".into(),
             title: "review project rules".into(),
             detail: "updated".into(),
@@ -1134,6 +1136,7 @@ fn group5_fyi_coalesce_dedupe_caps_and_urgent_break() -> Test {
     for i in 0..(MAX_FYI_BATCH_ITEMS - 1) {
         let out = c.push(
             FyiNotice {
+                bot_display_name: "Inspector".into(),
                 bot_id: "bot-a".into(),
                 title: format!("notice-{i}"),
                 detail: "ok".into(),
@@ -1146,6 +1149,7 @@ fn group5_fyi_coalesce_dedupe_caps_and_urgent_break() -> Test {
     }
     let cap_out = c.push(
         FyiNotice {
+            bot_display_name: "Inspector".into(),
             bot_id: "bot-a".into(),
             title: "notice-last".into(),
             detail: "ok".into(),
@@ -1164,6 +1168,7 @@ fn group5_fyi_coalesce_dedupe_caps_and_urgent_break() -> Test {
     let big_cjk = "中文测试内容".repeat(400); // > 4 KiB
     let byte_out = c.push(
         FyiNotice {
+            bot_display_name: "Inspector".into(),
             bot_id: "bot-b".into(),
             title: "huge".into(),
             detail: big_cjk,
@@ -1191,6 +1196,7 @@ fn group5_fyi_coalesce_dedupe_caps_and_urgent_break() -> Test {
     ] {
         let _ = c.push(
             FyiNotice {
+                bot_display_name: "Inspector".into(),
                 bot_id: "bot-c".into(),
                 title: "bg status".into(),
                 detail: "working".into(),
@@ -1201,6 +1207,7 @@ fn group5_fyi_coalesce_dedupe_caps_and_urgent_break() -> Test {
         );
         let out = c.push(
             FyiNotice {
+                bot_display_name: "Inspector".into(),
                 bot_id: "bot-c".into(),
                 title: "urgent".into(),
                 detail: "now".into(),
@@ -2328,7 +2335,7 @@ fn r2_fix3_production_lifecycles_startup_gc_session_guard_and_fyi_coalescer() ->
     };
     let fyi_seq = snapshot.entries.iter().find_map(|e| match &e.kind {
         TimelineEntryKind::SystemNotice { message, .. }
-            if message.starts_with("[FYI] ") && message.contains("review workspace selection") =>
+            if message.starts_with("[FYI] ") && message.contains("检查工作区选择") =>
         {
             Some(e.seq.get())
         }

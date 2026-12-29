@@ -116,49 +116,67 @@ pub fn capture_bounded_git_diff_stat(root: &Path, base: Option<&str>) -> String 
     .unwrap_or_default()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecVerifyError {
+    Missing,
+    NonCanonicalOrSymlink,
+    Permissions,
+    DigestMismatch,
+}
+
 /// Verifies an absolute, canonical, non-group/world-writable regular executable and its SHA-256.
 pub fn verify_executable_sha256(
     bin_path: &str,
     expected: Option<&hex_protocol::Sha256Hex>,
-) -> Result<(PathBuf, hex_core::ContentDigest)> {
+) -> std::result::Result<(PathBuf, hex_core::ContentDigest), ExecVerifyError> {
+    use ExecVerifyError::*;
     use std::os::unix::fs::OpenOptionsExt;
-    let inv = || Error::Rpc(hex_protocol::ErrorCode::ValidationFailed);
     let p = Path::new(bin_path);
-    let canon = (bin_path.starts_with('/') && !bin_path.contains('\0'))
-        .then(|| p.canonicalize().ok())
-        .flatten()
-        .filter(|c| c == p)
-        .ok_or_else(inv)?;
+    if !p.is_absolute() || bin_path.contains('\0') {
+        return Err(NonCanonicalOrSymlink);
+    }
+    let initial = p.symlink_metadata().map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => Missing,
+        _ => Permissions,
+    })?;
+    if initial.is_symlink() {
+        return Err(NonCanonicalOrSymlink);
+    }
+    let canon = p.canonicalize().map_err(|_| Permissions)?;
+    if canon.as_os_str() != p.as_os_str() {
+        return Err(NonCanonicalOrSymlink);
+    }
     let mut f = File::options()
         .read(true)
         .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
         .open(&canon)
-        .map_err(|_| inv())?;
-    let m = f.metadata().map_err(|_| inv())?;
-    let l = canon.symlink_metadata().map_err(|_| inv())?;
-    if !m.is_file()
+        .map_err(|_| Permissions)?;
+    let m = f.metadata().map_err(|_| Permissions)?;
+    let l = canon.symlink_metadata().map_err(|_| Permissions)?;
+    if (initial.dev(), initial.ino()) != (m.dev(), m.ino())
+        || !m.is_file()
         || m.mode() & 0o111 == 0
         || m.mode() & 0o022 != 0
         || (l.dev(), l.ino()) != (m.dev(), m.ino())
     {
-        return Err(inv());
+        return Err(Permissions);
     }
     let stamp = |x: &std::fs::Metadata| (x.dev(), x.ino(), x.ctime(), x.ctime_nsec());
     let before = stamp(&m);
     let (mut hasher, mut buf) = (hex_core::Sha256::new(), [0u8; 32768]);
     loop {
-        let n = f.read(&mut buf).map_err(|_| inv())?;
+        let n = f.read(&mut buf).map_err(|_| Permissions)?;
         if n == 0 {
             break;
         }
         hasher.update(&buf[..n]);
     }
-    if stamp(&f.metadata().map_err(|_| inv())?) != before {
-        return Err(inv());
+    if stamp(&f.metadata().map_err(|_| Permissions)?) != before {
+        return Err(Permissions);
     }
     let digest = hasher.finalize();
     if expected.is_some_and(|e| !digest.to_hex().eq_ignore_ascii_case(e.as_str())) {
-        return Err(inv());
+        return Err(DigestMismatch);
     }
     Ok((canon, digest))
 }

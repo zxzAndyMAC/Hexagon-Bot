@@ -13,6 +13,22 @@ use std::path::PathBuf;
 use tools::{shell_lex, shell_risk};
 use w3_work::files::Root;
 
+impl Operation {
+    pub(super) fn risk(&self) -> Risk {
+        match self {
+            Self::Read(_) => Risk::ReadOnlyProbe,
+            Self::DirectWrite(_, _, true) => Risk::DestructiveMutation,
+            Self::DirectWrite(..) => Risk::WorkspaceWrite,
+            Self::DirectCommand(_, _, _, r, _) => *r,
+            Self::UnknownMutating(..) => Risk::ExternalSideEffect,
+        }
+    }
+
+    pub(super) fn is_push_or_hook(&self) -> bool {
+        matches!(self, Self::DirectCommand(_, _, _, _, true))
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Policy {
     pub(super) requested: Mode,
@@ -396,9 +412,17 @@ impl NativeRun {
             Operation::DirectCommand(cmd, display_cmd, cwd, risk, hook) => {
                 require(eff != Mode::ReadOnlyPlan && self.policy.allow_shell)?;
                 let high = *risk == Risk::DestructiveMutation || *hook;
+                let root = self.root.as_ref().ok_or(Error::Denied)?;
+                let links = &self.binding.linked_roots;
+                let check = || {
+                    matches!(
+                        recheck_direct_command_inner(cmd, cwd.as_deref(), root, links),
+                        Ok(false)
+                    )
+                };
                 let bucket = tools::is_safe_workspace_shell_for_bucket(
-                    self.root.as_ref().ok_or(Error::Denied)?,
-                    &self.binding.linked_roots,
+                    root,
+                    if links.is_empty() { None } else { Some(&check) },
                     &[],
                     eff,
                     cmd,
@@ -772,51 +796,97 @@ fn audit_read_repo(dir: &Path, owner: &Path) -> Result<()> {
     Ok(())
 }
 
-// Re-quote static words so the shared extractor sees exactly one command at a time.
-fn inspection_paths(seg: &shell_lex::StaticBucketCommand) -> Option<Vec<String>> {
-    if !seg.env_assigns.is_empty() || !seg.redirects.is_empty() {
-        return None;
-    }
-    if seg.command.rsplit('/').next() == Some("git") {
-        // Directory changes are validated separately for exact status/diff probes.
-        if !matches!(seg.command.as_str(), "git" | "/usr/bin/git")
-            || !matches!(
-                seg.args.first().map(String::as_str),
-                Some("status" | "diff")
-            )
-            || seg.args.iter().skip(1).any(|arg| {
-                arg.starts_with('-')
-                    && !matches!(
-                        arg.as_str(),
-                        "--" | "--stat" | "--short" | "-s" | "--name-only" | "--cached"
-                    )
-            })
-        {
-            return None;
-        }
-    }
-    // tree accepts an attached output filename as well as a separate -o argument.
-    if seg.command.rsplit('/').next() == Some("tree")
-        && seg
-            .args
+// Quoted angle brackets are literal regex data. Real redirects consume an operator
+// outside argv, including descriptor duplication which the lexer elides.
+fn redirected(text: &str, commands: &[shell_lex::StaticBucketCommand]) -> bool {
+    let count = |s: &str| s.matches(['<', '>']).count();
+    count(text)
+        != commands
             .iter()
-            .any(|a| a.starts_with('-') && !a.starts_with("--") && a.contains('o'))
-    {
-        return None;
+            .flat_map(|s| &s.args)
+            .map(|s| count(s))
+            .sum::<usize>()
+}
+
+// The strict lexer retains redirect targets but not descriptor numbers. Check the raw
+// descriptor boundaries too, without rewriting any quoted data or filename.
+fn stderr_only(hdr: &str) -> bool {
+    !hdr.contains('<')
+        && hdr.match_indices('>').all(|(i, _)| {
+            hdr[..i]
+                .strip_suffix('2')
+                .is_some_and(|s| s.ends_with([' ', '\t']))
+                && ["/dev/null", "&1"].iter().any(|dest| {
+                    hdr[i + 1..].strip_prefix(*dest).is_some_and(|tail| {
+                        tail.is_empty() || tail.starts_with([' ', '\t', '\n', '|', ';', '&'])
+                    })
+                })
+        })
+}
+
+fn leading_cd<'a>(
+    hdr: &'a str,
+    segments: &[shell_lex::StaticBucketCommand],
+) -> Result<Option<&'a str>> {
+    let Some(first) = segments.first().filter(|s| s.command == "cd") else {
+        return Ok(None);
+    };
+    let [dir] = first.args.as_slice() else {
+        return Err(Error::Denied);
+    };
+    require(
+        !dir.is_empty()
+            && !dir.starts_with(['-', '~'])
+            && first.env_assigns.is_empty()
+            && first.redirects.is_empty(),
+    )?;
+    if segments.len() == 1 {
+        return Ok(Some(""));
     }
-    let mut line = String::new();
-    for word in std::iter::once(&seg.command).chain(&seg.args) {
-        if word.contains('\'') {
-            return None;
+    let (head, tail) = hdr.split_once("&&").ok_or(Error::Denied)?;
+    require(shell_lex::lex_static_bucket_tokens(head).as_deref() == Some(&segments[..1]))?;
+    require(!tail.contains([';', '\n']) && !tail.contains("||"))?;
+    Ok(Some(tail))
+}
+
+fn action_segment(
+    text: &str,
+    segments: &[shell_lex::StaticBucketCommand],
+    start: &mut usize,
+) -> Result<usize> {
+    valid(!text.contains([';', '\n', '\r']))?;
+    let mut parsed = shell_lex::lex_static_bucket_tokens(text).ok_or(Error::Invalid)?;
+    valid(!redirected(text, &parsed) || stderr_only(text))?;
+    let [action] = parsed.as_mut_slice() else {
+        return Err(Error::Invalid);
+    };
+    for (index, seg) in segments.iter().enumerate().skip(*start) {
+        action.after_pipe = seg.after_pipe;
+        if *action == *seg {
+            *start = index + 1;
+            return Ok(index);
         }
-        line.push_str(" '");
-        line.push_str(word);
-        line.push('\'');
     }
-    shell_risk::extract_readonly_inspection_paths(&line)
+    Err(Error::Invalid)
 }
 
 impl action_intent::ParseCtx<'_> {
+    pub(super) fn permission_paths(&self, value: &Value) -> Result<Vec<String>> {
+        NativeBinding::permission_reads(value)
+            .ok_or(Error::Denied)?
+            .iter()
+            .map(|entry| {
+                let path = NativeBinding::permission_path(entry);
+                let raw = path.as_str().ok_or(Error::Denied)?;
+                require(
+                    Path::new(raw).is_absolute() && self.red.inspect_workspace_source(raw).is_ok(),
+                )?;
+                require(!raw.split('/').any(|part| part == ".."))?;
+                self.path(path, false)
+            })
+            .collect()
+    }
+
     pub(super) fn command(
         &self,
         cmd: &str,
@@ -827,27 +897,29 @@ impl action_intent::ParseCtx<'_> {
         let (hdr, docs) = unwrap_heredoc(cmd)?;
         require(!hdr.trim().is_empty())?;
         let git = NativeBinding::status_probe(&hdr);
-        let skill = shell_risk::workspace_skill_reader(&hdr);
+        let mut hinted = false;
+        let skill = tools::workspace_skill_reader(&hdr);
         let links = self.linked_roots;
         let root = self.root;
         if git || codex.is_some() {
-            let (base, owner, _) = check_cwd_path(cwd.unwrap_or("."), root, links, false)?;
+            let (mut base, mut owner, _) = check_cwd_path(cwd.unwrap_or("."), root, links, false)?;
+            let initial = base.clone();
+            let segments = shell_lex::lex_static_bucket_tokens(&hdr).unwrap_or_default();
+            let redirection = redirected(&hdr, &segments);
+            let mut readonly =
+                docs.is_empty() && !segments.is_empty() && (!redirection || stderr_only(&hdr));
             let mut targets = std::collections::BTreeSet::new();
-            let mut readonly = docs.is_empty() && !hdr.contains(['<', '>']);
-            if let Some((item, params)) = codex {
-                readonly &= NativeBinding::readonly_actions(params, item);
-                for source in [item, params] {
-                    for a in array(&source["commandActions"])? {
-                        if let Some(command) = a.get("command").filter(|s| !s.is_null()) {
-                            valid(
-                                command == cmd || command == &hdr || command == &source["command"],
-                            )?;
-                        }
-                        if !a["path"].is_null() && a["path"] != "" {
-                            targets.insert(a["path"].as_str().ok_or(Error::Invalid)?.to_owned());
-                        }
-                    }
-                }
+            let mut operands = Vec::new();
+            let mut offset = 0;
+            if docs.is_empty()
+                && let Some(tail) = leading_cd(&hdr, &segments)?
+            {
+                let dir = base.join(&segments[0].args[0]);
+                (base, owner, _) =
+                    check_cwd_path(dir.to_str().ok_or(Error::Denied)?, root, links, false)?;
+                readonly &= !tail.is_empty();
+                offset = 1;
+                operands.push(vec![base.clone()]);
             }
             if git && docs.is_empty() {
                 let mut args = hdr.split_ascii_whitespace().skip(1);
@@ -860,52 +932,101 @@ impl action_intent::ParseCtx<'_> {
                 let (dir, owner, _) =
                     check_cwd_path(target.to_str().ok_or(Error::Denied)?, root, links, false)?;
                 audit_read_repo(&dir, &owner)?;
-                targets.insert(dir.to_string_lossy().into_owned());
+                targets.insert(dir);
             } else if docs.is_empty() {
-                let segments = shell_lex::lex_static_bucket_tokens(&hdr).unwrap_or_default();
-                readonly &= !segments.is_empty();
-                let mut simple = true;
-                for seg in segments {
-                    let Some(args) = inspection_paths(&seg) else {
+                for seg in &segments[offset..] {
+                    if !skill {
+                        require(!seg.args.iter().any(|arg| {
+                            arg.split_whitespace().any(|part| {
+                                sensitive_operand(part)
+                                    || tools::is_protected_workspace_metadata_path(part)
+                            })
+                        }))?;
+                    }
+                    let Some(args) = shell_risk::inspection_paths(seg) else {
+                        require(!tools::unsafe_inspection_options(seg))?;
                         readonly = false;
+                        operands.push(vec![]);
                         continue;
                     };
                     if matches!(seg.command.as_str(), "git" | "/usr/bin/git") {
                         audit_read_repo(&base, &owner)?;
                     }
-                    // For ordinary reads every operand is a validated path or a plain word.
-                    // Re-run the general scanner for expressions and option payloads.
-                    simple &= seg.args.iter().all(|a| {
-                        args.contains(a)
-                            || a.bytes()
-                                .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
-                    });
-                    targets.extend(args);
+                    let paths = args
+                        .iter()
+                        .map(|arg| shell_operand(&base, arg, root, links))
+                        .collect::<Result<Vec<_>>>()?;
+                    targets.extend(paths.iter().cloned());
+                    operands.push(paths);
                 }
-                if readonly && !skill {
-                    require(
-                        !shell_risk::has_sensitive_shell(&hdr)
-                            && !shell_risk::has_sensitive_shell(cmd),
-                    )?;
-                    if !simple {
-                        recheck_direct_command_inner(cmd, cwd, root, links)?;
+            }
+            if let Some((item, params)) = codex {
+                readonly &= NativeBinding::readonly_actions(params, item);
+                for source in [item, params] {
+                    let mut start = 0;
+                    let actions = array(&source["commandActions"])?;
+                    for a in actions {
+                        valid(matches!(
+                            a["type"].as_str(),
+                            Some("unknown" | "read" | "listFiles" | "search")
+                        ))?;
+                        valid(actions.len() == 1 || a["command"].is_string())?;
+                        hinted = true;
+                        let mut index = None;
+                        if let Some(command) = a.get("command") {
+                            let text = command.as_str().ok_or(Error::Invalid)?;
+                            valid(!text.trim().is_empty())?;
+                            if actions.len() > 1
+                                || (text != cmd && text != hdr && command != &source["command"])
+                            {
+                                index = Some(action_segment(text, &segments, &mut start)?);
+                            } else if segments.len() == 1 && !git {
+                                index = Some(0);
+                            }
+                        }
+                        if !a["path"].is_null() {
+                            let arg = a["path"].as_str().ok_or(Error::Invalid)?;
+                            let cwd = if offset == 1 && index == Some(0) {
+                                &initial
+                            } else {
+                                &base
+                            };
+                            let target = shell_operand(cwd, arg, root, links)?;
+                            if let Some(paths) = index.and_then(|i| operands.get(i)) {
+                                require(if paths.is_empty() {
+                                    target == *cwd
+                                } else {
+                                    paths.contains(&target)
+                                })?;
+                            }
+                            targets.insert(target);
+                        }
                     }
                 }
             }
+            if readonly && redirection {
+                require(!links.iter().any(|l| {
+                    l.read_only
+                        && (base.starts_with(&l.root)
+                            || initial.starts_with(&l.root)
+                            || targets.iter().any(|t| t.starts_with(&l.root)))
+                }))?;
+            }
+            if readonly && offset != 0 {
+                targets.insert(base);
+            }
             require(targets.len() <= 64)?;
             let mut paths = Vec::new();
-            for arg in targets {
-                require(
-                    !arg.is_empty()
-                        && !arg.starts_with('~')
-                        && !arg.contains('\\')
-                        && !env_path(&arg),
-                )?;
-                let target = base.join(arg);
+            for target in targets {
                 let raw = target.to_str().ok_or(Error::Denied)?;
                 paths.extend(bound_path(raw, root, links, false, true, false)?);
             }
             if readonly {
+                require(
+                    skill
+                        || (!shell_risk::has_sensitive_shell(&hdr)
+                            && !shell_risk::has_sensitive_shell(cmd)),
+                )?;
                 let protected = paths
                     .iter()
                     .any(|p| tools::is_protected_workspace_metadata_path(p));
@@ -919,9 +1040,15 @@ impl action_intent::ParseCtx<'_> {
         let risk = if risky {
             Risk::DestructiveMutation
         } else {
-            shell_risk::classify_shell_risk(&hdr).max(Risk::CommandExec)
+            tools::bound_command_risk(&hdr, links)
         };
         let hook = shell_risk::is_push_or_setup_hook(&hdr);
+        if hinted && docs.is_empty() && (hook || risk == Risk::DestructiveMutation) {
+            return Err(Error::Public(
+                ErrorCode::PolicyHardRefusal,
+                "CommandPolicyDenied",
+            ));
+        }
         Ok(Operation::DirectCommand(
             cmd.into(),
             hdr,
@@ -945,7 +1072,9 @@ pub(super) fn recheck_direct_command_inner(
     } else {
         shell_lex::lex_static_bucket_tokens(&hdr).unwrap_or_default()
     };
-    let mut reads = segments.iter().map(|s| inspection_paths(s).is_some());
+    let mut reads = segments
+        .iter()
+        .map(|s| shell_risk::inspection_paths(s).is_some());
     let write = segments.is_empty() || hdr.contains(['<', '>']) || !reads.clone().all(|r| r);
     let (mut base, mut canon, mut sh) = check_cwd_path(cwd.unwrap_or("."), root, links, write)?;
     let (mut py, mut scan_buf) = (false, String::new());
@@ -965,24 +1094,12 @@ pub(super) fn recheck_direct_command_inner(
     let sens = shell_risk::has_sensitive_shell;
     require(!sens(&hdr) && (!docs.is_empty() || !sens(cmd)))?;
     // Only a leading static cd followed by && gives the next command a known directory.
-    if let Some(first) = segments.first().filter(|s| s.command == "cd") {
-        let [dir] = first.args.as_slice() else {
-            return Err(Error::Denied);
-        };
-        require(
-            !dir.is_empty()
-                && !dir.starts_with(['-', '~'])
-                && first.env_assigns.is_empty()
-                && first.redirects.is_empty(),
-        )?;
-        let dir = base.join(dir);
+    if let Some(tail) = leading_cd(scan, &segments)? {
+        let dir = base.join(&segments[0].args[0]);
         (base, canon, sh) = check_cwd_path(dir.to_str().ok_or(Error::Denied)?, root, links, true)?;
-        if segments.len() == 1 {
+        if tail.is_empty() {
             return Ok(false);
         }
-        let (head, tail) = scan.split_once("&&").ok_or(Error::Denied)?;
-        require(shell_lex::lex_static_bucket_tokens(head).as_deref() == Some(&segments[..1]))?;
-        require(!tail.contains([';', '\n']) && !tail.contains("||"))?;
         scan = tail;
         let _ = reads.next();
     }
@@ -1095,15 +1212,26 @@ pub(super) fn recheck_direct_command_inner(
             require(candidate != "cd")?;
             readonly = reads.next().unwrap_or(false);
         }
-        require(!env_path(&candidate))?;
-        let mapped = resolve_link(&candidate, links)?;
+        require(!sensitive_operand(&candidate))?;
+        let resolved;
+        let operand = if candidate.split('/').any(|c| c == "..") {
+            resolved = base.join(&candidate);
+            resolved.to_str().ok_or(Error::Denied)?
+        } else {
+            &candidate
+        };
+        let mapped = resolve_link(operand, root, links)?;
         let candidate = mapped.to_str().ok_or(Error::Denied)?.to_owned();
         if let Some(link) = links
             .iter()
             .find(|l| Path::new(&candidate).starts_with(&l.root))
         {
             require(!link.read_only || (kind == Arg && readonly))?;
-            check_link_path(Path::new(&candidate), link, kind == Arg, false)?;
+            let target = Path::new(&candidate);
+            check_link_path(target, link, kind == Arg, false)?;
+            if kind == shell_lex::ShellTokenKind::RedirectTarget {
+                require(!target.symlink_metadata().is_ok_and(|m| !m.is_file()))?;
+            }
             continue;
         }
         let primary = (canon != root.path() && Path::new(&candidate).starts_with(root.path()))
@@ -1130,30 +1258,17 @@ pub(super) fn recheck_direct_command_inner(
     Ok(py)
 }
 
-fn workspace_alias<'a>(raw: &'a str, root: &Root) -> Result<std::borrow::Cow<'a, str>> {
-    let path = Path::new(raw);
-    if !path.is_absolute() || path.starts_with(root.path()) {
-        return Ok(raw.into());
-    }
+fn shell_operand(
+    base: &Path,
+    arg: &str,
+    root: &Root,
+    links: &[agent::live::LinkedNativeRoot],
+) -> Result<PathBuf> {
     require(
-        raw.len() <= 4096
-            && !raw.chars().any(char::is_control)
-            && !raw.split('/').any(|s| s == ".."),
+        !arg.is_empty() && !arg.starts_with('~') && !arg.contains('\\') && !sensitive_operand(arg),
     )?;
-    let resolved = resolve_prefix(path, |p| p == root.path()).ok_or(Error::Denied)?;
-    Ok(resolved.to_str().ok_or(Error::Denied)?.to_owned().into())
-}
-
-// Only resolve aliases up to a pinned root. Keep the lexical suffix for symlink checks.
-fn resolve_prefix(path: &Path, owns: impl Fn(&Path) -> bool) -> Option<PathBuf> {
-    for prefix in path.ancestors() {
-        if let Ok(canon) = prefix.canonicalize()
-            && owns(&canon)
-        {
-            return Some(canon.join(path.strip_prefix(prefix).ok()?));
-        }
-    }
-    None
+    let path = base.join(arg);
+    resolve_link(path.to_str().ok_or(Error::Denied)?, root, links)
 }
 
 pub(super) fn check_cwd_path(
@@ -1162,7 +1277,7 @@ pub(super) fn check_cwd_path(
     links: &[agent::live::LinkedNativeRoot],
     write: bool,
 ) -> Result<(PathBuf, PathBuf, Shield)> {
-    let mapped = resolve_link(c, links)?;
+    let mapped = resolve_link(c, root, links)?;
     let c = mapped.to_str().ok_or(Error::Denied)?;
     let path = Path::new(c);
     if let Some(link) = links.iter().find(|l| path.starts_with(&l.root)) {
@@ -1190,10 +1305,12 @@ fn root_healthy(root: &Root) -> Result<(PathBuf, Shield)> {
 fn check_contained(joined: &Path, canon: &Path, sh: &Shield) -> Result<()> {
     require(tools::path_contained(joined, canon, sh, true))
 }
-fn env_path(path: &str) -> bool {
+fn sensitive_operand(path: &str) -> bool {
     path.split(['/', '\\', '=']).any(|part| {
-        part.get(..4)
-            .is_some_and(|p| p.eq_ignore_ascii_case(".env"))
+        part.eq_ignore_ascii_case("hooks.json")
+            || part
+                .get(..4)
+                .is_some_and(|p| p.eq_ignore_ascii_case(".env"))
     })
 }
 
@@ -1214,6 +1331,10 @@ fn check_link_path(
     let m = fd.metadata()?;
     require((m.dev(), m.ino()) == link.identity && link.root.canonicalize()? == link.root)?;
     let shield = crate::p2::shield(&fd)?;
+    require(!matches!(
+        shield.state(),
+        core::HexignoreState::Error { .. }
+    ))?;
     let rel = path
         .strip_prefix(&link.root)
         .map_err(|_| Error::Denied)?
@@ -1224,7 +1345,7 @@ fn check_link_path(
     } else if rel.is_empty() {
         require(dot)?;
     } else {
-        require(!env_path(rel) && !tools::is_protected_workspace_metadata_path(rel))?;
+        require(!sensitive_operand(rel) && !tools::is_protected_workspace_metadata_path(rel))?;
         let target = super::super::validate_safe_rel_path(&link.root, rel)?;
         check_contained(&target, &link.root, &shield)?;
         require(
@@ -1252,10 +1373,11 @@ pub(super) fn bound_path(
             && !raw.starts_with('~')
             && !raw.contains(['$', '`']),
     )?;
-    let mapped = resolve_link(raw, links)?;
+    let mapped = resolve_link(raw, root, links)?;
     let raw = mapped.to_str().ok_or(Error::Denied)?;
     let path = Path::new(raw);
     if let Some(link) = links.iter().find(|l| path.starts_with(&l.root)) {
+        root_healthy(root)?;
         require(!write || !link.read_only && !path.symlink_metadata().is_ok_and(|m| !m.is_file()))?;
         check_link_path(path, link, dot && !write, !write)?;
         return Ok(Some(raw.to_owned()));
@@ -1277,8 +1399,6 @@ fn validate_path(
 ) -> Result<Option<String>> {
     use std::os::unix::fs::MetadataExt;
     require(!raw.is_empty() && !raw.chars().any(char::is_control))?;
-    let mapped = workspace_alias(raw, root)?;
-    let raw = mapped.as_ref();
     let (c, sh) = root_healthy(root)?;
     if matches!(raw, "." | "./") || Path::new(raw) == c {
         require(dot)?;
@@ -1300,7 +1420,7 @@ fn validate_path(
         }
         return Ok(Some(rel.to_owned()));
     }
-    require(!tools::is_protected_workspace_metadata_path(rel))?;
+    require(!sensitive_operand(rel) && !tools::is_protected_workspace_metadata_path(rel))?;
     let bad = rel.split('/').any(|s| s.is_empty() || s.starts_with('.'));
     require(!rel.is_empty() && rel.len() <= 240 && !rel.chars().any(char::is_control) && !bad)?;
     let j = super::super::validate_safe_rel_path(&c, rel)?;
@@ -1312,7 +1432,11 @@ fn validate_path(
     Ok(Some(rel.to_owned()))
 }
 
-fn resolve_link(raw: &str, links: &[agent::live::LinkedNativeRoot]) -> Result<PathBuf> {
+fn resolve_link(
+    raw: &str,
+    root: &Root,
+    links: &[agent::live::LinkedNativeRoot],
+) -> Result<PathBuf> {
     if let Some((alias, tail)) = raw.split_once("://") {
         let link = links
             .iter()
@@ -1325,19 +1449,27 @@ fn resolve_link(raw: &str, links: &[agent::live::LinkedNativeRoot]) -> Result<Pa
         )?;
         return Ok(link.root.join(tail));
     }
-    let path = Path::new(raw);
-    require(
-        !path
-            .components()
-            .any(|c| c == std::path::Component::ParentDir),
-    )?;
-    if path.is_absolute()
-        && !links.is_empty()
-        && let Some(mapped) = resolve_prefix(path, |p| links.iter().any(|l| l.root == p))
-    {
-        return Ok(mapped);
+    let path = NativeBinding::workspace_path(Path::new(raw));
+    use std::path::Component::ParentDir;
+    if !path.components().any(|c| c == ParentDir) {
+        return Ok(path.into_owned());
     }
-    Ok(path.to_owned())
+    // Check the directory being left before folding. Only a single run of upward
+    // steps may cross the gap between pinned roots, never an unverified detour.
+    let joined = root.path().join(&path);
+    let mut parts = joined.components().peekable();
+    let mut prefix: PathBuf = parts.by_ref().take_while(|c| *c != ParentDir).collect();
+    check_cwd_path(prefix.to_str().ok_or(Error::Denied)?, root, links, false)?;
+    require(prefix.pop())?;
+    while parts.next_if_eq(&ParentDir).is_some() {
+        require(prefix.pop())?;
+    }
+    for part in parts {
+        require(part != ParentDir)?;
+        prefix.push(part);
+    }
+    require(prefix.starts_with(root.path()) || links.iter().any(|l| prefix.starts_with(&l.root)))?;
+    Ok(prefix)
 }
 
 #[cfg(test)]

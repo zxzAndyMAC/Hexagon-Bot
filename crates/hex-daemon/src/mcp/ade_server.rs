@@ -50,6 +50,7 @@ pub struct AdeMcpServer {
     pub(super) observed: Arc<AtomicBool>,
     group_coord: Option<GroupCoordBinding>,
     ask: Option<AskBinding>,
+    pub(super) notify: Option<ask_wizard::Notify>,
     approve_mcp: Option<ApproveMcp>,
     surface: AdeToolSurface,
     external: Option<super::registry::Route>,
@@ -134,6 +135,7 @@ impl AdeMcpServer {
             surface: AdeToolSurface::SessionControlOnly,
             observed: Arc::default(),
             external: None,
+            notify: None,
             ask: AskBinding::capture(&store, &session_id, bot_id.as_ref()),
             approve_mcp: None,
             binding: AdeMcpSessionBinding {
@@ -261,7 +263,10 @@ impl AdeMcpServer {
             let Some(ask) = self.ask_binding(params) else {
                 return rpc_err(id, -32003, "Question unavailable");
             };
-            return self.format_tool_result(id, ask.call(&self.store, &self.revoked, args));
+            return self.format_tool_result(
+                id,
+                ask.call(&self.store, &self.revoked, args, self.notify.clone()),
+            );
         }
         if self.surface == AdeToolSurface::SessionControlOnly
             || (matches!(self.surface, AdeToolSurface::FullWorkspaceWithExternalMcp)

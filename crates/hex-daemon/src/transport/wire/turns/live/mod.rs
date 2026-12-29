@@ -49,6 +49,7 @@ pub(in crate::transport::wire) struct Runtime {
 }
 #[derive(Clone, Default)]
 pub(in crate::transport::wire::turns) struct LiveServices {
+    pub shutting_down: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub approvals: tools::LiveApprovalBroker,
     pub acp_capabilities: steer::AcpCapabilityRegistry,
     pub diagnostics: tools::diagnostics::DiagnosticsCoordinator,
@@ -79,7 +80,9 @@ impl Control {
     }
     fn renew(&self) -> Result<TurnCancel> {
         let mut token = self.0.lock().map_err(|_| Error::Stopped)?;
-        require(!token.is_cancelled())?;
+        if token.is_cancelled() {
+            return Err(Error::Stale);
+        }
         *token = TurnCancel::default();
         Ok(token.clone())
     }
@@ -95,11 +98,21 @@ struct CancelSlot {
     unknown_side_effect: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 #[derive(Clone, Default)]
-pub(super) struct CancelTable(std::sync::Arc<std::sync::Mutex<HashMap<TurnId, CancelSlot>>>);
+pub(super) struct CancelTable(std::sync::Arc<std::sync::Mutex<HashMap<TurnId, Registration>>>);
+struct Registration {
+    slot: CancelSlot,
+    preempted: bool,
+}
 impl CancelTable {
     fn insert(&self, id: TurnId, slot: CancelSlot) {
         if let Ok(mut map) = self.0.lock() {
-            map.insert(id, slot);
+            map.insert(
+                id,
+                Registration {
+                    slot,
+                    preempted: false,
+                },
+            );
         }
     }
     fn remove(&self, id: &TurnId) {
@@ -107,12 +120,17 @@ impl CancelTable {
             map.remove(id);
         }
     }
+    fn preempted(&self, id: &TurnId) -> bool {
+        self.0
+            .lock()
+            .is_ok_and(|m| m.get(id).is_some_and(|r| r.preempted))
+    }
     pub(super) fn has_active(&self) -> bool {
         self.0.lock().is_ok_and(|m| !m.is_empty())
     }
     pub(super) fn is_unknown_side_effect(&self, session: &SessionId, id: &TurnId) -> bool {
         self.0.lock().is_ok_and(|map| {
-            map.get(id).is_some_and(|slot| {
+            map.get(id).is_some_and(|Registration { slot, .. }| {
                 slot.session_id == *session
                     && slot
                         .unknown_side_effect
@@ -122,7 +140,7 @@ impl CancelTable {
     }
     pub(super) fn lookup_steer_slot(&self, session: &SessionId, id: &TurnId) -> Option<SteerSlot> {
         let map = self.0.lock().ok()?;
-        let slot = map.get(id)?;
+        let slot = &map.get(id)?.slot;
         if slot.session_id != *session {
             return None;
         }
@@ -132,8 +150,10 @@ impl CancelTable {
     }
     pub(super) fn signal_cancel(&self, session: &SessionId, id: &TurnId) {
         let control = {
-            let Ok(map) = self.0.lock() else { return };
-            let Some(slot) = map.get(id) else { return };
+            let Ok(mut map) = self.0.lock() else { return };
+            let Some(Registration { slot, preempted }) = map.get_mut(id) else {
+                return;
+            };
             if slot.session_id != *session
                 || slot
                     .unknown_side_effect
@@ -141,6 +161,7 @@ impl CancelTable {
             {
                 return;
             }
+            *preempted = true;
             slot.control.clone()
         };
         control.cancel();
@@ -160,6 +181,9 @@ pub(super) struct Workers {
 }
 impl Drop for Workers {
     fn drop(&mut self) {
+        self.services
+            .shutting_down
+            .store(true, std::sync::atomic::Ordering::Release);
         for entry in self.entries.values() {
             entry.control.cancel();
         }
@@ -225,6 +249,7 @@ impl Workers {
                         && id != turn_id
                         && let Some(mut a) = Active::find(db, &id)?
                         && a.session_id == session_id
+                        && a.summary.bot_id == p.bot
                         && a.summary.state != TurnState::PausedUnknownSideEffect
                         && !a.preserve_terminal(db)?
                     {
@@ -295,6 +320,10 @@ impl Workers {
                 services.clone(),
             );
             let run_result = host.execute();
+            let cancelled = host.token.is_cancelled();
+            let shutting_down = services
+                .shutting_down
+                .load(std::sync::atomic::Ordering::Acquire);
             if run_result.is_ok()
                 && !is_maint
                 && let Some(sender) = relay.upgrade()
@@ -324,7 +353,22 @@ impl Workers {
                     .native_failure_notice
                     .take()
                     .or_else(|| worker_error_message(&error));
-                worker.fail_with_message(host.lane, worker_error_code(&error), custom)
+                let cancellation = cancelled
+                    && matches!(
+                        error,
+                        Error::Stale | Error::Stopped | Error::Rpc(ErrorCode::UserCancelled)
+                    );
+                // A user cancellation can signal the socket before the scheduler writes its ack.
+                if !cancellation || !cancels.preempted(&done_id) || custom.is_some() {
+                    worker.fail_with_message(
+                        host.lane,
+                        worker_error_code(&error),
+                        custom,
+                        shutting_down && cancellation,
+                        host.unknown_side_effect
+                            .load(std::sync::atomic::Ordering::Acquire),
+                    )
+                }
             } else if let Some(next) = host.lane.next.take() {
                 if next.check_relay(&worker.store).is_ok()
                     && let Some(sender) = relay.upgrade()
@@ -366,9 +410,16 @@ impl Workers {
 }
 impl Runtime {
     pub(super) fn fail(&self, lane: Lane, code: ErrorCode) {
-        self.fail_with_message(lane, code, None);
+        self.fail_with_message(lane, code, None, false, false);
     }
-    fn fail_with_message(&self, mut lane: Lane, code: ErrorCode, custom_message: Option<String>) {
+    fn fail_with_message(
+        &self,
+        mut lane: Lane,
+        code: ErrorCode,
+        custom_message: Option<String>,
+        interrupted: bool,
+        unresolved: bool,
+    ) {
         let _ = self.store.db.write(move |db| {
             let saved = Active::get(db, &lane.active.turn_id)?;
             require(saved.summary.state != TurnState::PausedUnknownSideEffect)?;
@@ -379,6 +430,17 @@ impl Runtime {
                 admission::check_bind(db, id)?;
             }
             lane.active = saved;
+            // A previous pending grant can block admission without this turn running.
+            if unresolved && code == ErrorCode::UnknownSideEffectInFlight {
+                return persist_unknown_side_effect_review(
+                    db,
+                    &lane.active.turn_id,
+                    "Unverified effect — read-only reconciliation required",
+                );
+            }
+            if interrupted && !lane.halted && custom_message.is_none() {
+                return lane.active.interrupted_by_restart(db);
+            }
             if lane.active.preserve_terminal(db)? {
                 return Ok(());
             }
@@ -1990,7 +2052,9 @@ impl Host {
                 // Only the reducer can schedule a retry. The same attempt
                 // retains its epoch and receives a fresh transport request.
                 while self.now() < *deadline {
-                    require(!self.token.is_cancelled())?;
+                    if self.token.is_cancelled() {
+                        return Err(Error::Stale);
+                    }
                     thread::sleep(Duration::from_millis(
                         deadline.saturating_sub(self.now()).min(10),
                     ));
@@ -2258,7 +2322,9 @@ impl Host {
     ) -> Result<Prepared> {
         #[cfg(test)]
         manual::test_barrier_hit(manual::BARRIER_PREPARE, &self.lane.active.session_id);
-        require(!self.token.is_cancelled())?;
+        if self.token.is_cancelled() {
+            return Err(Error::Stale);
+        }
         let state = runtime.state();
         let route = self
             .rt
@@ -2397,7 +2463,9 @@ impl Host {
             })?;
         }
         let native = native_agent.is_some();
-        require(!self.token.is_cancelled())?;
+        if self.token.is_cancelled() {
+            return Err(Error::Stale);
+        }
         if let Some(agent) = native_agent {
             self.cwd = Some(NativeDirectory::prepare(
                 agent,
@@ -2484,7 +2552,9 @@ impl Host {
             billing: core::BillingMode::UnknownPricing,
         };
         self.meter = Generation::new(self.now().as_u64());
-        require(!self.token.is_cancelled())?;
+        if self.token.is_cancelled() {
+            return Err(Error::Stale);
+        }
         Ok(Prepared {
             spec,
             driver,
@@ -2905,6 +2975,17 @@ impl Host {
                 }
                 let explicit_redaction =
                     self.redaction_blocked.replace(false) || observed.redaction_blocked;
+                // Session::abort sends Cancel through an already fenced HTTP port.
+                // Its Denied must not replace the cancellation with a policy failure.
+                if !native
+                    && !unknown
+                    && self.token.is_cancelled()
+                    && agent_err == agent::AgentError::Denied
+                    && !explicit_redaction
+                    && self.last_guard_error.get().is_none()
+                {
+                    return Err(Error::Stale);
+                }
                 Err(self.classify_agent_error(agent_err, explicit_redaction))
             }
         }

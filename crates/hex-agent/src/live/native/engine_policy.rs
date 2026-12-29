@@ -158,7 +158,7 @@ impl NativeBinding {
     ) -> Option<&'a [Value]> {
         let paths = Self::permission_reads(value)?;
         for v in paths {
-            let path = Path::new(v.as_str()?);
+            let path = Self::workspace_path(Path::new(Self::permission_path(v).as_str()?));
             let inside = path.starts_with(&self.root)
                 || self.linked_roots.iter().any(|r| path.starts_with(&r.root));
             if !self.workspace_bound
@@ -173,23 +173,6 @@ impl NativeBinding {
         }
         Some(paths)
     }
-
-    pub const COMMAND_KEYS: &'static str = "command cmd CommandLine commandLine command_line";
-    pub fn status_probe(cmd: &str) -> bool {
-        let args: Vec<_> = cmd.split_ascii_whitespace().collect();
-        matches!(
-            args.as_slice(),
-            ["git" | "/usr/bin/git", "status" | "diff"]
-                | ["git" | "/usr/bin/git", "status", "--short" | "-s"]
-                | ["git" | "/usr/bin/git", "diff", "--stat"]
-                | ["git" | "/usr/bin/git", "-C", _, "status" | "diff"]
-                | ["git" | "/usr/bin/git", "-C", _, "status", "--short" | "-s"]
-        ) && cmd
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b" ./_-".contains(&b))
-    }
-
-    pub const PATH_KEYS: &'static str = "file_path path file Path FilePath filePath directory Directory TargetFile AbsolutePath targetFile target_file absolutePath absolute_path DirectoryPath SearchPath SearchDirectory";
 }
 
 impl<H: NativeHost> Run<'_, H> {
@@ -209,6 +192,9 @@ impl<H: NativeHost> Run<'_, H> {
                 Ok((Risk::ReadOnlyProbe, false))
             )
         {
+            if paths[0].is_object() {
+                return Ok(json!({"fileSystem":{"entries":paths},"network":null}));
+            }
             return Ok(json!({"fileSystem":{"read":paths,"write":null},"network":null}));
         }
         self.host()

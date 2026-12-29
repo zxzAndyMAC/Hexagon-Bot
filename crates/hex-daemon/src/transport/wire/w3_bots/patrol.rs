@@ -39,6 +39,21 @@ const MISSING_WORKSPACE: [&str; 7] = [
     "Ce bot n’a pas d’espace de travail par défaut.",
 ];
 
+fn language_index(language: Option<&str>) -> usize {
+    let tag = language.unwrap_or("zh").to_ascii_lowercase();
+    if tag.starts_with("zh-tw") || tag.starts_with("zh-hant") {
+        return 1;
+    }
+    match tag.split('-').next() {
+        Some("zh") => 0,
+        Some("ja") => 3,
+        Some("es") => 4,
+        Some("pt") => 5,
+        Some("fr") => 6,
+        _ => 2,
+    }
+}
+
 fn quiet(config: &LookAroundConfig) -> Result<Option<QuietHours>> {
     let Some(hours) = &config.quiet_hours_utc else {
         return Ok(None);
@@ -147,15 +162,7 @@ pub(super) fn trigger_with_suggestions(
         [],
         |row| row.get(0),
     )?;
-    let index = match language.as_deref() {
-        Some("zh-CN") => 0,
-        Some("zh-TW") => 1,
-        Some("ja") => 3,
-        Some("es") => 4,
-        Some("pt") => 5,
-        Some("fr") => 6,
-        _ => 2,
-    };
+    let index = language_index(language.as_deref());
     let mut findings = vec![];
     if let Some(id) = &scope
         && projects(db, false)?
@@ -261,11 +268,13 @@ pub(super) fn dispatch(
 pub fn record_patrol_fyi(
     coalescer: &mut coalesce::FyiCoalescer,
     suggestion: &LookAroundSuggestion,
+    bot_display_name: String,
     now_ms: u64,
 ) -> coalesce::CoalesceOutcome {
     coalescer.push(
         coalesce::FyiNotice {
             bot_id: suggestion.bot_id.to_string(),
+            bot_display_name,
             title: suggestion.title.clone(),
             detail: suggestion.evidence_summary.clone(),
             kind: coalesce::GroupNoticeKind::LookAroundSuggestion,
@@ -273,4 +282,22 @@ pub fn record_patrol_fyi(
         },
         now_ms,
     )
+}
+
+#[test]
+fn inv_d57_i18n_01_patrol_languages() {
+    for (tag, i) in [
+        ("zh", 0),
+        ("zh-Hans", 0),
+        ("zh-TW", 1),
+        ("zh-Hant-HK", 1),
+        ("en-US", 2),
+        ("ja-JP", 3),
+        ("es-ES", 4),
+        ("pt-BR", 5),
+        ("fr-FR", 6),
+    ] {
+        assert_eq!(language_index(Some(tag)), i);
+    }
+    assert_eq!(language_index(None), 0);
 }

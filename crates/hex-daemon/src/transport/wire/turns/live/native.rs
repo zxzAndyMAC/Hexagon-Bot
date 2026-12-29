@@ -446,6 +446,11 @@ impl Host {
             && rights.effective() == core::SessionPermissionMode::ControlledApproval;
         require(!controlled || self.shadow_boundary.is_some())?;
         let launcher = route.live_probe().filter(|p| p.direct()).and_then(|_| {
+            if protocol == LegacyCodex {
+                return None;
+            }
+            let changes = self.rt.changes.clone();
+            let notify: ask_wizard::Notify = Arc::new(move || changes.notify());
             let bot = self.lane.active.summary.bot_id.clone();
             if let Some(root) = root.as_ref()
                 && rights.effective() != core::SessionPermissionMode::ReadOnlyPlan
@@ -472,19 +477,24 @@ impl Host {
                     bot.clone(),
                     approval,
                 ) {
-                    return AdeMcpLauncherGuard::bind(server, home).ok();
+                    return AdeMcpLauncherGuard::bind(server, home, Some(notify)).ok();
                 }
             }
-            if !controlled && has_http_utility && coord.is_none() {
+            if !controlled
+                && has_http_utility
+                && coord.is_none()
+                && !ask_wizard::global_ask_dispatcher().is_enabled()
+            {
                 return None;
             }
-            crate::mcp::ade_server::SessionControlLauncherGuard::start(
+            let server = AdeMcpServer::new_session_control(
                 self.rt.store.clone(),
                 self.lane.active.session_id.clone(),
                 Some(bot),
-                home,
             )
-            .ok()
+            .ok()?;
+            crate::mcp::ade_server::SessionControlLauncherGuard::bind(server, home, Some(notify))
+                .ok()
         });
         if coord.is_some() && launcher.is_none() {
             return Err(Error::Rpc(ErrorCode::Unsupported));

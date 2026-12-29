@@ -573,7 +573,7 @@ fn different_candidate_after_rollback_commits_before_recovery_and_missing_main_s
     assert_eq!(current["phase"], "Committed");
     assert_eq!(
         current["active_ver"],
-        option_env!("HEX_APP_VERSION").unwrap_or("4.7.0")
+        option_env!("HEX_APP_VERSION").unwrap_or("4.8.0")
     );
     fs::write(&state, previous)?;
     fs::rename(root.join("main.sqlite"), root.join("preserved"))?;
