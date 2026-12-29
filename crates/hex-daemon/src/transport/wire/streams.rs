@@ -635,6 +635,29 @@ impl Sub {
             self.observed.remove(&snapshot.cua_run_id);
         }
         self.last.push(payload.clone());
+        // Keep reset scheduling and change detection on the full snapshot.
+        let payload = match payload {
+            StreamPayload::QuotaWindowsChanged {
+                backend_id,
+                windows,
+                observed_at_ms,
+            } => fit_frame_vec(windows, |windows| StreamPayload::QuotaWindowsChanged {
+                backend_id: backend_id.clone(),
+                windows,
+                observed_at_ms,
+            })?,
+            StreamPayload::CuaGlobalStatus { snapshot } => {
+                fit_frame_vec(snapshot.active_runs, |active_runs| {
+                    StreamPayload::CuaGlobalStatus {
+                        snapshot: CuaGlobalSnapshot {
+                            active_runs,
+                            ..snapshot
+                        },
+                    }
+                })?
+            }
+            other => other,
+        };
         Ok((
             seq.checked_add(u64::from(more)).ok_or(Error::Invalid)?,
             Some((seq, payload)),

@@ -179,6 +179,20 @@ impl Kernel {
             }
         }
     }
+    pub(super) fn worktree_response(&self, s: &Session, scope: WorkspaceScopeId) -> Result<R> {
+        let R::WorktreeList {
+            workspace_scope_id,
+            worktrees,
+        } = self.worktree_list(s, scope)?
+        else {
+            return Err(Error::Invalid);
+        };
+        fit_frame_vec(worktrees, |worktrees| R::WorktreeList {
+            workspace_scope_id: workspace_scope_id.clone(),
+            worktrees,
+        })
+    }
+
     pub(super) fn worktree_list(&self, s: &Session, scope: WorkspaceScopeId) -> Result<R> {
         let git = self.store.worktrees(&self.gate, self.principal(s)?);
         let owner = self.owner(s, None, Some(scope.clone()))?;

@@ -104,9 +104,10 @@ impl Binding {
         revoked: &Arc<AtomicBool>,
         arguments: Value,
         notify: Option<Notify>,
+        lease: Option<InferenceLease>,
     ) -> std::result::Result<String, (i32, String)> {
         global_ask_dispatcher().dispatch_ask_question(&AskQuestionRequest {
-            binding: Some((self.clone(), notify)),
+            binding: Some((self.clone(), notify, lease)),
             store: store.clone(),
             revoked: revoked.clone(),
             session_id: self.session.clone(),
@@ -118,8 +119,12 @@ impl Binding {
 }
 
 pub(super) fn dispatch(req: &AskQuestionRequest) -> Result<String> {
-    let (binding, notify) = req.binding.as_ref().ok_or(Error::Denied)?;
-    let stale = || req.revoked.load(Ordering::Acquire) || !binding.current(&req.store);
+    let (binding, notify, lease) = req.binding.as_ref().ok_or(Error::Denied)?;
+    let stale = || {
+        req.revoked.load(Ordering::Acquire)
+            || lease.as_ref().is_some_and(|l| !l.current())
+            || !binding.current(&req.store)
+    };
     require(!stale())?;
     valid(turns::live::tools::schema::valid_question(&req.arguments))?;
     let hook = if hooks::enabled() {

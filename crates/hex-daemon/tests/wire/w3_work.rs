@@ -252,8 +252,8 @@ fn ordinary_ide_save_is_never_an_agent_edit() -> Test {
     let mut p = d.client()?;
     p.sub("edit", timeline(&id), None)?;
     let turn = c.chat(&id, "read notes")?.remove(0);
-    c.cmd(write(&id, &scope, "note", "my edit", None))?;
     p.turn("edit", 1)?;
+    c.cmd(write(&id, &scope, "note", "my edit", None))?;
     assert_eq!(
         c.call(write(&id, &scope, "note", "overwrite", None))?,
         Err(ErrorCode::Conflict)

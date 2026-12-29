@@ -86,6 +86,7 @@ pub(in crate::transport) struct Browser {
     // verification, a CDP command or a cleanup receipt under this lock.
     launch: Arc<Launch>,
     slot: SlotLock,
+    capture: Mutex<Option<(Owner, CastProbe)>>,
     // Isolated dev-egress session pool (separate from legacy public browser).
     pub(super) dev_sessions: DevSessions,
     // The UI concurrently reads status-driven chunks, summary and diagnostics.
@@ -97,6 +98,35 @@ pub(in crate::transport) struct Browser {
 }
 
 pub(super) type VisualDelivery = Arc<Mutex<Option<(Arc<br::Snapshot>, String)>>>;
+
+type CastProbe = Box<dyn Fn() -> std::result::Result<bool, B> + Send>;
+struct Capturing<'a>(&'a Browser);
+impl Drop for Capturing<'_> {
+    fn drop(&mut self) {
+        self.0
+            .capture
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+    }
+}
+
+impl Browser {
+    fn capture_matches(&self, owner: &Owner, active: bool) -> Result<bool> {
+        let guard = self.capture.lock().map_err(|_| Error::Stopped)?;
+        let Some((bound, probe)) = guard.as_ref() else {
+            return Ok(false);
+        };
+        if bound.session != owner.session {
+            return Ok(false);
+        }
+        require(bound == owner)?;
+        // Close holds launch before waiting on the slot. Never wait in reverse order.
+        let state = self.launch.state.try_lock().map_err(|_| Error::Stale)?;
+        require(!state.stopping && state.opening.is_none())?;
+        Ok(probe().map_err(map)? == active)
+    }
+}
 
 pub(super) type DevSessions = Arc<Mutex<std::collections::HashMap<SessionId, Active>>>;
 
@@ -529,7 +559,13 @@ impl Browser {
         Ok(())
     }
     fn command_slot(&self) -> Result<SlotGuard<'_>> {
-        let end = Instant::now() + Duration::from_millis(300);
+        self.wait_slot(Duration::from_millis(300))
+    }
+    fn ready_slot(&self) -> Result<SlotGuard<'_>> {
+        self.wait_slot(Duration::from_millis(1000))
+    }
+    fn wait_slot(&self, timeout: Duration) -> Result<SlotGuard<'_>> {
+        let end = Instant::now() + timeout;
         let mut wait = self.slot.queue.lock().map_err(|_| Error::Stopped)?;
         loop {
             let left = end.saturating_duration_since(Instant::now());
@@ -1101,6 +1137,15 @@ impl Kernel {
         if let C::OpenBrowserSession { viewport, .. } = c {
             return self.open_browser(s, id, owner, request, viewport.unwrap_or_default());
         }
+        if let C::SetBrowserScreencast { active, .. } = &c
+            && browser.capture_matches(&owner, *active)?
+        {
+            require(self.browser_owner(s, &id)? == owner)?;
+            return Ok(A::BrowserScreencastUpdated {
+                session_id: id,
+                active: *active,
+            });
+        }
         if matches!(c, C::CloseBrowserSession { .. }) {
             let state = browser.launch.state.lock().map_err(|_| Error::Stopped)?;
             let cleanup = if let Some(o) = &state.opening {
@@ -1114,7 +1159,7 @@ impl Kernel {
                     .claim_browser_request(self.epoch, &id, request, "close_requested")?;
                 browser.cancel_opening(state, deadline)?
             } else {
-                let mut slot = browser.command_slot()?;
+                let mut slot = browser.ready_slot()?;
                 require(self.browser_owner(s, &id)? == owner)?;
                 drop(state);
                 let mut sessions = browser.dev_sessions.lock().map_err(|_| Error::Stopped)?;
@@ -1143,7 +1188,17 @@ impl Kernel {
                 cleanup,
             });
         }
-        let mut slot = browser.command_slot()?;
+        // Check the engine under its ownership lock. A published view can outlive
+        // the renderer or a navigation, so it cannot acknowledge a no-op.
+        let mut slot = if matches!(c, C::SetBrowserScreencast { .. }) {
+            match browser.slot.try_lock() {
+                Ok(slot) => slot,
+                Err(Error::Stale) => browser.ready_slot()?,
+                Err(e) => return Err(e),
+            }
+        } else {
+            browser.ready_slot()?
+        };
         let mut sessions = browser.dev_sessions.lock().map_err(|_| Error::Stopped)?;
         require(self.browser_owner(s, &id)? == owner)?;
         let a = sessions
@@ -1164,6 +1219,16 @@ impl Kernel {
             check_viewport(*viewport)?;
         }
         a.engine.check_ready(&core(&id)?).map_err(map)?;
+        if let C::SetBrowserScreencast { active, .. } = &c {
+            let probe = a.engine.screencast_probe(&core(&id)?).map_err(map)?;
+            if *active == probe().map_err(map)? {
+                require(a.id == id && self.browser_owner(s, &id)? == owner)?;
+                return Ok(A::BrowserScreencastUpdated {
+                    session_id: id,
+                    active: *active,
+                });
+            }
+        }
         if let C::NavigateBrowser {
             action: BrowserNavigationAction::Navigate { url },
             ..
@@ -1318,7 +1383,16 @@ impl Kernel {
             c,
             C::PickBrowserElement { .. } | C::AnnotateBrowserElement { .. }
         );
-        let result = a.apply(c, &self.store).and_then(|response| {
+        let capture = if matches!(c, C::CaptureBrowserFrame { .. }) {
+            let probe = a.engine.screencast_probe(&core(&id)?).map_err(map)?;
+            *browser.capture.lock().map_err(|_| Error::Stopped)? = Some((owner.clone(), probe));
+            Some(Capturing(browser))
+        } else {
+            None
+        };
+        let result = a.apply(c, &self.store);
+        drop(capture);
+        let result = result.and_then(|response| {
             if freeze {
                 a.freeze(&self.store)?;
             }

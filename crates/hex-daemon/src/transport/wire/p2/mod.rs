@@ -105,7 +105,11 @@ pub(super) fn query(k: &Kernel, s: &Session, q: Q) -> Result<R> {
                 .parse::<u32>()
                 .map_err(|_| Error::Invalid)?;
             let count = limit.unwrap_or(100).clamp(1, 100);
-            const THREADS: &str = "WITH last_route AS (
+            const THREADS: &str = "WITH executed AS (
+                    SELECT json_extract(origin,'$.session') sid,json_extract(origin,'$.backend') backend,
+                           max(rowid) FROM live_grants WHERE draft=0
+                           AND phase IN ('dispatched','draining','completed') GROUP BY sid
+                ), last_route AS (
                     SELECT json_extract(origin,'$.session') sid,json_extract(origin,'$.backend') backend,
                            max(rowid) FROM live_grants WHERE draft=0 GROUP BY sid
                 ), summary AS (
@@ -117,11 +121,18 @@ pub(super) fn query(k: &Kernel, s: &Session, q: Q) -> Result<R> {
                            (SELECT max(epoch_no) FROM bot_context_epochs WHERE session_id=s.id AND status='active') epoch,
                            coalesce((SELECT json_extract(t.body,'$.summary.backend_id') FROM wire_records t
                                      WHERE t.kind='Active' AND json_extract(t.body,'$.session_id')=s.id LIMIT 1),
+                                    executed.backend,
+                                    (SELECT lower(substr(hex(backend_id),1,8)||'-'||substr(hex(backend_id),9,4)||'-'||
+                                        substr(hex(backend_id),13,4)||'-'||substr(hex(backend_id),17,4)||'-'||
+                                        substr(hex(backend_id),21,12)) FROM backend_bindings
+                                     WHERE session_id=unhex(replace(s.id,'-','')) AND length(backend_id)=16
+                                     ORDER BY synced_through_seq DESC,rowid DESC LIMIT 1),
                                     last_route.backend) backend,
                            EXISTS(SELECT 1 FROM wire_records p WHERE p.kind='VerifyAlert' AND p.id=s.id) alert,
                            (SELECT status FROM turns WHERE session_id=unhex(replace(s.id,'-',''))
                             ORDER BY rowid DESC LIMIT 1) last_state
-                    FROM wire_records s LEFT JOIN last_route ON last_route.sid=s.id
+                    FROM wire_records s LEFT JOIN executed ON executed.sid=s.id
+                    LEFT JOIN last_route ON last_route.sid=s.id
                     WHERE kind='SessionSummary' AND NOT coalesce(json_extract(body,'$.archived'),0)
                 ), facets AS (
                     SELECT *,CASE WHEN needs THEN 'needs_you' WHEN running THEN 'running' WHEN alert THEN 'verify_alert'
@@ -203,7 +214,6 @@ pub(super) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
             )?;
             let applied = match fix_id {
                 AllowlistedFixId::RefreshProbeCache => {
-                    crate::platform::probe::invalidate_cache();
                     k.scan_bounded(Some(false), true)?;
                     true
                 }

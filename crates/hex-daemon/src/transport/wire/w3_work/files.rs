@@ -652,6 +652,7 @@ impl Root {
         let result = k.store.db.write(move |db| {
             self.check(db)?;
             context::writable(db, &self.session)?;
+            turns::scope_activity(db, &self.scope)?.check(false)?;
             content(&text)?;
             if path == ".hexignore" {
                 hex_core::PrivacyShield::from_hexignore_bytes(text.as_bytes())
@@ -1898,21 +1899,21 @@ pub(in crate::transport::wire) fn chunked_command(k: &Kernel, s: &Session, c: C)
             k.store.db.call(move |db| {
                 check_root.check(db)?;
                 context::writable(db, &check_sid)?;
+                turns::scope_activity(db, &check_root.scope)?.check(false)?;
                 if turns::approval::effective_session_permission(db, &check_sid)?
                     == hex_core::SessionPermissionMode::ReadOnlyPlan
                 {
                     return Err(Error::Denied);
                 }
-                Ok(())
-            })?;
-            shared_chunked_uploads().begin(
-                session_id,
-                &root,
-                &rel_path,
-                total_bytes.get(),
-                expected_sha256,
-                now()?.get(),
-            )
+                shared_chunked_uploads().begin(
+                    session_id,
+                    &root,
+                    &rel_path,
+                    total_bytes.get(),
+                    expected_sha256,
+                    now()?.get(),
+                )
+            })
         }
         C::AppendWorkspaceFileChunk {
             session_id,
@@ -1954,27 +1955,31 @@ pub(in crate::transport::wire) fn chunked_command(k: &Kernel, s: &Session, c: C)
             let scope = k.store.db.call(move |db| {
                 context::writable(db, &sid_lookup)?;
                 let sum = SessionSummary::get(db, &sid_lookup)?;
-                if turns::approval::effective_session_permission(db, &sid_lookup)?
-                    == hex_core::SessionPermissionMode::ReadOnlyPlan
-                {
-                    return Err(Error::Denied);
-                }
                 sum.workspace.scope_id().cloned().ok_or(Error::Denied)
             })?;
             let root = Root::load(k, s, session_id.clone(), scope)?;
             let r_chk = root.clone();
-            k.store.db.call(move |db| r_chk.check(db))?;
             let conflict_dir = crate::upgrade::data_root(&k.store.root).join("ide-conflicts");
-            let result =
+            // Serialize the final checks and replacement with turn admission.
+            let result = k.store.db.call(move |db| {
+                r_chk.check(db)?;
+                context::writable(db, &session_id)?;
+                turns::scope_activity(db, &r_chk.scope)?.check(false)?;
+                if turns::approval::effective_session_permission(db, &session_id)?
+                    == hex_core::SessionPermissionMode::ReadOnlyPlan
+                {
+                    return Err(Error::Denied);
+                }
                 shared_chunked_uploads().commit_with_conflict_dir(ChunkedCommitRequest {
                     session_id: &session_id,
-                    root: &root,
+                    root: &r_chk,
                     upload_id: &upload_id,
                     expected_sha256,
                     content_sha256: &content_sha256,
                     conflict_dir: &conflict_dir,
                     now_ms: now()?.get(),
-                })?;
+                })
+            })?;
             if let A::WorkspaceFileWriteCommitted { rel_path, .. } = &result {
                 p2::verify_write(k, root, rel_path);
             }

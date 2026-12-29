@@ -56,25 +56,99 @@ pub(super) fn seed(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn referenced_bots(db: &Connection) -> Result<HashSet<BotId>> {
+    // Groups have no archive flag. Their membership is independent of chat history.
+    let mut ids: HashSet<_> = Group::all(db)?
+        .into_iter()
+        .flat_map(|group| group.member_bot_ids)
+        .collect();
+    for session in SessionSummary::all(db)? {
+        if !session.archived
+            && let SessionTarget::DirectBot { bot_id } = session.target
+        {
+            ids.insert(bot_id);
+        }
+    }
+    Ok(ids)
+}
+
+fn ranked<T: Record + Clone>(
+    rows: Vec<T>,
+    referenced: &HashSet<T::Key>,
+    updated: impl Fn(&T) -> SafeU64,
+    wrap: impl Fn(Vec<T>) -> R,
+) -> Result<R>
+where
+    T::Key: Ord + std::hash::Hash,
+{
+    let mut order: Vec<_> = rows.iter().collect();
+    let rank = |row: &T| (referenced.contains(row.id()), updated(row));
+    order.sort_unstable_by(|a, b| rank(b).cmp(&rank(a)).then_with(|| b.id().cmp(a.id())));
+    let kept = FrameBudget::for_list(&wrap(vec![]))?.take_vec(order)?;
+    // Priority selects survivors under pressure. Preserve roster order on a full fit.
+    if kept.len() == rows.len() {
+        Ok(wrap(rows))
+    } else {
+        Ok(wrap(kept.into_iter().cloned().collect()))
+    }
+}
+
+pub(super) fn list_bots(k: &Kernel, s: &Session) -> Result<R> {
+    let (mut result, ids) = k.store.db.call(|db| {
+        Ok((
+            R::BotList {
+                bots: Bot::all(db)?,
+            },
+            referenced_bots(db)?,
+        ))
+    })?;
+    w3_bots::project_bots(k, s, &mut result)?;
+    let R::BotList { bots } = result else {
+        return Err(Error::Invalid);
+    };
+    ranked(bots, &ids, |b| b.updated_at_ms, |bots| R::BotList { bots })
+}
+
 pub(super) fn query(db: &Connection, q: Q) -> Result<R> {
-    Ok(match q {
-        Q::ListBots => R::BotList {
-            bots: Bot::all(db)?,
-        },
-        Q::GetBot { bot_id } => R::BotDetail {
+    match q {
+        Q::GetBot { bot_id } => Ok(R::BotDetail {
             bot: Bot::get(db, &bot_id)?,
-        },
-        Q::ListGroups => R::GroupList {
-            groups: Group::all(db)?,
-        },
-        Q::GetGroup { group_id } => R::GroupDetail {
+        }),
+        Q::ListGroups => {
+            let mut ids = HashSet::new();
+            for session in SessionSummary::all(db)? {
+                if !session.archived
+                    && let SessionTarget::GroupChat { group_id } = session.target
+                {
+                    ids.insert(group_id);
+                }
+            }
+            ranked(
+                Group::all(db)?,
+                &ids,
+                |g| g.updated_at_ms,
+                |groups| R::GroupList { groups },
+            )
+        }
+        Q::GetGroup { group_id } => Ok(R::GroupDetail {
             group: Group::get(db, &group_id)?,
-        },
-        Q::ListFallbackChains => R::FallbackChainList {
-            chains: FallbackChain::all(db)?,
-        },
-        _ => return Err(Error::Rpc(ErrorCode::Unsupported)),
-    })
+        }),
+        Q::ListFallbackChains => {
+            let bots = referenced_bots(db)?;
+            let ids = Bot::all(db)?
+                .into_iter()
+                .filter(|b| bots.contains(&b.bot_id))
+                .map(|b| b.fallback_chain_id)
+                .collect();
+            ranked(
+                FallbackChain::all(db)?,
+                &ids,
+                |c| c.updated_at_ms,
+                |chains| R::FallbackChainList { chains },
+            )
+        }
+        _ => Err(Error::Rpc(ErrorCode::Unsupported)),
+    }
 }
 fn estimate(text: &str) -> u32 {
     (text.chars().count() as u32).div_ceil(4)

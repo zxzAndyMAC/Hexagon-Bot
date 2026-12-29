@@ -88,7 +88,7 @@ pub(super) fn query(db: &Connection, q: Q) -> Result<R> {
                 .query_map([], |row| row.get(0))?
                 .map(|s| minimal::project(db, decode(s?)?))
                 .collect::<Result<_>>()?;
-            Ok(R::ServiceList { services })
+            fit_frame_vec(services, |services| R::ServiceList { services })
         }
         Q::GetService { service_id } => Ok(R::ServiceDetail {
             service: get(db, &service_id)?,

@@ -363,6 +363,16 @@ pub(super) fn query(db: &Connection, q: Q) -> Result<R> {
     else {
         return sessions::query(db, q);
     };
+    let entries = memories(db, scope, search, include_tombstoned)?;
+    fit_frame_vec(entries, |entries| R::MemoryList { entries })
+}
+
+fn memories(
+    db: &Connection,
+    scope: Option<MemoryScope>,
+    search: Option<String>,
+    include_tombstoned: bool,
+) -> Result<Vec<MemoryEntry>> {
     if let Some(scope) = &scope {
         allowed(db, scope)?;
     }
@@ -381,7 +391,7 @@ pub(super) fn query(db: &Connection, q: Q) -> Result<R> {
         }
     }
     entries.sort_by_key(|m| (!m.pinned, std::cmp::Reverse(m.updated_at_ms)));
-    Ok(R::MemoryList { entries })
+    Ok(entries)
 }
 fn edit(db: &Connection, id: &MemoryId, undo: bool) -> Result<MemoryEntry> {
     let mut m = MemoryEntry::get(db, id)?;
@@ -487,17 +497,7 @@ pub(super) fn dedupe(
     for scope in &scopes {
         allowed(db, scope)?;
     }
-    let R::MemoryList { entries } = query(
-        db,
-        Q::QueryMemories {
-            scope: None,
-            search: None,
-            include_tombstoned: false,
-        },
-    )?
-    else {
-        return Err(Error::Invalid);
-    };
+    let entries = memories(db, None, None, false)?;
     let mut seen = std::collections::HashSet::new();
     let mut removed_count = 0u32;
     for entry in entries {

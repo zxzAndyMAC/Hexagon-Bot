@@ -138,6 +138,133 @@ pub(crate) struct Acp {
     pub session: Option<String>,
     pub(crate) steer: crate::live::acp_steer::AcpSteerState,
 }
+
+/// Fixed diagnostics only. No provider payload crosses this boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AcpDiagnostic {
+    Eof,
+    TransportUnavailable,
+    InvalidFrame,
+    RpcError,
+    RpcQuota,
+    RpcContext,
+    MaxTokens,
+    MaxTurnRequests,
+}
+impl AcpDiagnostic {
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::Eof => "acp_eof",
+            Self::TransportUnavailable => "acp_transport_unavailable",
+            Self::InvalidFrame => "acp_invalid_frame",
+            Self::RpcError => "acp_rpc_error",
+            Self::RpcQuota => "acp_rpc_quota",
+            Self::RpcContext => "acp_rpc_context",
+            Self::MaxTokens => "acp_stop:max_tokens",
+            Self::MaxTurnRequests => "acp_stop:max_turn_requests",
+        }
+    }
+
+    pub(crate) fn failure(error: AgentError, prompt_rpc: bool, eof: bool) -> Option<Self> {
+        match error {
+            AgentError::InvalidFrame => Some(Self::InvalidFrame),
+            AgentError::Budget if prompt_rpc => Some(Self::RpcQuota),
+            AgentError::TooLarge if prompt_rpc => Some(Self::RpcContext),
+            AgentError::Unavailable if prompt_rpc => Some(Self::RpcError),
+            AgentError::Unavailable if eof => Some(Self::Eof),
+            AgentError::Unavailable => Some(Self::TransportUnavailable),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn limit(stop: Stop) -> Result<Self> {
+        match stop {
+            Stop::Truncated => Ok(Self::MaxTokens),
+            Stop::TurnLimit => Ok(Self::MaxTurnRequests),
+            _ => Err(AgentError::Denied),
+        }
+    }
+}
+
+// ACP display blocks carry no permission to dereference their URIs or emit their contents.
+fn acp_display_block(content: &Value) -> bool {
+    let nonempty = |v: &Value| v.as_str().is_some_and(|s| !s.trim().is_empty());
+    let optional = |v: &Value, key: &str| v.get(key).is_none_or(|s| s.is_null() || s.is_string());
+    match content["type"].as_str() {
+        Some("resource_link") => {
+            nonempty(&content["uri"])
+                && nonempty(&content["name"])
+                && optional(content, "mimeType")
+                && optional(content, "description")
+                && content
+                    .get("size")
+                    .is_none_or(|n| n.is_null() || n.is_u64())
+        }
+        Some("resource") => {
+            let r = &content["resource"];
+            nonempty(&r["uri"])
+                && optional(r, "mimeType")
+                && matches!(
+                    (r.get("text"), r.get("blob")),
+                    (Some(Value::String(_)), None) | (None, Some(Value::String(_)))
+                )
+        }
+        Some("image" | "audio") => {
+            content["data"].is_string()
+                && nonempty(&content["mimeType"])
+                && optional(content, "uri")
+        }
+        _ => false,
+    }
+}
+
+fn acp_prompt_error(error: &Value) -> AgentError {
+    let data = &error["data"];
+    if [
+        &error["code"],
+        &data["code"],
+        &data["status"],
+        &data["httpStatus"],
+    ]
+    .iter()
+    .any(|v| v.as_i64() == Some(429))
+    {
+        return AgentError::Budget;
+    }
+    // Inspect only the error envelope. Never echo provider text or scan prompt/parameter data.
+    for field in [
+        &error["message"],
+        &data["code"],
+        &data["status"],
+        &data["message"],
+    ] {
+        let Some(raw) = field.as_str() else { continue };
+        let text = raw.to_ascii_lowercase().replace(['_', '-'], " ");
+        if text
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|s| matches!(s, "429" | "quota" | "quotaexceeded" | "quotaexhausted"))
+            || text.contains("rate limit")
+            || text.contains("resource exhausted")
+        {
+            return AgentError::Budget;
+        }
+        if text.contains("context")
+            && [
+                "overflow",
+                "exceed",
+                "too long",
+                "too large",
+                "limit reached",
+            ]
+            .iter()
+            .any(|marker| text.contains(marker))
+        {
+            return AgentError::TooLarge;
+        }
+    }
+    AgentError::Unavailable
+}
+
 impl Acp {
     // Persistent native turns consume only text and terminal events. Settlement
     // has already inspected tool result IDs and exit codes before this call.
@@ -159,6 +286,9 @@ impl Acp {
                     return Ok((vec![], None));
                 }
                 Some("agent_message_chunk") if update["content"]["type"] != "text" => {
+                    if acp_display_block(&update["content"]) {
+                        return Ok((vec![], None));
+                    }
                     return Err(InvalidFrame);
                 }
                 _ => {}
@@ -218,8 +348,12 @@ impl Acp {
         } else if self.steer.handle_response(v) {
             return Ok((out, send));
         } else if v["id"].as_u64() == Some(self.id) {
-            if v.get("error").is_some() {
-                return Err(AgentError::Incompatible);
+            if let Some(error) = v.get("error") {
+                return Err(if self.phase == Phase::Prompt {
+                    acp_prompt_error(error)
+                } else {
+                    AgentError::Incompatible
+                });
             }
             let r = v
                 .get("result")
@@ -533,6 +667,99 @@ impl AgentDriver for DirectLlmBackend {
             Some(Outbound::Http(req)),
         )
     }
+}
+
+#[test]
+fn inv_v48_sec6_01_acp_content_and_prompt_error_boundaries() -> Result<()> {
+    let mut acp = Acp {
+        cwd: ".".into(),
+        phase: Phase::Prompt,
+        id: 3,
+        session: Some("bound".into()),
+        steer: crate::live::acp_steer::AcpSteerState::new(3),
+    };
+    let mut harness = harness::Harness::default();
+    let guard = SecretRedactor::new();
+    let frame = |content: Value| {
+        json!({"jsonrpc":"2.0","method":"session/update","params":{
+            "sessionId":"bound","update":{"sessionUpdate":"agent_message_chunk","content":content}
+        }})
+    };
+    for content in [
+        json!({"type":"resource_link","uri":"file:///展示","name":"Result"}),
+        json!({"type":"resource","resource":{"uri":"urn:test","text":"not assistant text"}}),
+        json!({"type":"resource","resource":{"uri":"urn:test","blob":"YQ=="}}),
+        json!({"type":"image","data":"YQ==","mimeType":"image/png"}),
+        json!({"type":"audio","data":"YQ==","mimeType":"audio/wav"}),
+    ] {
+        let (events, request) = acp.receive_native(&frame(content), &mut harness, &guard)?;
+        assert!(events.is_empty() && request.is_none());
+    }
+    for content in [
+        Value::Null,
+        json!({}),
+        json!([]),
+        json!({"type":"text","text":null}),
+        json!({"type":"other"}),
+        json!({"type":"resource","resource":{"uri":"urn:test"}}),
+        json!({"type":"resource_link","name":"broken","uri":false}),
+        json!({"type":"image","mimeType":"image/png","data":42}),
+        json!({"type":"audio","data":"YQ=="}),
+    ] {
+        assert!(matches!(
+            acp.receive_native(&frame(content), &mut harness, &guard),
+            Err(InvalidFrame)
+        ));
+    }
+    let mut missing = frame(Value::Null);
+    missing["params"]["update"] = json!({"sessionUpdate":"agent_message_chunk"});
+    assert!(matches!(
+        acp.receive_native(&missing, &mut harness, &guard),
+        Err(InvalidFrame)
+    ));
+    let mut foreign = frame(json!({"type":"text","text":"foreign"}));
+    foreign["params"]["sessionId"] = json!("other");
+    assert!(
+        acp.receive_native(&foreign, &mut harness, &guard)?
+            .0
+            .is_empty()
+    );
+    for (error, expected) in [
+        (json!({"code":429,"message":"opaque"}), AgentError::Budget),
+        (
+            json!({"code":-32000,"message":"HTTP 429 Too Many Requests"}),
+            AgentError::Budget,
+        ),
+        (
+            json!({"code":-32000,"message":"Quota exhausted"}),
+            AgentError::Budget,
+        ),
+        (
+            json!({"code":-32000,"message":"context_length_exceeded"}),
+            AgentError::TooLarge,
+        ),
+        (
+            json!({"code":-32000,"message":"context window overflow"}),
+            AgentError::TooLarge,
+        ),
+        (
+            json!({"code":-32000,"message":"unrelated 14290"}),
+            AgentError::Unavailable,
+        ),
+    ] {
+        let v = json!({"jsonrpc":"2.0","id":3,"error":error});
+        assert_eq!(
+            acp.receive_native(&v, &mut harness, &guard).err(),
+            Some(expected)
+        );
+    }
+    acp.phase = Phase::Initialize;
+    let init = json!({"jsonrpc":"2.0","id":3,"error":{"code":429,"message":"quota"}});
+    assert!(matches!(
+        acp.receive_native(&init, &mut harness, &guard),
+        Err(AgentError::Incompatible)
+    ));
+    Ok(())
 }
 
 #[test]

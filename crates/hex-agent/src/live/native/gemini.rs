@@ -104,12 +104,21 @@ pub(super) fn acp_failure(update: &Value, red: &SecretRedactor) -> Option<String
     if code.is_none() && update["status"] != "failed" {
         return None;
     }
-    let mut tail = red.redact_for_diagnostic(
-        raw["output"]
-            .as_str()
-            .or_else(|| raw["stderr"].as_str())
-            .unwrap_or(""),
-    );
+    let output = raw["output"].as_str().unwrap_or("").trim();
+    let empty = code.flatten().is_some_and(|n| {
+        let prefix = format!("Command exited with code {n}.");
+        output.strip_prefix(&prefix).is_some_and(|s| {
+            matches!(
+                s.trim().trim_end_matches('.'),
+                "No output from the command" | "No output from the tool"
+            )
+        })
+    });
+    let mut tail = red.redact_for_diagnostic(if empty || output.is_empty() {
+        raw["stderr"].as_str().unwrap_or("")
+    } else {
+        output
+    });
     tail.retain(|c| !c.is_control() || c == '\n');
     let tail = &tail[tail.ceil_char_boundary(tail.len().saturating_sub(320))..];
     let label = match code {
@@ -118,6 +127,24 @@ pub(super) fn acp_failure(update: &Value, red: &SecretRedactor) -> Option<String
         None => "Execution failed".into(),
     };
     Some(format!("{label} {tail}").trim().into())
+}
+
+#[test]
+fn inv_v48_sec7_06_empty_acp_output_keeps_nonzero_and_real_stderr() {
+    let failure = |output: &str, stderr: &str| {
+        acp_failure(
+            &json!({
+                "status":"completed", "rawOutput":{"exitCode":1, "output":output, "stderr":stderr}
+            }),
+            &SecretRedactor::new(),
+        )
+    };
+    let empty = "Command exited with code 1. No output from the command.";
+    assert_eq!(failure(empty, "").as_deref(), Some("exit_code=1"));
+    let actual = failure(empty, "real error ghp_1234567890abcdefghijklmnop").unwrap_or_default();
+    assert!(actual.starts_with("exit_code=1 real error") && !actual.contains("ghp_"));
+    let text = "Command exited with code 1. No output from parser.js: syntax error";
+    assert_eq!(failure(text, ""), Some(format!("exit_code=1 {text}")));
 }
 
 #[test]

@@ -846,6 +846,8 @@ impl AgentHostPort for AcpUnitPort {
 }
 
 struct AcpTestHost {
+    diagnostics: std::sync::Mutex<Vec<(u64, &'static str)>>,
+    revoke_during_quiesce: Option<TurnCancel>,
     binding: session::NativeBinding,
     redactor: SecretRedactor,
     deltas: std::sync::Mutex<Vec<String>>,
@@ -981,6 +983,8 @@ impl AcpTestHost {
             install,
             Self {
                 binding,
+                diagnostics: Default::default(),
+                revoke_during_quiesce: None,
                 redactor: SecretRedactor::new(),
                 deltas: std::sync::Mutex::new(Vec::new()),
                 decisions: std::sync::Mutex::new(decisions.into()),
@@ -995,6 +999,14 @@ impl AcpTestHost {
 }
 
 impl session::NativeHost for AcpTestHost {
+    fn direct_revocation(&self) -> Option<&TurnCancel> {
+        self.revoke_during_quiesce.as_ref()
+    }
+    fn on_acp_diagnostic(&self, turn: u64, cause: session::AcpDiagnostic) {
+        if let Ok(mut codes) = self.diagnostics.lock() {
+            codes.push((turn, cause.token()));
+        }
+    }
     fn binding(&self) -> Result<session::NativeBinding> {
         Ok(self.binding.clone())
     }
@@ -1036,6 +1048,9 @@ impl session::NativeHost for AcpTestHost {
         Ok(())
     }
     fn quiesce(&self, _: &session::NativeBinding, _: u64) -> Result<()> {
+        if let Some(token) = &self.revoke_during_quiesce {
+            token.cancel();
+        }
         Ok(())
     }
     fn classify(&self, _: &Value) -> Result<(hex_core::ToolRiskClass, bool)> {
@@ -1092,6 +1107,79 @@ read -r _new
 echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"agy-u1","modes":{"currentModeId":"default","availableModes":[{"id":"default"}]}}}'
 read -r _prompt
 "#;
+
+#[tokio::test]
+async fn inv_v48_sec6_02_settlement_is_per_turn_and_never_fakes_output() -> Check {
+    for stop in ["max_tokens", "max_turn_requests"] {
+        let script = format!(
+            r#"{ACP_HANDSHAKE}
+echo '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"{stop}"}}}}'
+"#
+        );
+        let (result, reply, text) = run_acp_turn(&script, vec![]).await?;
+        assert!(result.is_err() && reply.is_none() && text.is_empty());
+    }
+    for (tail, expected) in [
+        ("", "acp_eof"),
+        ("printf '{'", "acp_transport_unavailable"),
+        ("echo '{'", "acp_invalid_frame"),
+    ] {
+        let script = format!(
+            r#"{ACP_HANDSHAKE}
+echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"agy-u1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"prefix"}}}}}}}}'
+echo '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"max_tokens"}}}}'
+read -r _next
+{tail}
+"#
+        );
+        let (_dir, install, host) = AcpTestHost::new(&script, vec![])?;
+        let (tx, rx) = session::native_mailbox();
+        let (a, _, first) = session::NativeTurn::prepare("first".into());
+        let (b, _, second) = session::NativeTurn::prepare("second".into());
+        tx.send(a).await?;
+        tx.send(b).await?;
+        drop(tx);
+        assert!(
+            install
+                .serve(&host, None, rx, TurnCancel::default())
+                .await
+                .is_err()
+        );
+        assert_eq!(first.await?.text, "prefix");
+        assert!(second.await.is_err());
+        assert_eq!(
+            host.diagnostics.lock().map_err(|_| "poison")?.as_slice(),
+            &[(1, "acp_stop:max_tokens"), (2, expected)]
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn inv_v48_sec6_02_quiesce_revocation_wins_over_successful_truncation() -> Check {
+    let script = format!(
+        r#"{ACP_HANDSHAKE}
+echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"agy-u1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"partial"}}}}}}}}'
+echo '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"max_tokens"}}}}'
+read -r _eof || true
+"#
+    );
+    let (_dir, install, mut host) = AcpTestHost::new(&script, vec![])?;
+    host.revoke_during_quiesce = Some(TurnCancel::default());
+    let (tx, rx) = session::native_mailbox();
+    let (turn, _, reply) = session::NativeTurn::prepare("quiesce".into());
+    tx.send(turn).await?;
+    drop(tx);
+    assert!(
+        install
+            .serve(&host, None, rx, TurnCancel::default())
+            .await
+            .is_err()
+    );
+    assert!(reply.await.is_err());
+    assert!(host.diagnostics.lock().map_err(|_| "poison")?.is_empty());
+    Ok(())
+}
 
 #[tokio::test]
 async fn d72_1a_acp_reject_once_cancelled_and_refusal_settle_cleanly() -> Check {

@@ -349,10 +349,12 @@ impl Workers {
                 reply.send(Err(Error::Stale));
             }
             if let Err(error) = run_result {
-                let custom = host
-                    .native_failure_notice
-                    .take()
-                    .or_else(|| worker_error_message(&error));
+                let custom = host.native_failure_notice.take().or_else(|| {
+                    worker_error_message(&error).map(|message| FailureNotice {
+                        message,
+                        cause: None,
+                    })
+                });
                 let cancellation = cancelled
                     && matches!(
                         error,
@@ -408,6 +410,11 @@ impl Workers {
         }
     }
 }
+pub(super) struct FailureNotice {
+    pub(super) message: String,
+    pub(super) cause: Option<agent::live::AcpDiagnostic>,
+}
+
 impl Runtime {
     pub(super) fn fail(&self, lane: Lane, code: ErrorCode) {
         self.fail_with_message(lane, code, None, false, false);
@@ -416,7 +423,7 @@ impl Runtime {
         &self,
         mut lane: Lane,
         code: ErrorCode,
-        custom_message: Option<String>,
+        custom_message: Option<FailureNotice>,
         interrupted: bool,
         unresolved: bool,
     ) {
@@ -493,7 +500,7 @@ struct Host {
     emitted_tool_receipts: std::sync::Arc<std::sync::Mutex<Vec<ToolReceiptSummary>>>,
     shadow: tools::patch_tool::TurnShadowTracker,
     shadow_boundary: Option<TurnShadowBoundary>,
-    native_failure_notice: Option<String>,
+    native_failure_notice: Option<FailureNotice>,
     round_index: u32,
     direct_call_ids: std::collections::HashSet<String>,
     projected_calls: std::collections::HashMap<String, String>,

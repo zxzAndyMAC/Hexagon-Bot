@@ -199,10 +199,16 @@ fn set_mode(k: &Kernel, mode: KeepAwakeMode, ttl: Option<SafeU64>) -> Result<Kee
     Ok(p.state())
 }
 
-pub(super) fn quota(
-    k: &Kernel,
-    backend: &Option<BackendId>,
-) -> Result<(Vec<QuotaWindow>, SafeU64)> {
+pub(super) fn quota(k: &Kernel, backend_id: Option<BackendId>) -> Result<R> {
+    let (windows, observed_at_ms) = quota_samples(k, &backend_id)?;
+    fit_frame_vec(windows, |windows| R::QuotaWindows {
+        backend_id: backend_id.clone(),
+        windows,
+        observed_at_ms,
+    })
+}
+
+fn quota_samples(k: &Kernel, backend: &Option<BackendId>) -> Result<(Vec<QuotaWindow>, SafeU64)> {
     let mut windows = Vec::new();
     for route in k
         .providers
@@ -230,7 +236,6 @@ pub(super) fn quota(
     if backend.is_none() {
         windows.extend(k.store.db.call(|db| services::spend_warning(db))?);
     }
-    valid(json(&windows)?.len() < MAX_FRAME - 1024)?;
     let observed = windows
         .iter()
         .map(|w| w.observed_at_ms)
@@ -249,7 +254,7 @@ pub(super) fn snapshot(k: &Kernel, topic: &StreamTopic) -> Result<StreamPayload>
                 .state(),
         },
         StreamTopic::QuotaWindows { backend_id } => {
-            let (windows, observed_at_ms) = quota(k, backend_id)?;
+            let (windows, observed_at_ms) = quota_samples(k, backend_id)?;
             StreamPayload::QuotaWindowsChanged {
                 backend_id: backend_id.clone(),
                 windows,
@@ -262,14 +267,7 @@ pub(super) fn snapshot(k: &Kernel, topic: &StreamTopic) -> Result<StreamPayload>
 pub(super) fn query(k: &Kernel, s: &Session, q: Q) -> Result<R> {
     k.gate.application(s)?;
     Ok(match q {
-        Q::GetQuotaWindows { backend_id } => {
-            let (windows, observed_at_ms) = quota(k, &backend_id)?;
-            R::QuotaWindows {
-                backend_id,
-                windows,
-                observed_at_ms,
-            }
-        }
+        Q::GetQuotaWindows { backend_id } => return quota(k, backend_id),
         Q::GetKeepAwake => R::KeepAwake {
             state: k
                 .runtime_state

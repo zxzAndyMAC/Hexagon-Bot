@@ -3208,8 +3208,8 @@ fn final_explicit_timeout_retains_a_retryable_stop() -> Test {
         barrier(h.path(), "blocked")?;
         let db = rusqlite::Connection::open(h.path().join(".hexagon/v2/db/main.sqlite"))?;
         let start = Instant::now();
-        // Error::Timeout is mapped to Internal in this version of the wire protocol.
-        assert_eq!(c.call(cancel.clone())?, Err(ErrorCode::Internal));
+        // A stop deadline is a retryable backend outage.
+        assert_eq!(c.call(cancel.clone())?, Err(ErrorCode::BackendUnavailable));
         assert!(start.elapsed() >= Duration::from_secs(2));
         barrier(h.path(), "stopping")?;
         assert_eq!(

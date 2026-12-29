@@ -1,5 +1,6 @@
 //! Shared DirectLlm and ADE wizard dispatch. Only IDs and wake signals cross the wait boundary.
 use super::*;
+use crate::platform::probe_cache::InferenceLease;
 use rusqlite::params;
 use serde_json::Value;
 use std::{
@@ -16,7 +17,7 @@ pub(crate) type Notify = Arc<dyn Fn() + Send + Sync>;
 /// Request payload dispatched when an agent calls the in-turn `ask_question` tool via ADE MCP.
 #[derive(Clone)]
 pub struct AskQuestionRequest {
-    pub(crate) binding: Option<(ade::Binding, Option<Notify>)>,
+    pub(crate) binding: Option<(ade::Binding, Option<Notify>, Option<InferenceLease>)>,
     pub store: Store,
     pub revoked: Arc<AtomicBool>,
     pub session_id: SessionId,
@@ -168,14 +169,91 @@ pub(super) struct Input {
     pub kind: Option<QuestionBubbleKind>,
 }
 
-static WAITERS: Mutex<BTreeMap<UuidV7, mpsc::SyncSender<()>>> = Mutex::new(BTreeMap::new());
+pub(super) enum Poll {
+    Waiting,
+    Retired,
+    UserCancelled,
+}
 
-pub(super) fn wake(id: &UuidV7) {
-    if let Ok(map) = WAITERS.lock()
-        && let Some(tx) = map.get(id)
-    {
-        let _ = tx.try_send(());
+// The transport can stop before the scheduler accepts CancelTurn. Never block
+// its drain waiting for the acknowledgement or treat a rejected cancel as consent.
+type Owner = (SessionId, TurnId);
+static CANCELLING: Mutex<BTreeMap<Owner, Vec<UuidV7>>> = Mutex::new(BTreeMap::new());
+
+pub(super) struct CancelIntent(Owner);
+impl Drop for CancelIntent {
+    fn drop(&mut self) {
+        if let Ok(mut map) = CANCELLING.lock() {
+            map.remove(&self.0);
+        }
     }
+}
+
+pub(super) fn begin_cancel(session: &SessionId, turn: &TurnId) -> Result<CancelIntent> {
+    let owner = (session.clone(), turn.clone());
+    let mut map = CANCELLING.lock().map_err(|_| Error::Stopped)?;
+    require(!map.contains_key(&owner))?;
+    map.insert(owner.clone(), Vec::new());
+    Ok(CancelIntent(owner))
+}
+
+pub(super) fn defer_stop(w: &AskWizardView) -> Result<bool> {
+    let mut map = CANCELLING.lock().map_err(|_| Error::Stopped)?;
+    if let Some(ids) = map.get_mut(&(w.session_id.clone(), w.turn_id.clone())) {
+        ids.push(w.wizard_id.clone());
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+pub(super) fn finish_cancel(store: &Store, intent: CancelIntent, accepted: bool) -> Result<()> {
+    store.db.write(move |db| {
+        let owner = intent.0.clone();
+        let deferred = CANCELLING
+            .lock()
+            .map_err(|_| Error::Stopped)?
+            .get_mut(&owner)
+            .map(std::mem::take)
+            .ok_or(Error::Stale)?;
+        drop(intent);
+        if accepted {
+            let mut stmt = db.prepare(
+                "SELECT wizard_id FROM ask_wizards WHERE session_id=? AND turn_id=?
+                 AND state IN ('pending','drafted')",
+            )?;
+            let ids = stmt
+                .query_map([owner.0.as_str(), owner.1.as_str()], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()?;
+            for id in ids {
+                Wizard::poll(db, &id.into(), Poll::UserCancelled)?;
+            }
+        } else {
+            for id in deferred {
+                Wizard::poll(db, &id, Poll::Retired)?;
+            }
+        }
+        Ok(())
+    })
+}
+
+struct Waiter {
+    tx: mpsc::SyncSender<()>,
+    retired: bool,
+    turn: TurnId,
+    revoked: Arc<AtomicBool>,
+    lease: Option<InferenceLease>,
+}
+static WAITERS: Mutex<BTreeMap<UuidV7, Waiter>> = Mutex::new(BTreeMap::new());
+
+pub(super) fn wake(id: &UuidV7) -> bool {
+    WAITERS.lock().is_ok_and(|map| {
+        map.get(id).is_some_and(|w| {
+            !w.retired
+                && !w.revoked.load(Ordering::Acquire)
+                && w.lease.as_ref().is_none_or(InferenceLease::current)
+                && !matches!(w.tx.try_send(()), Err(mpsc::TrySendError::Disconnected(())))
+        })
+    })
 }
 
 struct Wait(UuidV7);
@@ -204,40 +282,64 @@ pub(in crate::transport::wire) fn run(
         req.bot_id.clone(),
     );
     let store = &req.store;
-    let (wizard, created) = store.db.write({
+    let (tx, rx) = mpsc::sync_channel(1);
+    let lease = req.binding.as_ref().and_then(|(_, _, lease)| lease.clone());
+    let (wizard, created, _wait) = store.db.write({
         let binding = req.binding.clone();
+        let revoked = req.revoked.clone();
         move |db| {
-            if let Some((bound, _)) = binding {
+            if let Some((bound, _, _)) = binding {
                 bound.check(db)?;
             }
-            Wizard::open(db, sid, scope, bot, turn, args)
+            let (wizard, created) = Wizard::open(db, sid, scope, bot, turn.clone(), args)?;
+            let id = wizard.wizard_id.clone();
+            let waiter = Waiter {
+                tx,
+                retired: false,
+                turn: turn.unwrap_or_else(|| wizard.turn_id.clone()),
+                revoked,
+                lease,
+            };
+            {
+                let mut map = WAITERS.lock().map_err(|_| Error::Stopped)?;
+                require(!map.contains_key(&id))?;
+                map.insert(id.clone(), waiter);
+            }
+            let wait = Wait(id.clone());
+            if created {
+                Wizard::publish(db, &id)?;
+            }
+            Ok((wizard, created, wait))
         }
     })?;
     let id = wizard.wizard_id.clone();
-    let (tx, rx) = mpsc::sync_channel(1);
-    {
-        let mut map = WAITERS.lock().map_err(|_| Error::Stopped)?;
-        require(!map.contains_key(&id))?;
-        map.insert(id.clone(), tx);
-    }
-    let _wait = Wait(id.clone());
     if created {
-        let key = id.clone();
-        store.db.write(move |db| Wizard::publish(db, &key))?;
         notify();
     }
+    let human_wait = req
+        .binding
+        .as_ref()
+        .and_then(|(_, _, lease)| lease.as_ref())
+        .map(InferenceLease::pause_for_human)
+        .transpose();
     loop {
-        let stop = cancel();
+        let stop = human_wait.is_err() || cancel();
         let key = id.clone();
-        let (reply, terminal) = store.db.write(move |db| Wizard::poll(db, &key, stop))?;
+        let (reply, terminal) = store.db.write(move |db| {
+            if stop && let Some(w) = WAITERS.lock().map_err(|_| Error::Stopped)?.get_mut(&key) {
+                w.retired = true;
+            }
+            let poll = if stop { Poll::Retired } else { Poll::Waiting };
+            Wizard::poll(db, &key, poll)
+        })?;
         if terminal {
             notify();
         }
+        if stop || (reply.is_some() && cancel()) {
+            return Err(Error::Stale);
+        }
         if let Some(text) = reply {
             return Ok(text);
-        }
-        if stop {
-            return Err(Error::Stale);
         }
         // Cancellation and ADE revocation have no sender. Never park with a connection.
         loop {
@@ -293,6 +395,9 @@ pub(super) fn query(k: &Kernel, s: &Session, q: Q) -> Result<R> {
 pub(super) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
     k.gate.application(s)?;
     k.authorize(s, s.subject(), Op::Write)?;
+    if matches!(c, C::SubmitAskWizard { .. }) {
+        return submit(k, s, c);
+    }
     let (ack, changed) = k.store.db.write(move |db| match c {
         C::AnswerQuestionBubble { .. } | C::DismissQuestionBubble { .. } => {
             Ok((group_tasks::answer(db, c, None)?, true))
@@ -305,8 +410,56 @@ pub(super) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
     match &ack {
         A::AskWizardUpdated { wizard } if wizard.state.is_terminal() => wake(&wizard.wizard_id),
         A::QuestionBubbleUpdated { bubble } => wake(&bubble.bubble_id),
-        _ => {}
-    }
+        _ => false,
+    };
+    k.changes.notify();
+    Ok(ack)
+}
+
+fn submit(k: &Kernel, s: &Session, c: C) -> Result<A> {
+    // The waiter reads via this same writer, so it cannot observe a partial settlement.
+    let (wizard, resume) = k.store.db.write(move |db| {
+        let (mut wizard, changed) = Wizard::prepare(db, c)?;
+        if !changed {
+            return Ok((wizard, None));
+        }
+        let id = &wizard.wizard_id;
+        let turn = WAITERS
+            .lock()
+            .map_err(|_| Error::Stopped)?
+            .get(id)
+            .map(|w| w.turn.clone());
+        require(
+            !CANCELLING
+                .lock()
+                .map_err(|_| Error::Stopped)?
+                .contains_key(&(
+                    wizard.session_id.clone(),
+                    turn.clone().unwrap_or_else(|| wizard.turn_id.clone()),
+                )),
+        )?;
+        let active = turns::active(db, &wizard.session_id)?;
+        if let Some(turn) = turn
+            && active
+                .iter()
+                .any(|t| t.turn_id == turn && Some(&t.bot_id) == wizard.bot_id.as_ref())
+        {
+            Wizard::persist(db, &mut wizard)?;
+            // A retiring receiver cannot accept this live submission. Roll back
+            // until the retiring turn releases the session for a continuation.
+            require(wake(&wizard.wizard_id))?;
+            return Ok((wizard, None));
+        }
+        let session = SessionSummary::get(db, &wizard.session_id)?;
+        require(active.is_empty() && !session.is_running && !session.archived)?;
+        let reply = Wizard::reply(db, &wizard)?.ok_or(Error::Invalid)?;
+        Ok((wizard, Some(reply)))
+    })?;
+    let ack = if let Some(reply) = resume {
+        turns::input::resume_wizard(k, s, wizard, reply)?
+    } else {
+        A::AskWizardUpdated { wizard }
+    };
     k.changes.notify();
     Ok(ack)
 }

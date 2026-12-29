@@ -4,7 +4,8 @@ use serde_json::json;
 use std::net::TcpListener;
 
 fn fill(d: &Daemon, listener: &TcpListener, p: &mut Peer) -> Test<Vec<NeedsYouEntry>> {
-    const CAP: usize = 64 * 1024 - 1024;
+    let cap =
+        64 * 1024 - 1024 - serde_json::to_vec(&R::NeedsYouList { entries: vec![] })?.len() + 2;
     let ask = |id: &SessionId, mut extra: usize| {
         let options: Vec<_> = (0..8)
             .map(|i| {
@@ -31,7 +32,7 @@ fn fill(d: &Daemon, listener: &TcpListener, p: &mut Peer) -> Test<Vec<NeedsYouEn
     let base = serde_json::to_vec(&items[0])?.len() + 1;
     assert!(base <= 8 * 240);
     loop {
-        let left = CAP - serde_json::to_vec(&items)?.len();
+        let left = cap - serde_json::to_vec(&items)?.len();
         if left == 0 {
             return Ok(items);
         }

@@ -36,7 +36,7 @@ fn context_refs() -> Value {
 pub fn question_schema() -> Value {
     json!({
         "type":"object","additionalProperties":false,"required":["questions"],
-        "description":"Ask 1–4 questions in this turn. Give 2–4 options per question. Use a wizard_id only to resume a previous wizard.",
+        "description":"Ask 1–4 questions with 2–4 options each. Combine 2–4 independent questions in one ask_question call. Use wizard_id only to resume.",
         "properties":{
             "wizard_id":{"type":"string"},"timeout_ms":{"type":"integer"},
             "child_task_id":{"type":"string"},
@@ -77,7 +77,9 @@ pub fn collaboration_tools(bound: bool) -> Vec<ToolDefinition> {
     let mut schema = question_schema();
     if !bound {
         // Compact provider hint. The host validates the full nested schema before Pre.
-        schema["description"] = json!("Ask 1-4 questions. wizard_id resumes.");
+        schema["description"] = json!(
+            "Ask 1–4 questions. Bundle 2–4 independent questions in one call. wizard_id resumes."
+        );
         schema["properties"]["questions"]["items"] = json!({
             "type":"object","required":["question_id","header","prompt","options"],
             "description":"2-4 options [{option_id,label,description?,recommended?:bool}]. Optional multi_select:bool, allow_custom_text:bool, context_refs:[{rel_path,line_start?,line_end?,label?}]."

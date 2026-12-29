@@ -693,6 +693,19 @@ impl PortScanRunner for CountingMockRunner {
 
 #[test]
 fn inv_ade_06_09_10_managed_proc_host_and_port_scan_singleflight() -> Test {
+    const PROBE: &str = "HEX_TEST_PORT_SCAN_FD_NONCE";
+    if let Ok(nonce) = std::env::var(PROBE) {
+        let nonce = Uuid::parse_str(&nonce)?;
+        let limit_before = read_soft_nofile_limit()?;
+        let fds_before = read_open_fd_count()?;
+        let real_runner = LsofPortScanRunner;
+        let _ = real_runner.run_scan(Duration::from_secs(2));
+        assert_eq!(read_soft_nofile_limit()?, limit_before);
+        assert!(read_open_fd_count()? <= fds_before + 2);
+        writeln!(std::io::stdout(), "\nscan-checked:{nonce}")?;
+        return Ok(());
+    }
+
     // 1. Singleflight coalescing: 100 concurrent scans -> strictly 1 child invocation.
     let lsof_fixture = "\
 COMMAND   PID USER   FD   TYPE DEVICE SIZE/OFF NODE NAME
@@ -755,13 +768,41 @@ python  99999 user   23u  IPv4 0x1236      0t0  TCP 127.0.0.1:5173 (LISTEN)
     let err = timeout_scanner.scan_session_ports("scope-to", &sid, &owned);
     assert!(matches!(err, Err(Error::OutcomeUnknown)));
 
-    // Real FD-capped LsofPortScanRunner never modifies parent RLIMIT_NOFILE or leaks FDs.
+    // /dev/fd includes sockets opened by unrelated tests in the same process.
     let limit_before = read_soft_nofile_limit()?;
-    let fds_before = read_open_fd_count()?;
-    let real_runner = LsofPortScanRunner;
-    let _ = real_runner.run_scan(Duration::from_secs(2));
+    let nonce = fresh_id();
+    let mut probe = Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "inv_ade_06_09_10_managed_proc_host_and_port_scan_singleflight",
+        ])
+        .env(PROBE, &nonce)
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match probe.try_wait() {
+            Ok(Some(status)) => {
+                let output = probe.wait_with_output()?;
+                assert!(status.success() && Instant::now() < deadline, "{output:?}");
+                let receipt = format!("scan-checked:{nonce}");
+                assert!(
+                    std::str::from_utf8(&output.stdout)?
+                        .lines()
+                        .any(|line| line == receipt)
+                );
+                break;
+            }
+            Ok(None) if Instant::now() < deadline => wait_ms(10),
+            result => {
+                let _ = probe.kill();
+                probe.wait()?;
+                let _ = result?;
+                return Err("port scan probe timed out".into());
+            }
+        }
+    }
     assert_eq!(read_soft_nofile_limit()?, limit_before);
-    assert!(read_open_fd_count()? <= fds_before + 2);
 
     // 2. ManagedProcHost: register-before-execute, max 4 active, redaction, cross-session deny,
     // idempotent stop, AgentTreeTeardownGuard cascade, and tainted session rejection.

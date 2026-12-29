@@ -507,6 +507,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn inv_v48_sec3_01_human_wait_only_pauses_the_active_clock() -> Result<()> {
+        let target = InferenceTarget {
+            agent: Agent::Codex,
+            backend: "test".into(),
+            model: "test".into(),
+            session: "session".into(),
+            subject: "bot".into(),
+            request: "request".into(),
+            protocol: NativeProtocol::CodexAppServer,
+            mode: hex_core::SessionPermissionMode::ReadOnlyPlan,
+            binary: hex_core::sha256(b"fixture"),
+            installation: "fixture".into(),
+            root: (1, 1),
+        };
+        let revoke = hex_agent::live::TurnCancel::default();
+        let expires = Instant::now() + Duration::from_secs(30);
+        let mut lease = InferenceLease::new(&target, expires, revoke.clone());
+        lease.limit_active_time(Duration::from_secs(1));
+        let copy = lease.clone();
+        let wait = copy.pause_for_human()?.ok_or(Error::Invalid)?;
+        // Advance just the private budget clock by two seconds without sleeping.
+        let budget = lease.budget.as_ref().ok_or(Error::Invalid)?;
+        {
+            let mut clock = budget.lock().map_err(|_| Error::Stopped)?;
+            let elapsed = Duration::from_secs(2);
+            clock.until -= elapsed;
+            clock.waiting.as_mut().ok_or(Error::Invalid)?.0 -= elapsed;
+        }
+        assert!(lease.current());
+        drop(wait);
+        assert!(lease.current());
+        assert!(budget.lock().map_err(|_| Error::Stopped)?.waiting.is_none());
+        assert_eq!(lease.expires(), expires);
+        let _wait = copy.pause_for_human()?;
+        let mut expired = lease.clone();
+        expired.expires = Instant::now();
+        assert!(!expired.current());
+        revoke.cancel();
+        assert!(!lease.current());
+        Ok(())
+    }
+
+    #[test]
     fn codex_mcp_toml_scanner_handles_tables_quoted_keys_top_level_and_comments() {
         let toml = r#"
 # Full-line comment

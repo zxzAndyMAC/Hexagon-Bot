@@ -369,10 +369,16 @@ impl Channel {
     }
 
     pub(super) async fn read(&mut self) -> Result<Value> {
+        let mut eof = false;
+        self.read_with_eof(&mut eof).await
+    }
+
+    pub(super) async fn read_with_eof(&mut self, eof: &mut bool) -> Result<Value> {
         use tokio::io::AsyncBufReadExt;
         loop {
             let bytes = self.output.fill_buf().await.map_err(|_| Unavailable)?;
             if bytes.is_empty() {
+                *eof = self.partial.is_empty();
                 return Err(Unavailable);
             }
             let end = bytes.iter().position(|&b| b == b'\n');

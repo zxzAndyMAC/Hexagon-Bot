@@ -42,6 +42,7 @@ fn validate_message_text(text: &str) -> Result<()> {
 
 #[derive(Default)]
 pub(super) struct Resources {
+    wizard: Option<Box<AskWizardView>>,
     pub host: Option<Arc<context::TurnHost>>,
     pub root: Option<Root>,
     pub items: Vec<Attachment>,
@@ -160,7 +161,36 @@ impl CheckedRoot {
 
 pub(in crate::transport::wire) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
     // Queue retirement and epoch carry-over must never consume a visual draft.
-    handle_input(k, s, c, None, false)
+    handle_input(k, s, c, None, false, None)
+}
+
+pub(in crate::transport::wire) fn resume_wizard(
+    k: &Kernel,
+    s: &Session,
+    wizard: Box<AskWizardView>,
+    reply: String,
+) -> Result<A> {
+    let session_id = wizard.session_id.clone();
+    k.authorize(
+        s,
+        uuid::Uuid::try_parse(session_id.as_str()).map_err(|_| Error::Denied)?,
+        Op::Run,
+    )?;
+    let bot_id = wizard.bot_id.clone().ok_or(Error::Denied)?;
+    let command = C::SendMessage {
+        session_id,
+        text: format!("Continue the previous turn with these ask_question answers.\n{reply}"),
+        reply_target: Some(ReplyTarget::SingleBot { bot_id }),
+        mentions: vec![],
+        attachments: vec![],
+        attachment_tokens: vec![],
+        override_backend_id: None,
+        override_model_id: None,
+        reply_to: None,
+        retire_queued_item_id: None,
+        diff_annotations: vec![],
+    };
+    handle_input(k, s, command, None, false, Some(wizard))
 }
 
 pub(in crate::transport::wire) fn command_with_attempt(
@@ -169,7 +199,7 @@ pub(in crate::transport::wire) fn command_with_attempt(
     c: C,
     attempt: Option<context::routing::Attempted>,
 ) -> Result<A> {
-    handle_input(k, s, c, attempt, true)
+    handle_input(k, s, c, attempt, true, None)
 }
 
 fn handle_input(
@@ -178,6 +208,7 @@ fn handle_input(
     mut c: C,
     attempt: Option<context::routing::Attempted>,
     user_send: bool,
+    wizard: Option<Box<AskWizardView>>,
 ) -> Result<A> {
     k.gate.application(s)?;
     let C::SendMessage {
@@ -251,7 +282,7 @@ fn handle_input(
             )
         })?
     };
-    let result = submit(k, s, c, admission.clone(), attempt, delivery);
+    let result = submit(k, s, c, admission.clone(), attempt, delivery, wizard);
     // Failed dispatch rolls back the transfer to Active along with the user message.
     if result.is_err()
         && let Some(id) = admission
@@ -268,6 +299,7 @@ fn submit(
     admission: Option<String>,
     attempt: Option<context::routing::Attempted>,
     delivery: Option<browser::VisualDelivery>,
+    wizard: Option<Box<AskWizardView>>,
 ) -> Result<A> {
     let C::SendMessage {
         session_id,
@@ -280,6 +312,7 @@ fn submit(
     };
     let diff_annotations_l3 = validate_and_format_diff_annotations(diff_annotations)?;
     let mut resources = Resources {
+        wizard,
         host: Some(k.turn_host.clone()),
         diff_annotations_l3,
         ..Default::default()
@@ -666,6 +699,19 @@ pub(super) fn dispatch(
         return Err(Error::Invalid);
     };
     validate_message_text(&text)?;
+    // Settle on the scheduler's writer. Any admission, routing or lane failure
+    // below rolls back both the answer and the continuation.
+    let resume = if let Some(w) = data.resources.wizard.as_deref() {
+        require(w.session_id == session_id)?;
+        let (ack, changed) = ask_wizard::Wizard::settle_resume(db, w)?;
+        if !changed {
+            return Ok(ack);
+        }
+        require(active(db, &session_id)?.is_empty())?;
+        Some(ack)
+    } else {
+        None
+    };
     let mut s = SessionSummary::get(db, &session_id)?;
     workspace::check(db, &s)?;
     if let Some(scope) = s.workspace.scope_id() {
@@ -693,6 +739,9 @@ pub(super) fn dispatch(
         data.advice.as_ref(),
     )?;
     require(s.workspace.scope_id() == data.scope.as_ref() && bots.len() == data.bots.len())?;
+    if let Some(w) = data.resources.wizard.as_deref() {
+        require(!s.archived && bots.as_slice() == w.bot_id.as_slice())?;
+    }
     if let Some(root) = &data.resources.root {
         root.check(db, data.scope.as_ref().ok_or(Error::Denied)?)?;
     }
@@ -702,13 +751,15 @@ pub(super) fn dispatch(
     }
     s.is_running = true;
     let reply_to = w3_work::reply(db, &s, reply_to)?;
-    drafts::retire_draft(
-        db,
-        &session_id,
-        &attachments,
-        retire_queued_item_id.as_deref(),
-        now()?.get(),
-    )?;
+    if resume.is_none() {
+        drafts::retire_draft(
+            db,
+            &session_id,
+            &attachments,
+            retire_queued_item_id.as_deref(),
+            now()?.get(),
+        )?;
+    }
     if matches!(s.target, SessionTarget::GroupChat { .. })
         && let Some(fyi) = &data.resources.piggybacked_fyi
     {
@@ -750,11 +801,11 @@ pub(super) fn dispatch(
         lanes.insert(id.clone(), lane);
         dispatched_turn_ids.push(id);
     }
-    Ok(A::MessageAccepted {
+    Ok(resume.unwrap_or(A::MessageAccepted {
         session_id,
         user_entry_seq,
         dispatched_turn_ids,
-    })
+    }))
 }
 
 /// Validates, redacts, and formats `SendMessage.diff_annotations` for L3 tail injection ONLY.

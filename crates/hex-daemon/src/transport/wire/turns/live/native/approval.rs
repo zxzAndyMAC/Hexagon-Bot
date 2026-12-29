@@ -370,12 +370,24 @@ impl NativeRun {
                 ))
             }
             Operation::DirectWrite(paths, summary, destructive) => {
-                let skill = paths
-                    .iter()
-                    .any(|p| core::privacy_shield::is_safe_workspace_skill_path(p, false));
+                let is_bound_skill = |path: &str| {
+                    core::privacy_shield::is_safe_workspace_skill_path(path, false)
+                        || self.binding.linked_roots.iter().any(|link| {
+                            !link.read_only
+                                && Path::new(path)
+                                    .strip_prefix(&link.root)
+                                    .ok()
+                                    .and_then(Path::to_str)
+                                    .is_some_and(|rel| {
+                                        core::privacy_shield::is_safe_workspace_skill_path(
+                                            rel, false,
+                                        )
+                                    })
+                        })
+                };
+                let skill = paths.iter().any(|p| is_bound_skill(p));
                 require(paths.iter().all(|p| {
-                    !tools::is_protected_workspace_metadata_path(p)
-                        || core::privacy_shield::is_safe_workspace_skill_path(p, false)
+                    !tools::is_protected_workspace_metadata_path(p) || is_bound_skill(p)
                 }))?;
                 let summary = if skill {
                     let full = paths.join(", ");
@@ -423,6 +435,7 @@ impl NativeRun {
                 let bucket = tools::is_safe_workspace_shell_for_bucket(
                     root,
                     if links.is_empty() { None } else { Some(&check) },
+                    self.binding.protocol == NativeProtocol::CodexAppServer,
                     &[],
                     eff,
                     cmd,
@@ -898,7 +911,7 @@ impl action_intent::ParseCtx<'_> {
         require(!hdr.trim().is_empty())?;
         let git = NativeBinding::status_probe(&hdr);
         let mut hinted = false;
-        let skill = tools::workspace_skill_reader(&hdr);
+        let mut skill = docs.is_empty() && tools::workspace_skill_reader(&hdr);
         let links = self.linked_roots;
         let root = self.root;
         if git || codex.is_some() {
@@ -917,6 +930,7 @@ impl action_intent::ParseCtx<'_> {
                 let dir = base.join(&segments[0].args[0]);
                 (base, owner, _) =
                     check_cwd_path(dir.to_str().ok_or(Error::Denied)?, root, links, false)?;
+                skill = base == owner && tools::workspace_skill_reader(tail);
                 readonly &= !tail.is_empty();
                 offset = 1;
                 operands.push(vec![base.clone()]);
@@ -999,7 +1013,9 @@ impl action_intent::ParseCtx<'_> {
                                     paths.contains(&target)
                                 })?;
                             }
-                            targets.insert(target);
+                            if !skill || offset == 0 || index != Some(0) {
+                                targets.insert(target);
+                            }
                         }
                     }
                 }
@@ -1012,7 +1028,7 @@ impl action_intent::ParseCtx<'_> {
                             || targets.iter().any(|t| t.starts_with(&l.root)))
                 }))?;
             }
-            if readonly && offset != 0 {
+            if readonly && offset != 0 && !skill {
                 targets.insert(base);
             }
             require(targets.len() <= 64)?;
@@ -1030,7 +1046,11 @@ impl action_intent::ParseCtx<'_> {
                 let protected = paths
                     .iter()
                     .any(|p| tools::is_protected_workspace_metadata_path(p));
-                require(if skill { paths.len() == 1 } else { !protected })?;
+                require(if skill {
+                    matches!(paths.as_slice(), [path] if tools::skill_operand(path))
+                } else {
+                    !protected
+                })?;
                 return Ok(Operation::Read(paths));
             }
         }
@@ -1207,11 +1227,17 @@ pub(super) fn recheck_direct_command_inner(
     }
     let cands = shell_risk::expand_command_candidates(&normalized).ok_or(Error::Denied)?;
     let mut readonly = false;
+    let mut commands = segments.iter().skip(usize::from(
+        segments.first().is_some_and(|s| s.command == "cd"),
+    ));
+    let mut go = false;
     for (kind, candidate) in cands {
         if kind == Command {
             require(candidate != "cd")?;
             readonly = reads.next().unwrap_or(false);
+            go = commands.next().is_some_and(tools::go_package_pattern);
         }
+        require(candidate != "./..." || go && kind == Arg)?;
         require(!sensitive_operand(&candidate))?;
         let resolved;
         let operand = if candidate.split('/').any(|c| c == "..") {
@@ -1228,7 +1254,7 @@ pub(super) fn recheck_direct_command_inner(
         {
             require(!link.read_only || (kind == Arg && readonly))?;
             let target = Path::new(&candidate);
-            check_link_path(target, link, kind == Arg, false)?;
+            check_link_path(target, link, kind == Arg, false, false)?;
             if kind == shell_lex::ShellTokenKind::RedirectTarget {
                 require(!target.symlink_metadata().is_ok_and(|m| !m.is_file()))?;
             }
@@ -1283,7 +1309,7 @@ pub(super) fn check_cwd_path(
     if let Some(link) = links.iter().find(|l| path.starts_with(&l.root)) {
         root_healthy(root)?;
         require(!write || !link.read_only)?;
-        let shield = check_link_path(path, link, true, false)?;
+        let shield = check_link_path(path, link, true, false, false)?;
         require(path.is_dir())?;
         return Ok((path.to_owned(), link.root.clone(), shield));
     }
@@ -1314,11 +1340,57 @@ fn sensitive_operand(path: &str) -> bool {
     })
 }
 
+fn check_link_skill_target(base: &std::fs::File, rel: &str, shield: &Shield) -> Result<()> {
+    use nix::{
+        errno::Errno,
+        fcntl::{OFlag, openat},
+        sys::stat::Mode,
+    };
+    use std::{fs::File, os::unix::fs::MetadataExt};
+    require(core::privacy_shield::is_safe_workspace_skill_path(
+        rel, false,
+    ))?;
+    clean_service_name(rel.split('/').nth(2).ok_or(Error::Denied)?, 64)?;
+    for (offset, _) in rel.match_indices('/') {
+        require(
+            shield
+                .evaluate_skill_readable(&rel[..offset], true)
+                .is_allowed(),
+        )?;
+    }
+    require(shield.evaluate_skill_readable(rel, false).is_allowed())?;
+    let mut dir = base.try_clone()?;
+    let mut parts = rel.split('/').peekable();
+    while let Some(name) = parts.next() {
+        let leaf = parts.peek().is_none();
+        let flags = OFlag::O_NOFOLLOW
+            | OFlag::O_NONBLOCK
+            | OFlag::O_CLOEXEC
+            | if leaf {
+                OFlag::O_RDONLY
+            } else {
+                OFlag::O_DIRECTORY
+            };
+        dir = match openat(&dir, name, flags, Mode::empty()) {
+            Ok(fd) => File::from(fd),
+            Err(Errno::ENOENT) => return Ok(()),
+            Err(_) => return Err(Error::Denied),
+        };
+        let metadata = dir.metadata()?;
+        require(metadata.uid() == nix::unistd::geteuid().as_raw() && metadata.mode() & 0o022 == 0)?;
+        if leaf {
+            require(metadata.is_file() && metadata.nlink() == 1)?;
+        }
+    }
+    Ok(())
+}
+
 fn check_link_path(
     path: &Path,
     link: &agent::live::LinkedNativeRoot,
     dot: bool,
     read: bool,
+    skill: bool,
 ) -> Result<Shield> {
     use std::{
         fs::File,
@@ -1342,6 +1414,9 @@ fn check_link_path(
         .ok_or(Error::Denied)?;
     if read && core::privacy_shield::is_safe_workspace_skill_path(rel, false) {
         crate::skills::read_workspace_skill(&fd, &link.root, rel, &shield)?;
+    } else if skill && core::privacy_shield::is_safe_workspace_skill_path(rel, false) {
+        require(!link.read_only)?;
+        check_link_skill_target(&fd, rel, &shield)?;
     } else if rel.is_empty() {
         require(dot)?;
     } else {
@@ -1368,6 +1443,7 @@ pub(super) fn bound_path(
 ) -> Result<Option<String>> {
     require(
         !raw.is_empty()
+            && !raw.starts_with("././")
             && raw.len() <= 4096
             && !raw.chars().any(char::is_control)
             && !raw.starts_with('~')
@@ -1379,7 +1455,7 @@ pub(super) fn bound_path(
     if let Some(link) = links.iter().find(|l| path.starts_with(&l.root)) {
         root_healthy(root)?;
         require(!write || !link.read_only && !path.symlink_metadata().is_ok_and(|m| !m.is_file()))?;
-        check_link_path(path, link, dot && !write, !write)?;
+        check_link_path(path, link, dot && !write, !write, write && skill)?;
         return Ok(Some(raw.to_owned()));
     }
     validate_path(raw, root, dot, write, skill || !write)

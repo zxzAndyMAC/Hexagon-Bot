@@ -18,6 +18,30 @@ use std::{ffi::OsString, path::PathBuf};
 
 type ProbeRound<'a> = (u64, probe::ProbeEvent, Option<&'a probe::ProbeObserver>);
 
+fn local_probe_error(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Stale | Error::Timeout | Error::Io(_) | Error::Rpc(ErrorCode::BackendUnavailable)
+    )
+}
+
+fn probe_outcome(result: Result<()>, refreshed: bool) -> Result<()> {
+    if refreshed && result.as_ref().is_err_and(local_probe_error) {
+        Ok(())
+    } else {
+        result
+    }
+}
+
+// Never hide a storage, authorization or worker failure behind a stale sibling.
+fn merge_probe(previous: Result<()>, next: Result<()>) -> Result<()> {
+    if next.as_ref().is_err_and(|e| !local_probe_error(e)) {
+        next
+    } else {
+        previous.and(next)
+    }
+}
+
 // One synchronous serve_host launch consumes the source on the binding thread.
 // Neither another daemon nor a socket request can install or inherit it.
 type Launch = (PathBuf, InferenceSource, Option<probe::ProbeObserver>);
@@ -750,7 +774,7 @@ impl Kernel {
                                     {
                                         request.refreshed.store(true, Ordering::Release);
                                     }
-                                    result = result.and(refreshed);
+                                    result = merge_probe(result, refreshed);
                                 }
                                 result
                             };
@@ -761,11 +785,16 @@ impl Kernel {
                                 .collect();
                             let mut result = run(first);
                             for handle in handles {
-                                result = result.and(handle.join().unwrap_or(Err(Error::Stopped)));
+                                result = merge_probe(
+                                    result,
+                                    handle.join().unwrap_or(Err(Error::Stopped)),
+                                );
                             }
                             result
                         });
                         if let Some(request) = request.take() {
+                            let outcome =
+                                probe_outcome(outcome, request.refreshed.load(Ordering::Acquire));
                             let _ = request.done.send(outcome.map(|_| true));
                         }
                         if wake == ProbeEvent::Startup {
@@ -784,13 +813,13 @@ impl Kernel {
                             if stop.load(Ordering::Acquire) {
                                 return;
                             }
+                            let Ok(cache) = kernel.backends.lock() else {
+                                return;
+                            };
                             if let Ok(next) = rx.try_recv() {
                                 request = Some(next);
                                 break;
                             }
-                            let Ok(cache) = kernel.backends.lock() else {
-                                return;
-                            };
                             if cache.refresh.is_none() || epoch != probe::cache_epoch() {
                                 wake = ProbeEvent::CacheInvalidated;
                                 break;
@@ -1036,6 +1065,9 @@ impl Kernel {
                         done,
                     })
                     .map_err(|_| Error::Exhausted)?;
+                if require_complete {
+                    probe::bump_epoch_quiet();
+                }
                 cache.interrupt.store(true, Ordering::Release);
                 if let Some(signal) = &cache.signal {
                     let _ = signal.try_send(());
@@ -1044,11 +1076,11 @@ impl Kernel {
             // Wait for all path decisions. Slow auth/model probes keep their
             // full budgets and publish later on BackendStatus.
             if !reply
-                .recv_timeout(Duration::from_secs(2))
+                .recv_timeout(Duration::from_secs(if require_complete { 5 } else { 2 }))
                 .map_err(|_| Error::Timeout)??
             {
                 let budget = if require_complete {
-                    Duration::from_secs(12)
+                    Duration::from_secs(8)
                 } else {
                     Duration::from_millis(1500)
                 };
@@ -1551,6 +1583,17 @@ impl Kernel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inv_v48_sec7_01_unavailable_is_not_internal() {
+        assert_eq!(code(Error::Timeout), ErrorCode::BackendUnavailable);
+        assert!(probe_outcome(Err(Error::Timeout), false).is_err());
+        assert!(probe_outcome(Err(Error::Stale), true).is_ok());
+        for fatal in [Error::Stopped, Error::Denied, Error::Invalid] {
+            let outcome = merge_probe(Err(Error::Timeout), Err(fatal));
+            assert!(probe_outcome(outcome, true).is_err());
+        }
+    }
 
     fn test_backend() -> AgentBackendStatus {
         status(

@@ -807,9 +807,9 @@ mod d84_tests {
         }
         for cmd in [
             format!("cat {path} > out"),
-            format!("cat {path} | wc"),
+            format!("cat {path} | tee out"),
             format!("sh {path}"),
-            format!("cat -n {path}"),
+            format!("cat {path} | sh"),
         ] {
             assert!(parse(codex(&cmd, path), true).is_err(), "{cmd}");
         }

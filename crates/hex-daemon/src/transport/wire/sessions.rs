@@ -379,22 +379,36 @@ fn project_history(scope: &mut WorkspaceScope, active: Option<&WorkspaceScope>) 
         *display_name = label.unwrap_or("Workspace").into();
     }
 }
+pub(super) fn list(
+    db: &Connection,
+    search: Option<String>,
+    limit: Option<u32>,
+    include_archived: bool,
+    runs: &[CuaRunSnapshot],
+) -> Result<R> {
+    let mut sessions = SessionSummary::all(db)?;
+    sessions.retain(|s| include_archived || !s.archived);
+    project_labels(db, &mut sessions)?;
+    sessions.retain(|s| matches_search(&s.title, &search));
+    sessions.reverse();
+    sessions.sort_by_key(|s| std::cmp::Reverse((s.pinned, s.updated_at_ms)));
+    sessions.truncate(limit.unwrap_or(50) as usize);
+    for s in &mut sessions {
+        s.active_cua_state = runs
+            .iter()
+            .find(|r| r.session_id == s.session_id)
+            .map(|r| r.state);
+    }
+    fit_frame_vec(sessions, |sessions| R::SessionList { sessions })
+}
+
 pub(super) fn query(db: &Connection, q: Q) -> Result<R> {
     match q {
         Q::ListSessions {
             search,
             limit,
             include_archived,
-        } => {
-            let mut sessions = SessionSummary::all(db)?;
-            sessions.retain(|s| include_archived || !s.archived);
-            project_labels(db, &mut sessions)?;
-            sessions.retain(|s| matches_search(&s.title, &search));
-            sessions.reverse();
-            sessions.sort_by_key(|s| std::cmp::Reverse((s.pinned, s.updated_at_ms)));
-            sessions.truncate(limit.unwrap_or(50) as usize);
-            Ok(R::SessionList { sessions })
-        }
+        } => list(db, search, limit, include_archived, &[]),
         Q::LoadSession {
             session_id,
             since_seq,
@@ -458,14 +472,19 @@ pub(super) fn query(db: &Connection, q: Q) -> Result<R> {
                 let next_bytes = bytes + len + 1;
                 if next_bytes > entry_budget {
                     if snapshot.entries.is_empty() {
-                        if envelope_bytes + len + 2 > MAX_FRAME - 1024 && since_seq.is_some() {
-                            snapshot.proposed_plans.clear();
+                        if envelope_bytes + len + 2 > FRAME_PAYLOAD_BUDGET {
+                            let plans = std::mem::take(&mut snapshot.proposed_plans);
                             envelope_bytes = json(&snapshot)?.len() + 256;
-                            entry_budget = (MAX_FRAME - 2048)
-                                .saturating_sub(envelope_bytes)
-                                .min(45_000);
+                            if since_seq.is_none() {
+                                // Prefer a complete first entry. Fit plans once the CUA projection is known.
+                                snapshot.proposed_plans = plans;
+                            } else {
+                                entry_budget = (MAX_FRAME - 2048)
+                                    .saturating_sub(envelope_bytes)
+                                    .min(45_000);
+                            }
                         }
-                        if envelope_bytes + len + 2 <= MAX_FRAME - 1024 {
+                        if envelope_bytes + len + 2 <= FRAME_PAYLOAD_BUDGET {
                             bytes = next_bytes;
                             snapshot.entries.push(entry);
                             continue;

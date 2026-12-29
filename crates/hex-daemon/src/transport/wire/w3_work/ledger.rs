@@ -510,7 +510,12 @@ impl TurnCheckpointLedger {
     }
     fn load(db: &Connection, root: Root, turn: TurnId, reconcile: bool) -> Result<Self> {
         root.check(db)?;
-        idle(db, &root.session)?;
+        let reconcile = if reconcile {
+            !diff_session(db, &root.session)?.is_running
+        } else {
+            idle(db, &root.session)?;
+            false
+        };
         let mut stmt = db.prepare(
             "SELECT w.action,w.path,w.before_text,w.after_text,w.pre_sha,w.post_sha,w.state,
              EXISTS(SELECT 1 FROM effects e WHERE e.id=w.action AND e.action_key=w.action
@@ -835,42 +840,90 @@ fn root(k: &Kernel, s: &Session, id: SessionId) -> Result<Root> {
     Root::load(k, s, id, scope)
 }
 
+fn diff_session(db: &Connection, id: &SessionId) -> Result<SessionSummary> {
+    let session = SessionSummary::get(db, id)?;
+    workspace::check(db, &session)?;
+    turns::admission::check_bind(db, session.workspace.scope_id().ok_or(Error::Denied)?)?;
+    require(!session.archived)?;
+    context::writable(db, id)?;
+    Ok(session)
+}
+
+fn root_for_diff(k: &Kernel, s: &Session, id: SessionId) -> Result<Root> {
+    let key = id.clone();
+    let scope = k.store.db.call(move |db| {
+        diff_session(db, &key)?
+            .workspace
+            .scope_id()
+            .cloned()
+            .ok_or(Error::Denied)
+    })?;
+    Root::load(k, s, id, scope)
+}
+
 pub(super) fn diff(k: &Kernel, s: &Session, id: SessionId, turn: Option<TurnId>) -> Result<R> {
-    let root = root(k, s, id.clone())?;
+    let root = root_for_diff(k, s, id.clone())?;
     let v2_root = crate::upgrade::data_root(&k.store.root).to_path_buf();
     k.store.db.write(move |db| {
-        let mut stmt =
-            db.prepare("SELECT body FROM wire_timeline WHERE session=? ORDER BY seq DESC")?;
-        for row in stmt.query_map([id.as_str()], |r| r.get(0))? {
-            let entry: TimelineEntry = decode(row?)?;
-            match entry.kind {
-                TimelineEntryKind::WorkspaceChanged { .. } => break,
-                TimelineEntryKind::AssistantMessage { turn_id, .. }
-                    if turn.as_ref().is_none_or(|t| *t == turn_id) =>
-                {
-                    if let Some(diff) = shadow_facade::shadow_diff(&v2_root, &root, &id, &turn_id)?
-                    {
-                        return Ok(R::TurnDiff { diff });
-                    }
-                    let ledger = TurnCheckpointLedger::load(db, root, turn_id, true)?;
-                    let available = !ledger.edits.is_empty()
-                        && ledger.edits.iter().all(|e| {
-                            ledger.root.text(&e.path).is_ok_and(|v| sha(&v) == e.post)
-                                && EditPublication::get(db, &e.action).is_ok_and(|v| {
-                                    ledger
-                                        .root
-                                        .current(&e.path)
-                                        .is_ok_and(|current| v.after == current)
-                                })
-                        });
-                    return Ok(R::TurnDiff {
-                        diff: ledger.snapshot(available)?,
-                    });
-                }
-                _ => {}
+        root.check(db)?;
+        let session = diff_session(db, &id)?;
+        require(session.workspace.scope_id() == Some(&root.scope))?;
+        let running = shadow_facade::has_active_turn(db, &id)?;
+        let topic = json(&StreamTopic::SessionTimeline { session_id: id.clone() })?;
+        // Bound Git work by the retained refs, not by the lifetime of the session.
+        let refs = crate::scm::ShadowCheckpointStore::open_existing(&v2_root, root.path())?
+            .map(|shadow| shadow.list_turn_refs())
+            .transpose()?.unwrap_or_default();
+        let retained = refs.iter().filter_map(|name| name.rsplit('/').next())
+            .collect::<std::collections::HashSet<_>>();
+        // A tool-only completion may reuse the last committed seq without appending a message.
+        let mut stmt = db.prepare(
+            "WITH candidates(tid,pos,event,owns_entry) AS (
+                SELECT json_extract(body,'$.kind.turn_id'),seq,0,1 FROM wire_timeline
+                WHERE session=?1 AND json_extract(body,'$.kind.kind')='assistant_message'
+                UNION ALL
+                SELECT json_extract(body,'$.delta.turn_id'),json_extract(body,'$.delta.committed_seq'),seq,0
+                FROM wire_log WHERE topic=?2 AND json_extract(body,'$.delta.kind')='turn_completed'
+                AND json_extract(body,'$.delta.session_id')=?1)
+             SELECT tid,max(owns_entry),tid IN (
+                SELECT turn FROM w3_edits WHERE session=?1 AND state NOT IN ('reverted','unapplied')
+             ) FROM candidates
+             WHERE pos>(SELECT coalesce(max(seq),0) FROM wire_timeline
+                        WHERE session=?1 AND json_extract(body,'$.kind.kind')='workspace_changed')
+             AND (?3 IS NULL OR tid=?3)
+             GROUP BY tid ORDER BY max(pos) DESC,max(event) DESC,tid DESC",
+        )?;
+        let mut rows = stmt.query(params![id.as_str(), topic, turn.as_ref().map(|t| t.as_str())])?;
+        let mut latest = None;
+        while let Some(row) = rows.next()? {
+            let tid = TurnId::new(row.get::<_, String>(0)?);
+            // The rollback facade requires a matching timeline entry.
+            let writable = !running && row.get::<_, bool>(1)?;
+            if retained.contains(tid.as_str())
+                && let Some(mut diff) = shadow_facade::shadow_diff(&v2_root, &root, &id, &tid)?
+                && !diff.files.is_empty()
+            {
+                diff.checkpoint_available &= writable;
+                return Ok(R::TurnDiff { diff });
+            }
+            if latest.is_some() && !row.get::<_, bool>(2)? {
+                continue;
+            }
+            let ledger = TurnCheckpointLedger::load(db, root.clone(), tid, true)?;
+            let available = writable && !ledger.edits.is_empty() && ledger.edits.iter().all(|e| {
+                ledger.root.text(&e.path).is_ok_and(|v| sha(&v) == e.post)
+                    && EditPublication::get(db, &e.action).is_ok_and(|v| {
+                        ledger.root.current(&e.path).is_ok_and(|current| v.after == current)
+                    })
+            });
+            if !ledger.edits.is_empty() {
+                return Ok(R::TurnDiff { diff: ledger.snapshot(available)? });
+            }
+            if latest.is_none() {
+                latest = Some(ledger.snapshot(false)?);
             }
         }
-        Err(Error::Rpc(ErrorCode::NotFound))
+        Ok(R::TurnDiff { diff: latest.ok_or(Error::Rpc(ErrorCode::NotFound))? })
     })
 }
 
