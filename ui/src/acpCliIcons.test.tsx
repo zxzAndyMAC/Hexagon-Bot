@@ -448,8 +448,14 @@ describe('INV-V45-13: 73/73 UI directory, CoreSVG zero-compact-arc guard & dark 
     }
 
     const fastAgentSvg = ACP_CLI_RAW_SVGS['./assets/acp-cli/fast-agent.svg']
-    expect(fastAgentSvg).toContain('r="5.80"')
+    expect(fastAgentSvg).toContain('r="8.80"')
     expect(fastAgentSvg).not.toContain('r="4.50"')
+    expect(fastAgentSvg).not.toContain('r="5.80"')
+
+    const autohandSvg = ACP_CLI_RAW_SVGS['./assets/acp-cli/autohand.svg']
+    expect(autohandSvg).toContain('stroke-width="1.15"')
+    expect(autohandSvg).toContain('r="0.62"')
+    expect(autohandSvg).toContain('currentColor')
 
     // Direct provider `mimo` uses dedicated provider asset instead of colliding with `mimo-code` CLI icon
     const mimoProvider = providerIconAsset('mimo')!

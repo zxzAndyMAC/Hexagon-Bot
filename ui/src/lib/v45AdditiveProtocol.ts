@@ -10,7 +10,7 @@ import type {
   SessionDraft,
   SessionId,
 } from '@hexagon/protocol-ts'
-import type { HexClient } from '@/transport/client'
+import { normalizeProtocolError, type HexClient } from '@/transport/client'
 
 export const MAX_SESSION_DRAFT_QUEUED_MESSAGES = 16 as const
 export const MAX_QUEUED_MESSAGE_TEXT_BYTES = 16 * 1024
@@ -60,7 +60,7 @@ export async function setBrowserScreencast(
   client: HexClient,
   sessionId: SessionId,
   active: boolean,
-): Promise<{ supported: boolean; active: boolean }> {
+): Promise<{ supported: boolean; active: boolean; conflict?: boolean; errorCode?: string }> {
   const req: SetBrowserScreencastCommandV45 = {
     op: 'set_browser_screencast',
     session_id: sessionId,
@@ -74,7 +74,14 @@ export async function setBrowserScreencast(
       return { supported: true, active: res.active }
     }
     return { supported: false, active }
-  } catch {
-    return { supported: false, active }
+  } catch (err) {
+    const pe = normalizeProtocolError(err)
+    if (pe.code === 'conflict' || pe.code === 'stale_attempt_epoch') {
+      return { supported: true, active: !active, conflict: true, errorCode: pe.code }
+    }
+    if (pe.code === 'unsupported') {
+      return { supported: false, active }
+    }
+    return { supported: false, active, errorCode: pe.code }
   }
 }

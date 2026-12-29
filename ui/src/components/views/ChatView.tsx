@@ -983,10 +983,16 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
               )}
 
               {activeSessionId &&
-                !dismissedHiringSuggestionsBySession[activeSessionId] &&
                 (() => {
                   const suggestion = detectPassiveHiringSuggestion(entries)
                   if (!suggestion) return null
+                  const dismissKey = `${activeSessionId}:${suggestion.sourceSeq ?? 0}`
+                  if (
+                    dismissedHiringSuggestionsBySession[dismissKey] ||
+                    dismissedHiringSuggestionsBySession[activeSessionId]
+                  ) {
+                    return null
+                  }
                   return (
                     <HiringSuggestionCard
                       suggestion={suggestion}
@@ -997,7 +1003,7 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
                           targetGroupId: activeGroup?.group_id ?? null,
                         })
                       }
-                      onDismiss={() => dismissHiringSuggestion(activeSessionId)}
+                      onDismiss={() => dismissHiringSuggestion(dismissKey)}
                     />
                   )
                 })()}

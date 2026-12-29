@@ -40,6 +40,7 @@ export interface CandidateInterviewStageProps {
   onInterviewPersonaChange: (next: PersonaOverlay) => void
   streamingText: string
   submitting: boolean
+  hiringError?: string | null
   hasEligibleVeterans: boolean
   composerDraft: string
   onComposerDraftChange: (next: string) => void
@@ -56,6 +57,7 @@ export function CandidateInterviewStage({
   onInterviewPersonaChange,
   streamingText,
   submitting,
+  hiringError = null,
   hasEligibleVeterans,
   composerDraft,
   onComposerDraftChange,
@@ -305,6 +307,17 @@ export function CandidateInterviewStage({
         >
           <Spinner size={13} />
           <span className="truncate">{t('hiring.submittingBannerTitle')}</span>
+        </div>
+      )}
+
+      {hiringError && (
+        <div
+          role="alert"
+          data-hiring-inline-error
+          className="flex shrink-0 items-center gap-2 border-b border-line-soft bg-inset px-4 py-2 text-[12px] text-red-ink"
+        >
+          <AlertTriangle className="size-3.5 shrink-0" aria-hidden="true" />
+          <span className="min-w-0 flex-1 break-words">{hiringError}</span>
         </div>
       )}
 

@@ -957,7 +957,8 @@
     "scAdvancedOptions": "选项",
     "scSkipHooks": "跳过钩子",
     "scPullRebase": "变基拉取",
-    "scPushForceWithLease": "安全强制推送"
+    "scPushForceWithLease": "安全强制推送",
+    "branchSwitchUnauthorizedRebind": "当前工作区授权状态需要刷新，请先在工作区菜单重新绑定该目录，然后再切换分支。"
   },
   "mcp": {
     "sectionTitle": "集中式 MCP 复用器",
@@ -1154,7 +1155,11 @@
     "policyDeniedHint": "请检查当前工作区权限或只读关联仓库设置。",
     "schemaRejectedTitle": "工具 {{tool}} 的参数未通过安全校验。",
     "schemaRejectedGenericTitle": "工具调用参数未通过安全校验。",
-    "schemaRejectedHint": "请检查参数内容，或使用当前工作区内的明确路径重试。"
+    "schemaRejectedHint": "请检查参数内容，或使用当前工作区内的明确路径重试。",
+    "commandPolicyDeniedTitle": "该命令被工作区安全策略拦截",
+    "commandPolicyDeniedHint": "请改用内置文件编辑工具修改文件，或拆分为安全命令后重试。",
+    "nativePermissionDeniedTitle": "该操作被工作区权限策略拦截",
+    "nativePermissionDeniedHint": "请检查当前权限模式，或在已授权的工作区目录中操作。"
   },
   "attachments": {
     "clickPreviewIde": "点击在右侧 IDE 预览",
@@ -1905,7 +1910,8 @@
     "showFewerPaths": "收起路径列表",
     "guardianSourceDeterministic": "确定性规则",
     "guardianSourcePrewarmed": "预热 Guardian",
-    "guardianSourceFallback": "安全回退人工审批"
+    "guardianSourceFallback": "安全回退人工审批",
+    "nativePermissionDeniedLabel": "权限拦截"
   },
   "shell": {
     "nativePromptWaiting": "正在等待系统确认…",
@@ -3116,7 +3122,19 @@
       "checkTool": "请检查已安装的编程工具并完成登录。",
       "unlockPasswords": "请先解锁系统钥匙串中保存的凭据。",
       "freeSpace": "构建前请先释放部分磁盘空间。",
-      "checkConnection": "请检查当前网络连接。"
+      "checkConnection": "请检查当前网络连接。",
+      "ok": "未发现异常。",
+      "restart": "需要重新启动应用。",
+      "signIn": "登录后即可同步变更。",
+      "engines": "请检查已安装的编程工具并完成登录。",
+      "unlock": "请先解锁系统钥匙串中保存的凭据。",
+      "diskSpace": "构建前请先释放部分磁盘空间。",
+      "connection": "请检查当前网络连接。"
+    },
+    "fix": {
+      "enginesUpdated": "已更新可用引擎列表。",
+      "manualStep": "此项需要你手动完成后续步骤。",
+      "scanNotSaved": "环境体检已完成，但结果未能保存。"
     }
   }
 }

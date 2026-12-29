@@ -572,6 +572,10 @@ export function createDraftPersistenceHandlers<T extends W3Slice & W3SliceHost>(
         if (delta.revision != null) setRevision(sid, Math.max(currentRev, delta.revision))
         return
       }
+      // Skip self-emitted `retire_draft` echo whose revision was already advanced locally.
+      if (delta.revision != null && delta.revision === currentRev && !delta.writer_window_id && !delta.cleared) {
+        return
+      }
       // Server-side post-send retirement (`cleared === true && !writer_window_id`):
       // advance revision monotonically without clearing active local typing, in-flight sends,
       // or queue dispatches (INV-V44-07).

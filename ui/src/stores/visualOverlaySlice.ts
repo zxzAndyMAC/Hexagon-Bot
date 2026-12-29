@@ -536,13 +536,35 @@ export function createVisualOverlaySlice<T extends VisualOverlaySliceHost>(
           trust: 'untrusted_web_content',
           requires_human_confirmation: true,
         }
-        set({
-          visualDocumentEpoch: patch.document_epoch,
-          cssDiffPatch: patch,
-          cssStaleEpochWarning: false,
-          visualError: null,
-        } as Partial<T>)
-        return patch
+        let mergedPatch: CssDiffPatch = patch
+        set((s) => {
+          const sameEpoch = s.cssDiffPatch && s.cssDiffPatch.document_epoch === patch.document_epoch
+          const mergedMap = new Map<string, CssDiffEntry>()
+          if (sameEpoch && s.cssDiffPatch?.entries) {
+            for (const existing of s.cssDiffPatch.entries) {
+              mergedMap.set(`${existing.ref_index}:${existing.property}`, existing)
+            }
+          }
+          for (const incoming of patch.entries ?? []) {
+            const key = `${incoming.ref_index}:${incoming.property}`
+            const prev = mergedMap.get(key)
+            mergedMap.set(
+              key,
+              prev && incoming.before === prev.after ? { ...incoming, before: prev.before } : incoming,
+            )
+          }
+          const mergedEntries = [...mergedMap.values()].sort(
+            (a, b) => a.ref_index - b.ref_index || a.property.localeCompare(b.property),
+          )
+          mergedPatch = { ...patch, entries: mergedEntries }
+          return {
+            visualDocumentEpoch: patch.document_epoch,
+            cssDiffPatch: mergedPatch,
+            cssStaleEpochWarning: false,
+            visualError: null,
+          } as Partial<T>
+        })
+        return mergedPatch
       } catch (err) {
         if (get().client === client) {
           const pe = normalizeProtocolError(err)
@@ -938,11 +960,11 @@ export function createVisualOverlaySlice<T extends VisualOverlaySliceHost>(
       const client = s.client
       inFlightSubmit = true
       set({ visualSubmitting: true, visualError: null } as Partial<T>)
-      try {
+      const submitOnce = async (wireBundle: MultiElementAnnotationBundle) => {
         const res = await client.command({
           op: 'submit_visual_annotation_bundle',
           session_id: sessionId,
-          bundle,
+          bundle: wireBundle,
           human_confirmed: true,
         })
         if (get().client !== client) return false
@@ -956,9 +978,47 @@ export function createVisualOverlaySlice<T extends VisualOverlaySliceHost>(
           visualError: null,
         } as Partial<T>)
         return true
+      }
+      try {
+        return await submitOnce(bundle)
       } catch (err) {
+        if (get().client !== client) return false
+        const pe = normalizeProtocolError(err)
+        // Same-epoch brush frame digest race: re-capture & re-verify current frame digest and retry once.
+        if (pe.code === 'conflict' && validBrush) {
+          const host = get() as unknown as {
+            browserFrame?: { frame_id: FrameId; png_byte_len: number } | null
+            captureBrowserFrame?: (sid: SessionId) => Promise<{ frame_id: FrameId; png_byte_len: number } | null>
+            fetchBrowserFrameBlob?: (sid: SessionId, f: { frame_id: FrameId; png_byte_len: number }) => Promise<string | null>
+          }
+          const captured = (await host.captureBrowserFrame?.(sessionId)) ?? host.browserFrame ?? null
+          if (
+            get().client === client &&
+            captured &&
+            captured.frame_id.document_epoch === epoch
+          ) {
+            if (captured.png_byte_len > 0) {
+              await host.fetchBrowserFrameBlob?.(sessionId, captured)
+            }
+            const refreshedRef = get().brushScreenshotRef
+            if (get().client === client && refreshedRef && isValidSha256Hex(refreshedRef)) {
+              const retryBundle: MultiElementAnnotationBundle = {
+                ...bundle,
+                brush: { ...validBrush, screenshot_ref: refreshedRef, strokes: fittedStrokes },
+              }
+              try {
+                return await submitOnce(retryBundle)
+              } catch (retryErr) {
+                if (get().client === client) {
+                  set({ visualError: normalizeProtocolError(retryErr) } as Partial<T>)
+                }
+                return false
+              }
+            }
+          }
+        }
         if (get().client === client) {
-          set({ visualError: normalizeProtocolError(err) } as Partial<T>)
+          set({ visualError: pe } as Partial<T>)
         }
         return false
       } finally {

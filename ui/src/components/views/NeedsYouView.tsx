@@ -7,6 +7,7 @@ import { useTranslation } from 'react-i18next'
 import type { NeedsYouDecision, NeedsYouEntry, ToolApprovalResolution } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
 import { readableWorkspaceName } from '@/lib/workspaceScope'
+import { parseOptionRecommendedLabel } from '@/lib/formatProtocolError'
 import { AskQuestionWizardCard, QuestionBubbleCard } from '@/components/chat/AskQuestionWizardCard'
 import { Icon } from '@/components/Icon'
 import { Button } from '@/components/ui/button'
@@ -428,23 +429,35 @@ export function NeedsYouView() {
                     <div className="flex flex-col gap-2">
                       <p className="text-[12.5px] font-medium text-ink">{entry.detail.question}</p>
                       <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                        {entry.detail.options.map((opt) => (
-                          <SelectableOptionCard
-                            key={opt.option_id}
-                            compact
-                            selected={selectedOpts.includes(opt.option_id)}
-                            onClick={() =>
-                              toggleOption(
-                                entry.item_id,
-                                opt.option_id,
-                                entry.detail.kind === 'bot_question' ? entry.detail.allow_multiple : false,
-                              )
-                            }
-                            title={opt.label}
-                            description={opt.description}
-                            selectedBadge={opt.recommended ? t('needsYou.recommended') : undefined}
-                          />
-                        ))}
+                        {entry.detail.options.map((opt) => {
+                          const { cleanLabel, isRecommended } = parseOptionRecommendedLabel(
+                            opt.label,
+                            opt.recommended,
+                          )
+                          return (
+                            <SelectableOptionCard
+                              key={opt.option_id}
+                              compact
+                              selected={selectedOpts.includes(opt.option_id)}
+                              onClick={() =>
+                                toggleOption(
+                                  entry.item_id,
+                                  opt.option_id,
+                                  entry.detail.kind === 'bot_question' ? entry.detail.allow_multiple : false,
+                                )
+                              }
+                              title={cleanLabel}
+                              description={opt.description}
+                              badge={
+                                isRecommended ? (
+                                  <Badge variant="neutral" data-needs-you-recommended={opt.option_id}>
+                                    {t('needsYou.recommended')}
+                                  </Badge>
+                                ) : undefined
+                              }
+                            />
+                          )
+                        })}
                       </div>
                     </div>
                   )}

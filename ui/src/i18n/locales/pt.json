@@ -957,7 +957,8 @@
     "scAdvancedOptions": "Opções",
     "scSkipHooks": "Ignorar hooks",
     "scPullRebase": "Puxar com rebase",
-    "scPushForceWithLease": "Forçar com lease"
+    "scPushForceWithLease": "Forçar com lease",
+    "branchSwitchUnauthorizedRebind": "O acesso ao espaço de trabalho precisa ser atualizado. Vincule novamente esta pasta no menu do espaço de trabalho e tente trocar de branch outra vez."
   },
   "mcp": {
     "sectionTitle": "Multiplexador MCP centralizado",
@@ -1154,7 +1155,11 @@
     "policyDeniedHint": "Verifique as permissões do workspace e os repositórios vinculados somente leitura.",
     "schemaRejectedTitle": "A solicitação da ferramenta {{tool}} falhou na validação de segurança.",
     "schemaRejectedGenericTitle": "A solicitação da ferramenta falhou na validação de segurança.",
-    "schemaRejectedHint": "Revise os parâmetros solicitados ou tente novamente com um caminho explícito neste workspace."
+    "schemaRejectedHint": "Revise os parâmetros solicitados ou tente novamente com um caminho explícito neste workspace.",
+    "commandPolicyDeniedTitle": "Comando bloqueado pelas regras de segurança do espaço de trabalho",
+    "commandPolicyDeniedHint": "Use a ferramenta integrada de edição de arquivos para alterar arquivos ou execute um comando seguro.",
+    "nativePermissionDeniedTitle": "Ação bloqueada pelas regras de permissão do espaço de trabalho",
+    "nativePermissionDeniedHint": "Verifique o modo de permissão atual ou aprove a operação em uma pasta permitida."
   },
   "attachments": {
     "clickPreviewIde": "Clique para visualizar no IDE",
@@ -1905,7 +1910,8 @@
     "showFewerPaths": "Mostrar menos caminhos",
     "guardianSourceDeterministic": "Regra determinística",
     "guardianSourcePrewarmed": "Guardian pré-aquecido",
-    "guardianSourceFallback": "Fallback seguro para aprovação manual"
+    "guardianSourceFallback": "Fallback seguro para aprovação manual",
+    "nativePermissionDeniedLabel": "Permissão bloqueada"
   },
   "shell": {
     "nativePromptWaiting": "Aguardando confirmação do sistema…",
@@ -3116,7 +3122,19 @@
       "checkTool": "Verifique a ferramenta de código instalada e faça login.",
       "unlockPasswords": "Desbloqueie as senhas salvas.",
       "freeSpace": "Libere espaço em disco antes de compilar.",
-      "checkConnection": "Verifique sua conexão de rede."
+      "checkConnection": "Verifique sua conexão de rede.",
+      "ok": "Nenhum problema encontrado.",
+      "restart": "O aplicativo precisa ser reiniciado.",
+      "signIn": "Entre para sincronizar as alterações.",
+      "engines": "Verifique a ferramenta de código instalada e faça login.",
+      "unlock": "Desbloqueie as senhas salvas.",
+      "diskSpace": "Libere espaço em disco antes de compilar.",
+      "connection": "Verifique sua conexão de rede."
+    },
+    "fix": {
+      "enginesUpdated": "A lista de motores disponíveis foi atualizada.",
+      "manualStep": "É necessária uma etapa manual para concluir esta verificação.",
+      "scanNotSaved": "A verificação do ambiente foi concluída, mas não foi possível salvar o resultado."
     }
   }
 }

@@ -899,10 +899,12 @@ export class TauriTransport implements HexClient {
    * Step 3 (async): allocate brand-new unique subscription_ids and resubscribe via `hex_stream_subscribe`.
    */
   private triggerResync(notice: ResyncNotice): void {
+    const preserveSiblings = notice.trigger === 'resync_required'
     const previousSubs: DetachedSub[] = [...this.subscriptions.values()].map((sub) => {
       this.retiredSubscriptionIds.add(sub.id)
+      const savedLastSeq = preserveSiblings && sub.id !== notice.subscriptionId ? sub.lastSeq : null
       sub.lastSeq = null
-      return { record: sub, resumeSeq: null }
+      return { record: sub, resumeSeq: savedLastSeq }
     })
     this.subscriptions.clear()
 
@@ -942,7 +944,7 @@ export class TauriTransport implements HexClient {
       }
 
       if (this.disposed) return
-      await this.resubscribeBatch(previousSubs, notice, false)
+      await this.resubscribeBatch(previousSubs, notice, preserveSiblings)
     })
   }
 

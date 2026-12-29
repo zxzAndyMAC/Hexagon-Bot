@@ -62,6 +62,12 @@ export interface ComposerQueueV45Extensions {
   onQueuedItemRetiredBySend: (sessionId: SessionId, retiredItemId: string) => void
   getPendingRetireQueuedItemId: (sessionId: SessionId) => string | null
   recordInitialSnapshotHeadSeq: (sessionId: SessionId, headSeq: SafeU64) => void
+  registerDispatchedTurns: (sessionId: SessionId, turnIds: readonly TurnId[]) => void
+  isStaleReplayedTurnStarted: (
+    sessionId: SessionId,
+    turnId: TurnId,
+    timestampMs?: SafeU64 | null,
+  ) => boolean
   isStaleReplayedTurnCompleted: (
     sessionId: SessionId,
     turnId: TurnId,
@@ -109,9 +115,34 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
   const inFlightQueueDispatch = new Set<SessionId>()
   const activeSendLockBySession = new Set<SessionId>()
   const completedTurnWhileSteeringBySession = new Map<SessionId, TurnId>()
+  const completedTurnWhileQueueDispatchBySession = new Map<SessionId, TurnId>()
   const pendingRetireQueuedItemIdBySession = new Map<SessionId, string>()
   const waveHadFailureBySession = new Map<SessionId, boolean>()
-  const initialSnapshotHeadSeqBySession = new Map<SessionId, SafeU64>()
+  interface SessionSnapshotBaseline {
+    headSeq: SafeU64
+    updatedAtMs: SafeU64
+    isIdle: boolean
+    activeTurnIds: Set<TurnId>
+    committedTurnIds: Set<TurnId>
+  }
+  const initialSnapshotBaselineBySession = new Map<SessionId, SessionSnapshotBaseline>()
+  const dispatchedTurnIdsBySession = new Map<SessionId, Set<TurnId>>()
+  const recordBaselineFromSnapshot = (sessionId: SessionId, snapshot: CanonicalSessionSnapshot) => {
+    const activeTurnIds = new Set<TurnId>((snapshot.active_turns ?? []).map((t) => t.turn_id))
+    const committedTurnIds = new Set<TurnId>()
+    for (const entry of snapshot.entries ?? []) {
+      if (entry.kind.kind === 'assistant_message' && entry.kind.turn_id) {
+        committedTurnIds.add(entry.kind.turn_id)
+      }
+    }
+    initialSnapshotBaselineBySession.set(sessionId, {
+      headSeq: snapshot.head_seq,
+      updatedAtMs: snapshot.summary.updated_at_ms,
+      isIdle: !snapshot.summary.is_running && activeTurnIds.size === 0,
+      activeTurnIds,
+      committedTurnIds,
+    })
+  }
   const nextQueueId = () => {
     qSeq += 1
     return `qmsg_${Date.now()}_${qSeq}`
@@ -152,7 +183,48 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
       pendingRetireQueuedItemIdBySession.get(sessionId) ?? null,
 
     recordInitialSnapshotHeadSeq: (sessionId: SessionId, headSeq: SafeU64) => {
-      initialSnapshotHeadSeqBySession.set(sessionId, headSeq)
+      const prev = initialSnapshotBaselineBySession.get(sessionId)
+      initialSnapshotBaselineBySession.set(sessionId, {
+        headSeq,
+        updatedAtMs: prev?.updatedAtMs ?? 0,
+        isIdle: prev?.isIdle ?? true,
+        activeTurnIds: prev?.activeTurnIds ?? new Set<TurnId>(),
+        committedTurnIds: prev?.committedTurnIds ?? new Set<TurnId>(),
+      })
+    },
+
+    registerDispatchedTurns: (sessionId: SessionId, turnIds: readonly TurnId[]) => {
+      if (turnIds.length > 0) {
+        let bucket = dispatchedTurnIdsBySession.get(sessionId)
+        if (!bucket) {
+          bucket = new Set<TurnId>()
+          dispatchedTurnIdsBySession.set(sessionId, bucket)
+        }
+        for (const tid of turnIds) bucket.add(tid)
+      }
+      waveHadFailureBySession.set(sessionId, false)
+      setPaused(sessionId, null)
+    },
+
+    isStaleReplayedTurnStarted: (
+      sessionId: SessionId,
+      turnId: TurnId,
+      timestampMs?: SafeU64 | null,
+    ) => {
+      if (dispatchedTurnIdsBySession.get(sessionId)?.has(turnId)) return false
+      const baseline = initialSnapshotBaselineBySession.get(sessionId)
+      if (!baseline) return false
+      if (baseline.committedTurnIds.has(turnId)) return true
+      if (baseline.activeTurnIds.has(turnId)) return false
+      if (
+        baseline.isIdle &&
+        timestampMs != null &&
+        baseline.updatedAtMs > 0 &&
+        timestampMs <= baseline.updatedAtMs
+      ) {
+        return true
+      }
+      return false
     },
 
     isStaleReplayedTurnCompleted: (
@@ -160,16 +232,22 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
       turnId: TurnId,
       committedSeq: SafeU64 | null | undefined,
     ) => {
+      if (dispatchedTurnIdsBySession.get(sessionId)?.has(turnId)) return false
+      const baseline = initialSnapshotBaselineBySession.get(sessionId)
+      if (baseline) {
+        if (committedSeq != null && committedSeq <= baseline.headSeq) return true
+        if (baseline.committedTurnIds.has(turnId)) return true
+      }
       const ext = getExt()
       if (ext.liveTurnsBySession?.[sessionId]?.[turnId]) return false
       if ((ext.liveTurns[sessionId] as LiveTurnSlot | undefined)?.turn_id === turnId) return false
-      const initHead = initialSnapshotHeadSeqBySession.get(sessionId)
-      return committedSeq != null && initHead != null && committedSeq <= initHead
+      return false
     },
 
     noteWaveTurnStarted: (sessionId: SessionId, turnId: TurnId, fresh: LiveTurnSlot) => {
       const prevMap = getExt().liveTurnsBySession?.[sessionId]
-      if (!prevMap || Object.keys(prevMap).length === 0) {
+      const isNewWave = !prevMap || Object.keys(prevMap).length === 0
+      if (isNewWave) {
         waveHadFailureBySession.set(sessionId, false)
       }
       set((s) => {
@@ -179,9 +257,13 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
         const nextLive = { ...s.liveTurns }
         if (projected) nextLive[sessionId] = projected
         else delete nextLive[sessionId]
+        const prevPaused = (s as unknown as Partial<ComposerQueueV45Extensions>).queuePausedReasonBySession ?? {}
         return {
           liveTurnsBySession: { ...curBySess, [sessionId]: nextSessTurns },
           liveTurns: nextLive,
+          ...(isNewWave && (prevPaused[sessionId] ?? null) !== null
+            ? { queuePausedReasonBySession: { ...prevPaused, [sessionId]: null } }
+            : {}),
           sessions: s.sessions.map((x) => (x.session_id === sessionId ? { ...x, is_running: true } : x)),
         } as unknown as Partial<T>
       })
@@ -193,6 +275,17 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
       outcome: 'completed' | 'failed' | 'cancelled',
       opts?: { errorCode?: string | null },
     ) => {
+      const ext = getExt()
+      const hasActiveTurn = Boolean(
+        ext.liveTurnsBySession?.[sessionId]?.[turnId] ||
+          (ext.liveTurns[sessionId] as LiveTurnSlot | undefined)?.turn_id === turnId,
+      )
+      const wasDispatched = Boolean(dispatchedTurnIdsBySession.get(sessionId)?.has(turnId))
+      dispatchedTurnIdsBySession.get(sessionId)?.delete(turnId)
+      if (!hasActiveTurn && !wasDispatched) {
+        const remainingCount = Object.keys(ext.liveTurnsBySession?.[sessionId] ?? {}).length
+        return { remainingCount, waveHadFailure: Boolean(waveHadFailureBySession.get(sessionId)) }
+      }
       if (outcome === 'failed' || outcome === 'cancelled' || opts?.errorCode === 'unknown_side_effect_in_flight') {
         waveHadFailureBySession.set(sessionId, true)
       }
@@ -225,7 +318,13 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
         } as unknown as Partial<T>
       })
       const waveHadFailure = Boolean(waveHadFailureBySession.get(sessionId))
-      if (remainingCount === 0 && waveHadFailure && (get().queuedMessagesBySession[sessionId]?.length ?? 0) > 0) {
+      const curPaused = getExt().queuePausedReasonBySession?.[sessionId] ?? null
+      if (
+        remainingCount === 0 &&
+        waveHadFailure &&
+        (get().queuedMessagesBySession[sessionId]?.length ?? 0) > 0 &&
+        curPaused !== 'restored_after_restart'
+      ) {
         setPaused(sessionId, 'previous_turn_failed')
       }
       return { remainingCount, waveHadFailure }
@@ -237,7 +336,7 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
       opts?: { autoDrain?: boolean; recordInitialHeadSeq?: boolean },
     ) => {
       if (snapshot && opts?.recordInitialHeadSeq) {
-        initialSnapshotHeadSeqBySession.set(sessionId, snapshot.head_seq)
+        recordBaselineFromSnapshot(sessionId, snapshot)
       }
       if (!snapshot) return
       const daemonIdle = !snapshot.summary.is_running && (snapshot.active_turns?.length ?? 0) === 0
@@ -304,6 +403,8 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
     markTurnCompletedWhileSteering: (sessionId: SessionId, turnId: TurnId) => {
       if (get().steeringInFlightBySession[sessionId]) {
         completedTurnWhileSteeringBySession.set(sessionId, turnId)
+      } else if (inFlightQueueDispatch.has(sessionId)) {
+        completedTurnWhileQueueDispatchBySession.set(sessionId, turnId)
       }
     },
 
@@ -315,12 +416,14 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
 
     clearCompletedWhileSteering: (sessionId: SessionId) => {
       completedTurnWhileSteeringBySession.delete(sessionId)
+      completedTurnWhileQueueDispatchBySession.delete(sessionId)
     },
 
     clearQueueDispatchGuards: () => {
       inFlightQueueDispatch.clear()
       activeSendLockBySession.clear()
       completedTurnWhileSteeringBySession.clear()
+      completedTurnWhileQueueDispatchBySession.clear()
       pendingRetireQueuedItemIdBySession.clear()
     },
 
@@ -328,9 +431,11 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
       inFlightQueueDispatch.clear()
       activeSendLockBySession.clear()
       completedTurnWhileSteeringBySession.clear()
+      completedTurnWhileQueueDispatchBySession.clear()
       pendingRetireQueuedItemIdBySession.clear()
       waveHadFailureBySession.clear()
-      initialSnapshotHeadSeqBySession.clear()
+      initialSnapshotBaselineBySession.clear()
+      dispatchedTurnIdsBySession.clear()
       draftHandlers.resetDraftPersistenceTransient()
       set({
         queuePausedReasonBySession: {},
@@ -536,6 +641,8 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
       if (list.length === 0) return false
       const [head, ...rest] = list
       const client = get().client
+      let dispatchedOk = false
+      completedTurnWhileQueueDispatchBySession.delete(sessionId)
       inFlightQueueDispatch.add(sessionId)
       setPaused(sessionId, null)
       set((s) => ({
@@ -561,11 +668,38 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
           get().pushToast({ tone: 'err', text: i18n.t('chat.queuedRelayFailed') })
           return false
         }
+        dispatchedOk = true
         draftHandlers.onQueuedItemRetiredBySend(sessionId, head.id)
         return true
       } finally {
         pendingRetireQueuedItemIdBySession.delete(sessionId)
         inFlightQueueDispatch.delete(sessionId)
+        const completedDuringDispatch = completedTurnWhileQueueDispatchBySession.has(sessionId)
+        completedTurnWhileQueueDispatchBySession.delete(sessionId)
+        if (dispatchedOk && completedDuringDispatch && get().client === client) {
+          const remainingQueued = get().queuedMessagesBySession[sessionId]?.length ?? 0
+          if (remainingQueued > 0 && getExt().queuePausedReasonBySession?.[sessionId] == null) {
+            const curSnap = get().snapshots[sessionId] ?? null
+            const snapIdle = Boolean(
+              curSnap && !curSnap.summary.is_running && (curSnap.active_turns?.length ?? 0) === 0,
+            )
+            if (snapIdle) {
+              getExt().reconcileSessionQueueAfterSnapshot(sessionId, curSnap, { autoDrain: true })
+            } else {
+              void get()
+                .refreshSessionSnapshot(sessionId)
+                .then((fresh) => {
+                  if (get().client !== client) return
+                  getExt().reconcileSessionQueueAfterSnapshot(
+                    sessionId,
+                    fresh ?? get().snapshots[sessionId] ?? null,
+                    { autoDrain: true },
+                  )
+                })
+                .catch(() => {})
+            }
+          }
+        }
       }
     },
 

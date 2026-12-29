@@ -123,7 +123,7 @@ async function computeChunksSha256Hex(chunks: readonly Uint8Array[], totalBytes:
 export interface BrowserCuaSlice {
   sidecarTab: 'browser' | 'git' | 'ide'; browserAnnotateMode: boolean; browserDevToolsOpen: boolean; browserUrl: string
   browserSessionId: SessionId | null; browserAttemptGen: number; browserNavigatedInGen: number | null; browserClosingPending: boolean; browserLifecycle: BrowserSessionLifecycleState
-  browserScreencastActive: boolean | null
+  browserScreencastActive: boolean | null; browserFreezePending: boolean
   browserFrame: BrowserFrameSummary | null; browserFrameBlobUrl: string | null; browserFrameLoading: boolean
   browserFrameError: string | null; browserLastOpenError: string | null; browserFrameResetSeq: number
   browserDiagnostics: BrowserDiagnosticsSnapshot | null; browserLastDraft: BrowserAnnotationDraft | null
@@ -136,8 +136,9 @@ export interface BrowserCuaSlice {
   openBrowserSession: (sessionId: SessionId, viewport?: BrowserViewport | null) => Promise<void>
   closeBrowserSession: (sessionId?: SessionId | null, expectedGen?: number | null) => Promise<void>
   setBrowserScreencastActive: (sessionId: SessionId, active: boolean) => Promise<boolean>
+  freezeBrowserForAnnotation: (sessionId: SessionId) => Promise<BrowserFrameSummary | null>
   fetchBrowserFrameBlob: (sessionId: SessionId, frame: BrowserFrameSummary) => Promise<string | null>
-  navigateBrowser: (sessionId: SessionId, action: BrowserNavigationAction) => Promise<void>
+  navigateBrowser: (sessionId: SessionId, action: BrowserNavigationAction) => Promise<boolean>
   captureBrowserFrame: (sessionId: SessionId) => Promise<BrowserFrameSummary | null>
   refreshBrowserDiagnostics: (sessionId: SessionId) => Promise<void>
   annotateBrowserElement: (sessionId: SessionId, frameId: FrameId, point: ImagePoint, userNote: string) => Promise<BrowserAnnotationDraft | null>
@@ -173,6 +174,8 @@ export function createBrowserCuaSlice<T extends BrowserCuaHostState>(
   deps: { subRef: BrowserSubRef; pushErrorToast: (error: ProtocolError) => number },
 ) {
   let browserOpenGen = 0; let browserOpGen = 0; let browserFrameFetchToken = 0
+  let screencastSeq = 0
+  let desiredScreencast: { seq: number; active: boolean; floorFrameSeq: number; inFlight: boolean } | null = null
   let activeBrowserFrameFetchKey: string | null = null; let loadedBrowserFrameKey: string | null = null
   let currentBrowserAttempt: BrowserAttempt | null = null; let pendingBrowserTeardown: Promise<void> | null = null
   const unconfirmedBrowserCleanupBySession = new Map<SessionId, BrowserSessionLifecycleState>()
@@ -229,11 +232,12 @@ export function createBrowserCuaSlice<T extends BrowserCuaHostState>(
     browserFrameFetchToken += 1
     activeBrowserFrameFetchKey = null
     loadedBrowserFrameKey = null
-    if (opts?.bumpOpenGen) { browserOpenGen += 1; browserOpGen += 1; clearEmptyFrameSelfHealTimers() }
+    if (opts?.bumpOpenGen) { browserOpenGen += 1; browserOpGen += 1; screencastSeq += 1; desiredScreencast = null; clearEmptyFrameSelfHealTimers() }
     if (opts?.clearFrame) get().setBrushScreenshotRef?.(null)
     const curBlob = get().browserFrameBlobUrl
     set((s) => ({
       browserFrameBlobUrl: null, browserFrameLoading: false, browserFrameError: null,
+      browserFreezePending: opts?.bumpOpenGen ? false : s.browserFreezePending,
       browserFrame: opts?.clearFrame ? null : s.browserFrame,
       browserScreencastActive: opts?.bumpOpenGen ? null : s.browserScreencastActive,
       browserNavigatedInGen: opts?.bumpOpenGen ? null : s.browserNavigatedInGen,
@@ -380,7 +384,7 @@ export function createBrowserCuaSlice<T extends BrowserCuaHostState>(
   const slice: BrowserCuaSlice = {
     sidecarTab: 'browser', browserAnnotateMode: false, browserDevToolsOpen: false,
     browserUrl: 'http://localhost:1420/demo-app', browserSessionId: null, browserAttemptGen: 0, browserNavigatedInGen: null,
-    browserClosingPending: false, browserLifecycle: 'closed', browserScreencastActive: null, browserFrame: null,
+    browserClosingPending: false, browserLifecycle: 'closed', browserScreencastActive: null, browserFreezePending: false, browserFrame: null,
     browserFrameBlobUrl: null, browserFrameLoading: false, browserFrameError: null,
     browserLastOpenError: null, browserFrameResetSeq: 0, browserDiagnostics: null, browserLastDraft: null,
     cuaGlobalSnapshot: null, cuaSnapshot: null, cuaError: null, cuaAnnouncement: '',
@@ -454,12 +458,30 @@ export function createBrowserCuaSlice<T extends BrowserCuaHostState>(
                 invalidateBrowserSurface({ clearFrame: true, bumpResetSeq: true }); set({ browserLifecycle: ev.state, browserScreencastActive: false } as Partial<T>); return
               }
               if (ev.state === 'ready') {
+                const ignoreStalePause =
+                  nextScreencast === false &&
+                  desiredScreencast?.active === true &&
+                  (desiredScreencast.inFlight ||
+                    !ev.latest_frame ||
+                    ev.latest_frame.frame_id.sequence <= desiredScreencast.floorFrameSeq)
+                const effectiveScreencast = ignoreStalePause ? undefined : nextScreencast
+                if (effectiveScreencast === true && desiredScreencast?.active === true) {
+                  desiredScreencast = { ...desiredScreencast, inFlight: false }
+                }
+                if (get().browserAnnotateMode) {
+                  // Strict annotation frame-lock: ignore unsolicited browser_status frame pushes while annotating.
+                  set({
+                    browserLifecycle: 'ready',
+                    ...(effectiveScreencast !== undefined ? { browserScreencastActive: effectiveScreencast } : {}),
+                  } as Partial<T>)
+                  return
+                }
                 if (!ev.latest_frame) {
                   // V43-TRACK-C (INV-V43-08) + V44 (INV-V44-08): Preserve double-buffered frame on transient empty push;
                   // if no frame is displayed yet, schedule bounded self-heal (<= 2 retries, 250ms cooldown).
                   set({
                     browserLifecycle: 'ready',
-                    ...(nextScreencast !== undefined ? { browserScreencastActive: nextScreencast } : {}),
+                    ...(effectiveScreencast !== undefined ? { browserScreencastActive: effectiveScreencast } : {}),
                   } as Partial<T>)
                   if (!get().browserFrame && !get().browserFrameBlobUrl) {
                     scheduleEmptyFrameSelfHeal(sessionId, openGen, client)
@@ -469,7 +491,7 @@ export function createBrowserCuaSlice<T extends BrowserCuaHostState>(
                 set({
                   browserLifecycle: 'ready',
                   browserFrame: ev.latest_frame,
-                  ...(nextScreencast !== undefined ? { browserScreencastActive: nextScreencast } : {}),
+                  ...(effectiveScreencast !== undefined ? { browserScreencastActive: effectiveScreencast } : {}),
                 } as Partial<T>)
                 if (shouldFetchBrowserFrame(openGen, ev.latest_frame)) void get().fetchBrowserFrameBlob(sessionId, ev.latest_frame)
                 return
@@ -550,12 +572,45 @@ export function createBrowserCuaSlice<T extends BrowserCuaHostState>(
         sessionId,
         false,
         async (client, openGen) => {
+          screencastSeq += 1
+          const mySeq = screencastSeq
+          const floorFrameSeq = get().browserFrame?.frame_id.sequence ?? -1
+          desiredScreencast = { seq: mySeq, active, floorFrameSeq, inFlight: true }
           const res = await setBrowserScreencast(client, sessionId, active)
-          if (openGen !== browserOpenGen || get().client !== client) return false
+          if (openGen !== browserOpenGen || get().client !== client || mySeq !== screencastSeq) return false
+          if (desiredScreencast?.seq === mySeq) {
+            desiredScreencast = { ...desiredScreencast, inFlight: false }
+          }
+          if (res.conflict) return false
           if (res.supported) {
             set({ browserScreencastActive: res.active } as Partial<T>)
+            return res.active === active
           }
-          return res.active
+          return true
+        },
+        false,
+      ),
+
+    freezeBrowserForAnnotation: (sessionId) =>
+      runReadyOp(
+        sessionId,
+        null,
+        async (client, openGen) => {
+          set({ browserFreezePending: true } as Partial<T>)
+          try {
+            await get().setBrowserScreencastActive(sessionId, false)
+            if (openGen !== browserOpenGen || get().client !== client) return null
+            const captured = await get().captureBrowserFrame(sessionId)
+            if (openGen !== browserOpenGen || get().client !== client) return null
+            if (captured && captured.png_byte_len > 0 && get().browserLifecycle === 'ready') {
+              await get().fetchBrowserFrameBlob(sessionId, captured)
+            }
+            return captured
+          } finally {
+            if (openGen === browserOpenGen && get().client === client) {
+              set({ browserFreezePending: false } as Partial<T>)
+            }
+          }
         },
         false,
       ),
@@ -654,28 +709,46 @@ export function createBrowserCuaSlice<T extends BrowserCuaHostState>(
 
     navigateBrowser: async (sessionId, action) => {
       const state = get()
-      if (state.browserLifecycle !== 'ready' || state.browserSessionId !== sessionId) return
+      if (state.browserLifecycle !== 'ready' || state.browserSessionId !== sessionId) return false
       const { client } = state; const openGen = browserOpenGen; browserOpGen += 1; const opGen = browserOpGen
-      invalidateBrowserSurface({ clearFrame: true, bumpResetSeq: true })
+      const prevFrame = state.browserFrame
+      const isDirectNavigate = action.kind === 'navigate'
+      if (isDirectNavigate) {
+        invalidateBrowserSurface({ clearFrame: true, bumpResetSeq: true })
+      }
       const safeAction: BrowserNavigationAction = action.kind === 'set_viewport' ? { kind: 'set_viewport', viewport: clampBrowserViewport(action.viewport) } : action
       try {
         await client.command({ op: 'navigate_browser', session_id: sessionId, action: safeAction })
-        if (openGen !== browserOpenGen || opGen !== browserOpGen || get().client !== client) return
-        if (safeAction.kind === 'navigate') set({ browserNavigatedInGen: openGen } as Partial<T>)
+        if (openGen !== browserOpenGen || opGen !== browserOpGen || get().client !== client) return false
+        if (isDirectNavigate) set({ browserNavigatedInGen: openGen } as Partial<T>)
         const [frameRes, diagRes] = await Promise.all([
           client.query({ op: 'get_browser_frame_summary', session_id: sessionId }).catch(() => null),
           client.query({ op: 'get_browser_diagnostics', session_id: sessionId, limit: 128 }).catch(() => null),
         ])
-        if (openGen !== browserOpenGen || opGen !== browserOpGen || get().client !== client) return
+        if (openGen !== browserOpenGen || opGen !== browserOpGen || get().client !== client) return false
         const summaryFrame = frameRes && frameRes.op === 'browser_frame_summary' ? (frameRes.frame ?? null) : null
-        const streamFrame = get().browserFrame
+        const streamFrame = isDirectNavigate ? get().browserFrame : null
         const nextFrame = summaryFrame && streamFrame ? (streamFrame.frame_id.sequence > summaryFrame.frame_id.sequence ? streamFrame : summaryFrame) : (summaryFrame ?? streamFrame ?? null)
         const nextDiag = diagRes && diagRes.op === 'browser_diagnostics' ? diagRes.diagnostics : get().browserDiagnostics
-        if (!nextFrame) { invalidateBrowserSurface({ clearFrame: true, bumpResetSeq: false }); set({ browserFrame: null, browserDiagnostics: nextDiag } as Partial<T>); return }
-        set({ browserFrame: nextFrame, browserDiagnostics: nextDiag } as Partial<T>)
+        if (!nextFrame) { invalidateBrowserSurface({ clearFrame: true, bumpResetSeq: !isDirectNavigate }); set({ browserFrame: null, browserDiagnostics: nextDiag } as Partial<T>); return true }
+        set((s) => ({
+          browserFrame: nextFrame,
+          browserDiagnostics: nextDiag,
+          browserFrameResetSeq: isDirectNavigate ? s.browserFrameResetSeq : s.browserFrameResetSeq + 1,
+        }) as Partial<T>)
         if (get().browserLifecycle === 'ready' && shouldFetchBrowserFrame(openGen, nextFrame)) void get().fetchBrowserFrameBlob(sessionId, nextFrame)
+        return true
       } catch (err) {
-        if (openGen === browserOpenGen && get().client === client) deps.pushErrorToast(normalizeProtocolError(err))
+        if (openGen === browserOpenGen && get().client === client) {
+          if (isDirectNavigate && opGen === browserOpGen && prevFrame) {
+            set({ browserFrame: prevFrame } as Partial<T>)
+            if (prevFrame.png_byte_len > 0 && get().browserLifecycle === 'ready') {
+              void get().fetchBrowserFrameBlob(sessionId, prevFrame)
+            }
+          }
+          deps.pushErrorToast(normalizeProtocolError(err))
+        }
+        return false
       }
     },
 

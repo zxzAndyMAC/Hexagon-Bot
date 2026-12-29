@@ -421,9 +421,38 @@ function pushBlockedPreviewToast(cleanedPath: string, code = 'validation_failed'
   })
 }
 
+const SENSITIVE_SYSTEM_PATH_RE =
+  /(?:^|\/)(?:\.ssh|\.aws|\.gnupg|\.hexagon)(?:\/|$)|^\/(?:etc|private\/etc|System|Library\/Keychains|var\/db)(?:\/|$)/i
+
 function isPathInsideRoot(absPath: string, normalizedRoot: string): boolean {
   if (absPath === normalizedRoot) return true
   return normalizedRoot === '/' ? absPath.startsWith('/') : absPath.startsWith(`${normalizedRoot}/`)
+}
+
+function extractRelativePathByWorkspaceDisplayName(
+  absPath: string,
+  displayName: string | null | undefined,
+): string | null {
+  const leaf = displayName?.trim() ?? ''
+  if (!leaf || leaf.startsWith('/') || leaf.includes('/') || leaf.includes('\\') || leaf === '.' || leaf === '..') {
+    return null
+  }
+  if (SENSITIVE_SYSTEM_PATH_RE.test(absPath)) return null
+  const segments = absPath.split('/')
+  let matchIdx = -1
+  for (let i = segments.length - 2; i >= 1; i -= 1) {
+    if (segments[i] === leaf) {
+      matchIdx = i
+      break
+    }
+  }
+  if (matchIdx < 1) return null
+  const relSegments = segments.slice(matchIdx + 1)
+  if (relSegments.length === 0) return null
+  for (const seg of relSegments) {
+    if (!seg || seg === '.' || seg === '..') return null
+  }
+  return relSegments.join('/')
 }
 
 async function openLocalPreviewFileFromLink(
@@ -489,6 +518,7 @@ async function openLocalPreviewFileFromLink(
 
 interface MarkdownRenderContextValue {
   workspaceRootPath?: string | null
+  workspaceDisplayName?: string | null
   linkedRootPaths?: readonly string[]
   onOpenFile?: (path: string, line?: number) => void
   onOpenLocalPreviewFile?: (href: string) => void | Promise<void>
@@ -502,6 +532,7 @@ interface MarkdownRenderContextValue {
 
 const DEFAULT_MARKDOWN_RENDER_CONTEXT: MarkdownRenderContextValue = Object.freeze({
   workspaceRootPath: null,
+  workspaceDisplayName: null,
   linkedRootPaths: undefined,
   onOpenFile: undefined,
   onOpenLocalPreviewFile: undefined,
@@ -595,6 +626,7 @@ function MarkdownAnchor({ href, children }: { href?: string; children?: ReactNod
   const { t } = useTranslation()
   const {
     workspaceRootPath,
+    workspaceDisplayName,
     linkedRootPaths,
     onOpenFile,
     onOpenLocalPreviewFile,
@@ -612,8 +644,14 @@ function MarkdownAnchor({ href, children }: { href?: string; children?: ReactNod
       !inPrimaryRoot &&
       linkedRootPaths?.some((root) => isPathInsideRoot(parsedAbs.absPath, root)),
   )
+  const isWorkspaceBound = Boolean(normalizedRoot || inlineWorkspaceScopeId || workspaceDisplayName?.trim())
+  const inferredRelFromDisplayName =
+    !normalizedRoot && isWorkspaceBound && parsedAbs && !SENSITIVE_SYSTEM_PATH_RE.test(parsedAbs.absPath)
+      ? extractRelativePathByWorkspaceDisplayName(parsedAbs.absPath, workspaceDisplayName)
+      : null
+  const inDisplayNameWorkspace = Boolean(inferredRelFromDisplayName)
   const isOutOfWorkspaceBlocked = Boolean(
-    isFileOrAbsHref && parsedAbs && !inPrimaryRoot && !inLinkedRoot,
+    isFileOrAbsHref && parsedAbs && !inPrimaryRoot && !inLinkedRoot && !inDisplayNameWorkspace,
   )
 
   if (isOutOfWorkspaceBlocked && parsedAbs) {
@@ -714,6 +752,27 @@ function MarkdownAnchor({ href, children }: { href?: string; children?: ReactNod
         }
         return
       }
+      if (inDisplayNameWorkspace && inferredRelFromDisplayName) {
+        if (onOpenFile) {
+          onOpenFile(inferredRelFromDisplayName, parsedAbs.line)
+        } else if (onOpenLocalPreviewFile) {
+          void Promise.resolve(onOpenLocalPreviewFile(safeHref)).catch((err) => {
+            const pe = normalizeProtocolError(err)
+            useAppStore.getState().pushToast({
+              tone: 'err',
+              text: i18n.t('chat.localPreviewFailed'),
+              code: pe.code,
+            })
+          })
+        } else {
+          const previewCtx: LocalPreviewFileContext | undefined =
+            inlineSessionId && inlineWorkspaceScopeId
+              ? { sessionId: inlineSessionId, scopeId: inlineWorkspaceScopeId }
+              : undefined
+          void openLocalPreviewFileFromLink(parsedAbs.absPath, previewCtx)
+        }
+        return
+      }
       if (inLinkedRoot) {
         const previewCtx: LocalPreviewFileContext | undefined =
           inlineSessionId && inlineWorkspaceScopeId
@@ -778,6 +837,7 @@ export const MarkdownBody = memo(function MarkdownBody({
   preserveLineBreaks = false,
   className,
   workspaceRootPath,
+  workspaceDisplayName,
   onOpenFile,
   onOpenLocalPreviewFile,
   allowInlineArtifactCard = false,
@@ -791,6 +851,7 @@ export const MarkdownBody = memo(function MarkdownBody({
   preserveLineBreaks?: boolean
   className?: string
   workspaceRootPath?: string | null
+  workspaceDisplayName?: string | null
   onOpenFile?: (path: string, line?: number) => void
   onOpenLocalPreviewFile?: (href: string) => void | Promise<void>
   allowInlineArtifactCard?: boolean
@@ -803,6 +864,12 @@ export const MarkdownBody = memo(function MarkdownBody({
   const plugins = preserveLineBreaks ? REMARK_PLUGINS_SOFT_BREAKS : REMARK_PLUGINS_DEFAULT
   const workspaceSets = useAppStore((s) => s.workspaceSets)
   const boundWorkspaces = useAppStore((s) => s.boundWorkspaces)
+  const resolvedWorkspaceDisplayName = useMemo(() => {
+    if (workspaceDisplayName?.trim()) return workspaceDisplayName.trim()
+    if (!inlineWorkspaceScopeId) return null
+    const matched = boundWorkspaces.find((b) => b.scope_id === inlineWorkspaceScopeId)
+    return matched?.display_name?.trim() || null
+  }, [workspaceDisplayName, inlineWorkspaceScopeId, boundWorkspaces])
   const linkedRootPaths = useMemo(() => {
     if (!inlineWorkspaceScopeId && !workspaceRootPath) return undefined
     const matchedSets = workspaceSets.filter((set) => {
@@ -832,6 +899,7 @@ export const MarkdownBody = memo(function MarkdownBody({
   const renderCtx = useMemo<MarkdownRenderContextValue>(
     () => ({
       workspaceRootPath,
+      workspaceDisplayName: resolvedWorkspaceDisplayName,
       linkedRootPaths,
       onOpenFile,
       onOpenLocalPreviewFile,
@@ -844,6 +912,7 @@ export const MarkdownBody = memo(function MarkdownBody({
     }),
     [
       workspaceRootPath,
+      resolvedWorkspaceDisplayName,
       linkedRootPaths,
       onOpenFile,
       onOpenLocalPreviewFile,

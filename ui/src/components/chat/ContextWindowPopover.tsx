@@ -154,7 +154,7 @@ export function ContextRingTrigger({
       if (
         typeof document !== 'undefined' &&
         document.querySelector(
-          '[data-slot="dialog-overlay"], [data-slot="alert-dialog-overlay"], [data-slot="dialog-content"], [data-slot="alert-dialog-content"], [aria-modal="true"], [data-slot="ide-drop-conflict-modal"], [data-slot="ide-trash-confirm-modal"]',
+          '[data-slot="dialog-overlay"]:not([data-state="closed"]), [data-slot="alert-dialog-overlay"]:not([data-state="closed"]), [data-slot="dialog-content"], [data-slot="alert-dialog-content"], [aria-modal="true"], [data-slot="ide-drop-conflict-modal"], [data-slot="ide-trash-confirm-modal"]',
         )
       ) {
         return

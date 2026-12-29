@@ -5,6 +5,7 @@ import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Ban, Check, XCircle } from 'lucide-react'
 import type { SessionId, ToolApprovalResolution, ToolReceiptPayload, ToolReceiptSummary } from '@hexagon/protocol-ts'
+import { matchSystemRejectionMessage } from '@/lib/formatProtocolError'
 import { Icon } from '@/components/Icon'
 import { FileTypeIcon } from '@/components/FileTypeIcon'
 import { Badge } from '@/components/ui/badge'
@@ -83,8 +84,23 @@ export function RichToolReceiptCard({
       ? cleanAffectedTargetSummary(receipt.affected_target)
       : ''
 
-  const displaySummary =
-    isUserRejected && receipt.summary.trim() === 'User denied tool execution'
+  const rejectionProbe =
+    receipt.tool_name === 'native_permission_denied'
+      ? `${receipt.tool_name}: ${receipt.summary}`
+      : receipt.summary
+  const systemRejection =
+    isFailed || receipt.tool_name === 'native_permission_denied'
+      ? matchSystemRejectionMessage(rejectionProbe)
+      : null
+
+  const displayToolName =
+    receipt.tool_name === 'native_permission_denied'
+      ? t('toolCard.nativePermissionDeniedLabel')
+      : receipt.tool_name
+
+  const displaySummary = systemRejection
+    ? systemRejection.title
+    : isUserRejected && receipt.summary.trim() === 'User denied tool execution'
       ? t('toolCard.rejectedByUser')
       : cleanedNativeTarget || receipt.summary
 
@@ -136,7 +152,7 @@ export function RichToolReceiptCard({
           <Check className="size-3.5 shrink-0 text-ink-3" aria-hidden="true" />
         )}
         <Icon name={headerIcon} size={13} className="shrink-0 text-ink-3" />
-        <span className="font-mono text-[12px] font-medium text-ink">{receipt.tool_name}</span>
+        <span className="font-mono text-[12px] font-medium text-ink">{displayToolName}</span>
         <span
           className={[
             'min-w-0 flex-1 truncate',
@@ -199,7 +215,13 @@ export function RichToolReceiptCard({
                   )}
                 </div>
               )}
-              <div className="font-mono text-[11.5px]">{receipt.summary}</div>
+              <div className={systemRejection ? 'text-[12px] leading-relaxed text-ink-2' : 'font-mono text-[11.5px]'}>
+                {systemRejection
+                  ? systemRejection.reason
+                    ? `${systemRejection.title} ${systemRejection.reason}`
+                    : systemRejection.title
+                  : receipt.summary}
+              </div>
             </>
           )}
 
