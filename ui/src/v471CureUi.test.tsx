@@ -12,6 +12,10 @@
 //   initialTopMostItemIndex visibility:hidden + sub-pixel 600.4px ResizeObserver deadlock,
 //   and remount scroll-anchor bypass across all 5 unmounting main views, short-chat scroll
 //   preservation, UnifiedThreadsView same-session re-select, and sidecarOpen collapse.
+// - §4 (INV-V47-SEC4-01..04): Guards virtualized upward restore against Commit 1 0px collapse
+//   and underestimated-height bottom contact, drives scrollToIndex from handleVirtuosoRangeChanged
+//   so Xe never drops Commit 1 calls, isolates single-writer prevTopSeqRef/prevWasVirtualizedRef,
+//   and handles cold eviction 0 -> N restoration with zero false hasNewContent.
 import { act, type ReactNode } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -1370,6 +1374,456 @@ describe('V471-PREAUDIT-UI §3 (INV-V47-SEC3-01..04): Virtuoso NaN/subpixel dead
       })
       await flushUi(sim)
       assertVirtuosoHealthy(el, 'after sidecarOpen=false')
+    } finally {
+      sim.restore()
+    }
+  })
+})
+
+describe('V471-PREAUDIT-UI §4 (INV-V47-SEC4-01..04): Virtualized L->S->L restore guard, rangeChanged driver & single-writer isolation', () => {
+  function SharedSessionScrollPane({
+    sid,
+    entries,
+    onAtBottomObserved,
+  }: {
+    sid: SessionId
+    entries: TimelineEntry[]
+    onAtBottomObserved?: (sid: SessionId, atBottom: boolean) => void
+  }) {
+    const { scrollRef, isAtBottom, hasNewContent, onScroll, onWheel, scrollToBottom } = useStickToBottom(
+      [entries.length],
+      48,
+      sid,
+    )
+    onAtBottomObserved?.(sid, isAtBottom)
+    return (
+      <div
+        ref={scrollRef}
+        data-slot="chat-scroll-region"
+        data-session-id={sid}
+        data-is-at-bottom={String(isAtBottom)}
+        data-has-new-content={String(hasNewContent)}
+        onScroll={onScroll}
+        onWheel={onWheel}
+        style={{ height: '600px', overflowY: 'auto' }}
+      >
+        <button type="button" data-test-scroll-to-bottom onClick={scrollToBottom} />
+        <ChatMessageList
+          entries={entries}
+          sessionId={sid}
+          isGroupChat={true}
+          bots={[]}
+          resolveBotAvatar={() => undefined}
+          backendDisplayName={(id) => id}
+          forcedExpandedCalls={{}}
+          highlightedCallId={null}
+          resolvingToolApprovalId={null}
+          onReply={() => {}}
+          hostIsAtBottom={isAtBottom}
+        />
+      </div>
+    )
+  }
+
+  it('INV-V47-SEC4-01: L(26, mid index=12) -> S(scrollTop=180) -> L with Commit 1 0px collapse scroll event + ResizeObserver expansion keeps isAtBottom=false throughout and settles at index=12', async () => {
+    const sim = installRealBrowserLayoutSim(600)
+    const sidL = 'sess-sec4-01-long'
+    const sidS = 'sess-sec4-01-short'
+    const entriesL = makeLongTimelineEntries(sidL, 26)
+    const entriesS = makeLongTimelineEntries(sidS, 6)
+    const observedAtBottomForLAfterReturn: boolean[] = []
+    let trackingReturn = false
+
+    try {
+      sim.setOverrideScrollHeight(3120)
+      recordSessionScrollAnchor(sidL, {
+        scrollTop: 1440,
+        isAtBottom: false,
+        topIndex: 12,
+        topSeq: 13,
+      })
+
+      const el = await mountNode(
+        <SharedSessionScrollPane
+          sid={sidL}
+          entries={entriesL}
+          onAtBottomObserved={(sid, atBottom) => {
+            if (trackingReturn && sid === sidL) observedAtBottomForLAfterReturn.push(atBottom)
+          }}
+        />,
+      )
+      await flushUi(sim)
+      const region = el.querySelector<HTMLElement>('[data-slot="chat-scroll-region"]')!
+      expect(region.getAttribute('data-is-at-bottom')).toBe('false')
+      expect(region.scrollTop).toBe(1440)
+
+      // Switch L -> S (short non-virtualized group scrolled to scrollTop = 180)
+      sim.setOverrideScrollHeight(1000)
+      await act(async () => {
+        root!.render(
+          <TooltipProvider delayDuration={0}>
+            <SharedSessionScrollPane
+              sid={sidS}
+              entries={entriesS}
+              onAtBottomObserved={(sid, atBottom) => {
+                if (trackingReturn && sid === sidL) observedAtBottomForLAfterReturn.push(atBottom)
+              }}
+            />
+          </TooltipProvider>,
+        )
+      })
+      await act(async () => {
+        region.dispatchEvent(new WheelEvent('wheel', { deltaY: -40, bubbles: true }))
+        region.scrollTop = 180
+        region.dispatchEvent(new Event('scroll', { bubbles: true }))
+      })
+      expect(region.scrollTop).toBe(180)
+      expect(getSessionScrollAnchor(sidL)?.isAtBottom).toBe(false)
+      expect(getSessionScrollAnchor(sidL)?.topIndex).toBe(12)
+      expect(getSessionScrollAnchor(sidL)?.topSeq).toBe(13)
+
+      // Switch S -> L with Commit 1 0px collapse & queued native scroll event clamping scrollTop 180 -> 0
+      trackingReturn = true
+      sim.setOverrideScrollHeight(0)
+      await act(async () => {
+        root!.render(
+          <TooltipProvider delayDuration={0}>
+            <SharedSessionScrollPane
+              sid={sidL}
+              entries={entriesL}
+              onAtBottomObserved={(sid, atBottom) => {
+                if (trackingReturn && sid === sidL) observedAtBottomForLAfterReturn.push(atBottom)
+              }}
+            />
+          </TooltipProvider>,
+        )
+      })
+      // Simulate browser Commit 1 0px collapse clamping scrollTop -> 0 and firing scroll event
+      await act(async () => {
+        region.scrollTop = 0
+        region.dispatchEvent(new Event('scroll', { bubbles: true }))
+      })
+      expect(region.getAttribute('data-is-at-bottom')).toBe('false')
+      expect(getSessionScrollAnchor(sidL)?.isAtBottom).toBe(false)
+
+      // Virtuoso expands height from 0 -> 3120 and ResizeObserver fires repeatedly
+      await act(async () => {
+        sim.setOverrideScrollHeight(3120)
+        sim.triggerResizeObservers()
+      })
+      await flushUi(sim)
+      await act(async () => {
+        sim.setOverrideScrollHeight(3480)
+        sim.triggerResizeObservers()
+      })
+      await flushUi(sim)
+
+      assertVirtuosoHealthy(el, 'INV-V47-SEC4-01 post S->L restore')
+      expect(observedAtBottomForLAfterReturn.length).toBeGreaterThan(0)
+      expect(observedAtBottomForLAfterReturn.every((v) => v === false)).toBe(true)
+      expect(region.getAttribute('data-is-at-bottom')).toBe('false')
+      // Settled at index=12 (12 * 120 = 1440), zero pull to bottom (3480 - 600 = 2880)
+      expect(region.scrollTop).toBe(1440)
+      expect(region.scrollTop).toBeLessThan(3480 - 600 - 48)
+      expect(el.querySelector('[data-index="12"]')).not.toBeNull()
+      expect(getSessionScrollAnchor(sidL)?.isAtBottom).toBe(false)
+    } finally {
+      sim.restore()
+    }
+  })
+
+  it('INV-V47-SEC4-02: S(scrollTop=0) -> L with underestimated defaultItemHeight=120 + tall trailing bubbles (scrollToIndex(19) near underestimated bottom then expanding to 6200px) has zero false isAtBottom=true flip and zero pull to bottom', async () => {
+    const sim = installRealBrowserLayoutSim(600)
+    const sidL = 'sess-sec4-02-long'
+    const sidS = 'sess-sec4-02-short'
+    const entriesL = makeLongTimelineEntries(sidL, 26)
+    const entriesS = makeLongTimelineEntries(sidS, 4)
+    const observedAtBottomForL: boolean[] = []
+
+    try {
+      recordSessionScrollAnchor(sidL, {
+        scrollTop: 2280,
+        isAtBottom: false,
+        topIndex: 19,
+        topSeq: 20,
+      })
+
+      // Start on S at scrollTop = 0
+      sim.setOverrideScrollHeight(500)
+      const el = await mountNode(
+        <SharedSessionScrollPane
+          sid={sidS}
+          entries={entriesS}
+          onAtBottomObserved={(sid, atBottom) => {
+            if (sid === sidL) observedAtBottomForL.push(atBottom)
+          }}
+        />,
+      )
+      const region = el.querySelector<HTMLElement>('[data-slot="chat-scroll-region"]')!
+      expect(region.scrollTop).toBe(0)
+
+      // Switch S(scrollTop=0) -> L where underestimated height (2900px) places scrollToIndex(19)
+      // at scrollTop=2280 -> distance = 2900 - 2280 - 600 = 20px <= 48px (D1b bottom-contact trap!)
+      sim.setOverrideScrollHeight(2900)
+      await act(async () => {
+        root!.render(
+          <TooltipProvider delayDuration={0}>
+            <SharedSessionScrollPane
+              sid={sidL}
+              entries={entriesL}
+              onAtBottomObserved={(sid, atBottom) => {
+                if (sid === sidL) observedAtBottomForL.push(atBottom)
+              }}
+            />
+          </TooltipProvider>,
+        )
+      })
+      await flushUi(sim)
+      // scrollToIndex(19) landed at 2280 (only 20px from underestimated 2900px bottom), yet
+      // virtualizedRestoreActiveRef prevented onScroll from flipping isAtBottom to true.
+      expect(region.scrollTop).toBe(2280)
+      expect(region.getAttribute('data-is-at-bottom')).toBe('false')
+      expect(getSessionScrollAnchor(sidL)?.isAtBottom).toBe(false)
+
+      // Tall trailing bubbles finish measuring and expand total scrollHeight to 6200px
+      await act(async () => {
+        sim.setOverrideScrollHeight(6200)
+        sim.triggerResizeObservers()
+      })
+      await flushUi(sim)
+
+      assertVirtuosoHealthy(el, 'INV-V47-SEC4-02 post 6200px expansion')
+      expect(observedAtBottomForL.length).toBeGreaterThan(0)
+      expect(observedAtBottomForL.every((v) => v === false)).toBe(true)
+      expect(region.getAttribute('data-is-at-bottom')).toBe('false')
+      expect(region.scrollTop).toBe(2280)
+      expect(region.scrollTop).toBeLessThan(6200 - 600 - 48)
+      expect(getSessionScrollAnchor(sidL)?.isAtBottom).toBe(false)
+    } finally {
+      sim.restore()
+    }
+  })
+
+  it('INV-V47-SEC4-03: Commit 1 scrollToIndex no-op (Xe drop before windowViewportRect) is recovered via rangeChanged(0) without topIndex:0 pollution, and user wheel immediately cancels guard', async () => {
+    const sim = installRealBrowserLayoutSim(600)
+    const sidL = 'sess-sec4-03-long'
+    const sidS = 'sess-sec4-03-short'
+    const entriesL = makeLongTimelineEntries(sidL, 26)
+    const entriesS = makeLongTimelineEntries(sidS, 4)
+
+    try {
+      sim.setOverrideScrollHeight(3120)
+      recordSessionScrollAnchor(sidL, {
+        scrollTop: 1440,
+        isAtBottom: false,
+        topIndex: 12,
+        topSeq: 13,
+      })
+
+      // Mount L without triggering ResizeObserver yet -> Commit 1 scrollToIndex is dropped by Xe
+      // because windowViewportRect has not emitted yet.
+      const el = await mountNode(<SharedSessionScrollPane sid={sidL} entries={entriesL} />)
+      const region = el.querySelector<HTMLElement>('[data-slot="chat-scroll-region"]')!
+      expect(region.scrollTop).toBe(0)
+      expect(getSessionScrollAnchor(sidL)?.topIndex).toBe(12)
+      expect(getSessionScrollAnchor(sidL)?.topSeq).toBe(13)
+
+      // Trigger ResizeObserver once -> windowViewportRect emits and Virtuoso fires rangeChanged(0)
+      // synchronously BEFORE the scheduled rAF re-issues scrollToIndex(12).
+      await act(async () => {
+        sim.triggerResizeObservers()
+        await Promise.resolve()
+      })
+      // Anchor MUST NOT be polluted with topIndex: 0
+      expect(getSessionScrollAnchor(sidL)?.topIndex).toBe(12)
+      expect(getSessionScrollAnchor(sidL)?.topSeq).toBe(13)
+
+      // Let rAF tick -> rangeChanged-driven scrollToIndex(12) recovers position to 1440
+      await flushUi(sim)
+      expect(region.scrollTop).toBe(1440)
+      expect(region.getAttribute('data-is-at-bottom')).toBe('false')
+      expect(getSessionScrollAnchor(sidL)?.topIndex).toBe(12)
+      expect(getSessionScrollAnchor(sidL)?.topSeq).toBe(13)
+
+      // Part B: User wheel immediately cancels both ChatMessageList & useStickToBottom restore guards
+      sim.setOverrideScrollHeight(500)
+      await act(async () => {
+        root!.render(
+          <TooltipProvider delayDuration={0}>
+            <SharedSessionScrollPane sid={sidS} entries={entriesS} />
+          </TooltipProvider>,
+        )
+      })
+      sim.setOverrideScrollHeight(3120)
+      await act(async () => {
+        root!.render(
+          <TooltipProvider delayDuration={0}>
+            <SharedSessionScrollPane sid={sidL} entries={entriesL} />
+          </TooltipProvider>,
+        )
+      })
+      // Fire ResizeObserver so rangeChanged(0) schedules restore rAF, then immediately send user wheel
+      await act(async () => {
+        sim.triggerResizeObservers()
+        await Promise.resolve()
+      })
+      await act(async () => {
+        region.dispatchEvent(new WheelEvent('wheel', { deltaY: -60, bubbles: true }))
+        region.scrollTop = 360
+        region.dispatchEvent(new Event('scroll', { bubbles: true }))
+      })
+      await flushUi(sim)
+      // Guard was cancelled immediately: restore rAF did NOT hijack scrollTop back to 1440,
+      // and onScroll immediately recorded user's 360 scrollTop.
+      expect(region.scrollTop).toBe(360)
+      expect(getSessionScrollAnchor(sidL)?.scrollTop).toBe(360)
+      expect(getSessionScrollAnchor(sidL)?.isAtBottom).toBe(false)
+    } finally {
+      sim.restore()
+    }
+  })
+
+  it('INV-V47-SEC4-04: multi-hop L(10)->S->L->scroll to 18->S->L never gets overwritten by stale prevTopSeqRef, scrollToBottom clears topIndex/topSeq, and cold eviction 0->26 restores with zero false hasNewContent', async () => {
+    const sim = installRealBrowserLayoutSim(600)
+    const sidL = 'sess-sec4-04-long'
+    const sidS = 'sess-sec4-04-short'
+    const entriesL = makeLongTimelineEntries(sidL, 30)
+    const entriesS = makeLongTimelineEntries(sidS, 4)
+
+    try {
+      // Part A: Multi-hop L(10) -> S -> L -> scroll to 18 -> S -> L
+      sim.setOverrideScrollHeight(3600)
+      recordSessionScrollAnchor(sidL, {
+        scrollTop: 1200,
+        isAtBottom: false,
+        topIndex: 10,
+        topSeq: 11,
+      })
+
+      const el = await mountNode(<SharedSessionScrollPane sid={sidL} entries={entriesL} />)
+      await flushUi(sim)
+      const region = el.querySelector<HTMLElement>('[data-slot="chat-scroll-region"]')!
+      expect(region.scrollTop).toBe(1200)
+
+      // Hop 1: L -> S
+      sim.setOverrideScrollHeight(500)
+      await act(async () => {
+        root!.render(
+          <TooltipProvider delayDuration={0}>
+            <SharedSessionScrollPane sid={sidS} entries={entriesS} />
+          </TooltipProvider>,
+        )
+      })
+      expect(getSessionScrollAnchor(sidL)?.topIndex).toBe(10)
+      expect(getSessionScrollAnchor(sidL)?.topSeq).toBe(11)
+
+      // Hop 2: S -> L (restores to 10)
+      sim.setOverrideScrollHeight(3600)
+      await act(async () => {
+        root!.render(
+          <TooltipProvider delayDuration={0}>
+            <SharedSessionScrollPane sid={sidL} entries={entriesL} />
+          </TooltipProvider>,
+        )
+      })
+      await flushUi(sim)
+      expect(region.scrollTop).toBe(1200)
+
+      // User scrolls L down so range.startIndex advances to 18 (scrollTop = 2480 -> visible top 2480-320=2160 = 18*120)
+      await act(async () => {
+        region.dispatchEvent(new WheelEvent('wheel', { deltaY: 120, bubbles: true }))
+        region.scrollTop = 2480
+        region.dispatchEvent(new Event('scroll', { bubbles: true }))
+      })
+      await flushUi(sim)
+      expect(getSessionScrollAnchor(sidL)?.topIndex).toBe(18)
+      expect(getSessionScrollAnchor(sidL)?.topSeq).toBe(19)
+      expect(getSessionScrollAnchor(sidL)?.isAtBottom).toBe(false)
+
+      // Hop 3: L -> S (MUST NOT overwrite topSeq:19 with stale prevTopSeqRef=11!)
+      sim.setOverrideScrollHeight(500)
+      await act(async () => {
+        root!.render(
+          <TooltipProvider delayDuration={0}>
+            <SharedSessionScrollPane sid={sidS} entries={entriesS} />
+          </TooltipProvider>,
+        )
+      })
+      expect(getSessionScrollAnchor(sidL)?.topIndex).toBe(18)
+      expect(getSessionScrollAnchor(sidL)?.topSeq).toBe(19)
+      expect(getSessionScrollAnchor(sidL)?.isAtBottom).toBe(false)
+
+      // Hop 4: S -> L (restores to index 18 -> 18 * 120 = 2160, NOT stale index 10 -> 1200)
+      sim.setOverrideScrollHeight(3600)
+      await act(async () => {
+        root!.render(
+          <TooltipProvider delayDuration={0}>
+            <SharedSessionScrollPane sid={sidL} entries={entriesL} />
+          </TooltipProvider>,
+        )
+      })
+      await flushUi(sim)
+      expect(region.scrollTop).toBe(2160)
+      expect(region.getAttribute('data-is-at-bottom')).toBe('false')
+      expect(getSessionScrollAnchor(sidL)?.topSeq).toBe(19)
+
+      // Verify scrollToBottom explicitly clears topIndex & topSeq in saved anchor
+      await act(async () => {
+        el.querySelector<HTMLButtonElement>('[data-test-scroll-to-bottom]')?.click()
+      })
+      expect(getSessionScrollAnchor(sidL)?.isAtBottom).toBe(true)
+      expect(getSessionScrollAnchor(sidL)?.topIndex).toBeNull()
+      expect(getSessionScrollAnchor(sidL)?.topSeq).toBeNull()
+
+      // Part B: Cold eviction 0 -> 26 restores correctly with zero false hasNewContent
+      const sidCold = 'sess-sec4-04-cold'
+      const entriesCold = makeLongTimelineEntries(sidCold, 26)
+      recordSessionScrollAnchor(sidCold, {
+        scrollTop: 1440,
+        isAtBottom: false,
+        topIndex: 12,
+        topSeq: 13,
+      })
+
+      // Switch to cold-evicted session with entries = [] (0 rows initially)
+      sim.setOverrideScrollHeight(0)
+      await act(async () => {
+        root!.render(
+          <TooltipProvider delayDuration={0}>
+            <SharedSessionScrollPane sid={sidCold} entries={[]} />
+          </TooltipProvider>,
+        )
+      })
+      expect(el.querySelector('[data-slot="chat-message-list"]')?.getAttribute('data-virtualized')).toBe('false')
+      expect(region.getAttribute('data-is-at-bottom')).toBe('false')
+      expect(region.getAttribute('data-has-new-content')).toBe('false')
+
+      // LoadSession resolves: entries transitions 0 -> 26 (virtualized becomes true)
+      sim.setOverrideScrollHeight(3120)
+      await act(async () => {
+        root!.render(
+          <TooltipProvider delayDuration={0}>
+            <SharedSessionScrollPane sid={sidCold} entries={entriesCold} />
+          </TooltipProvider>,
+        )
+      })
+      // Simulate Commit 1 0px collapse scroll event during 0 -> 26 hydration
+      await act(async () => {
+        sim.setOverrideScrollHeight(0)
+        region.scrollTop = 0
+        region.dispatchEvent(new Event('scroll', { bubbles: true }))
+        sim.setOverrideScrollHeight(3120)
+        sim.triggerResizeObservers()
+      })
+      await flushUi(sim)
+
+      assertVirtuosoHealthy(el, 'INV-V47-SEC4-04 cold eviction 0->26')
+      expect(region.getAttribute('data-has-new-content')).toBe('false')
+      expect(region.getAttribute('data-is-at-bottom')).toBe('false')
+      expect(region.scrollTop).toBe(1440)
+      expect(getSessionScrollAnchor(sidCold)?.isAtBottom).toBe(false)
+      expect(getSessionScrollAnchor(sidCold)?.topIndex).toBe(12)
+      expect(getSessionScrollAnchor(sidCold)?.topSeq).toBe(13)
     } finally {
       sim.restore()
     }
