@@ -1159,7 +1159,9 @@
     "commandPolicyDeniedTitle": "此命令已被工作區安全策略攔截",
     "commandPolicyDeniedHint": "請改用內建檔案編輯工具修改檔案，或拆分為安全命令後重試。",
     "nativePermissionDeniedTitle": "此操作已被工作區權限策略攔截",
-    "nativePermissionDeniedHint": "請檢查目前的權限模式，或在已授權的工作區目錄中操作。"
+    "nativePermissionDeniedHint": "請檢查目前的權限模式，或在已授權的工作區目錄中操作。",
+    "browserFileUrlBlockedTitle": "內建瀏覽器出於安全原因禁止開啟本機 file:// 連結",
+    "browserFileUrlBlocked": "為保障安全，內建瀏覽器不支援直接開啟 file:// 本機路徑。請透過 http://127.0.0.1:<port> 啟動本機服務，或使用工作區預覽檢視。"
   },
   "attachments": {
     "clickPreviewIde": "點擊在右側 IDE 預覽",
@@ -1546,7 +1548,11 @@
     "patrolReviewProjectRulesTitle": "檢查專案規則",
     "patrolReviewProjectRulesSummary": "所選專案尚未儲存規則。",
     "patrolReviewWorkspaceTitle": "檢查工作區選擇",
-    "patrolReviewWorkspaceSummary": "此機器人尚未設定預設工作區。"
+    "patrolReviewWorkspaceSummary": "此機器人尚未設定預設工作區。",
+    "botQuestionTitle": "Bot 提問",
+    "coordinatorBudgetReached": "總控派工上限已達，請檢查剩餘任務分配。",
+    "haltOptionKeepStopped": "保持暫停",
+    "haltOptionReviewLimits": "檢查上限後再重試"
   },
   "permission": {
     "title": "工作階段權限模式",

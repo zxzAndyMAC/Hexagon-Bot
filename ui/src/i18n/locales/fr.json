@@ -1159,7 +1159,9 @@
     "commandPolicyDeniedTitle": "Commande bloquée par les règles de sécurité de l'espace de travail",
     "commandPolicyDeniedHint": "Utilisez l'outil d'édition de fichiers intégré pour modifier les fichiers ou utilisez une commande sûre.",
     "nativePermissionDeniedTitle": "Action bloquée par les règles d'autorisation de l'espace de travail",
-    "nativePermissionDeniedHint": "Vérifiez le mode d'autorisation actuel ou validez l'opération dans un dossier autorisé."
+    "nativePermissionDeniedHint": "Vérifiez le mode d'autorisation actuel ou validez l'opération dans un dossier autorisé.",
+    "browserFileUrlBlockedTitle": "Les URL locales file:// sont bloquées dans le navigateur intégré",
+    "browserFileUrlBlocked": "Pour des raisons de sécurité, le navigateur intégré bloque les chemins locaux file://. Servez la page sur http://127.0.0.1:<port> ou utilisez l’aperçu de l’espace de travail."
   },
   "attachments": {
     "clickPreviewIde": "Cliquer pour prévisualiser dans l’IDE",
@@ -1546,7 +1548,11 @@
     "patrolReviewProjectRulesTitle": "Vérifier les règles du projet",
     "patrolReviewProjectRulesSummary": "Le projet sélectionné n’a aucune règle enregistrée.",
     "patrolReviewWorkspaceTitle": "Vérifier l’espace de travail",
-    "patrolReviewWorkspaceSummary": "Ce bot n’a pas d’espace de travail par défaut."
+    "patrolReviewWorkspaceSummary": "Ce bot n’a pas d’espace de travail par défaut.",
+    "botQuestionTitle": "Question du bot",
+    "coordinatorBudgetReached": "Limite du coordinateur atteinte. Vérifiez les tâches restantes.",
+    "haltOptionKeepStopped": "Rester à l’arrêt",
+    "haltOptionReviewLimits": "Vérifier les limites avant de réessayer"
   },
   "permission": {
     "title": "Mode d’autorisation",

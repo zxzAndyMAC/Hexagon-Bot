@@ -69,8 +69,43 @@ const POLICY_DENIED_RE =
 const SCHEMA_REJECTED_RE =
   /(?:schema[_\s-]?rejected\s*[:：]\s*|tool\s+schema\s+rejected(?:\s+for)?\s*[:：]?\s*)([^\s,;()]+)?/i
 const WORKSPACE_MODIFIED_FAILURE_RE = /Turn failed after modifying workspace files \((\d+)\):\s*(.+)/i
+const FILE_URL_BLOCKED_RE =
+  /(?:file:\/\/[\s\S]{0,80}(?:blocked|not\s+allowed|forbidden|unsupported|security|127\.0\.0\.1)|(?:blocked|not\s+allowed|forbidden|unsupported|built-in\s+browser)[\s\S]{0,80}file:\/\/)/i
 const UNEXPECTED_PROTOCOL_FRAME_RE = /unexpected\s+protocol\s+frame/i
 const STALE_ATTEMPT_EPOCH_RE = /\bstale[_\s-]?attempt[_\s-]?epoch\b/i
+
+export function hasModifiedWorkspaceFailure(text?: string | null): boolean {
+  return Boolean(text && WORKSPACE_MODIFIED_FAILURE_RE.test(text))
+}
+
+export function isFileUrlString(url?: string | null): boolean {
+  return Boolean(url && /^\s*file:\/\//i.test(url))
+}
+
+export function isFileUrlBlockedError(
+  error?: { message?: string | null; details?: string | null } | string | null,
+): boolean {
+  if (!error) return false
+  const text = typeof error === 'string' ? error : `${error.message ?? ''} ${error.details ?? ''}`
+  return FILE_URL_BLOCKED_RE.test(text)
+}
+
+const DAEMON_PROMPT_I18N_MAP: Readonly<Record<string, string>> = {
+  'Bot question': 'needsYou.botQuestionTitle',
+  'Coordinator budget reached. Review the remaining assignments.': 'needsYou.coordinatorBudgetReached',
+  'Keep stopped': 'needsYou.haltOptionKeepStopped',
+  'Review limits before retrying': 'needsYou.haltOptionReviewLimits',
+}
+
+/** Localizes exact hardcoded daemon prompt/option strings across all 7 locales without altering daemon wire literals. */
+export function localizeDaemonPromptText(
+  raw: string,
+  translate?: (key: string) => string,
+): string {
+  const key = DAEMON_PROMPT_I18N_MAP[raw.trim()]
+  if (!key) return raw
+  return translate ? translate(key) : i18n.t(key)
+}
 
 const VISION_UNSUPPORTED_RE =
   /\b(?:image|images|vision|multimodal|attachment|attachments)\b|图片|图像|视觉|多模态|附件/i
@@ -403,6 +438,30 @@ export function parseStructuredChatError(input: {
     .filter(Boolean)
     .join('\n') || null
 
+  // INV-V46-SEC3-05: Hoist post-write failure above stale_attempt_epoch / backend_unavailable and all
+  // other retryable branches (only below unknown_side_effect_in_flight) so blind retry is never offered.
+  const isUnknownSideEffect =
+    code === 'unknown_side_effect_in_flight' || action?.kind === 'inspect_unknown_side_effect'
+  if (!isUnknownSideEffect) {
+    const wsModifiedMatch =
+      WORKSPACE_MODIFIED_FAILURE_RE.exec(message) ?? WORKSPACE_MODIFIED_FAILURE_RE.exec(details)
+    if (wsModifiedMatch) {
+      const count = Number.parseInt(wsModifiedMatch[1], 10)
+      const paths = wsModifiedMatch[2].trim()
+      return {
+        category: 'generic',
+        title: i18n.t('errors.turnFailedModifiedWorkspaceTitle', {
+          count: Number.isFinite(count) ? count : 1,
+        }),
+        reason: i18n.t('errors.turnFailedModifiedWorkspaceDesc', { paths }),
+        primaryAction: null,
+        secondaryAction: null,
+        rawCode: code ?? 'internal',
+        rawDetails,
+      }
+    }
+  }
+
   const blockedMatch = /backend_blocked(?::([^\s:,;]+))?/i.exec(combined)
   if (action?.kind === 'open_permissions_settings' || code === 'backend_blocked' || blockedMatch) {
     const engine = lookupEngineLabel(blockedMatch?.[1], input.backends)
@@ -576,17 +635,14 @@ export function parseStructuredChatError(input: {
     }
   }
 
-  const wsModifiedMatch = WORKSPACE_MODIFIED_FAILURE_RE.exec(combined)
-  if (wsModifiedMatch) {
-    const count = Number.parseInt(wsModifiedMatch[1], 10)
-    const paths = wsModifiedMatch[2].trim()
+  if (isFileUrlBlockedError(combined)) {
     return {
       category: 'generic',
-      title: i18n.t('errors.turnFailedModifiedWorkspaceTitle', { count: Number.isFinite(count) ? count : 1 }),
-      reason: i18n.t('errors.turnFailedModifiedWorkspaceDesc', { paths }),
+      title: i18n.t('errors.browserFileUrlBlockedTitle'),
+      reason: i18n.t('errors.browserFileUrlBlocked'),
       primaryAction: null,
       secondaryAction: null,
-      rawCode: code ?? 'internal',
+      rawCode: code ?? 'validation_failed',
       rawDetails,
     }
   }
@@ -705,7 +761,29 @@ export function parseStructuredChatError(input: {
  * localized messages.
  */
 export function formatProtocolErrorMessage(error: ProtocolError): string {
+  const msgPart = (error.message ?? '').trim()
+  const detailsPart = (error.details ?? '').trim()
   const raw = `${error.message ?? ''} ${error.details ?? ''}`
+
+  if (
+    error.code !== 'unknown_side_effect_in_flight' &&
+    error.recovery_action?.kind !== 'inspect_unknown_side_effect'
+  ) {
+    const wsModifiedToastMatch =
+      WORKSPACE_MODIFIED_FAILURE_RE.exec(msgPart) ?? WORKSPACE_MODIFIED_FAILURE_RE.exec(detailsPart)
+    if (wsModifiedToastMatch) {
+      const count = Number.parseInt(wsModifiedToastMatch[1], 10)
+      const paths = wsModifiedToastMatch[2].trim()
+      return i18n.t('errors.turnFailedModifiedWorkspaceToast', {
+        count: Number.isFinite(count) ? count : 1,
+        paths,
+      })
+    }
+  }
+
+  if (isFileUrlBlockedError(raw)) {
+    return i18n.t('errors.browserFileUrlBlocked')
+  }
 
   if (/keychain\s+storage\s+unavailable/i.test(raw)) {
     return i18n.t('errors.keychainUnavailable')
@@ -735,16 +813,6 @@ export function formatProtocolErrorMessage(error: ProtocolError): string {
 
   if (STALE_ATTEMPT_EPOCH_RE.test(raw)) {
     return i18n.t('errors.staleAttempt')
-  }
-
-  const wsModifiedToastMatch = WORKSPACE_MODIFIED_FAILURE_RE.exec(raw)
-  if (wsModifiedToastMatch) {
-    const count = Number.parseInt(wsModifiedToastMatch[1], 10)
-    const paths = wsModifiedToastMatch[2].trim()
-    return i18n.t('errors.turnFailedModifiedWorkspaceToast', {
-      count: Number.isFinite(count) ? count : 1,
-      paths,
-    })
   }
 
   const systemRejectionToast = matchSystemRejectionMessage(raw)

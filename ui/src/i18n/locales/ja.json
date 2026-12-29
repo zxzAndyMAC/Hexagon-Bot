@@ -1159,7 +1159,9 @@
     "commandPolicyDeniedTitle": "このコマンドはワークスペースの安全ルールにより制限されました",
     "commandPolicyDeniedHint": "ファイルの変更には内蔵のファイル編集ツールを使うか、安全なコマンドに分けて実行してください。",
     "nativePermissionDeniedTitle": "この操作はワークスペースの権限ルールによりブロックされました",
-    "nativePermissionDeniedHint": "現在の権限モードを確認するか、許可されたフォルダ内で再度実行してください。"
+    "nativePermissionDeniedHint": "現在の権限モードを確認するか、許可されたフォルダ内で再度実行してください。",
+    "browserFileUrlBlockedTitle": "内蔵ブラウザではセキュリティ上 file:// URL を開けません",
+    "browserFileUrlBlocked": "セキュリティ保護のため、内蔵ブラウザではローカルの file:// ページを開けません。http://127.0.0.1:<port> でローカル配信するか、ワークスペースプレビューで開いてください。"
   },
   "attachments": {
     "clickPreviewIde": "クリックして IDE でプレビュー",
@@ -1546,7 +1548,11 @@
     "patrolReviewProjectRulesTitle": "プロジェクトルールを確認",
     "patrolReviewProjectRulesSummary": "選択したプロジェクトに保存済みのルールはありません。",
     "patrolReviewWorkspaceTitle": "ワークスペースの選択を確認",
-    "patrolReviewWorkspaceSummary": "このボットには既定のワークスペースがありません。"
+    "patrolReviewWorkspaceSummary": "このボットには既定のワークスペースがありません。",
+    "botQuestionTitle": "Bot からの質問",
+    "coordinatorBudgetReached": "コーディネーターの割り当て上限に達しました。残りのタスクを確認してください。",
+    "haltOptionKeepStopped": "停止したままにする",
+    "haltOptionReviewLimits": "上限を確認してから再試行"
   },
   "permission": {
     "title": "セッション権限モード",

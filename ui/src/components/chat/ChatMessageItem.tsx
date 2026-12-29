@@ -16,6 +16,7 @@ import { stripLeadingEmoji } from '@/lib/grapheme'
 import { readableWorkspaceName } from '@/lib/workspaceScope'
 import {
   extractBotPrefixFromNotice,
+  hasModifiedWorkspaceFailure,
   isNonRetryableErrorCode,
   isStructuredSystemNoticeError,
   localizeAssistantRejectionText,
@@ -207,9 +208,14 @@ function SystemNoticeMessageItem({
       isLatestUnansweredNotice =
         lastUserIdx >= 0 && !hasAnswerAfterUser && trailingNotices[trailingNotices.length - 1]?.seq === entry.seq
     }
+    const isModifiedWorkspaceNotice =
+      hasModifiedWorkspaceFailure(k.message) ||
+      hasModifiedWorkspaceFailure(cleanMessage) ||
+      trailing.some((e) => e.kind.kind === 'system_notice' && hasModifiedWorkspaceFailure(e.kind.message))
     const canRetryNoticeTurn =
       isRetryableCategory &&
       !isForbiddenCode &&
+      !isModifiedWorkspaceNotice &&
       Boolean(sessionId) &&
       !liveTurnActive &&
       !sessionArchived &&

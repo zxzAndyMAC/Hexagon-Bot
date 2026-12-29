@@ -1159,7 +1159,9 @@
     "commandPolicyDeniedTitle": "该命令被工作区安全策略拦截",
     "commandPolicyDeniedHint": "请改用内置文件编辑工具修改文件，或拆分为安全命令后重试。",
     "nativePermissionDeniedTitle": "该操作被工作区权限策略拦截",
-    "nativePermissionDeniedHint": "请检查当前权限模式，或在已授权的工作区目录中操作。"
+    "nativePermissionDeniedHint": "请检查当前权限模式，或在已授权的工作区目录中操作。",
+    "browserFileUrlBlockedTitle": "内置浏览器出于安全原因禁止打开本地 file:// 链接",
+    "browserFileUrlBlocked": "为保障安全，内置浏览器不支持直接打开 file:// 本地路径。请通过 http://127.0.0.1:<port> 启动本地服务，或使用工作区预览查看。"
   },
   "attachments": {
     "clickPreviewIde": "点击在右侧 IDE 预览",
@@ -1546,7 +1548,11 @@
     "patrolReviewProjectRulesTitle": "检查项目规则",
     "patrolReviewProjectRulesSummary": "所选项目尚未保存规则。",
     "patrolReviewWorkspaceTitle": "检查工作区选择",
-    "patrolReviewWorkspaceSummary": "这个机器人还没有默认工作区。"
+    "patrolReviewWorkspaceSummary": "这个机器人还没有默认工作区。",
+    "botQuestionTitle": "Bot 提问",
+    "coordinatorBudgetReached": "总控派工上限已达，请检查剩余任务分配。",
+    "haltOptionKeepStopped": "保持暂停",
+    "haltOptionReviewLimits": "检查上限后再重试"
   },
   "permission": {
     "title": "会话权限模式",

@@ -1159,7 +1159,9 @@
     "commandPolicyDeniedTitle": "Command blocked by workspace safety rules",
     "commandPolicyDeniedHint": "Use the built-in file editing tool to change files, or split this into a safe command.",
     "nativePermissionDeniedTitle": "Action blocked by workspace permission rules",
-    "nativePermissionDeniedHint": "Review the current permission mode or approve the operation in a permitted folder."
+    "nativePermissionDeniedHint": "Review the current permission mode or approve the operation in a permitted folder.",
+    "browserFileUrlBlockedTitle": "Local file:// URLs are blocked in the built-in browser",
+    "browserFileUrlBlocked": "For security, local file:// pages cannot open in the built-in browser. Serve the page over http://127.0.0.1:<port> or open it in workspace preview."
   },
   "attachments": {
     "clickPreviewIde": "Click to preview in IDE",
@@ -1546,7 +1548,11 @@
     "patrolReviewProjectRulesTitle": "Review project rules",
     "patrolReviewProjectRulesSummary": "The selected project has no saved rules.",
     "patrolReviewWorkspaceTitle": "Review workspace selection",
-    "patrolReviewWorkspaceSummary": "This bot has no default workspace."
+    "patrolReviewWorkspaceSummary": "This bot has no default workspace.",
+    "botQuestionTitle": "Bot question",
+    "coordinatorBudgetReached": "Coordinator budget reached. Review the remaining assignments.",
+    "haltOptionKeepStopped": "Keep stopped",
+    "haltOptionReviewLimits": "Review limits before retrying"
   },
   "permission": {
     "title": "Session Permission Mode",

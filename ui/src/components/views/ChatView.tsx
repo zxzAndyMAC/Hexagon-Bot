@@ -22,6 +22,7 @@ import { getBotReasoningPref, resolveEffectiveBotRoute } from '@/lib/botReasonin
 import { rollbackBotChainMutation, saveBotFallbackSlots } from '@/lib/botRoutePersistence'
 import { dedupeFallbackSlots } from '@/lib/fallbackSlotHelpers'
 import {
+  hasModifiedWorkspaceFailure,
   isNonRetryableErrorCode,
   isStructuredSystemNoticeError,
   parseStructuredChatError,
@@ -288,6 +289,18 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
   const isTurnFailureError = Boolean(
     inlineError && !isPreSendRejection && (Boolean(inlineError.turn_id) || hasUnansweredLastUser),
   )
+  const hasModifiedWorkspaceTrailingNotice = useMemo(() => {
+    const lastUserIdx = findLastUserIndexInActiveEpoch(entries)
+    if (lastUserIdx < 0) return false
+    return entries.slice(lastUserIdx + 1).some(
+      (e) => e.kind.kind === 'system_notice' && hasModifiedWorkspaceFailure(e.kind.message),
+    )
+  }, [entries])
+  const hasModifiedWorkspaceInlineError = Boolean(
+    inlineError &&
+      (hasModifiedWorkspaceFailure(inlineError.error.message) ||
+        hasModifiedWorkspaceFailure(inlineError.error.details)),
+  )
   const canRetryInlineTurn = Boolean(
     inlineError &&
       inlineErrorModel &&
@@ -295,11 +308,18 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
       activeSessionId &&
       !liveTurn &&
       !isSessionArchived &&
+      !hasModifiedWorkspaceInlineError &&
+      !hasModifiedWorkspaceTrailingNotice &&
       !isNonRetryableErrorCode(inlineError.error.code) &&
       (inlineErrorModel.category !== 'generic' || inlineError.error.retryable),
   )
   const canRetryLastTurn =
-    Boolean(activeSessionId) && !liveTurn && !isSessionArchived && hasUnansweredLastUser
+    Boolean(activeSessionId) &&
+    !liveTurn &&
+    !isSessionArchived &&
+    hasUnansweredLastUser &&
+    !hasModifiedWorkspaceInlineError &&
+    !hasModifiedWorkspaceTrailingNotice
   const highlightedSeq =
     highlightedNotice && highlightedNotice.sessionId === activeSessionId
       ? highlightedNotice.seq
@@ -1022,6 +1042,8 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
                     canRetryTurn={canRetryInlineTurn}
                     canResendDraft={Boolean(
                       !isTurnFailureError &&
+                        !hasModifiedWorkspaceInlineError &&
+                        !hasModifiedWorkspaceTrailingNotice &&
                         inlineError.error.retryable &&
                         !isNonRetryableErrorCode(inlineError.error.code) &&
                         !liveTurn &&

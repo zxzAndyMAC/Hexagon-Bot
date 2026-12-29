@@ -1159,7 +1159,9 @@
     "commandPolicyDeniedTitle": "Comando bloqueado por las reglas de seguridad del espacio de trabajo",
     "commandPolicyDeniedHint": "Usa la herramienta integrada de edición de archivos para modificar archivos o divide el comando en un paso seguro.",
     "nativePermissionDeniedTitle": "Acción bloqueada por las reglas de permisos del espacio de trabajo",
-    "nativePermissionDeniedHint": "Revisa el modo de permisos actual o autoriza la operación en una carpeta permitida."
+    "nativePermissionDeniedHint": "Revisa el modo de permisos actual o autoriza la operación en una carpeta permitida.",
+    "browserFileUrlBlockedTitle": "Las URL locales file:// están bloqueadas en el navegador integrado",
+    "browserFileUrlBlocked": "Por seguridad, el navegador integrado no abre rutas locales file://. Sirve la página en http://127.0.0.1:<port> o ábrela en la vista previa del espacio de trabajo."
   },
   "attachments": {
     "clickPreviewIde": "Haz clic para previsualizar en IDE",
@@ -1546,7 +1548,11 @@
     "patrolReviewProjectRulesTitle": "Revisar las reglas del proyecto",
     "patrolReviewProjectRulesSummary": "El proyecto seleccionado no tiene reglas guardadas.",
     "patrolReviewWorkspaceTitle": "Revisar el espacio de trabajo",
-    "patrolReviewWorkspaceSummary": "Este bot no tiene un espacio de trabajo predeterminado."
+    "patrolReviewWorkspaceSummary": "Este bot no tiene un espacio de trabajo predeterminado.",
+    "botQuestionTitle": "Pregunta del bot",
+    "coordinatorBudgetReached": "Se alcanzó el límite del coordinador. Revisa las asignaciones restantes.",
+    "haltOptionKeepStopped": "Mantener detenido",
+    "haltOptionReviewLimits": "Revisar límites antes de reintentar"
   },
   "permission": {
     "title": "Modo de permisos",

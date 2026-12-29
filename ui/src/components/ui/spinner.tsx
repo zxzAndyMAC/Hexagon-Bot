@@ -50,13 +50,13 @@ function PixelGrid({ className, label, ...props }: React.ComponentProps<"span"> 
   )
 }
 
-/** shimmer 文字：`--ink-3`→`--ink`→`--ink-3` 渐变裁剪，2s 循环。 */
+/** shimmer 文字：纯 GPU opacity 呼吸动效（D85，2s 循环）。 */
 function Shimmer({ className, ...props }: React.ComponentProps<"span">) {
   return (
     <span
       data-slot="shimmer"
       className={cn(
-        "animate-hx-sh bg-[linear-gradient(90deg,var(--ink-3)_0%,var(--ink)_45%,var(--ink-3)_90%)] bg-[length:200%_100%] bg-clip-text text-transparent",
+        "animate-hx-sh text-ink-2 motion-reduce:animate-none",
         className
       )}
       {...props}

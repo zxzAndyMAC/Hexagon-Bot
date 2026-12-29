@@ -71,8 +71,10 @@ export function ComposerAttachmentTray({
             </div>
             <div
               aria-hidden="true"
-              className="absolute right-0 bottom-0 left-0 h-[2px] animate-hx-skl bg-gradient-to-r from-line via-ink/70 to-line bg-[length:200%_100%]"
-            />
+              className="absolute right-0 bottom-0 left-0 h-[2px] overflow-hidden bg-line"
+            >
+              <span className="block h-full w-full animate-hx-skl bg-gradient-to-r from-transparent via-ink/70 to-transparent motion-reduce:hidden" />
+            </div>
           </div>
         )}
 

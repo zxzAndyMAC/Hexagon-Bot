@@ -27,7 +27,7 @@ import {
   mapOverlayClickToCssPixel,
 } from '@/lib/browserViewport'
 import { readableWorkspaceName } from '@/lib/workspaceScope'
-import { formatProtocolErrorMessage } from '@/lib/formatProtocolError'
+import { formatProtocolErrorMessage, isFileUrlString } from '@/lib/formatProtocolError'
 import { Icon } from '@/components/Icon'
 import { Button } from '@/components/ui/button'
 import { IconButton } from '@/components/ui/icon-button'
@@ -171,6 +171,9 @@ export function BrowserCuaSidecar({ isVisible = true }: { isVisible?: boolean } 
   const browserFrameLoading = useAppStore((s) => s.browserFrameLoading)
   const browserFrameError = useAppStore((s) => s.browserFrameError)
   const browserLastOpenError = useAppStore((s) => s.browserLastOpenError)
+  const browserNavigationNotice = useAppStore((s) => s.browserNavigationNotice)
+  const setBrowserNavigationNotice = useAppStore((s) => s.setBrowserNavigationNotice)
+  const clearBrowserNavigationNotice = useAppStore((s) => s.clearBrowserNavigationNotice)
   const browserFrameResetSeq = useAppStore((s) => s.browserFrameResetSeq)
   const browserDiagnostics = useAppStore((s) => s.browserDiagnostics)
   const syncVisualDocumentEpoch = useAppStore((s) => s.syncVisualDocumentEpoch)
@@ -288,13 +291,13 @@ export function BrowserCuaSidecar({ isVisible = true }: { isVisible?: boolean } 
 
   const activeFrameId = (): FrameId | null => browserFrame?.frame_id ?? null
 
-  const ensureReadySession = async (): Promise<boolean> => {
+  const ensureReadySession = async (opts?: { deferInitialCapture?: boolean }): Promise<boolean> => {
     if (!activeSessionId) return false
     const cur = useAppStore.getState()
     if (cur.browserLifecycle === 'ready' && cur.browserSessionId === activeSessionId) {
       return true
     }
-    await openBrowserSession(activeSessionId, DEFAULT_BROWSER_VIEWPORT)
+    await openBrowserSession(activeSessionId, DEFAULT_BROWSER_VIEWPORT, opts)
     const after = useAppStore.getState()
     return after.browserLifecycle === 'ready' && after.browserSessionId === activeSessionId
   }
@@ -304,11 +307,21 @@ export function BrowserCuaSidecar({ isVisible = true }: { isVisible?: boolean } 
     const nextUrl = raw.trim() || 'http://localhost:1420/demo-app'
     const prevUrl = browserUrl
     const prevDraft = urlDraft
+    if (isFileUrlString(nextUrl)) {
+      if (isReady) {
+        await navigateBrowser(activeSessionId, { kind: 'navigate', url: nextUrl })
+      } else {
+        setBrowserNavigationNotice(t('errors.browserFileUrlBlocked'))
+      }
+      setBrowserUrl(prevUrl)
+      setUrlDraft(prevDraft)
+      return
+    }
     setBrowserUrl(nextUrl)
     setUrlDraft(nextUrl)
     setLoading(true)
     try {
-      const ready = await ensureReadySession()
+      const ready = await ensureReadySession({ deferInitialCapture: true })
       if (!ready) {
         setBrowserUrl(prevUrl)
         setUrlDraft(prevDraft)
@@ -368,7 +381,7 @@ export function BrowserCuaSidecar({ isVisible = true }: { isVisible?: boolean } 
     if (!activeSessionId) return
     setLoading(true)
     try {
-      const ready = await ensureReadySession()
+      const ready = await ensureReadySession({ deferInitialCapture: true })
       if (!ready) return
       await navigateBrowser(activeSessionId, { kind: 'reload' })
     } finally {
@@ -1068,6 +1081,27 @@ export function BrowserCuaSidecar({ isVisible = true }: { isVisible?: boolean } 
                   {t('browser.previewBadge')}
                 </Badge>
               </div>
+
+              {browserNavigationNotice && (
+                <div
+                  role="status"
+                  data-browser-file-url-guidance
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-sm)] border-l-2 border-l-[var(--orange)] bg-inset px-3 py-2 text-[12px] text-ink-2 ring-1 ring-line-soft"
+                >
+                  <span className="flex min-w-0 flex-1 items-start gap-1.5">
+                    <Icon name="warn" size={13} className="mt-0.5 shrink-0 text-orange-ink" />
+                    <span className="min-w-0 break-words leading-relaxed">{browserNavigationNotice}</span>
+                  </span>
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    data-browser-dismiss-notice-btn
+                    onClick={clearBrowserNavigationNotice}
+                  >
+                    {t('common.close')}
+                  </Button>
+                </div>
+              )}
 
               {/* R3 real-machine QA tail fix: reopened session lands safely on about:blank while keeping prior URL in bar.
                   Never silently auto-navigate; show explicit gentle prompt to press Enter or click Load. */}
