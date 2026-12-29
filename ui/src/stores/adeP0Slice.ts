@@ -23,6 +23,7 @@ import {
 import i18n from '@/i18n'
 import { formatProtocolErrorMessage } from '@/lib/formatProtocolError'
 import { normalizeProtocolError, type HexClient } from '@/transport'
+import { upsertSnapshotWithLru } from './streamDeltaCoalescer'
 
 export interface ManagedProcessLogState {
   text: string; cursor: SafeU64; droppedBytes: SafeU64; cursorExpired: boolean
@@ -520,7 +521,14 @@ export function createAdeP0Slice<T extends AdeP0HostState>(
           return {
             planVersionById: { ...s.planVersionById, [planId]: merged.version },
             planReviewErrorById: { ...s.planReviewErrorById, [planId]: null },
-            ...(nextSnap ? { snapshots: { ...s.snapshots, [sessionId]: nextSnap } } : {}),
+            ...(nextSnap
+              ? {
+                  snapshots: upsertSnapshotWithLru(s.snapshots, sessionId, nextSnap, [
+                    s.activeSessionId,
+                    sessionId,
+                  ]),
+                }
+              : {}),
             ...(nextMode
               ? {
                   sessions: s.sessions.map((sess) =>

@@ -35,7 +35,7 @@ export interface OpenArtifactInput {
   sourceLanguage?: string
 }
 
-export const ARTIFACTS_LRU_CAP = 8 as const
+export const ARTIFACTS_LRU_CAP = 4 as const
 
 export interface ArtifactsSlice {
   artifacts: ArtifactItem[]

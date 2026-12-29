@@ -66,7 +66,7 @@ export interface ComposerQueueV45Extensions {
   flushAllPendingDraftSaves: () => Promise<void>
   onSessionQueueMutated: (sessionId: SessionId) => void
   cancelPendingDraftSaveForRetire: (sessionId: SessionId) => Promise<void>
-  onQueuedItemRetiredBySend: (sessionId: SessionId, retiredItemId: string) => void
+  onQueuedItemRetiredBySend: (sessionId: SessionId, retiredItemId: string, preRetireRev?: SafeU64) => void
   getPendingRetireQueuedItemId: (sessionId: SessionId) => string | null
   recordInitialSnapshotHeadSeq: (sessionId: SessionId, headSeq: SafeU64) => void
   registerDispatchedTurns: (sessionId: SessionId, turnIds: readonly TurnId[]) => void
@@ -662,21 +662,27 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
       if (inFlightQueueDispatch.has(sessionId) || get().steeringInFlightBySession[sessionId]) return false
       const list = get().queuedMessagesBySession[sessionId] ?? []
       if (list.length === 0) return false
-      const [head, ...rest] = list
+      const head = list[0]
       const client = get().client
       let dispatchedOk = false
       completedTurnWhileQueueDispatchBySession.delete(sessionId)
       inFlightQueueDispatch.add(sessionId)
       setPaused(sessionId, null)
-      set((s) => ({
-        queuedMessagesBySession: {
-          ...s.queuedMessagesBySession,
-          [sessionId]: rest,
-        },
-      }) as Partial<T>)
       try {
+        // INV-V47F6-01: Flush dirty queued head to server BEFORE popping locally and before SendMessage(retire_queued_item_id).
         await draftHandlers.cancelPendingDraftSaveForRetire(sessionId)
         if (get().client !== client) return false
+        const currentList = get().queuedMessagesBySession[sessionId] ?? []
+        const headIdx = currentList.findIndex((m) => m.id === head.id)
+        if (headIdx < 0) return false
+        const preRetireRev = get().draftRevisionBySession[sessionId] ?? 0
+        const rest = [...currentList.slice(0, headIdx), ...currentList.slice(headIdx + 1)]
+        set((s) => ({
+          queuedMessagesBySession: {
+            ...s.queuedMessagesBySession,
+            [sessionId]: rest,
+          },
+        }) as Partial<T>)
         pendingRetireQueuedItemIdBySession.set(sessionId, head.id)
         const ok = await get().sendMessage(sessionId, head.text, head.mentions, { isolateComposer: true })
         if (get().client !== client) return false
@@ -692,7 +698,7 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
           return false
         }
         dispatchedOk = true
-        draftHandlers.onQueuedItemRetiredBySend(sessionId, head.id)
+        draftHandlers.onQueuedItemRetiredBySend(sessionId, head.id, preRetireRev)
         return true
       } finally {
         pendingRetireQueuedItemIdBySession.delete(sessionId)

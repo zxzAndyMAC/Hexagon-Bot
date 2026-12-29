@@ -706,15 +706,9 @@ describe('INV-V45-09 & INV-V45-10: Browser auto-freeze, screencast sync, 3-state
     expect(screencastCalls[screencastCalls.length - 1]).toBe(false)
 
     // VisualOverlayCanvas localizes Conflict without bare English "Conflict"
+    // Mount VisualOverlayCanvas first so BrowserCuaSidecar unmount cleanup (closeBrowserSession -> resetVisualOverlayState)
+    // completes before seeding visualError.
     await act(async () => {
-      useAppStore.setState({
-        visualError: {
-          code: 'conflict',
-          message: 'Conflict',
-          retryable: true,
-          recovery_action: { kind: 'retry' },
-        },
-      })
       root!.render(
         <TooltipProvider>
           <VisualOverlayCanvas
@@ -726,6 +720,16 @@ describe('INV-V45-09 & INV-V45-10: Browser auto-freeze, screencast sync, 3-state
           />
         </TooltipProvider>,
       )
+    })
+    await act(async () => {
+      useAppStore.setState({
+        visualError: {
+          code: 'conflict',
+          message: 'Conflict',
+          retryable: true,
+          recovery_action: { kind: 'retry' },
+        },
+      })
     })
     const errEl = el.querySelector('[data-visual-overlay-error]')!
     expect(errEl.textContent).not.toBe('Conflict')

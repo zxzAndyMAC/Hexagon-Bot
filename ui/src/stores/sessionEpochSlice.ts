@@ -10,6 +10,7 @@ import {
   rotateContextEpoch, setEpochPolicy, undoEpochRotation, updateEpochCapsule, type HexClient,
 } from '@/transport/client'
 import { loadFullSessionSnapshot } from './sessionSnapshotLoader'
+import { upsertSnapshotWithLru } from './streamDeltaCoalescer'
 
 /** §1.6 dual-compat types (`compaction_limit` / `compaction_count`, 0 edits to bindings.ts). */
 export type EpochRotationPolicyCompat = EpochRotationPolicy & { compaction_limit?: number | null }
@@ -167,7 +168,11 @@ export function createSessionEpochSlice<T extends SessionEpochSliceHost>(
   const syncSnap = async (c: HexClient, sid: SessionId) => {
     const key = `snap:${sid}`; const seq = bump(key)
     const snap = await loadFullSessionSnapshot(c, sid, { isStale: () => !isFresh(key, seq, c) }).catch(() => null)
-    if (snap && isFresh(key, seq, c)) set((s) => ({ snapshots: { ...s.snapshots, [sid]: snap } }) as Partial<T>)
+    if (snap && isFresh(key, seq, c)) {
+      set((s) => ({
+        snapshots: upsertSnapshotWithLru(s.snapshots, sid, snap, [s.activeSessionId, sid]),
+      }) as Partial<T>)
+    }
   }
 
   return {

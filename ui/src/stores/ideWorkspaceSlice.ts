@@ -15,8 +15,11 @@ import type {
 } from '@hexagon/protocol-ts'
 import i18n from '@/i18n'
 import { normalizeProtocolError, type HexClient } from '@/transport/client'
+import { upsertRecordWithLru } from './streamDeltaCoalescer'
 import type { WorkbenchIdeExtensions } from './workbenchSlice'
 import type { W3Slice, W3SliceHost } from './w3Types'
+
+export const MAX_IDE_SCOPE_BUCKETS = 3 as const
 
 export interface IdeScopeBucket {
   ideOpenTabs: string[]
@@ -325,27 +328,33 @@ export function createIdeWorkspaceSlice<T extends IdeWorkspaceSliceHost>(
           return { ideActiveScopeId: nextScopeId } as Partial<T>
         }
 
-        // Save outgoing scope's state into its isolated bucket.
+        // Save outgoing scope's state into its isolated bucket (LRU capped at MAX_IDE_SCOPE_BUCKETS).
+        let cappedBuckets = nextBuckets
         if (s.ideActiveScopeId) {
-          nextBuckets[s.ideActiveScopeId] = {
-            ideOpenTabs: scopedTabs,
-            ideActivePath:
-              s.ideActivePath && !isVirtualPath(s.ideActivePath) ? s.ideActivePath : null,
-            ideContentByPath: contentSplit.scoped,
-            ideDraftsByPath: draftsSplit.scoped,
-            ideShaByPath: shaSplit.scoped,
-            ideByteLengthByPath: byteSplit.scoped,
-            ideConflictByPath: conflictSplit.scoped,
-            ideCandidateBackupByPath: backupSplit.scoped,
-            ideFileErrorByPath: errSplit.scoped,
-            ideTruncatedByPath: truncSplit.scoped,
-            ideExpandedDirs: { ...s.ideExpandedDirs },
-            ideDiffMode: s.ideDiffMode,
-          }
+          cappedBuckets = upsertRecordWithLru(
+            nextBuckets,
+            s.ideActiveScopeId,
+            {
+              ideOpenTabs: scopedTabs,
+              ideActivePath:
+                s.ideActivePath && !isVirtualPath(s.ideActivePath) ? s.ideActivePath : null,
+              ideContentByPath: contentSplit.scoped,
+              ideDraftsByPath: draftsSplit.scoped,
+              ideShaByPath: shaSplit.scoped,
+              ideByteLengthByPath: byteSplit.scoped,
+              ideConflictByPath: conflictSplit.scoped,
+              ideCandidateBackupByPath: backupSplit.scoped,
+              ideFileErrorByPath: errSplit.scoped,
+              ideTruncatedByPath: truncSplit.scoped,
+              ideExpandedDirs: { ...s.ideExpandedDirs },
+              ideDiffMode: s.ideDiffMode,
+            },
+            MAX_IDE_SCOPE_BUCKETS,
+          )
         }
 
         // Hydrate incoming scope's bucket while keeping virtual `attached/*` preview tabs intact.
-        const target = nextScopeId ? (nextBuckets[nextScopeId] ?? emptyBucket()) : emptyBucket()
+        const target = nextScopeId ? (cappedBuckets[nextScopeId] ?? emptyBucket()) : emptyBucket()
         const mergedTabs = [...virtualTabs, ...target.ideOpenTabs]
         const nextActivePath =
           target.ideActivePath ??
@@ -353,7 +362,7 @@ export function createIdeWorkspaceSlice<T extends IdeWorkspaceSliceHost>(
 
         return {
           ideActiveScopeId: nextScopeId,
-          ideBucketsByScope: nextBuckets,
+          ideBucketsByScope: cappedBuckets,
           ideOpenTabs: mergedTabs,
           ideActivePath: nextActivePath,
           ideContentByPath: { ...contentSplit.virtual, ...target.ideContentByPath },
@@ -425,10 +434,12 @@ export function createIdeWorkspaceSlice<T extends IdeWorkspaceSliceHost>(
         }
         const bucket = s.ideBucketsByScope[scopeId] ?? emptyBucket()
         return {
-          ideBucketsByScope: {
-            ...s.ideBucketsByScope,
-            [scopeId]: { ...bucket, ideExpandedDirs: { ...bucket.ideExpandedDirs, ...expandedPatch } },
-          },
+          ideBucketsByScope: upsertRecordWithLru(
+            s.ideBucketsByScope,
+            scopeId,
+            { ...bucket, ideExpandedDirs: { ...bucket.ideExpandedDirs, ...expandedPatch } },
+            MAX_IDE_SCOPE_BUCKETS,
+          ),
         } as Partial<T>
       })
       return prefixes

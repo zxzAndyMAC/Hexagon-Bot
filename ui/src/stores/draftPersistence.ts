@@ -195,6 +195,41 @@ function mergeHydratedDraftAttachments(
   return { merged, toRevoke, droppedInFlight }
 }
 
+function isSamePersistedQueuedList(
+  a: readonly PersistedQueuedMessageCompat[] | undefined,
+  b: readonly PersistedQueuedMessageCompat[] | undefined,
+): boolean {
+  const listA = a ?? []
+  const listB = b ?? []
+  if (listA.length !== listB.length) return false
+  for (let i = 0; i < listA.length; i += 1) {
+    const x = listA[i]
+    const y = listB[i]
+    if (x.id !== y.id || x.text !== y.text) return false
+    const mx = x.mentions ?? []
+    const my = y.mentions ?? []
+    if (mx.length !== my.length) return false
+    for (let j = 0; j < mx.length; j += 1) {
+      if (mx[j] !== my[j]) return false
+    }
+  }
+  return true
+}
+
+function isSameDraftConflictContent(
+  conflict: DraftConflictV45,
+  text: string,
+  stashedText: string | null,
+  queuedMessages: readonly PersistedQueuedMessageCompat[],
+): boolean {
+  if ((conflict.server_text ?? '') !== text) return false
+  if ((conflict.server_stashed_text ?? '') !== (stashedText ?? '')) return false
+  if (conflict.server_queued_messages !== undefined) {
+    return isSamePersistedQueuedList(conflict.server_queued_messages, queuedMessages)
+  }
+  return queuedMessages.length === 0
+}
+
 export function createDraftPersistenceHandlers<T extends W3Slice & W3SliceHost>(
   set: (partial: Partial<T> | ((state: T) => Partial<T>)) => void,
   get: () => T,
@@ -313,15 +348,20 @@ export function createDraftPersistenceHandlers<T extends W3Slice & W3SliceHost>(
           const conflictV45 = res.conflict as DraftConflictV45
           const serverRev = conflictV45.server_revision ?? 0
           const serverWriter = conflictV45.server_writer_window_id ?? ''
+          const isOwnOrDaemonWriter = !serverWriter || serverWriter === selfWindowId
           const serverIsEmptyTombstone =
             !(conflictV45.server_text ?? '').trim() &&
             !(conflictV45.server_stashed_text ?? '').trim() &&
             !(conflictV45.server_queued_messages?.length)
-          const isOwnOrDaemonEmptyTombstone =
-            serverIsEmptyTombstone && (!serverWriter || serverWriter === selfWindowId)
-          // INV-V47-TAIL-01: When flushing an empty tombstone and server is already empty,
-          // silently converge without surfacing a conflict banner (never clobbering newly typed text).
-          if (serverIsEmptyTombstone && isEmptyLocalSave) {
+          const isIdenticalContent = isSameDraftConflictContent(
+            conflictV45,
+            text,
+            stashedText,
+            queuedMessages,
+          )
+          // INV-V47-TAIL-01 + INV-V47F6-01: Silently converge when server is already empty for an empty save,
+          // OR when same-window / daemon-retire conflict already has identical draft & queue content.
+          if ((serverIsEmptyTombstone && isEmptyLocalSave) || (isOwnOrDaemonWriter && isIdenticalContent)) {
             forceEmptyClearSessions.delete(sid)
             tombstoneRebased.delete(sid)
             unsyncedSessions.delete(sid)
@@ -346,7 +386,9 @@ export function createDraftPersistenceHandlers<T extends W3Slice & W3SliceHost>(
             resaveQueued.add(sid)
             return
           }
-          if (isOwnOrDaemonEmptyTombstone && serverRev !== baseRevision && !tombstoneRebased.has(sid)) {
+          // Single-rebase same-window or daemon-retire revision drift while preserving DraftConflictMergeBar
+          // strictly for genuine cross-window conflicts (`serverWriter !== '' && serverWriter !== selfWindowId`).
+          if (isOwnOrDaemonWriter && serverRev !== baseRevision && !tombstoneRebased.has(sid)) {
             tombstoneRebased.add(sid)
             setRevision(sid, serverRev)
             setConflict(sid, null)
@@ -551,19 +593,39 @@ export function createDraftPersistenceHandlers<T extends W3Slice & W3SliceHost>(
       while (inFlightSave.has(sid)) { resaveQueued.delete(sid); await inFlightSave.get(sid)?.catch(() => {}) }
     },
     cancelPendingDraftSaveForRetire: async (sid: SessionId) => {
-      clearTimer(sid); resaveQueued.delete(sid)
-      if (get().client.mode === 'demo') return
-      bumpDirty(sid)
-      bumpSaveGen(sid)
-      while (inFlightSave.has(sid)) { resaveQueued.delete(sid); await inFlightSave.get(sid)?.catch(() => {}) }
+      if (get().client.mode === 'demo') {
+        clearTimer(sid)
+        resaveQueued.delete(sid)
+        return
+      }
+      // INV-V47F6-01: NEVER call bumpSaveGen(sid) early or drop resaveQueued/in-flight res.revision.
+      // Let any in-flight save finish and flush dirty queued items to server before SendMessage(retire_queued_item_id).
+      const client = get().client
+      for (let pass = 0; pass < 4; pass += 1) {
+        if (get().client !== client) return
+        if (inFlightSave.has(sid)) {
+          await inFlightSave.get(sid)?.catch(() => {})
+          continue
+        }
+        if (timers.has(sid) || resaveQueued.has(sid) || unsyncedSessions.has(sid)) {
+          if (get().draftConflictBySession[sid] || readDraft(sid).warning) break
+          resaveQueued.delete(sid)
+          await dispatchSave(sid)
+          if (unsyncedSessions.has(sid) && !resaveQueued.has(sid) && !inFlightSave.has(sid)) break
+          continue
+        }
+        break
+      }
     },
-    onQueuedItemRetiredBySend: (sid: SessionId, _retiredItemId: string) => {
+    onQueuedItemRetiredBySend: (sid: SessionId, _retiredItemId: string, preRetireRev?: SafeU64) => {
       clearTimer(sid); resaveQueued.delete(sid); unsyncedSessions.delete(sid); tombstoneRebased.delete(sid)
       bumpDirty(sid); bumpSaveGen(sid); bumpEpoch(sid)
       if ((get().queuedMessagesBySession[sid]?.length ?? 0) === 0) {
         serverHadQueuedSessions.delete(sid)
       }
-      const nextRev = (get().draftRevisionBySession[sid] ?? 0) + 1
+      const curRev = get().draftRevisionBySession[sid] ?? 0
+      const baseRev = preRetireRev ?? curRev
+      const nextRev = Math.max(curRev, baseRev + 1)
       setRevision(sid, nextRev)
       setConflict(sid, null)
     },
@@ -621,11 +683,20 @@ export function createDraftPersistenceHandlers<T extends W3Slice & W3SliceHost>(
       // Echo filter: ignore updates originated by this window so cursor never jumps.
       if (delta.writer_window_id && delta.writer_window_id === selfWindowId) {
         if (delta.revision != null) setRevision(sid, Math.max(currentRev, delta.revision))
+        setConflict(sid, null)
         return
       }
-      // Skip self-emitted `retire_draft` echo whose revision was already advanced locally.
-      if (delta.revision != null && delta.revision === currentRev && !delta.writer_window_id && !delta.cleared) {
-        return
+      // Daemon-retire or same-window echo with empty `writer_window_id`:
+      // monotonically sync revision without triggering false conflict or clobbering active typing.
+      if (!delta.writer_window_id && !delta.cleared) {
+        if (
+          (delta.revision != null && delta.revision === currentRev) ||
+          get().isQueueDispatchInFlight(sid) ||
+          pendingUserSendSessions.has(sid)
+        ) {
+          if (delta.revision != null) setRevision(sid, Math.max(currentRev, delta.revision))
+          return
+        }
       }
       // Server-side post-send retirement (`cleared === true && !writer_window_id`):
       // advance revision monotonically without clearing active local typing, in-flight sends,
@@ -681,16 +752,30 @@ export function createDraftPersistenceHandlers<T extends W3Slice & W3SliceHost>(
         }
         return
       }
-      // Concurrent local edits exist: fetch latest server draft and surface non-destructive merge bar.
+      // Concurrent local edits exist: fetch latest server draft and surface non-destructive merge bar
+      // ONLY for genuine cross-window or divergent conflicts (converge silently on identical own/daemon writes).
       void client.query({ op: 'get_session_draft', session_id: sid }).then((res) => {
         if (get().client !== client || res.op !== 'session_draft') return
-        const serverDraft = res.draft ?? null
+        const serverDraft = (res.draft ?? null) as SessionDraftV45 | null
+        const serverRev = Math.max(serverDraft?.revision ?? 0, delta.revision ?? 0)
+        const serverWriter = serverDraft?.writer_window_id ?? delta.writer_window_id ?? ''
+        const isOwnOrDaemonWriter = !serverWriter || serverWriter === selfWindowId
+        const local = readDraft(sid)
+        const serverMatchesLocal =
+          (serverDraft?.text ?? '') === local.text &&
+          (serverDraft?.stashed_text ?? '') === (local.stashedText ?? '') &&
+          isSamePersistedQueuedList(serverDraft?.queued_messages, local.queuedMessages)
+        if (isOwnOrDaemonWriter && serverMatchesLocal) {
+          setRevision(sid, Math.max(get().draftRevisionBySession[sid] ?? 0, serverRev))
+          setConflict(sid, null)
+          return
+        }
         setConflict(sid, {
           session_id: sid,
-          server_revision: Math.max(serverDraft?.revision ?? 0, delta.revision ?? 0),
+          server_revision: serverRev,
           server_text: serverDraft?.text ?? '',
           server_stashed_text: serverDraft?.stashed_text ?? null,
-          server_writer_window_id: serverDraft?.writer_window_id ?? delta.writer_window_id ?? '',
+          server_writer_window_id: serverWriter,
           server_updated_at_ms: serverDraft?.updated_at_ms ?? delta.updated_at_ms ?? Date.now(),
         })
       }).catch(() => {})

@@ -22,6 +22,11 @@ import { nextW3CommandId } from './storage'
 import type { MediaAssetsSlice, W3Slice, W3SliceHost } from './w3Types'
 
 const MAX_CACHED_BLOB_URLS = 48
+export const MAX_CACHED_PREVIEW_BLOB_URLS = 16 as const
+
+export interface MediaAssetsV47Extensions {
+  clearPreviewBlobUrls: () => void
+}
 
 const BASE64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
 
@@ -81,7 +86,7 @@ function mapPickedToRichAttachment(item: DesktopPickedAttachment): RichComposerA
 export function createMediaAssetsSlice<T extends W3Slice & W3SliceHost>(
   set: (partial: Partial<T> | ((state: T) => Partial<T>)) => void,
   get: () => T,
-): MediaAssetsSlice {
+): MediaAssetsSlice & MediaAssetsV47Extensions {
   const inFlightAvatars = new Map<Sha256Hex, Promise<string | null>>()
   const inFlightPreviews = new Map<Sha256Hex, Promise<string | null>>()
   const avatarLruOrder: Sha256Hex[] = []
@@ -119,7 +124,7 @@ export function createMediaAssetsSlice<T extends W3Slice & W3SliceHost>(
     if (existingIdx >= 0) previewLruOrder.splice(existingIdx, 1)
     previewLruOrder.push(hash)
     const evicted: Sha256Hex[] = []
-    while (previewLruOrder.length > MAX_CACHED_BLOB_URLS) {
+    while (previewLruOrder.length > MAX_CACHED_PREVIEW_BLOB_URLS) {
       const oldest = previewLruOrder.shift()
       if (oldest) evicted.push(oldest)
     }
@@ -295,6 +300,18 @@ export function createMediaAssetsSlice<T extends W3Slice & W3SliceHost>(
         delete next[avatarHash]
         return { avatarBlobUrlsByHash: next } as Partial<T>
       })
+    },
+
+    clearPreviewBlobUrls: () => {
+      const state = get()
+      inFlightPreviews.clear()
+      for (const url of Object.values(state.previewBlobUrlsByHash)) {
+        revokeTrackedObjectUrl(url)
+      }
+      previewLruOrder.length = 0
+      if (Object.keys(state.previewBlobUrlsByHash).length > 0) {
+        set({ previewBlobUrlsByHash: {} } as Partial<T>)
+      }
     },
 
     revokeAllMediaUrls: () => {

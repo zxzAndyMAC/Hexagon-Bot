@@ -66,6 +66,8 @@ export interface AskCollabSlice {
   questionBubbleErrorById: Record<UuidV7, ProtocolError | null>
 
   refreshAskWizards: (sessionId: SessionId, includeTerminal?: boolean) => Promise<AskWizardView[]>
+  refreshAllAskWizards: (sessionIds: readonly SessionId[], includeTerminal?: boolean) => Promise<AskWizardView[]>
+  pruneTerminalAskWizards: (keepSessionId?: SessionId | null) => void
   setAskWizardStep: (wizardId: UuidV7, stepIndex: number) => void
   updateAskWizardDraft: (wizardId: UuidV7, answer: AskWizardDraftAnswer) => void
   saveAskWizardDraft: (wizardId: UuidV7) => Promise<AskWizardView | null>
@@ -91,6 +93,8 @@ export interface AskCollabSlice {
 export interface AskCollabSliceHost extends AskCollabSlice {
   client: HexClient
   pushToast: (t: { tone: 'info' | 'ok' | 'err'; text: string; code?: string }) => number
+  refreshNeedsYou?: (workspaceScopeId?: string | null) => Promise<void>
+  refreshSessionSnapshot?: (sessionId: SessionId) => Promise<unknown>
 }
 
 function seedMissingDrafts(
@@ -261,6 +265,64 @@ export function createAskCollabSlice<T extends AskCollabSliceHost>(
       }
     },
 
+    refreshAllAskWizards: async (sessionIds, includeTerminal = true) => {
+      const uniqueIds = [...new Set(sessionIds.filter((id): id is SessionId => Boolean(id && id.trim())))]
+      if (uniqueIds.length === 0) return []
+      const settled = await Promise.allSettled(
+        uniqueIds.map((sid) => get().refreshAskWizards(sid, includeTerminal)),
+      )
+      const merged: AskWizardView[] = []
+      const seen = new Set<UuidV7>()
+      for (const item of settled) {
+        if (item.status !== 'fulfilled') continue
+        for (const w of item.value) {
+          if (seen.has(w.wizard_id)) continue
+          seen.add(w.wizard_id)
+          merged.push(w)
+        }
+      }
+      return merged
+    },
+
+    pruneTerminalAskWizards: (keepSessionId = null) => {
+      set((s) => {
+        const dropIds = new Set<UuidV7>()
+        for (const [id, w] of Object.entries(s.askWizardsById)) {
+          const st = w.state ?? 'pending'
+          if ((st === 'submitted' || st === 'cancelled') && (!keepSessionId || w.session_id !== keepSessionId)) {
+            dropIds.add(id)
+          }
+        }
+        if (dropIds.size === 0) return s
+        const nextById = { ...s.askWizardsById }
+        const nextSteps = { ...s.askWizardStepById }
+        const nextErrors = { ...s.askWizardErrorById }
+        for (const id of dropIds) {
+          delete nextById[id]
+          delete nextSteps[id]
+          delete nextErrors[id]
+        }
+        const nextDrafts: Record<string, AskWizardDraftAnswer> = {}
+        for (const [k, v] of Object.entries(s.askWizardDraftsByKey)) {
+          const sep = k.indexOf('::')
+          const wid = sep > 0 ? k.slice(0, sep) : ''
+          if (!dropIds.has(wid)) nextDrafts[k] = v
+        }
+        const nextIdsBySession: Record<SessionId, UuidV7[]> = {}
+        for (const [sid, ids] of Object.entries(s.askWizardIdsBySession)) {
+          const kept = ids.filter((id) => !dropIds.has(id))
+          if (kept.length > 0) nextIdsBySession[sid] = kept
+        }
+        return {
+          askWizardsById: nextById,
+          askWizardIdsBySession: nextIdsBySession,
+          askWizardDraftsByKey: nextDrafts,
+          askWizardStepById: nextSteps,
+          askWizardErrorById: nextErrors,
+        } as Partial<T>
+      })
+    },
+
     setAskWizardStep: (wizardId, stepIndex) => {
       const wizard = get().askWizardsById[wizardId]
       const maxIdx = Math.max(0, (wizard?.questions.length ?? 1) - 1)
@@ -358,6 +420,9 @@ export function createAskCollabSlice<T extends AskCollabSliceHost>(
             askWizardsById: { ...s.askWizardsById, [wizardId]: res.wizard },
             askWizardErrorById: { ...s.askWizardErrorById, [wizardId]: null },
           }) as Partial<T>)
+          const targetSid = res.wizard.session_id || wizard.session_id
+          void get().refreshNeedsYou?.(null)
+          if (targetSid) void get().refreshSessionSnapshot?.(targetSid)
           return res.wizard
         }
         return null
@@ -385,10 +450,14 @@ export function createAskCollabSlice<T extends AskCollabSliceHost>(
         const res = await client.command({ op: 'cancel_ask_wizard', wizard_id: wizardId })
         if (get().client !== client) return null
         if (res.op === 'ask_wizard_updated') {
+          const fallbackSid = get().askWizardsById[wizardId]?.session_id
           set((s) => ({
             askWizardsById: { ...s.askWizardsById, [wizardId]: res.wizard },
             askWizardErrorById: { ...s.askWizardErrorById, [wizardId]: null },
           }) as Partial<T>)
+          const targetSid = res.wizard.session_id || fallbackSid
+          void get().refreshNeedsYou?.(null)
+          if (targetSid) void get().refreshSessionSnapshot?.(targetSid)
           return res.wizard
         }
         return null

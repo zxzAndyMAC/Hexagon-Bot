@@ -25,6 +25,10 @@ import {
 } from '@hexagon/protocol-ts'
 import { formatProtocolErrorMessage } from '@/lib/formatProtocolError'
 import { normalizeProtocolError, type HexClient } from '@/transport/client'
+import { upsertRecordWithLru } from './streamDeltaCoalescer'
+
+export const MAX_REPO_MAP_SCOPES = 2 as const
+export const MAX_LSP_CACHE_ENTRIES = 48 as const
 
 export const EMPTY_LSP_LOCATIONS: readonly LspLocation[] = Object.freeze([])
 export const EMPTY_LSP_INSTANCES: readonly LspInstanceSummary[] = Object.freeze([])
@@ -293,7 +297,7 @@ export function createCodeIntelPulseSlice<T extends CodeIntelPulseSliceHost>(
         if (!isFresh(busyKey, seq, client)) return null
         if (res.op !== 'lsp_hover_result') return null
         set((s) => ({
-          lspHoverByKey: { ...s.lspHoverByKey, [posKey]: res.result },
+          lspHoverByKey: upsertRecordWithLru(s.lspHoverByKey, posKey, res.result, MAX_LSP_CACHE_ENTRIES),
           codeIntelError: null,
         }) as Partial<T>)
         return res.result
@@ -326,7 +330,12 @@ export function createCodeIntelPulseSlice<T extends CodeIntelPulseSliceHost>(
         if (res.op !== 'lsp_locations') return []
         const locations = res.locations ?? []
         set((s) => ({
-          lspDefinitionByKey: { ...s.lspDefinitionByKey, [posKey]: locations },
+          lspDefinitionByKey: upsertRecordWithLru(
+            s.lspDefinitionByKey,
+            posKey,
+            locations,
+            MAX_LSP_CACHE_ENTRIES,
+          ),
           codeIntelError: null,
         }) as Partial<T>)
         return locations
@@ -360,11 +369,18 @@ export function createCodeIntelPulseSlice<T extends CodeIntelPulseSliceHost>(
         if (res.op !== 'lsp_locations') return []
         const locations = res.locations ?? []
         set((s) => ({
-          lspReferencesByKey: { ...s.lspReferencesByKey, [posKey]: locations },
-          lspReferencesTruncatedByKey: {
-            ...s.lspReferencesTruncatedByKey,
-            [posKey]: Boolean(res.truncated),
-          },
+          lspReferencesByKey: upsertRecordWithLru(
+            s.lspReferencesByKey,
+            posKey,
+            locations,
+            MAX_LSP_CACHE_ENTRIES,
+          ),
+          lspReferencesTruncatedByKey: upsertRecordWithLru(
+            s.lspReferencesTruncatedByKey,
+            posKey,
+            Boolean(res.truncated),
+            MAX_LSP_CACHE_ENTRIES,
+          ),
           codeIntelError: null,
         }) as Partial<T>)
         return locations
@@ -418,8 +434,18 @@ export function createCodeIntelPulseSlice<T extends CodeIntelPulseSliceHost>(
         if (!isFresh(busyKey, seq, client)) return null
         if (res.op !== 'repo_map_snapshot') return null
         set((s) => ({
-          repoMapByScope: { ...s.repoMapByScope, [scopeId]: res.snapshot },
-          repoMapErrorByScope: { ...s.repoMapErrorByScope, [scopeId]: null },
+          repoMapByScope: upsertRecordWithLru(
+            s.repoMapByScope,
+            scopeId,
+            res.snapshot,
+            MAX_REPO_MAP_SCOPES,
+          ),
+          repoMapErrorByScope: upsertRecordWithLru(
+            s.repoMapErrorByScope,
+            scopeId,
+            null,
+            MAX_REPO_MAP_SCOPES,
+          ),
           codeIntelError: null,
         }) as Partial<T>)
         return res.snapshot

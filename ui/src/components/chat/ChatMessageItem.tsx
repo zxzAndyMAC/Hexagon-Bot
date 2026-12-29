@@ -20,6 +20,7 @@ import {
   isNonRetryableErrorCode,
   isStructuredSystemNoticeError,
   localizeAssistantRejectionText,
+  localizeSystemNoticeMessage,
   parseStructuredChatError,
   shouldSuppressSystemNoticeEntry,
   type StructuredErrorActionKind,
@@ -268,6 +269,10 @@ function SystemNoticeMessageItem({
       </div>
     )
   }
+  const localizedNoticeMessage = localizeSystemNoticeMessage(k.message, (id) => {
+    const resolved = botName(id)
+    return resolved && resolved !== id ? resolved : undefined
+  })
   return (
     <div
       role={k.severity === 'alert' ? 'alert' : 'status'}
@@ -275,7 +280,7 @@ function SystemNoticeMessageItem({
       data-turn-spacing={spacingKind}
       className={`w-full rounded-[var(--r-card)] bg-inset px-3 py-2 text-[12.5px] text-ink-2 ${spacingClass} ${highlightRing}`}
     >
-      {k.message}
+      {localizedNoticeMessage}
     </div>
   )
 }

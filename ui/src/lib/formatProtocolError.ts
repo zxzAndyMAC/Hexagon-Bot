@@ -84,6 +84,126 @@ const BRANCH_NOT_FOUND_RE =
   /target\s+branch\s+does\s+not\s+exist|branch\s+[^\n]*does\s+not\s+exist|invalid\s+reference|pathspec\s+[^\n]*did\s+not\s+match/i
 const EXIT_CODE_RE = /exit(?:ed)?(?:\s+with)?(?:\s+(?:status|code))?\s*[:=]?\s*(-?\d+)/i
 const WORKSPACE_ACTION_FAILED_RE = /workspace\s+action\s+denied\s+or\s+failed/i
+const GROUP_DISPATCH_TO_RE = /^group\s+dispatch\s+to\s+(.+?)\.?$/i
+const FYI_NOTICE_RE = /^\[FYI\]\s*(?:\[([^\]]+)\]\s*)?(.+)$/is
+const RAW_UUID_PREFIX_RE = /^(?:[0-9a-f]{6,}(?:-[0-9a-f]{2,})+|[0-9a-f]{6,}-(?:\.{2,3}|…))$/i
+const NATIVE_WORKSPACE_EDIT_RE = /^native\s+workspace\s+edit(?:\s*[:：\-—]\s*(.*))?$/i
+const NATIVE_WORKSPACE_COMMAND_RE = /^native\s+workspace\s+command(?:\s*[:：\-—]\s*(.*))?$/i
+const REUSED_SESSION_GRANT_RE = /^reused\s+approved\s+session\s+grant(?:\s*[:：\-—]\s*(.*))?$/i
+
+const EXEC_VERIFY_NOT_FOUND_RE =
+  /(?:executable(?:\s+file)?|binary|file|path)\s+(?:does\s+not\s+exist|not\s+found|missing)|no\s+such\s+file\s+or\s+directory|\benoent\b/i
+const EXEC_VERIFY_SYMLINK_RE =
+  /\bsymlink\b|symbolic\s+link|non-?canonical|canonical\s+path|\/private\/tmp/i
+const EXEC_VERIFY_NOT_EXEC_RE =
+  /not\s+(?:an?\s+)?executable|not\s+a\s+regular\s+file|lacks?\s+execute\s+permission|is\s+a\s+directory/i
+const EXEC_VERIFY_PERMS_BROAD_RE =
+  /(?:world|group)[-\s]?writable|permissions?\s+(?:are\s+)?(?:too\s+|overly\s+)?broad|unsafe\s+permissions/i
+const EXEC_VERIFY_SHA_MISMATCH_RE =
+  /(?:sha-?256|digest|checksum|hash)\s+(?:mismatch|does\s+not\s+match|verification\s+failed)/i
+
+const TOOL_ACTION_NAME_KEYS: Readonly<Record<string, string>> = {
+  native_permission_denied: 'toolCard.nativePermissionDeniedLabel',
+  native_write: 'toolCard.actionWriteFile',
+  write_file: 'toolCard.actionWriteFile',
+  native_command: 'toolCard.actionRunCommand',
+  run_shell: 'toolCard.actionRunCommand',
+  apply_patch: 'toolCard.actionApplyPatch',
+  mcp_invoke: 'toolCard.actionMcpInvoke',
+}
+
+/** Strips trailing `[call_id/gen]` / `[sha256:.../gen]` metadata and leading `edit`/`write` verb from targets. */
+export function cleanAffectedTargetSummary(raw: string): string {
+  return raw
+    .trim()
+    .replace(/(?:\s*\[[^\]]*\])+\s*$/, '')
+    .replace(/^(?:edit|write)\s+/i, '')
+    .trim()
+}
+
+/** Maps raw tool identifiers (`native_write`, `native_command`, `apply_patch`, `run_shell`, `mcp_invoke`) to localized action verbs. */
+export function localizeToolActionName(toolName: string): string {
+  const key = TOOL_ACTION_NAME_KEYS[toolName.trim()]
+  return key ? i18n.t(key) : toolName
+}
+
+function localizePatrolFragment(raw: string): string {
+  switch (raw.trim().toLowerCase()) {
+    case 'review project rules':
+      return i18n.t('needsYou.patrolReviewProjectRulesTitle')
+    case 'the selected project has no saved rules.':
+    case 'the selected project has no saved rules':
+      return i18n.t('needsYou.patrolReviewProjectRulesSummary')
+    case 'review workspace selection':
+      return i18n.t('needsYou.patrolReviewWorkspaceTitle')
+    case 'this bot has no default workspace.':
+    case 'this bot has no default workspace':
+      return i18n.t('needsYou.patrolReviewWorkspaceSummary')
+    default:
+      return raw.trim()
+  }
+}
+
+/** Localizes non-error system notices (e.g. `"Group dispatch to <name>"`, `"[FYI] ..."` patrol notices) across all 7 locales. */
+export function localizeSystemNoticeMessage(
+  rawMessage: string,
+  resolveBotName?: (botId: string) => string | undefined,
+): string {
+  const trimmed = rawMessage.trim()
+  if (!trimmed) return rawMessage
+
+  const dispatchMatch = GROUP_DISPATCH_TO_RE.exec(trimmed)
+  if (dispatchMatch) {
+    return i18n.t('chat.systemNoticeGroupDispatch', { name: dispatchMatch[1].trim() })
+  }
+
+  const fyiMatch = FYI_NOTICE_RE.exec(trimmed)
+  if (fyiMatch) {
+    const rawTag = fyiMatch[1]?.trim() ?? ''
+    const rawBody = fyiMatch[2].trim()
+    let botLabel = ''
+    if (rawTag) {
+      const resolved = resolveBotName?.(rawTag)?.trim()
+      if (resolved && !RAW_UUID_PREFIX_RE.test(resolved)) {
+        botLabel = resolved
+      } else if (!RAW_UUID_PREFIX_RE.test(rawTag)) {
+        botLabel = rawTag
+      }
+    }
+    const colonIdx = rawBody.indexOf(':')
+    const localizedBody =
+      colonIdx > 0
+        ? `${localizePatrolFragment(rawBody.slice(0, colonIdx))}：${localizePatrolFragment(rawBody.slice(colonIdx + 1))}`
+        : localizePatrolFragment(rawBody)
+    const prefix = i18n.t('chat.systemNoticeFyiPrefix')
+    return botLabel ? `${prefix} · ${botLabel} · ${localizedBody}` : `${prefix} · ${localizedBody}`
+  }
+
+  const patrolMapped = localizePatrolFragment(trimmed)
+  return patrolMapped !== trimmed ? patrolMapped : rawMessage
+}
+
+/** Maps backend `ExecVerifyError` diagnostics into clear idiomatic 7-locale messages. */
+export function matchExecVerifyErrorMessage(raw: string): string | null {
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  if (EXEC_VERIFY_NOT_FOUND_RE.test(trimmed)) {
+    return i18n.t('tier0Manifest.errors.execNotFound')
+  }
+  if (EXEC_VERIFY_SYMLINK_RE.test(trimmed)) {
+    return i18n.t('tier0Manifest.errors.execSymlinkOrNonCanonical')
+  }
+  if (EXEC_VERIFY_PERMS_BROAD_RE.test(trimmed)) {
+    return i18n.t('tier0Manifest.errors.execPermissionsTooBroad')
+  }
+  if (EXEC_VERIFY_NOT_EXEC_RE.test(trimmed)) {
+    return i18n.t('tier0Manifest.errors.execNotExecutable')
+  }
+  if (EXEC_VERIFY_SHA_MISMATCH_RE.test(trimmed)) {
+    return i18n.t('tier0Manifest.errors.execSha256Mismatch')
+  }
+  return null
+}
 
 /** Strips raw JSON-RPC `-32xxx` codes from user-facing error or tool receipt text (INV-V47-TAIL-06). */
 export function stripJsonRpcErrorCode(raw: string): string {
@@ -118,6 +238,24 @@ export function localizeToolReceiptSummary(
   }
   if (cleaned === 'User denied tool execution') {
     return i18n.t('toolCard.rejectedByUser')
+  }
+  const nativeEditMatch = NATIVE_WORKSPACE_EDIT_RE.exec(cleaned)
+  if (nativeEditMatch) {
+    const suffix = nativeEditMatch[1] ? cleanAffectedTargetSummary(nativeEditMatch[1]) : ''
+    const base = i18n.t('toolCard.summaryNativeWorkspaceEdit')
+    return suffix ? `${base} · ${suffix}` : base
+  }
+  const nativeCmdMatch = NATIVE_WORKSPACE_COMMAND_RE.exec(cleaned)
+  if (nativeCmdMatch) {
+    const suffix = nativeCmdMatch[1] ? cleanAffectedTargetSummary(nativeCmdMatch[1]) : ''
+    const base = i18n.t('toolCard.summaryNativeWorkspaceCommand')
+    return suffix ? `${base} · ${suffix}` : base
+  }
+  const reusedGrantMatch = REUSED_SESSION_GRANT_RE.exec(cleaned)
+  if (reusedGrantMatch) {
+    const suffix = reusedGrantMatch[1] ? cleanAffectedTargetSummary(reusedGrantMatch[1]) : ''
+    const base = i18n.t('toolCard.summaryReusedSessionGrant')
+    return suffix ? `${base} · ${suffix}` : base
   }
   if (WORKSPACE_ACTION_FAILED_RE.test(cleaned)) {
     return i18n.t('toolCard.commandExecutionFailed')
@@ -804,6 +942,18 @@ export function parseStructuredChatError(input: {
 
   const sanitizedMessage = stripJsonRpcErrorCode(message)
   if (code === 'validation_failed') {
+    const execVerifyMsg = matchExecVerifyErrorMessage(combined)
+    if (execVerifyMsg) {
+      return {
+        category: 'generic',
+        title: execVerifyMsg,
+        reason: '',
+        primaryAction: null,
+        secondaryAction: null,
+        rawCode: code,
+        rawDetails,
+      }
+    }
     const localizedTitle = i18n.t('errors.validationFailed')
     const hasHumanDetail = Boolean(
       sanitizedMessage && !BARE_ENUM_RE.test(sanitizedMessage) && sanitizedMessage !== localizedTitle,
@@ -979,11 +1129,25 @@ export function formatProtocolErrorMessage(error: ProtocolError): string {
     return i18n.t('errors.browserSessionClosed')
   }
 
+  const execVerifyToast = matchExecVerifyErrorMessage(raw)
+  if (execVerifyToast) {
+    return execVerifyToast
+  }
+
   switch (error.code) {
     case 'unauthorized':
       return i18n.t('errors.unauthorized')
-    case 'validation_failed':
-      return i18n.t('errors.validationFailed')
+    case 'validation_failed': {
+      const trimmed = stripJsonRpcErrorCode(error.message ?? '')
+      const looksLikeRawEnumOrJargon =
+        !trimmed ||
+        BARE_ENUM_RE.test(trimmed) ||
+        /^[A-Za-z0-9_.-]+$/.test(trimmed) ||
+        /\b(ValidationFailed|Unauthorized|SharedCheckout|QuotaExhausted|RateLimited|NotFound|BackendUnavailable|UnknownSideEffect|SecretRedactionBlocked|Unsupported|InvalidFrame|MaxBotHopsReached|unknown_side_effect_in_flight|validation_failed|unauthorized|secret_redaction_blocked|max_bot_hops_reached)\b/.test(
+          trimmed,
+        )
+      return looksLikeRawEnumOrJargon ? i18n.t('errors.validationFailed') : trimmed
+    }
     case 'conflict': {
       const conflictKey = matchServiceConflictKey(raw)
       return i18n.t(conflictKey ?? 'errors.conflict')

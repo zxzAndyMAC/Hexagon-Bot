@@ -311,7 +311,9 @@
     "split1x2": "左右双栏（1×2）",
     "split1x3": "三栏并排（1×3）",
     "split2x2": "四宫格（2×2）",
-    "outsideWorkspacePathBadge": "工作区外路径"
+    "outsideWorkspacePathBadge": "工作区外路径",
+    "systemNoticeGroupDispatch": "已分派给 {{name}}",
+    "systemNoticeFyiPrefix": "提示"
   },
   "bots": {
     "composePlaceholder": "用一句话描述想要的 Bot 或协作群组…",
@@ -1926,7 +1928,14 @@
     "nativePermissionDeniedLabel": "权限拦截",
     "executionFailed": "执行失败",
     "executionFailedExitCode": "执行失败（退出码 {{code}}）",
-    "commandExecutionFailed": "命令已获批准，但在执行过程中失败。"
+    "commandExecutionFailed": "命令已获批准，但在执行过程中失败。",
+    "actionWriteFile": "写入文件",
+    "actionRunCommand": "执行命令",
+    "actionApplyPatch": "应用补丁",
+    "actionMcpInvoke": "调用 MCP 工具",
+    "summaryNativeWorkspaceEdit": "工作区文件编辑",
+    "summaryNativeWorkspaceCommand": "工作区命令执行",
+    "summaryReusedSessionGrant": "沿用本会话已批准授权"
   },
   "shell": {
     "nativePromptWaiting": "正在等待系统确认…",
@@ -2834,7 +2843,12 @@
       "invalid_env_allowlist": "环境变量白名单仅允许 LANG 与 LC_ALL。",
       "invalid_session_id_regex": "会话 ID 规则必须是安全的锚定字符类，如 ^[A-Za-z0-9_-]+$。",
       "invalid_transcript_glob": "记录文件匹配必须是安全的工作区相对路径，不能包含 '..'。",
-      "payload_too_large": "CLI 适配器配置超出允许的最大大小。"
+      "payload_too_large": "CLI 适配器配置超出允许的最大大小。",
+      "execNotFound": "找不到该可执行文件，请确认文件已存在于本机路径后再保存。",
+      "execSymlinkOrNonCanonical": "该路径包含符号链接或非规范路径（例如 macOS 上请将 /tmp 改写为 /private/tmp），请填写实际规范路径后重试。",
+      "execNotExecutable": "目标路径不是可执行文件或缺少执行权限，请检查文件类型与权限后重试。",
+      "execPermissionsTooBroad": "该可执行文件权限过于宽松（允许组或其他用户写入），请收紧权限后再保存。",
+      "execSha256Mismatch": "可执行文件的 SHA-256 校验和不匹配，请核对摘要或留空以自动锁定。"
     },
     "binSha256Label": "二进制 SHA-256（可选）",
     "binSha256Placeholder": "留空将在保存时自动校验并锁定摘要",

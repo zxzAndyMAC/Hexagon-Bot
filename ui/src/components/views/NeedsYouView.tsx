@@ -7,7 +7,13 @@ import { useTranslation } from 'react-i18next'
 import type { NeedsYouDecision, NeedsYouEntry, ToolApprovalResolution } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
 import { readableWorkspaceName } from '@/lib/workspaceScope'
-import { localizeDaemonPromptText, parseOptionRecommendedLabel } from '@/lib/formatProtocolError'
+import {
+  cleanAffectedTargetSummary,
+  localizeDaemonPromptText,
+  localizeToolActionName,
+  localizeToolReceiptSummary,
+  parseOptionRecommendedLabel,
+} from '@/lib/formatProtocolError'
 import { AskQuestionWizardCard, QuestionBubbleCard } from '@/components/chat/AskQuestionWizardCard'
 import { Icon } from '@/components/Icon'
 import { Button } from '@/components/ui/button'
@@ -75,20 +81,33 @@ export function NeedsYouView() {
   const setActiveView = useAppStore((s) => s.setActiveView)
   const questionBubblesById = useAppStore((s) => s.questionBubblesById)
   const askWizardsById = useAppStore((s) => s.askWizardsById)
-  const refreshAskWizards = useAppStore((s) => s.refreshAskWizards)
+  const refreshAllAskWizards = useAppStore((s) => s.refreshAllAskWizards)
   const refreshQuestionBubbles = useAppStore((s) => s.refreshQuestionBubbles)
 
   const [notesById, setNotesById] = useState<Record<string, string>>({})
   const [selectedOptionsById, setSelectedOptionsById] = useState<Record<string, string[]>>({})
   const [activeActionById, setActiveActionById] = useState<Record<string, string>>({})
 
+  const allKnownSessionIds = useMemo(() => {
+    const ids = new Set<string>()
+    if (activeSessionId) ids.add(activeSessionId)
+    for (const s of sessions) ids.add(s.session_id)
+    for (const sid of Object.keys(snapshots)) ids.add(sid)
+    return [...ids]
+  }, [activeSessionId, sessions, snapshots])
+
+  const allKnownSessionIdsKey = allKnownSessionIds.join(',')
+
   useEffect(() => {
     void refreshNeedsYou(null)
-    if (activeSessionId) {
-      void refreshAskWizards(activeSessionId, true)
-      void refreshQuestionBubbles(activeSessionId, false)
+    const ids = allKnownSessionIdsKey ? allKnownSessionIdsKey.split(',') : []
+    if (ids.length > 0) {
+      void refreshAllAskWizards(ids, true)
+      for (const sid of ids) {
+        void refreshQuestionBubbles(sid, false)
+      }
     }
-  }, [refreshNeedsYou, refreshAskWizards, refreshQuestionBubbles, activeSessionId])
+  }, [refreshNeedsYou, refreshAllAskWizards, refreshQuestionBubbles, allKnownSessionIdsKey])
 
   const pendingQuestionBubbles = useMemo(
     () =>
@@ -98,12 +117,36 @@ export function NeedsYouView() {
     [questionBubblesById],
   )
 
-  const expiredWizards = useMemo(
+  const expiredWizards = useMemo(() => {
+    const sorted = Object.values(askWizardsById)
+      .filter((w) => w.state === 'expired_to_needs_you')
+      .sort((a, b) => b.updated_at_ms - a.updated_at_ms)
+    const byNeedsYouId = new Set<string>()
+    const deduped = []
+    for (const w of sorted) {
+      const nyId = w.needs_you_item_id?.trim()
+      if (nyId) {
+        if (byNeedsYouId.has(nyId)) continue
+        byNeedsYouId.add(nyId)
+      }
+      deduped.push(w)
+    }
+    return deduped
+  }, [askWizardsById])
+
+  const expiredWizardNeedsYouIds = useMemo(
     () =>
-      Object.values(askWizardsById)
-        .filter((w) => w.state === 'expired_to_needs_you')
-        .sort((a, b) => b.updated_at_ms - a.updated_at_ms),
-    [askWizardsById],
+      new Set(
+        expiredWizards
+          .map((w) => w.needs_you_item_id?.trim())
+          .filter((id): id is string => Boolean(id)),
+      ),
+    [expiredWizards],
+  )
+
+  const visibleEntries = useMemo(
+    () => entries.filter((entry) => !expiredWizardNeedsYouIds.has(entry.item_id)),
+    [entries, expiredWizardNeedsYouIds],
   )
 
   const handleOpenBubbleParent = (parentSessionId: string) => {
@@ -140,6 +183,8 @@ export function NeedsYouView() {
     }
     const daemonMapped = localizeDaemonPromptText(raw, t)
     if (daemonMapped !== raw) return daemonMapped
+    const receiptMapped = localizeToolReceiptSummary(raw)
+    if (receiptMapped !== raw) return receiptMapped
     return localizePatrolText(raw)
   }
 
@@ -264,9 +309,11 @@ export function NeedsYouView() {
             variant="default"
             onClick={() => {
               void refreshNeedsYou(null)
-              if (activeSessionId) {
-                void refreshAskWizards(activeSessionId, true)
-                void refreshQuestionBubbles(activeSessionId, false)
+              if (allKnownSessionIds.length > 0) {
+                void refreshAllAskWizards(allKnownSessionIds, true)
+                for (const sid of allKnownSessionIds) {
+                  void refreshQuestionBubbles(sid, false)
+                }
               }
             }}
           >
@@ -295,21 +342,33 @@ export function NeedsYouView() {
             <h2 className="text-[13px] font-semibold text-ink">
               {t('askWizard.expiredSectionTitle', { count: expiredWizards.length })}
             </h2>
-            {expiredWizards.map((wiz) => (
-              <AskQuestionWizardCard key={wiz.wizard_id} wizard={wiz} surface="needs_you" />
-            ))}
+            {expiredWizards.map((wiz) => {
+              const isHighlighted = Boolean(
+                wiz.needs_you_item_id && highlightedNeedsYouId === wiz.needs_you_item_id,
+              )
+              return (
+                <div
+                  key={wiz.wizard_id}
+                  data-needs-you-wizard-item={wiz.needs_you_item_id ?? wiz.wizard_id}
+                  data-needs-you-highlighted={isHighlighted ? 'true' : undefined}
+                  className={isHighlighted ? 'rounded-[var(--r-card)] ring-2 ring-[var(--orange)]' : undefined}
+                >
+                  <AskQuestionWizardCard wizard={wiz} surface="needs_you" />
+                </div>
+              )
+            })}
           </div>
         )}
 
-        {entries.length === 0 && pendingQuestionBubbles.length === 0 && expiredWizards.length === 0 ? (
+        {visibleEntries.length === 0 && pendingQuestionBubbles.length === 0 && expiredWizards.length === 0 ? (
           <Empty
             icon="circle-check"
             title={t('needsYou.emptyTitle')}
             desc={t('needsYou.emptyDesc')}
           />
-        ) : entries.length > 0 ? (
+        ) : visibleEntries.length > 0 ? (
           <div className="flex flex-col gap-3">
-            {entries.map((entry) => {
+            {visibleEntries.map((entry) => {
               const activeAction = activeActionById[entry.item_id] ?? null
               const busy =
                 activeAction !== null ||
@@ -468,20 +527,29 @@ export function NeedsYouView() {
                     </div>
                   )}
 
-                  {entry.detail.kind === 'tool_approval' && (
-                    <div
-                      data-needs-you-tool-approval={entry.detail.approval_id}
-                      className="min-w-0 overflow-hidden rounded-[var(--r-sm)] bg-inset p-3 text-[12px] text-ink-2 ring-1 ring-line-soft"
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11.5px]">
-                        <span className="min-w-0 break-all font-semibold text-ink">{entry.detail.tool_name}</span>
-                        <Badge variant="line">{entry.detail.tier.toUpperCase()}</Badge>
+                  {entry.detail.kind === 'tool_approval' && (() => {
+                    const cleanTarget = cleanAffectedTargetSummary(entry.detail.target) || entry.detail.target
+                    return (
+                      <div
+                        data-needs-you-tool-approval={entry.detail.approval_id}
+                        className="min-w-0 overflow-hidden rounded-[var(--r-sm)] bg-inset p-3 text-[12px] text-ink-2 ring-1 ring-line-soft"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px]">
+                          <span className="min-w-0 break-all font-semibold text-ink">
+                            {localizeToolActionName(entry.detail.tool_name)}
+                          </span>
+                          <Badge variant="line">{entry.detail.tier.toUpperCase()}</Badge>
+                        </div>
+                        <div
+                          data-needs-you-tool-target
+                          className="mt-1 min-w-0 break-all font-mono text-[11px] text-ink-3"
+                          title={cleanTarget}
+                        >
+                          {cleanTarget}
+                        </div>
                       </div>
-                      <div className="mt-1 min-w-0 break-all font-mono text-[11px] text-ink-3" title={entry.detail.target}>
-                        {entry.detail.target}
-                      </div>
-                    </div>
-                  )}
+                    )
+                  })()}
 
                   {/* Optional Note (exact raw string preserved when non-empty, null when blank) */}
                   <NeedsYouNoteField

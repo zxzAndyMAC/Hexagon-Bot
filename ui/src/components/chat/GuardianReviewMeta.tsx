@@ -3,6 +3,7 @@
 // and honest source labeling (NEVER fabricates human authorization).
 import { useTranslation } from 'react-i18next'
 import type { GuardianReviewSource, GuardianVerdictKind } from '@hexagon/protocol-ts'
+import { localizeToolReceiptSummary } from '@/lib/formatProtocolError'
 import { Dot } from '@/components/ui/dot'
 
 export interface GuardianReviewMetaProps {
@@ -24,7 +25,8 @@ function sourceLabelKey(source: GuardianReviewSource): string {
 
 export function GuardianReviewMeta({ source, verdict, riskNote }: GuardianReviewMetaProps) {
   const { t } = useTranslation()
-  const trimmedNote = riskNote?.trim() ?? ''
+  const rawNote = riskNote?.trim() ?? ''
+  const trimmedNote = rawNote ? localizeToolReceiptSummary(rawNote) : ''
   if (!source && trimmedNote.length === 0) return null
 
   return (
