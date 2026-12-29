@@ -51,7 +51,7 @@ export function VisualOverlaySvgLayer({
   textLabel,
   onTextLabelConsumed,
   replayCursorIndex = null,
-  className = 'h-full w-full cursor-crosshair select-none',
+  className = 'h-full w-full cursor-crosshair select-none touch-none',
 }: VisualOverlaySvgLayerProps) {
   const { t } = useTranslation()
   const pickedElements = useAppStore((s) => s.pickedElements ?? EMPTY_PICKED_ELEMENTS)
@@ -64,10 +64,30 @@ export function VisualOverlaySvgLayer({
   const recordCursorKeyframe = useAppStore((s) => s.recordCursorKeyframe)
 
   const [draftPoints, setDraftPoints] = useState<BrushPoint[]>([])
+  const draftPointsRef = useRef<BrushPoint[]>([])
+  const activePointerIdRef = useRef<number | null>(null)
   const traceOriginMsRef = useRef<number | null>(null)
 
   const vw = Math.max(1, viewportWidth)
   const vh = Math.max(1, viewportHeight)
+  const svgClassName = className.includes('touch-none') ? className : `${className} touch-none`
+
+  const clearDraft = () => {
+    draftPointsRef.current = []
+    activePointerIdRef.current = null
+    setDraftPoints([])
+  }
+
+  const commitDraftStroke = (points: BrushPoint[]) => {
+    if (points.length < 2 || tool === 'select' || tool === 'text') return
+    const kind: BrushStrokeKind =
+      tool === 'freehand'
+        ? { kind: 'freehand' }
+        : tool === 'rectangle'
+          ? { kind: 'rectangle' }
+          : { kind: 'arrow' }
+    addBrushStroke({ kind, points }, { width: vw, height: vh })
+  }
 
   const toPermille = (e: ReactPointerEvent<SVGSVGElement>): BrushPoint => {
     const rect = e.currentTarget.getBoundingClientRect()
@@ -119,6 +139,13 @@ export function VisualOverlaySvgLayer({
       onTextLabelConsumed?.()
       return
     }
+    try {
+      e.currentTarget.setPointerCapture?.(e.pointerId)
+    } catch {
+      // Synthetic pointer events in test DOMs may omit an active pointer capture target.
+    }
+    activePointerIdRef.current = e.pointerId
+    draftPointsRef.current = [pt]
     setDraftPoints([pt])
   }
 
@@ -127,18 +154,25 @@ export function VisualOverlaySvgLayer({
     if (sessionId && frameId) {
       recordTraceSample(pt, 'move')
     }
-    if (draftPoints.length === 0 || tool === 'select' || tool === 'text') return
+    const cur = draftPointsRef.current
+    if (cur.length === 0 || tool === 'select' || tool === 'text') return
     if (tool === 'freehand') {
-      setDraftPoints((prev) => [...prev, pt])
+      const last = cur[cur.length - 1]
+      if (last && last.x_permille === pt.x_permille && last.y_permille === pt.y_permille) return
+      const next = [...cur, pt]
+      draftPointsRef.current = next
+      setDraftPoints(next)
     } else {
-      setDraftPoints((prev) => [prev[0], pt])
+      const next = [cur[0], pt]
+      draftPointsRef.current = next
+      setDraftPoints(next)
     }
   }
 
   const handlePointerUp = (e: ReactPointerEvent<SVGSVGElement>) => {
+    const pt = toPermille(e)
     if (sessionId && frameId) {
       // V43-TRACK-C (INV-V43-09): Always capture trailing cursor sample on pointerup so fast strokes have >= 2 samples.
-      const pt = toPermille(e)
       const now = Date.now()
       if (traceOriginMsRef.current === null) traceOriginMsRef.current = now
       const tMs = Math.max(0, now - traceOriginMsRef.current)
@@ -152,19 +186,38 @@ export function VisualOverlaySvgLayer({
         ...(targetRef !== undefined ? { target_ref_idx: targetRef } : {}),
       })
     }
-    if (draftPoints.length === 0 || tool === 'select' || tool === 'text') return
-    if ((tool === 'rectangle' || tool === 'arrow') && draftPoints.length < 2) {
-      setDraftPoints([])
-      return
+    const cur = draftPointsRef.current
+    const activePointerId = activePointerIdRef.current
+    clearDraft()
+    if (activePointerId !== null) {
+      try {
+        if (e.currentTarget.hasPointerCapture?.(activePointerId)) {
+          e.currentTarget.releasePointerCapture?.(activePointerId)
+        }
+      } catch {
+        // Ignore release failures on synthetic events.
+      }
     }
-    const kind: BrushStrokeKind =
+    if (cur.length === 0 || tool === 'select' || tool === 'text') return
+    const last = cur[cur.length - 1]
+    const finalPoints =
       tool === 'freehand'
-        ? { kind: 'freehand' }
-        : tool === 'rectangle'
-          ? { kind: 'rectangle' }
-          : { kind: 'arrow' }
-    addBrushStroke({ kind, points: draftPoints }, { width: vw, height: vh })
-    setDraftPoints([])
+        ? last && last.x_permille === pt.x_permille && last.y_permille === pt.y_permille
+          ? cur
+          : [...cur, pt]
+        : [cur[0], pt]
+    commitDraftStroke(finalPoints)
+  }
+
+  const handlePointerCancel = () => {
+    clearDraft()
+  }
+
+  const handleLostPointerCapture = () => {
+    const cur = draftPointsRef.current
+    if (cur.length === 0) return
+    clearDraft()
+    commitDraftStroke(cur)
   }
 
   const activeCursor =
@@ -180,7 +233,9 @@ export function VisualOverlaySvgLayer({
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
-      className={className}
+      onPointerCancel={handlePointerCancel}
+      onLostPointerCapture={handleLostPointerCapture}
+      className={svgClassName}
     >
       {pickedElements.map((el, idx) => {
         const x = clampPermille(((el.bbox.x ?? 0) / vw) * MAX_BRUSH_COORD_PERMILLE)
@@ -257,6 +312,18 @@ export function VisualOverlaySvgLayer({
             >
               {stroke.kind.label}
             </text>
+          )
+        }
+        if (pts.length === 1) {
+          return (
+            <circle
+              key={`stroke-${idx}`}
+              data-brush-stroke-idx={idx}
+              cx={pts[0].x_permille}
+              cy={pts[0].y_permille}
+              r={4}
+              fill="var(--orange)"
+            />
           )
         }
         const poly = pts.map((p) => `${p.x_permille},${p.y_permille}`).join(' ')

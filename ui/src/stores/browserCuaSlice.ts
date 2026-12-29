@@ -36,7 +36,8 @@ export type BrowserInputActionCompat =
 const MAX_BROWSER_FRAME_TOTAL_BYTES = 16 * 1024 * 1024
 const EMPTY_FRAME_SELF_HEAL_MAX_RETRIES = 2
 const EMPTY_FRAME_SELF_HEAL_COOLDOWN_MS = 250
-const MAX_PENDING_REVOKE_BLOBS = 4
+export const MAX_PENDING_REVOKE_BLOBS = 1 as const
+export const BROWSER_INACTIVE_RELEASE_MS = 15_000 as const
 type BrowserCloseOutcome = 'pending' | 'confirmed' | 'not_closed_preemptive' | 'unknown' | 'quarantined'
 
 function matchesImageMagicBytes(mimeType: 'image/png' | 'image/jpeg', firstChunk: Uint8Array): boolean {
@@ -52,16 +53,22 @@ function matchesImageMagicBytes(mimeType: 'image/png' | 'image/jpeg', firstChunk
   return firstChunk.byteLength >= 2 && firstChunk[0] === 0xff && firstChunk[1] === 0xd8
 }
 
-async function preDecodeBlobUrl(blobUrl: string): Promise<void> {
-  if (typeof Image !== 'function') return
+function isDocumentHiddenNow(): boolean {
+  return typeof document !== 'undefined' && document.visibilityState === 'hidden'
+}
+
+export async function preDecodeBlobUrl(blobUrl: string): Promise<void> {
+  if (typeof Image !== 'function' || isDocumentHiddenNow()) return
+  const img = new Image()
   try {
-    const img = new Image()
     img.src = blobUrl
     if (typeof img.decode === 'function') {
       await img.decode()
     }
   } catch {
     // Best-effort pre-decode; <img onError> handles genuinely broken blobs.
+  } finally {
+    img.src = ''
   }
 }
 
@@ -155,6 +162,7 @@ export interface BrowserCuaSlice {
   dispatchBrowserInput: (sessionId: SessionId, action: BrowserInputActionCompat) => Promise<boolean>
   registerBrowserFrameSurface: () => () => void
   ackBrowserFrameBlobRendered: (loadedUrl: string | null) => void
+  releaseInactiveBrowserResources: () => void
   openUrlInBrowserSidecar: (url: string) => Promise<void>
   emergencyStopCua: () => Promise<{ ok: boolean; frozenMs?: SafeU64; ack?: CuaEmergencyStopAck; error?: ProtocolError }>
   applyCuaEmergencyStopAck: (ack: CuaEmergencyStopAck, source: CuaStopTriggerSource) => { ok: boolean; frozenMs?: SafeU64; ack?: CuaEmergencyStopAck; error?: ProtocolError }
@@ -171,6 +179,7 @@ export interface BrowserCuaHostState extends BrowserCuaSlice {
   sidecarOpen: boolean
   openWorkbenchTab: (kind: 'browser' | 'ide' | 'diff' | 'worktree' | 'terminal' | 'launcher' | 'artifact', title?: string) => void
   setBrushScreenshotRef?: (sha256: Sha256Hex | null) => void
+  resetVisualOverlayState?: () => void
 }
 
 export interface BrowserSubRef {
@@ -320,7 +329,12 @@ export function createBrowserCuaSlice<T extends BrowserCuaHostState>(
     if (attempt.closeRequested) return attempt.teardownPromise ?? attempt.closePromise ?? pendingBrowserTeardown ?? Promise.resolve()
     attempt.closeRequested = true
     const isCurrent = currentBrowserAttempt === attempt
-    if (isCurrent) { browserOpenGen += 1; browserOpGen += 1; invalidateBrowserSurface({ clearFrame: true, clearOpenError: true, bumpResetSeq: true }) }
+    if (isCurrent) {
+      browserOpenGen += 1
+      browserOpGen += 1
+      invalidateBrowserSurface({ clearFrame: true, clearOpenError: true, bumpResetSeq: true })
+      get().resetVisualOverlayState?.()
+    }
     const dropAttemptSub = () => { const sub = attempt.sub; attempt.sub = null; return dropSub(sub, attempt.sessionId) }
 
     if (!attempt.openRpcDispatched) {
@@ -650,8 +664,9 @@ export function createBrowserCuaSlice<T extends BrowserCuaHostState>(
       if (explicitSessionId !== null && currentBrowserAttempt && currentBrowserAttempt.sessionId !== explicitSessionId) return
       if (!currentBrowserAttempt) {
         await dropSub(undefined, explicitSessionId ?? get().browserSessionId)
-        if (!explicitSessionId || get().browserSessionId === explicitSessionId) {
+        if (!explicitSessionId || !get().browserSessionId || get().browserSessionId === explicitSessionId) {
           invalidateBrowserSurface({ clearFrame: true, clearOpenError: true, bumpResetSeq: true })
+          get().resetVisualOverlayState?.()
           set({ browserSessionId: null, browserLifecycle: 'closed', browserClosingPending: false, browserFrame: null, browserLastDraft: null, browserDiagnostics: null } as Partial<T>)
         }
         return
@@ -756,21 +771,20 @@ export function createBrowserCuaSlice<T extends BrowserCuaHostState>(
             const latestPrev = get().browserFrameBlobUrl
             loadedBrowserFrameKey = fetchKey
             if (sha256Hex) get().setBrushScreenshotRef?.(sha256Hex)
-            if (latestPrev && latestPrev !== blobUrl) {
-              if (mountedBrowserSurfaceCount > 0) {
-                pendingRevokeBlobUrls.add(latestPrev)
-                if (pendingRevokeBlobUrls.size > MAX_PENDING_REVOKE_BLOBS) {
-                  const oldest = pendingRevokeBlobUrls.values().next().value
-                  if (oldest && oldest !== latestPrev && oldest !== blobUrl) {
-                    pendingRevokeBlobUrls.delete(oldest)
-                    revokeBrowserBlobUrl(oldest)
-                  }
-                }
+            const deferRevoke = mountedBrowserSurfaceCount > 0 && !isDocumentHiddenNow()
+            if (latestPrev && latestPrev !== blobUrl && deferRevoke) {
+              pendingRevokeBlobUrls.add(latestPrev)
+              while (pendingRevokeBlobUrls.size > MAX_PENDING_REVOKE_BLOBS) {
+                const oldest = pendingRevokeBlobUrls.values().next().value
+                if (!oldest || oldest === blobUrl) break
+                pendingRevokeBlobUrls.delete(oldest)
+                if (oldest !== latestPrev) revokeBrowserBlobUrl(oldest)
               }
             }
             set({ browserFrameBlobUrl: blobUrl, browserFrameLoading: false, browserFrameError: null } as Partial<T>)
-            if (latestPrev && latestPrev !== blobUrl && mountedBrowserSurfaceCount === 0) {
+            if (latestPrev && latestPrev !== blobUrl && !deferRevoke) {
               revokeBrowserBlobUrl(latestPrev)
+              flushPendingRevokeBlobs(blobUrl)
             }
             return blobUrl
           }
@@ -921,6 +935,19 @@ export function createBrowserCuaSlice<T extends BrowserCuaHostState>(
 
     ackBrowserFrameBlobRendered: (loadedUrl) => {
       flushPendingRevokeBlobs(loadedUrl)
+    },
+
+    releaseInactiveBrowserResources: () => {
+      const curBlob = get().browserFrameBlobUrl
+      loadedBrowserFrameKey = null
+      activeBrowserFrameFetchKey = null
+      set({
+        browserFrameBlobUrl: null,
+        browserFrameLoading: false,
+        browserDiagnostics: null,
+      } as Partial<T>)
+      revokeBrowserBlobUrl(curBlob)
+      flushPendingRevokeBlobs(null)
     },
 
     openUrlInBrowserSidecar: async (url) => {

@@ -74,8 +74,11 @@ import { filterOutboundInlineAttachments, revokeAttachmentObjectUrls } from './l
 import { formatBytes } from './lib/formatBytes'
 import { enrichTurnFailedProtocolError, formatProtocolErrorMessage } from './lib/formatProtocolError'
 import { inlineArtifactPool } from './components/artifacts/inlineArtifactPool'
+import { clearHighlightCache } from './lib/codeHighlight'
+import { clearSessionScrollAnchors } from './hooks/useStickToBottom'
 import { createStreamDeltaCoalescer, pickPreferredDefaultBot, upsertSnapshotWithLru } from './stores/streamDeltaCoalescer'
 import type { ComposerQueueV45Extensions } from './stores/composerQueueSlice'
+import type { MediaAssetsV47Extensions } from './stores/mediaAssetsSlice'
 import { projectPrimaryLiveTurn } from './stores/composerQueueSlice'
 import type { SendMessageCommandV45 } from './lib/v45AdditiveProtocol'
 import { resolveAuthoritativeDefaultEffort, toDaemonWireEffort } from './lib/vendorReasoning'
@@ -351,7 +354,7 @@ function pruneInvalidOverrides(
   return changed ? next : overrides
 }
 
-export interface AppState extends ThemeSlice, Omit<W3Slice, 'reviewProposedPlan'>, ComposerQueueV45Extensions, BrowserCuaSlice, WorktreeGitHubSlice, AdeP0Slice, WorkbenchIdeExtensions, IdeWorkspaceSlice, GitSearchSlice, SessionEpochSlice, McpHooksSlice, AskCollabSlice, EnginesD61Slice, CodeIntelPulseSlice, VisualOverlaySlice, WorkspaceWorkbenchSlice, AccountsSecretsSlice {
+export interface AppState extends ThemeSlice, Omit<W3Slice, 'reviewProposedPlan'>, ComposerQueueV45Extensions, MediaAssetsV47Extensions, BrowserCuaSlice, WorktreeGitHubSlice, AdeP0Slice, WorkbenchIdeExtensions, IdeWorkspaceSlice, GitSearchSlice, SessionEpochSlice, McpHooksSlice, AskCollabSlice, EnginesD61Slice, CodeIntelPulseSlice, VisualOverlaySlice, WorkspaceWorkbenchSlice, AccountsSecretsSlice {
   // Transport & connection readiness (no undefined events; probed via protocol_info)
   client: HexClient
   connected: boolean
@@ -965,7 +968,7 @@ export const useAppStore = create<AppState>((set, get) => {
     ...(createW3Slice(
       (partial) => set(partial),
       () => get(),
-    ) as W3Slice & WorkbenchIdeExtensions & ComposerQueueV45Extensions),
+    ) as W3Slice & WorkbenchIdeExtensions & ComposerQueueV45Extensions & MediaAssetsV47Extensions),
     ...browserCua.slice,
     ...worktreeGitHub,
     ...adeP0,
@@ -1502,7 +1505,7 @@ export const useAppStore = create<AppState>((set, get) => {
 
     disposeTransport: async () => {
       transportSessionEpoch += 1
-      streamCoalescer.clear()
+      streamCoalescer.dispose(); clearSessionScrollAnchors()
       clearAllToastTimers()
       probeToastSettlementUntilMs = 0
       resetBrowserState()
@@ -1551,6 +1554,7 @@ export const useAppStore = create<AppState>((set, get) => {
       }),
     }))
     // Frozen R5 contract: clear notification sessionId to null when leaving session view; restore when returning.
+    if (activeView !== 'chat') inlineArtifactPool.hibernateAll()
     void get().syncNotificationContext(activeView === 'chat' ? get().activeSessionId : null)
   },
   setSidebarWidth: (sidebarWidth) => set({ sidebarWidth }),
@@ -1752,8 +1756,8 @@ export const useAppStore = create<AppState>((set, get) => {
     }
   },
 
-  setPtyDrawerOpen: (ptyDrawerOpen) => set({ ptyDrawerOpen }),
-  togglePtyDrawer: () => set((s) => ({ ptyDrawerOpen: !s.ptyDrawerOpen })),
+  setPtyDrawerOpen: (ptyDrawerOpen) => set((s) => ({ ptyDrawerOpen, ...(!ptyDrawerOpen ? mirrorActivePtyTab(s.ptyTabs.map((t) => (t.session.state !== 'running' && t.chunks.length > 80 ? { ...t, chunks: t.chunks.slice(-80) } : t)), s.activePtyTabId) : {}) })),
+  togglePtyDrawer: () => set((s) => ({ ptyDrawerOpen: !s.ptyDrawerOpen, ...(s.ptyDrawerOpen ? mirrorActivePtyTab(s.ptyTabs.map((t) => (t.session.state !== 'running' && t.chunks.length > 80 ? { ...t, chunks: t.chunks.slice(-80) } : t)), s.activePtyTabId) : {}) })),
 
   attachPtySession: async (pty, initialLabel = null) => {
     const client = get().client
@@ -2079,7 +2083,7 @@ export const useAppStore = create<AppState>((set, get) => {
     if (prevSessionId && prevSessionId !== sessionId) void get().flushPendingDraftSave(prevSessionId)
     if (prevSessionId !== sessionId) {
       if (prevSessionId) inlineArtifactPool.releaseSession(prevSessionId)
-      streamCoalescer.flush(prevSessionId ?? undefined)
+      streamCoalescer.flush(prevSessionId ?? undefined); streamCoalescer.clear(prevSessionId ?? undefined)
       get().onVoiceSessionChange(sessionId)
       get().onManagedProcSessionChanged(sessionId)
     }
@@ -2635,7 +2639,7 @@ export const useAppStore = create<AppState>((set, get) => {
               : loadedSnap
             const mergedSnap = applyMonotonicSnapshotPlans(s.snapshots[sessionId], normalizedSnap, s.planVersionById)
             return {
-              snapshots: { ...s.snapshots, [sessionId]: mergedSnap.snapshot },
+              snapshots: upsertSnapshotWithLru(s.snapshots, sessionId, mergedSnap.snapshot, [s.activeSessionId, sessionId, ...s.splitPaneSessionIds]),
               planVersionById: mergedSnap.planVersionById,
               sessions: s.sessions.map((x) => (x.session_id === sessionId ? normalizedSnap.summary : x)),
             }
@@ -2709,6 +2713,10 @@ export const useAppStore = create<AppState>((set, get) => {
     if (delta.kind === 'verify_pulse_updated' || delta.kind === 'shadow_precompact_ready') { get().applyCodeIntelStreamDelta(delta); return }
     if (delta.kind === 'clone_progress') { get().applyCloneProgressStreamDelta(delta); return }
     if (delta.kind === 'session_draft_updated') { get().applySessionDraftUpdated(delta); return }
+    if (
+      delta.kind === 'question_wizard_opened' || delta.kind === 'question_wizard_updated' ||
+      delta.kind === 'question_bubble_opened' || delta.kind === 'question_bubble_resolved'
+    ) { get().applyAskCollabStreamDelta(delta); return }
     const sessionId = delta.kind === 'switchover' ? delta.trace.session_id : delta.session_id
     const state = get()
 
@@ -2771,13 +2779,6 @@ export const useAppStore = create<AppState>((set, get) => {
       delta.kind === 'epoch_reminder_suggested' || delta.kind === 'rotation_confirm_suggested'
     ) {
       get().applyContextEpochStreamDelta(delta)
-      return
-    }
-    if (
-      delta.kind === 'question_wizard_opened' || delta.kind === 'question_wizard_updated' ||
-      delta.kind === 'question_bubble_opened' || delta.kind === 'question_bubble_resolved'
-    ) {
-      get().applyAskCollabStreamDelta(delta)
       return
     }
 
@@ -4163,6 +4164,9 @@ export const useAppStore = create<AppState>((set, get) => {
 // INV-ADE-09: Ensure ANY path that changes or clears `activeSessionId` (including to `null` outside
 // `selectSession`, e.g. deleteSession) immediately clears session-scoped managed process state.
 useAppStore.subscribe((state, prev) => {
+  if (state.activeSessionId !== prev.activeSessionId) {
+    clearHighlightCache(); state.pruneTerminalAskWizards(state.activeSessionId); state.clearPreviewBlobUrls()
+  }
   if (
     state.activeSessionId !== prev.activeSessionId &&
     (state.managedProcSessionId !== state.activeSessionId ||

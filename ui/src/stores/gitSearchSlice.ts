@@ -33,10 +33,13 @@ import {
   type StreamSubscriptionHandle,
 } from '@/transport/client'
 import { requireNativeCommand } from '@/transport/nativeCommandRouting'
+import { upsertRecordWithLru } from './streamDeltaCoalescer'
 import type { IdeWorkspaceSlice } from './ideWorkspaceSlice'
 import type { WorktreeGitHubSlice } from './worktreeGitHubSlice'
 import type { WorkbenchIdeExtensions } from './workbenchSlice'
 import type { W3Slice, W3SliceHost } from './w3Types'
+
+export const MAX_GIT_SEARCH_SCOPES = 3 as const
 
 export interface BranchSwitchNotice {
   kind: 'conflict' | 'stash_kept' | 'error'
@@ -315,10 +318,12 @@ export function createGitSearchSlice<T extends GitSearchSliceHost>(
     set((s) => {
       const prev = s.gitSearchByScope[scopeId] ?? createEmptyGitSearchBucket()
       return {
-        gitSearchByScope: {
-          ...s.gitSearchByScope,
-          [scopeId]: updater(prev),
-        },
+        gitSearchByScope: upsertRecordWithLru(
+          s.gitSearchByScope,
+          scopeId,
+          updater(prev),
+          MAX_GIT_SEARCH_SCOPES,
+        ),
       } as Partial<T>
     })
   }

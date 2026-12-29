@@ -311,7 +311,9 @@
     "split1x2": "左右2分割 (1×2)",
     "split1x3": "3列表示 (1×3)",
     "split2x2": "4分割グリッド (2×2)",
-    "outsideWorkspacePathBadge": "ワークスペース外パス"
+    "outsideWorkspacePathBadge": "ワークスペース外パス",
+    "systemNoticeGroupDispatch": "{{name}} に割り当てました",
+    "systemNoticeFyiPrefix": "お知らせ"
   },
   "bots": {
     "composePlaceholder": "作りたい Bot やグループを一文で説明してください…",
@@ -1144,6 +1146,7 @@
     "noReadyHiringEngineTitle": "採用に利用できる準備完了エンジンがありません",
     "noReadyHiringEngineDesc": "「エンジンと使用量」でローカル CLI エンジンにサインインするか、設定で HTTP モデルプロバイダーを構成してください。",
     "staleAttemptHint": "再試行をクリックして最新状態で実行するか、別の利用可能なエンジンに切り替えてください。",
+    "staleAttemptNoRetryHint": "このターンは以前のセッション状態で実行されたため、直接再試行できません。最新の会話状態を確認するか、新しいメッセージを送信して続けてください。",
     "actionRejectedTitle": "要求された操作はキャンセルされました。",
     "actionRejectedHint": "続行する場合は承認するか、このセッションの権限レベルを調整して再試行してください。",
     "invalidFrameHint": "もう一度お試しください。ブラウザ注釈で繰り返す場合は、古い注釈をクリアして再送信してください。",
@@ -1925,7 +1928,14 @@
     "nativePermissionDeniedLabel": "権限によりブロック",
     "executionFailed": "実行失敗",
     "executionFailedExitCode": "実行失敗（終了コード {{code}}）",
-    "commandExecutionFailed": "承認済みコマンドの実行中にエラーが発生しました。"
+    "commandExecutionFailed": "承認済みコマンドの実行中にエラーが発生しました。",
+    "actionWriteFile": "ファイル書き込み",
+    "actionRunCommand": "コマンド実行",
+    "actionApplyPatch": "パッチ適用",
+    "actionMcpInvoke": "MCP ツール呼び出し",
+    "summaryNativeWorkspaceEdit": "ワークスペースのファイル編集",
+    "summaryNativeWorkspaceCommand": "ワークスペースのコマンド実行",
+    "summaryReusedSessionGrant": "承認済みのセッション権限を再利用"
   },
   "shell": {
     "nativePromptWaiting": "システム確認を待機中…",
@@ -2833,7 +2843,12 @@
       "invalid_env_allowlist": "許可する環境変数は LANG と LC_ALL のみです。",
       "invalid_session_id_regex": "セッション ID パターンは ^[A-Za-z0-9_-]+$ のような安全な文字クラスである必要があります。",
       "invalid_transcript_glob": "ログファイルパターンは '..' を含まないワークスペース相対パスである必要があります。",
-      "payload_too_large": "CLI アダプター設定が最大サイズを超えています。"
+      "payload_too_large": "CLI アダプター設定が最大サイズを超えています。",
+      "execNotFound": "指定されたパスに実行ファイルが見つかりません。ローカルにファイルが存在することを確認してから保存してください。",
+      "execSymlinkOrNonCanonical": "このパスにはシンボリックリンクまたは非正規パスが含まれています（macOS では /tmp ではなく /private/tmp を使用してください）。正規パスを入力して再試行してください。",
+      "execNotExecutable": "指定されたパスは実行可能な通常ファイルではないか、実行権限がありません。",
+      "execPermissionsTooBroad": "実行ファイルの権限が広すぎます（グループまたは他ユーザーの書き込み可）。権限を制限してから保存してください。",
+      "execSha256Mismatch": "実行ファイルの SHA-256 ダイジェストが一致しません。値を確認するか、空欄にして自動ロックしてください。"
     },
     "binSha256Label": "バイナリ SHA-256（任意）",
     "binSha256Placeholder": "空欄のまま保存すると自動検証してロックします",

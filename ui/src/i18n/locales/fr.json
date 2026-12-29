@@ -311,7 +311,9 @@
     "split1x2": "Côte à côte (1×2)",
     "split1x3": "Trois colonnes (1×3)",
     "split2x2": "Grille à quatre volets (2×2)",
-    "outsideWorkspacePathBadge": "Hors espace de travail"
+    "outsideWorkspacePathBadge": "Hors espace de travail",
+    "systemNoticeGroupDispatch": "Assigné à {{name}}",
+    "systemNoticeFyiPrefix": "Info"
   },
   "bots": {
     "composePlaceholder": "Décrivez en une phrase le Bot ou le groupe souhaité…",
@@ -1144,6 +1146,7 @@
     "noReadyHiringEngineTitle": "Aucun moteur prêt disponible pour le recrutement",
     "noReadyHiringEngineDesc": "Connectez-vous à un moteur CLI local dans Moteurs et usage ou configurez un fournisseur de modèles HTTP dans les Paramètres.",
     "staleAttemptHint": "Cliquez sur Réessayer pour relancer sur l’état actuel, ou changez vers un autre moteur prêt.",
+    "staleAttemptNoRetryHint": "Ce tour a été lancé sur un état antérieur de la session et ne peut plus être relancé directement. Poursuivez à partir de l’état le plus récent ou envoyez un nouveau message.",
     "actionRejectedTitle": "L’action demandée a été annulée.",
     "actionRejectedHint": "Approuvez l’action ou ajustez les permissions de la session si vous souhaitez continuer, puis réessayez.",
     "invalidFrameHint": "Veuillez réessayer. Si cela se reproduit dans l’overlay navigateur, effacez les anciennes annotations puis renvoyez.",
@@ -1925,7 +1928,14 @@
     "nativePermissionDeniedLabel": "Autorisation bloquée",
     "executionFailed": "Échec d’exécution",
     "executionFailedExitCode": "Échec (code {{code}})",
-    "commandExecutionFailed": "La commande approuvée a échoué lors de son exécution."
+    "commandExecutionFailed": "La commande approuvée a échoué lors de son exécution.",
+    "actionWriteFile": "Écrire le fichier",
+    "actionRunCommand": "Exécuter la commande",
+    "actionApplyPatch": "Appliquer le correctif",
+    "actionMcpInvoke": "Appeler l’outil MCP",
+    "summaryNativeWorkspaceEdit": "Modification de fichier de l’espace de travail",
+    "summaryNativeWorkspaceCommand": "Exécution de commande de l’espace de travail",
+    "summaryReusedSessionGrant": "Autorisation de session approuvée réutilisée"
   },
   "shell": {
     "nativePromptWaiting": "En attente de confirmation système…",
@@ -2833,7 +2843,12 @@
       "invalid_env_allowlist": "Seules LANG et LC_ALL sont autorisées dans la liste d'environnement.",
       "invalid_session_id_regex": "Le motif d'ID de session doit être une classe ancrée sûre comme ^[A-Za-z0-9_-]+$.",
       "invalid_transcript_glob": "Le motif de transcription doit être relatif à l'espace de travail sans '..'.",
-      "payload_too_large": "La configuration de l'adaptateur CLI dépasse la taille maximale autorisée."
+      "payload_too_large": "La configuration de l'adaptateur CLI dépasse la taille maximale autorisée.",
+      "execNotFound": "Fichier exécutable introuvable à ce chemin. Vérifiez que le fichier existe localement avant d’enregistrer.",
+      "execSymlinkOrNonCanonical": "Ce chemin utilise un lien symbolique ou un emplacement non canonique (par exemple, utilisez /private/tmp au lieu de /tmp sur macOS). Saisissez le chemin canonique et réessayez.",
+      "execNotExecutable": "Le chemin cible n’est pas un fichier exécutable standard ou ne dispose pas des droits d’exécution.",
+      "execPermissionsTooBroad": "Les permissions du fichier exécutable sont trop larges (écriture autorisée au groupe ou à tous). Restreignez-les avant d’enregistrer.",
+      "execSha256Mismatch": "L’empreinte SHA-256 de l’exécutable ne correspond pas. Vérifiez-la ou laissez le champ vide pour la verrouiller automatiquement."
     },
     "binSha256Label": "SHA-256 du binaire (facultatif)",
     "binSha256Placeholder": "Laisser vide pour vérifier et verrouiller automatiquement à l’enregistrement",

@@ -6,7 +6,9 @@ import { useTranslation } from 'react-i18next'
 import { Ban, Check, XCircle } from 'lucide-react'
 import type { SessionId, ToolApprovalResolution, ToolReceiptPayload, ToolReceiptSummary } from '@hexagon/protocol-ts'
 import {
+  cleanAffectedTargetSummary,
   extractToolExitCode,
+  localizeToolActionName,
   localizeToolReceiptSummary,
   matchSystemRejectionMessage,
 } from '@/lib/formatProtocolError'
@@ -22,15 +24,6 @@ function extractFirstDiffLine(diffExcerpt?: string | null): number | undefined {
   if (!m) return undefined
   const n = Number(m[1])
   return Number.isFinite(n) && n > 0 ? n : undefined
-}
-
-/** Extracts a clean relative file path / command summary from `affected_target` for collapsed native tool cards. */
-function cleanAffectedTargetSummary(raw: string): string {
-  return raw
-    .trim()
-    .replace(/(?:\s*\[[^\]]*\])+\s*$/, '')
-    .replace(/^(?:edit|write)\s+/i, '')
-    .trim()
 }
 
 export interface RichToolReceiptCardProps {
@@ -91,11 +84,24 @@ export function RichToolReceiptCard({
               ? t('chat.toolStatusUnknown')
               : t('chat.toolStatusRunning')
 
-  const cleanedNativeTarget =
-    (receipt.tool_name === 'native_write' || receipt.tool_name === 'native_command') &&
-    receipt.affected_target
-      ? cleanAffectedTargetSummary(receipt.affected_target)
-      : ''
+  const isGenericApprovalSummary =
+    !receipt.summary.trim() ||
+    /^(?:Native workspace (?:edit|command)|Requires user approval|Awaiting user approval|Tool approval)/i.test(
+      receipt.summary.trim(),
+    )
+  const isActionTargetTool =
+    receipt.tool_name === 'native_write' ||
+    receipt.tool_name === 'native_command' ||
+    (payload?.kind === 'approval' &&
+      (payload.tool_name === 'native_write' ||
+        payload.tool_name === 'native_command' ||
+        isGenericApprovalSummary))
+
+  const cleanedNativeTarget = isActionTargetTool
+    ? cleanAffectedTargetSummary(
+        receipt.affected_target || (payload?.kind === 'approval' ? payload.target : ''),
+      )
+    : ''
 
   const rejectionProbe =
     receipt.tool_name === 'native_permission_denied'
@@ -112,16 +118,15 @@ export function RichToolReceiptCard({
     approved: isApprovedResolution,
   })
 
-  const displayToolName =
-    receipt.tool_name === 'native_permission_denied'
-      ? t('toolCard.nativePermissionDeniedLabel')
-      : receipt.tool_name
+  const displayToolName = localizeToolActionName(receipt.tool_name)
 
   const displaySummary = systemRejection
     ? systemRejection.title
     : isUserRejected && receipt.summary.trim() === 'User denied tool execution'
       ? t('toolCard.rejectedByUser')
-      : cleanedNativeTarget || localizedSummary
+      : !isExecutionFailed && cleanedNativeTarget
+        ? cleanedNativeTarget
+        : localizedSummary
 
   const isApprovedFailedCommand =
     isApprovedThenFailed &&
@@ -178,7 +183,7 @@ export function RichToolReceiptCard({
           <Check className="size-3.5 shrink-0 text-ink-3" aria-hidden="true" />
         )}
         <Icon name={headerIcon} size={13} className="shrink-0 text-ink-3" />
-        <span className="font-mono text-[12px] font-medium text-ink">{displayToolName}</span>
+        <span className="text-[12px] font-medium text-ink">{displayToolName}</span>
         <span
           className={[
             'min-w-0 flex-1 truncate',
@@ -218,6 +223,7 @@ export function RichToolReceiptCard({
           {payload ? (
             <PayloadBody
               payload={payload}
+              callId={receipt.call_id}
               sessionId={sessionId}
               resolvingApprovalId={resolvingApprovalId}
               executionFailureDetail={isApprovedThenFailed ? localizedSummary : null}
@@ -228,27 +234,44 @@ export function RichToolReceiptCard({
             <>
               {receipt.affected_target && (
                 <div className="mb-1 flex items-center gap-1.5 font-mono text-[11.5px]">
-                  <FileTypeIcon name={receipt.affected_target} kind="file" size={13} />
+                  <FileTypeIcon name={cleanAffectedTargetSummary(receipt.affected_target) || receipt.affected_target} kind="file" size={13} />
                   {onOpenFile ? (
                     <button
                       type="button"
-                      onClick={() => onOpenFile(receipt.affected_target!)}
+                      onClick={() => onOpenFile(cleanAffectedTargetSummary(receipt.affected_target!) || receipt.affected_target!)}
                       className="hx-focus cursor-pointer text-left underline decoration-line hover:text-ink"
                     >
-                      {receipt.affected_target}
+                      {cleanAffectedTargetSummary(receipt.affected_target) || receipt.affected_target}
                     </button>
                   ) : (
-                    <span>{receipt.affected_target}</span>
+                    <span>{cleanAffectedTargetSummary(receipt.affected_target) || receipt.affected_target}</span>
                   )}
                 </div>
               )}
-              <div className={systemRejection ? 'text-[12px] leading-relaxed text-ink-2' : 'font-mono text-[11.5px]'}>
+              <div className={systemRejection ? 'text-[12px] leading-relaxed text-ink-2' : 'text-[12px] leading-relaxed text-ink-2'}>
                 {systemRejection
                   ? systemRejection.reason
                     ? `${systemRejection.title} ${systemRejection.reason}`
                     : systemRejection.title
                   : localizedSummary}
               </div>
+              {receipt.tool_name !== 'native_permission_denied' &&
+                (receipt.tool_name !== displayToolName ||
+                  (receipt.affected_target && cleanAffectedTargetSummary(receipt.affected_target) !== receipt.affected_target.trim())) && (
+                <details
+                  data-slot="tool-technical-details"
+                  className="mt-2 rounded-[var(--r-xs)] bg-inset px-2.5 py-1.5 text-[11px] text-ink-3 ring-1 ring-line-soft"
+                >
+                  <summary className="cursor-pointer select-none font-medium text-ink-2">
+                    {t('common.technicalDetails')}
+                  </summary>
+                  <div className="mt-1.5 flex flex-col gap-1 font-mono text-[11px] text-ink-3">
+                    <div>{receipt.tool_name}</div>
+                    <div>{receipt.call_id}</div>
+                    {receipt.affected_target && <div className="break-all">{receipt.affected_target}</div>}
+                  </div>
+                </details>
+              )}
             </>
           )}
 
@@ -298,6 +321,7 @@ function parseApprovalBatchPaths(
 
 function PayloadBody({
   payload,
+  callId,
   sessionId,
   resolvingApprovalId,
   executionFailureDetail,
@@ -305,6 +329,7 @@ function PayloadBody({
   onResolveApproval,
 }: {
   payload: ToolReceiptPayload
+  callId: string
   sessionId: SessionId | null
   resolvingApprovalId: string | null
   executionFailureDetail?: string | null
@@ -520,9 +545,10 @@ function PayloadBody({
       ? t('shell.waitingSystemConfirm')
       : null
 
+  const cleanedSingleTarget = cleanAffectedTargetSummary(payload.target)
   const { paths: parsedApprovalPaths, trailingMoreCount } = parseApprovalBatchPaths(
     payload.tool_name,
-    payload.target,
+    cleanedSingleTarget || payload.target,
   )
   const isBatchPathList = parsedApprovalPaths.length > 1 || trailingMoreCount > 0
   const hasHiddenPaths = parsedApprovalPaths.length > MAX_VISIBLE_APPROVAL_PATHS
@@ -539,24 +565,16 @@ function PayloadBody({
       data-approval-id={payload.approval_id}
       onContextMenu={(e) => e.preventDefault()}
     >
-      <div className="flex flex-wrap items-center gap-2 text-[12px]">
-        <span className="font-mono font-medium text-ink">{payload.tool_name}</span>
-        {!isBatchPathList && (
+      {!isBatchPathList && (cleanedSingleTarget || payload.target) && (
+        <div className="flex flex-wrap items-center gap-2 text-[12px]">
           <span
             data-approval-single-target
-            className="break-all font-mono text-[11px] text-ink-3"
+            className="break-all font-mono text-[11.5px] text-ink"
           >
-            {payload.target}
+            {cleanedSingleTarget || payload.target}
           </span>
-        )}
-        <Badge variant="line">{payload.tier.toUpperCase()}</Badge>
-        {payload.requires_host_approval_receipt && (
-          <Badge variant="line" data-approval-native-required>
-            <Icon name="shield" size={11} />
-            {t('needsYou.nativeAttestedBadge')}
-          </Badge>
-        )}
-      </div>
+        </div>
+      )}
 
       {isBatchPathList && (
         <div
@@ -599,11 +617,35 @@ function PayloadBody({
         </div>
       )}
 
-      <GuardianReviewMeta
-        source={payload.guardian_source}
-        verdict={payload.guardian_verdict}
-        riskNote={payload.guardian_risk_note}
-      />
+      <details
+        data-slot="tool-technical-details"
+        className="rounded-[var(--r-xs)] bg-inset px-2.5 py-1.5 text-[11.5px] text-ink-3 ring-1 ring-line-soft"
+      >
+        <summary className="cursor-pointer select-none text-[11px] font-medium text-ink-2">
+          {t('common.technicalDetails')}
+        </summary>
+        <div className="mt-1.5 flex flex-col gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px] text-ink-2">
+            <span>{payload.tool_name}</span>
+            <Badge variant="line">{payload.tier.toUpperCase()}</Badge>
+            {payload.requires_host_approval_receipt && (
+              <Badge variant="line" data-approval-native-required>
+                <Icon name="shield" size={11} />
+                {t('needsYou.nativeAttestedBadge')}
+              </Badge>
+            )}
+          </div>
+          <div className="break-all font-mono text-[10.5px] text-ink-3">{callId}</div>
+          {payload.target !== cleanedSingleTarget && (
+            <div className="break-all font-mono text-[10.5px] text-ink-3">{payload.target}</div>
+          )}
+          <GuardianReviewMeta
+            source={payload.guardian_source}
+            verdict={payload.guardian_verdict}
+            riskNote={payload.guardian_risk_note}
+          />
+        </div>
+      </details>
 
       {settled ? (
         <div className="flex flex-col gap-1.5">

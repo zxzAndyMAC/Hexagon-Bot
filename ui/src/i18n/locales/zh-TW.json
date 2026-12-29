@@ -311,7 +311,9 @@
     "split1x2": "左右雙欄（1×2）",
     "split1x3": "三欄並排（1×3）",
     "split2x2": "四宮格（2×2）",
-    "outsideWorkspacePathBadge": "工作區外路徑"
+    "outsideWorkspacePathBadge": "工作區外路徑",
+    "systemNoticeGroupDispatch": "已分派給 {{name}}",
+    "systemNoticeFyiPrefix": "提示"
   },
   "bots": {
     "composePlaceholder": "用一句話描述想要的 Bot 或協作群組…",
@@ -1144,6 +1146,7 @@
     "noReadyHiringEngineTitle": "目前沒有可用於招募的就緒引擎",
     "noReadyHiringEngineDesc": "請前往「引擎與用量」登入已安裝的本機 CLI 引擎，或在設定中配置 HTTP 模型服務商。",
     "staleAttemptHint": "點擊重試即可依最新狀態重新發起，或切換至其他就緒引擎。",
+    "staleAttemptNoRetryHint": "此回合基於舊工作階段狀態發起，目前無法直接重試。請以最新對話狀態為準，或傳送新訊息繼續。",
     "actionRejectedTitle": "該操作已被取消或未獲放行。",
     "actionRejectedHint": "如需繼續執行，請在審批卡選擇允許或調整本工作階段權限後重試。",
     "invalidFrameHint": "請直接重試；若在瀏覽器標註中反覆出現，請清除舊標註後再傳送。",
@@ -1925,7 +1928,14 @@
     "nativePermissionDeniedLabel": "權限攔截",
     "executionFailed": "執行失敗",
     "executionFailedExitCode": "執行失敗（結束碼 {{code}}）",
-    "commandExecutionFailed": "命令已獲核准，但在執行過程中失敗。"
+    "commandExecutionFailed": "命令已獲核准，但在執行過程中失敗。",
+    "actionWriteFile": "寫入檔案",
+    "actionRunCommand": "執行命令",
+    "actionApplyPatch": "套用修補",
+    "actionMcpInvoke": "呼叫 MCP 工具",
+    "summaryNativeWorkspaceEdit": "工作區檔案編輯",
+    "summaryNativeWorkspaceCommand": "工作區命令執行",
+    "summaryReusedSessionGrant": "沿用本工作階段已核准授權"
   },
   "shell": {
     "nativePromptWaiting": "正在等待系統確認…",
@@ -2833,7 +2843,12 @@
       "invalid_env_allowlist": "環境變數白名單僅允許 LANG 與 LC_ALL。",
       "invalid_session_id_regex": "對話 ID 規則必須是安全的錨定字元類，如 ^[A-Za-z0-9_-]+$。",
       "invalid_transcript_glob": "紀錄檔比對規則必須是安全的工作區相對路徑，不可包含 '..'。",
-      "payload_too_large": "CLI 轉接器設定超出允許的最大大小。"
+      "payload_too_large": "CLI 轉接器設定超出允許的最大大小。",
+      "execNotFound": "找不到該可執行檔，請確認檔案已存在於本機路徑後再儲存。",
+      "execSymlinkOrNonCanonical": "該路徑包含符號連結或非規範路徑（例如 macOS 上請將 /tmp 改寫為 /private/tmp），請填寫實際規範路徑後重試。",
+      "execNotExecutable": "目標路徑不是可執行檔或缺少執行權限，請檢查檔案類型與權限後重試。",
+      "execPermissionsTooBroad": "該可執行檔權限過於寬鬆（允許群組或其他使用者寫入），請收緊權限後再儲存。",
+      "execSha256Mismatch": "可執行檔的 SHA-256 雜湊值不符，請核對摘要或留空以自動鎖定。"
     },
     "binSha256Label": "執行檔 SHA-256（選填）",
     "binSha256Placeholder": "留空將在儲存時自動驗證並鎖定雜湊值",

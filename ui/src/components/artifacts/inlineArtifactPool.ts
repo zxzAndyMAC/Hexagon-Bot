@@ -4,7 +4,7 @@ import type { SessionId, ToolReceiptSummary, WorkspaceScopeId } from '@hexagon/p
 import { readWorkspaceFileChunked, type HexClient } from '@/transport/client'
 
 export const MAX_ACTIVE_INLINE_FRAMES = 3
-export const INLINE_OFFVIEWPORT_GRACE_MS = 400
+export const INLINE_OFFVIEWPORT_GRACE_MS = 2000
 export const INLINE_ARTIFACT_MAX_BYTES = 2 * 1024 * 1024
 export const INLINE_ARTIFACT_HEIGHT_BOUNDS = { min: 140, max: 460, initial: 240, debounceMs: 80, deadbandPx: 6 } as const
 
@@ -62,8 +62,25 @@ export const inlineArtifactPool = {
     if (!entry) return
     entry.visible = visible
     if (visible) { activateEntry(entry); return }
-    // V43-TRACK-C (INV-V43-13): Keep active inline iframes alive across in-session scrolling;
-    // eviction happens strictly on > MAX_ACTIVE_INLINE_FRAMES (3) LRU, workbench expand, or session switch.
+    // D16.3: Restore bounded offscreen grace hibernation (2000ms) so scrolled-off iframes release WebContent memory.
+    if (entry.active && entry.graceTimer === null) {
+      entry.graceTimer = setTimeout(() => {
+        entry.graceTimer = null
+        if (!entry.visible && entry.active) {
+          entry.active = false
+          entry.onChange('hibernated')
+        }
+      }, INLINE_OFFVIEWPORT_GRACE_MS)
+    }
+  },
+  hibernateAll() {
+    for (const entry of entries.values()) {
+      clearGrace(entry)
+      const wasActive = entry.active
+      entry.visible = false
+      entry.active = false
+      if (wasActive) entry.onChange('hibernated')
+    }
   },
   promote(id: string) {
     const entry = entries.get(id)
@@ -96,6 +113,14 @@ export const inlineArtifactPool = {
 export function resetInlineArtifactPoolForTest() {
   for (const entry of entries.values()) clearGrace(entry)
   entries.clear(); logicalClock = 0
+}
+
+if (typeof document !== 'undefined') {
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') {
+      inlineArtifactPool.hibernateAll()
+    }
+  })
 }
 
 export function inlineContentFingerprint(kind: InlineArtifactKind, content: string): string {

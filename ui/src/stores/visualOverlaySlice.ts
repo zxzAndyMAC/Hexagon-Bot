@@ -663,24 +663,32 @@ export function createVisualOverlaySlice<T extends VisualOverlaySliceHost>(
       if (cur.brushStrokes.length >= MAX_BRUSH_STROKES) return false
       const rawPoints = stroke.points ?? []
       if (rawPoints.length === 0) return false
-      if (
-        (stroke.kind.kind === 'rectangle' || stroke.kind.kind === 'arrow') &&
-        rawPoints.length < 2
-      ) {
-        return false
-      }
       const clampedRaw: BrushPoint[] = rawPoints
         .slice(0, MAX_BRUSH_POINTS_PER_STROKE)
         .map((pt) => ({
           x_permille: clampPermille(pt.x_permille),
           y_permille: clampPermille(pt.y_permille),
         }))
+      const dedupedRaw: BrushPoint[] = []
+      for (const pt of clampedRaw) {
+        const prev = dedupedRaw[dedupedRaw.length - 1]
+        if (prev && prev.x_permille === pt.x_permille && prev.y_permille === pt.y_permille) continue
+        dedupedRaw.push(pt)
+      }
+      if (
+        (stroke.kind.kind === 'freehand' ||
+          stroke.kind.kind === 'rectangle' ||
+          stroke.kind.kind === 'arrow') &&
+        dedupedRaw.length < 2
+      ) {
+        return false
+      }
       const clampedPoints: BrushPoint[] =
         stroke.kind.kind === 'rectangle' || stroke.kind.kind === 'arrow'
-          ? [clampedRaw[0], clampedRaw[clampedRaw.length - 1]]
+          ? [dedupedRaw[0], dedupedRaw[dedupedRaw.length - 1]]
           : stroke.kind.kind === 'text'
-            ? [clampedRaw[0]]
-            : clampedRaw
+            ? [dedupedRaw[0]]
+            : dedupedRaw
       const elemCount = cur.pickedElements.length
       let anchors: number[] = []
       if (elemCount > 0) {

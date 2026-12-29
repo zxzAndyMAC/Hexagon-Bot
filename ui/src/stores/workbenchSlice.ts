@@ -16,6 +16,7 @@ import i18n from '@/i18n'
 import { normalizeProtocolError, readWorkspaceFileChunked, writeWorkspaceFileChunked } from '@/transport/client'
 import { revokeAttachmentObjectUrls, revokeTrackedObjectUrl } from '@/lib/attachments'
 import { nextW3CommandId, readW3Storage, writeW3Storage } from './storage'
+import { upsertRecordWithLru, upsertSnapshotWithLru } from './streamDeltaCoalescer'
 import type { PendingDiffAnnotation, W3Slice, W3SliceHost, WorkbenchSlice, WorkbenchTab } from './w3Types'
 
 export { readWorkspaceFileChunked, writeWorkspaceFileChunked }
@@ -23,6 +24,8 @@ export { readWorkspaceFileChunked, writeWorkspaceFileChunked }
 const utf8Encoder = new TextEncoder()
 const LEGACY_SINGLE_FRAME_MAX_BYTES = 48 * 1024
 const SAFE_HUNK_ID_RE = /^[A-Za-z0-9._:-]+$/
+export const MAX_WORKSPACE_FILES_CACHE_KEYS = 64 as const
+export const MAX_TURN_DIFF_SESSIONS = 3 as const
 
 export interface WorkbenchIdeExtensions {
   ideByteLengthByPath: Record<string, number>
@@ -311,7 +314,15 @@ export function createWorkbenchSlice<T extends W3Slice & W3SliceHost>(
             for (const [errKey, errVal] of Object.entries(s.workspaceFilesErrorByKey)) {
               if (errKey.startsWith(rootKey) && errVal?.code === 'unauthorized') nextErrors[errKey] = null
             }
-            return { workspaceFilesByKey: { ...s.workspaceFilesByKey, [key]: res.entries }, workspaceFilesErrorByKey: nextErrors } as Partial<T>
+            return {
+              workspaceFilesByKey: upsertRecordWithLru(
+                s.workspaceFilesByKey,
+                key,
+                res.entries,
+                MAX_WORKSPACE_FILES_CACHE_KEYS,
+              ),
+              workspaceFilesErrorByKey: nextErrors,
+            } as Partial<T>
           })
           return res.entries
         }
@@ -401,9 +412,26 @@ export function createWorkbenchSlice<T extends W3Slice & W3SliceHost>(
     },
 
     closeIdeTab: (relPath) => {
-      set((s) => {
+      setExt((s) => {
         const nextTabs = s.ideOpenTabs.filter((p) => p !== relPath)
-        return { ideOpenTabs: nextTabs, ideActivePath: s.ideActivePath === relPath ? nextTabs[nextTabs.length - 1] ?? null : s.ideActivePath } as Partial<T>
+        const omitPath = <V,>(rec: Record<string, V>): Record<string, V> => {
+          if (!(relPath in rec)) return rec
+          const next = { ...rec }
+          delete next[relPath]
+          return next
+        }
+        return {
+          ideOpenTabs: nextTabs,
+          ideActivePath: s.ideActivePath === relPath ? nextTabs[nextTabs.length - 1] ?? null : s.ideActivePath,
+          ideContentByPath: omitPath(s.ideContentByPath),
+          ideDraftsByPath: omitPath(s.ideDraftsByPath),
+          ideShaByPath: omitPath(s.ideShaByPath),
+          ideByteLengthByPath: omitPath(s.ideByteLengthByPath),
+          ideConflictByPath: omitPath(s.ideConflictByPath),
+          ideCandidateBackupByPath: omitPath(s.ideCandidateBackupByPath),
+          ideFileErrorByPath: omitPath(s.ideFileErrorByPath),
+          ideTruncatedByPath: omitPath(s.ideTruncatedByPath),
+        }
       })
     },
 
@@ -434,7 +462,14 @@ export function createWorkbenchSlice<T extends W3Slice & W3SliceHost>(
       try {
         const res = await client.query({ op: 'get_turn_diff', session_id: sessionId, turn_id: turnId })
         if (get().client !== client || res.op !== 'turn_diff') return null
-        set((s) => ({ turnDiffBySession: { ...s.turnDiffBySession, [sessionId]: res.diff } }) as Partial<T>)
+        set((s) => ({
+          turnDiffBySession: upsertRecordWithLru(
+            s.turnDiffBySession,
+            sessionId,
+            res.diff,
+            MAX_TURN_DIFF_SESSIONS,
+          ),
+        }) as Partial<T>)
         return res.diff
       } catch (err) { if (get().client === client) notifyErr(err); return null }
     },
@@ -613,7 +648,16 @@ export function createWorkbenchSlice<T extends W3Slice & W3SliceHost>(
         if (res.op !== 'session_context_compacted') return false
         set((s) => {
           const snap = s.snapshots[sessionId]
-          return snap ? ({ snapshots: { ...s.snapshots, [sessionId]: { ...snap, context_usage: res.after } } } as Partial<T>) : (s as Partial<T>)
+          return snap
+            ? ({
+                snapshots: upsertSnapshotWithLru(
+                  s.snapshots,
+                  sessionId,
+                  { ...snap, context_usage: res.after },
+                  [s.activeSessionId, sessionId, ...s.splitPaneSessionIds],
+                ),
+              } as Partial<T>)
+            : (s as Partial<T>)
         })
         void get().refreshSessionSnapshot(sessionId)
         get().pushToast({ tone: 'ok', text: i18n.t('chat.compactedToast', { before: Math.round(res.before.used_tokens / 1000), after: Math.round(res.after.used_tokens / 1000) }) })
@@ -629,7 +673,21 @@ export function createWorkbenchSlice<T extends W3Slice & W3SliceHost>(
           const snap = s.snapshots[sessionId]
           if (!snap) return s as Partial<T>
           const prevUsage = snap.context_usage ?? { used_tokens: 0, window_tokens: 0 }
-          return { snapshots: { ...s.snapshots, [sessionId]: { ...snap, context_usage: { ...prevUsage, auto_compact_threshold_pct: res.auto_compact_threshold_pct ?? null, working_budget_tokens: res.working_budget_tokens ?? null } } } } as Partial<T>
+          return {
+            snapshots: upsertSnapshotWithLru(
+              s.snapshots,
+              sessionId,
+              {
+                ...snap,
+                context_usage: {
+                  ...prevUsage,
+                  auto_compact_threshold_pct: res.auto_compact_threshold_pct ?? null,
+                  working_budget_tokens: res.working_budget_tokens ?? null,
+                },
+              },
+              [s.activeSessionId, sessionId, ...s.splitPaneSessionIds],
+            ),
+          } as Partial<T>
         })
         return true
       } catch (err) { notifyErr(err); return false }

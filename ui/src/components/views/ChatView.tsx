@@ -42,10 +42,12 @@ import { ChatComposer } from '@/components/chat/ChatComposer'
 import { ScrollToBottomPill } from '@/components/chat/ScrollToBottomPill'
 import { SplitChatPane } from '@/components/chat/SplitChatPane'
 import { ProposedPlanCard } from '@/components/chat/ProposedPlanCard'
+import { AskQuestionWizardCard } from '@/components/chat/AskQuestionWizardCard'
 import { StructuredErrorCard } from '@/components/chat/StructuredErrorCard'
 import { VerifyPulseCard } from '@/components/chat/VerifyPulseCard'
 import { AccountSwitchCostModal } from '@/components/chat/AccountSwitchCostModal'
 import { HiringSuggestionCard } from '@/components/hiring/HiringSuggestionCard'
+import { EMPTY_ASK_WIZARD_IDS } from '@/stores/askCollabSlice'
 import { detectPassiveHiringSuggestion } from '@/lib/hiringHelpers'
 export { AttachmentCard } from '@/components/chat/ChatMessageParts'
 
@@ -112,6 +114,11 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
   const dismissedHiringSuggestionsBySession = useAppStore((s) => s.dismissedHiringSuggestionsBySession)
   const sessionDeepOpPending = useAppStore((s) => s.sessionDeepOpPending)
   const unknownSideEffectInspectReq = useAppStore((s) => s.unknownSideEffectInspectReq)
+  const refreshNeedsYou = useAppStore((s) => s.refreshNeedsYou)
+  const askWizardsById = useAppStore((s) => s.askWizardsById)
+  const sessionAskWizardIds = useAppStore((s) =>
+    activeSessionId ? (s.askWizardIdsBySession[activeSessionId] ?? EMPTY_ASK_WIZARD_IDS) : EMPTY_ASK_WIZARD_IDS,
+  )
 
   const splitLayout = useAppStore((s) => s.splitLayout)
   const splitPaneSessionIds = useAppStore((s) => s.splitPaneSessionIds)
@@ -174,6 +181,31 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
 
   const entries: TimelineEntry[] = useMemo(() => snapshot?.entries ?? [], [snapshot?.entries])
   const proposedPlans = useMemo(() => snapshot?.proposed_plans ?? [], [snapshot?.proposed_plans])
+  const visibleLiveTurn = useMemo(
+    () =>
+      liveTurn &&
+      !entries.some((e) => e.kind.kind === 'assistant_message' && e.kind.turn_id === liveTurn.turn_id)
+        ? liveTurn
+        : undefined,
+    [entries, liveTurn],
+  )
+  const sessionLevelWizards = useMemo(() => {
+    if (!activeSessionId) return []
+    const isCold = entries.length === 0 && !liveTurn
+    const seen = new Set<string>()
+    const out = []
+    for (const id of sessionAskWizardIds) {
+      if (seen.has(id)) continue
+      const w = askWizardsById[id]
+      if (!w) continue
+      const st = w.state ?? 'pending'
+      if (st !== 'pending' && st !== 'drafted' && st !== 'expired_to_needs_you') continue
+      if (!isCold && visibleLiveTurn && w.turn_id === visibleLiveTurn.turn_id) continue
+      seen.add(id)
+      out.push(w)
+    }
+    return out
+  }, [activeSessionId, entries.length, liveTurn, sessionAskWizardIds, askWizardsById, visibleLiveTurn])
   const activeSessionSummary = activeSessionId ? sessions.find((s) => s.session_id === activeSessionId) : undefined
   const activeSummary = snapshot?.summary ?? activeSessionSummary
   const workspace = activeSummary?.workspace ?? UNBOUND_WORKSPACE
@@ -986,6 +1018,24 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
                   onProgrammaticJumpStart={detachForProgrammaticJump}
                   onJumpSettled={startHighlightPulse}
                 />
+              )}
+
+              {sessionLevelWizards.length > 0 && activeSessionId && (
+                <div data-slot="chat-session-ask-wizards" className="mt-3 flex w-full flex-col gap-2">
+                  {sessionLevelWizards.map((wiz) => (
+                    <AskQuestionWizardCard
+                      key={wiz.wizard_id}
+                      wizard={wiz}
+                      surface="chat"
+                      onOpenNeedsYou={(itemId) => {
+                        if (itemId) useAppStore.setState({ highlightedNeedsYouId: itemId })
+                        setActiveView('needs-you')
+                        void refreshNeedsYou(null)
+                      }}
+                      onOpenFile={workspaceScopeId ? handleOpenFileInIde : undefined}
+                    />
+                  ))}
+                </div>
               )}
 
               {proposedPlans.length > 0 && activeSessionId && (

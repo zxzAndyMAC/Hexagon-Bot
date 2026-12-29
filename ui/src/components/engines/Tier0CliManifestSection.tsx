@@ -130,9 +130,21 @@ export function Tier0CliManifestSection() {
     }
   }, [loaded, refreshManifests])
 
+  const clearManifestErrors = () => {
+    setFormError(null)
+    if (useAppStore.getState().cliAdapterManifestsError !== null) {
+      useAppStore.setState({ cliAdapterManifestsError: null })
+    }
+  }
+
+  const closeDialog = () => {
+    clearManifestErrors()
+    setDialogOpen(false)
+  }
+
   const openAddDialog = () => {
     setDraft(DEFAULT_FORM)
-    setFormError(null)
+    clearManifestErrors()
     setDialogOpen(true)
   }
 
@@ -148,13 +160,13 @@ export function Tier0CliManifestSection() {
       displayName: entry.name,
       binPath: `/opt/homebrew/bin/${entry.slug}`,
     })
-    setFormError(null)
+    clearManifestErrors()
     setDialogOpen(true)
   }
 
   const openEditDialog = (manifest: CliAdapterManifest) => {
     setDraft(formFromManifest(manifest))
-    setFormError(null)
+    clearManifestErrors()
     setDialogOpen(true)
   }
 
@@ -361,7 +373,7 @@ export function Tier0CliManifestSection() {
         onSelectPreset={openPresetDialog}
       />
 
-      <Dialog open={dialogOpen} onOpenChange={(open) => { if (!open) setDialogOpen(false) }}>
+      <Dialog open={dialogOpen} onOpenChange={(open) => { if (!open) closeDialog() }}>
         <DialogContent className="w-[min(560px,calc(100vw-32px))]" data-slot="cli-manifest-dialog">
           <DialogHeader>
             <DialogTitle>
@@ -377,6 +389,7 @@ export function Tier0CliManifestSection() {
               data-slot="cli-manifest-form-error"
               title={formError ?? formatProtocolErrorMessage(storeError!)}
               code={formError ? 'validation_failed' : storeError?.code}
+              details={formError ? undefined : storeError?.details}
             />
           )}
 
@@ -532,7 +545,7 @@ export function Tier0CliManifestSection() {
             </div>
 
             <DialogFooter>
-              <Button type="button" size="sm" variant="ghost" onClick={() => setDialogOpen(false)}>
+              <Button type="button" size="sm" variant="ghost" onClick={closeDialog}>
                 {t('common.cancel')}
               </Button>
               <Button

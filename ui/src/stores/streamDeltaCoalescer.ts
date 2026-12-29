@@ -6,7 +6,24 @@ import type {
 import { isBackendDispatchReady } from '@/components/engines/enginesHelpers'
 import { isDemoBackend, isDemoBackendId } from '@/components/ui/routeCascaderHelpers'
 
-export const SNAPSHOT_LRU_CAP = 6 as const
+export const SNAPSHOT_LRU_CAP = 4 as const
+
+export function upsertRecordWithLru<V>(
+  record: Record<string, V>,
+  key: string,
+  value: V,
+  cap: number,
+): Record<string, V> {
+  const ordered = Object.keys(record).filter((k) => k !== key)
+  ordered.push(key)
+  const keepStart = Math.max(0, ordered.length - Math.max(1, cap))
+  const next: Record<string, V> = {}
+  for (let i = keepStart; i < ordered.length; i += 1) {
+    const k = ordered[i]
+    next[k] = k === key ? value : record[k]
+  }
+  return next
+}
 
 export interface CoalescedLiveDelta {
   sessionId: SessionId
@@ -28,6 +45,7 @@ export interface StreamDeltaCoalescer {
   enqueue: (delta: DeltaBatchInput, currentEpoch: number, currentLastSeq: number) => boolean
   flush: (sessionId?: SessionId) => void
   clear: (sessionId?: SessionId) => void
+  dispose: () => void
   hasPending: (sessionId?: SessionId) => boolean
 }
 
@@ -135,6 +153,10 @@ export function createStreamDeltaCoalescer(
         pending.clear()
         cancelScheduled()
       }
+    },
+    dispose: () => {
+      pending.clear()
+      cancelScheduled()
     },
     hasPending: (sessionId) => {
       if (sessionId === undefined) return pending.size > 0

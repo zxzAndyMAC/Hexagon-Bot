@@ -89,7 +89,15 @@ export function createHistorySearchSlice<T extends W3Slice & W3SliceHost>(
       if (!open) {
         clearDebounce()
         activeSearchReqSeq += 1
-        set({ searchModalOpen: false, searchLoading: false } as Partial<T>)
+        set({
+          searchModalOpen: false,
+          searchLoading: false,
+          searchHits: [] as HistorySearchHit[],
+          searchTotalHits: 0,
+          searchHasMore: false,
+          searchElapsedMs: null,
+          searchOffset: 0,
+        } as unknown as Partial<T>)
         return
       }
       const nextScope: HistorySearchScope =

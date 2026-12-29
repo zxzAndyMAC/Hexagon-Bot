@@ -395,7 +395,12 @@ export function createSessionControlSlice<T extends W3Slice & W3SliceHost>(
             nextDrafts[nextSession.session_id] = prevDraft
             nextPastedSnippets[nextSession.session_id] = prevPastedSnippets
             nextAttachments[nextSession.session_id] = prevAttachments
-            const nextSnapshots = { ...s.snapshots, [nextSession.session_id]: optimisticSnap }
+            const nextSnapshots = upsertSnapshotWithLru(
+              s.snapshots,
+              nextSession.session_id,
+              optimisticSnap,
+              [nextSession.session_id, ...s.splitPaneSessionIds],
+            )
             const replaced = s.sessions.some((x) => x.session_id === sessionId)
               ? s.sessions.map((x) => (x.session_id === sessionId ? nextSession : x))
               : [nextSession, ...s.sessions]
@@ -472,7 +477,11 @@ export function createSessionControlSlice<T extends W3Slice & W3SliceHost>(
                 workspace.kind !== 'unbound'
                   ? dedupeBoundWorkspaces([workspace, ...s.boundWorkspaces])
                   : s.boundWorkspaces,
-              snapshots: { ...s.snapshots, [sessionId]: snap },
+              snapshots: upsertSnapshotWithLru(s.snapshots, sessionId, snap, [
+                s.activeSessionId,
+                sessionId,
+                ...s.splitPaneSessionIds,
+              ]),
               sessions: s.sessions.map((x) => (x.session_id === sessionId ? snap.summary : x)),
               worktreeReclaimNotice:
                 s.worktreeReclaimNotice && s.worktreeReclaimNotice.workspaceScopeId === nextScopeId
@@ -516,7 +525,11 @@ export function createSessionControlSlice<T extends W3Slice & W3SliceHost>(
           })
           if (snap && get().client === client) {
             set((s) => ({
-              snapshots: { ...s.snapshots, [sessionId]: snap },
+              snapshots: upsertSnapshotWithLru(s.snapshots, sessionId, snap, [
+                s.activeSessionId,
+                sessionId,
+                ...s.splitPaneSessionIds,
+              ]),
               sessions: s.sessions.map((x) => (x.session_id === sessionId ? snap.summary : x)),
             }) as Partial<T>)
           }

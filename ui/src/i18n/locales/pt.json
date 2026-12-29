@@ -311,7 +311,9 @@
     "split1x2": "Lado a lado (1×2)",
     "split1x3": "Três colunas (1×3)",
     "split2x2": "Grade de quatro (2×2)",
-    "outsideWorkspacePathBadge": "Fora do workspace"
+    "outsideWorkspacePathBadge": "Fora do workspace",
+    "systemNoticeGroupDispatch": "Encaminhado para {{name}}",
+    "systemNoticeFyiPrefix": "Aviso"
   },
   "bots": {
     "composePlaceholder": "Descreva em uma frase o Bot ou grupo que deseja criar…",
@@ -1144,6 +1146,7 @@
     "noReadyHiringEngineTitle": "Nenhum motor pronto disponível para contratação",
     "noReadyHiringEngineDesc": "Entre em um motor CLI local em Motores e uso ou configure um provedor de modelos HTTP nas Configurações.",
     "staleAttemptHint": "Clique em Tentar novamente para executar no estado atual, ou troque para outro motor pronto.",
+    "staleAttemptNoRetryHint": "Este turno foi executado em um estado anterior da sessão e não pode mais ser repetido diretamente. Continue a partir do estado mais recente ou envie uma nova mensagem.",
     "actionRejectedTitle": "A ação solicitada foi cancelada.",
     "actionRejectedHint": "Aprove a ação ou ajuste o modo de permissão da sessão se quiser continuar e tente novamente.",
     "invalidFrameHint": "Tente novamente. Se isso se repetir nas anotações do navegador, limpe as anotações antigas e envie outra vez.",
@@ -1925,7 +1928,14 @@
     "nativePermissionDeniedLabel": "Permissão bloqueada",
     "executionFailed": "Falha na execução",
     "executionFailedExitCode": "Falha (código {{code}})",
-    "commandExecutionFailed": "O comando aprovado falhou durante a execução."
+    "commandExecutionFailed": "O comando aprovado falhou durante a execução.",
+    "actionWriteFile": "Gravar arquivo",
+    "actionRunCommand": "Executar comando",
+    "actionApplyPatch": "Aplicar patch",
+    "actionMcpInvoke": "Chamar ferramenta MCP",
+    "summaryNativeWorkspaceEdit": "Edição de arquivo do espaço de trabalho",
+    "summaryNativeWorkspaceCommand": "Execução de comando do espaço de trabalho",
+    "summaryReusedSessionGrant": "Permissão de sessão aprovada reutilizada"
   },
   "shell": {
     "nativePromptWaiting": "Aguardando confirmação do sistema…",
@@ -2833,7 +2843,12 @@
       "invalid_env_allowlist": "Apenas LANG e LC_ALL são permitidas na lista de ambiente.",
       "invalid_session_id_regex": "O padrão de ID de sessão deve ser uma classe ancorada segura como ^[A-Za-z0-9_-]+$.",
       "invalid_transcript_glob": "O padrão de transcrição deve ser relativo ao espaço de trabalho e sem '..'.",
-      "payload_too_large": "A configuração do adaptador CLI excede o tamanho máximo permitido."
+      "payload_too_large": "A configuração do adaptador CLI excede o tamanho máximo permitido.",
+      "execNotFound": "Arquivo executável não encontrado neste caminho. Confirme que o arquivo existe localmente antes de salvar.",
+      "execSymlinkOrNonCanonical": "Este caminho usa um link simbólico ou local não canônico (por exemplo, use /private/tmp em vez de /tmp no macOS). Informe o caminho canônico e tente novamente.",
+      "execNotExecutable": "O caminho de destino não é um arquivo executável regular ou não tem permissão de execução.",
+      "execPermissionsTooBroad": "As permissões do arquivo executável são amplas demais (gravável por grupo ou outros). Restrinja as permissões antes de salvar.",
+      "execSha256Mismatch": "O resumo SHA-256 do executável não corresponde. Verifique o valor ou deixe em branco para travar automaticamente."
     },
     "binSha256Label": "SHA-256 do binário (opcional)",
     "binSha256Placeholder": "Deixe em branco para verificar e fixar automaticamente ao salvar",

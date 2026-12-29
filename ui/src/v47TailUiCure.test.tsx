@@ -8,7 +8,7 @@
 //   (0 extra CDP captures, unsolicited push lock intact, `brushScreenshotRef` updated, overlay state kept).
 // - INV-V47-TAIL-04: Narrow right-pane layout (`@container` 2-row `CssLiveTweakDrawer`, `max-h-[42%]`
 //   `browser-p2b-visual-workbench`, non-wrapping `CursorReplayBar`).
-// - INV-V47-TAIL-05: Unified `4.7.0` `APP_VERSION` fallback matching `ui/package.json` across all 5 components.
+// - INV-V47-TAIL-05: Unified `4.8.0` `APP_VERSION` fallback matching `ui/package.json` across all 5 components.
 // - INV-V47-TAIL-06: Honest `'user_stopped'` manual-stop queue state, neutral `ComposerQueueBar` badge,
 //   `RichToolReceiptCard` rejected vs approved-then-failed differentiation, and `-32xxx` stripping.
 // - INV-V47-TAIL-07: `CandidateInterviewStage` 7-locale `prestudy_status` formatting (zero raw `"Studied 1 files"`).
@@ -692,10 +692,10 @@ describe('V47-UI-TAIL (Track U1-TAIL) Regression Suite', () => {
     expect(workbench.className).toContain('overflow-y-auto')
   })
 
-  it('INV-V47-TAIL-05: APP_VERSION equals 4.7.0 matching ui/package.json and all 5 version surfaces render 4.7.0 with zero 0.2.0/0.3.5 fallback literals', async () => {
-    expect(DEFAULT_APP_VERSION).toBe('4.7.0')
-    expect(APP_VERSION).toBe('4.7.0')
-    expect(uiPackageJson.version).toBe('4.7.0')
+  it('INV-V47-TAIL-05: APP_VERSION equals 4.8.0 matching ui/package.json and all 5 version surfaces render 4.8.0 with zero 0.2.0/0.3.5 fallback literals', async () => {
+    expect(DEFAULT_APP_VERSION).toBe('4.8.0')
+    expect(APP_VERSION).toBe('4.8.0')
+    expect(uiPackageJson.version).toBe('4.8.0')
 
     useAppStore.setState({
       upgradeStatus: null,
@@ -713,18 +713,18 @@ describe('V47-UI-TAIL (Track U1-TAIL) Regression Suite', () => {
       </div>,
     )
 
-    expect(el.querySelector('[data-upgrade-current-version]')?.textContent).toBe('4.7.0')
-    expect(el.querySelector('[data-slot="about-licenses-panel"]')?.textContent).toContain('4.7.0')
-    expect(el.querySelector('[data-hex-cli-path]')?.textContent).toContain('v4.7.0')
+    expect(el.querySelector('[data-upgrade-current-version]')?.textContent).toBe('4.8.0')
+    expect(el.querySelector('[data-slot="about-licenses-panel"]')?.textContent).toContain('4.8.0')
+    expect(el.querySelector('[data-hex-cli-path]')?.textContent).toContain('v4.8.0')
     expect(el.textContent).not.toContain('0.2.0')
     expect(el.textContent).not.toContain('0.3.5')
 
-    // Open UpdateCenterPopover -> idle state shows v4.7.0
+    // Open UpdateCenterPopover -> idle state shows v4.8.0
     await act(async () => {
       el.querySelector<HTMLButtonElement>('[data-updates-badge-btn]')?.click()
     })
     const pop = document.querySelector('[data-slot="unified-updates-popover"]')
-    expect(pop?.textContent).toContain('v4.7.0')
+    expect(pop?.textContent).toContain('v4.8.0')
     expect(pop?.textContent).not.toContain('0.2.0')
 
     // Static check: zero hardcoded '0.2.0' / '0.3.5' fallback literals across all 5 component files

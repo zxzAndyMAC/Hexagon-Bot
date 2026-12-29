@@ -95,11 +95,26 @@ export function InlineArtifactPreviewCard({
     mountedRef.current = true
     const unreg = inlineArtifactPool.register(
       id,
-      (next) => { if (mountedRef.current) { setPoolState(next); if (next !== 'active') setFrameReady(false) } },
+      (next) => {
+        if (!mountedRef.current) return
+        setPoolState(next)
+        if (next !== 'active') setFrameReady(false)
+        if (next === 'hibernated' && refs.current.directContent === null && refs.current.loadedContent !== null) {
+          refs.current.loadedContent = null
+          setLoadedContent(null)
+        }
+      },
       sessionId,
     )
     return () => { mountedRef.current = false; unreg() }
   }, [id, sessionId])
+
+  useEffect(() => {
+    if (collapsed && refs.current.directContent === null && refs.current.loadedContent !== null) {
+      refs.current.loadedContent = null
+      setLoadedContent(null)
+    }
+  }, [collapsed])
 
   useEffect(() => {
     if (!canObserve) { isIntersectingRef.current = false; inlineArtifactPool.release(id, 'idle'); return }
@@ -185,7 +200,7 @@ export function InlineArtifactPreviewCard({
             <div className="flex shrink-0 items-center gap-1.5"><Button size="xs" variant="ghost" onClick={() => { setViewMode('source'); inlineArtifactPool.release(id, 'idle') }}>{t('artifacts.inlineViewSource')}</Button><Button size="xs" variant="default" data-inline-artifact-retry onClick={handleRetry}>{t('common.retry')}</Button></div>
           </div>
         ) : poolState === 'hibernated' ? (
-          <div data-inline-artifact-hibernated style={{ height: `${measuredHeight}px` }} className="flex flex-col items-center justify-center gap-1.5 bg-canvas/60 px-3 text-center"><Button size="xs" variant="default" data-inline-artifact-resume onClick={() => inlineArtifactPool.promote(id)}><Play className="size-3" /><span>{t('artifacts.inlineResume')}</span></Button><span className="text-[11px] text-ink-3">{t('artifacts.inlinePausedHint')}</span></div>
+          <div data-inline-artifact-hibernated style={{ height: `${measuredHeight}px` }} className="flex flex-col items-center justify-center gap-1.5 bg-canvas/60 px-3 text-center"><Button size="xs" variant="default" data-inline-artifact-resume onClick={() => { if (refs.current.directContent !== null || refs.current.loadedContent !== null) inlineArtifactPool.promote(id); else void loadSourceB().then(({ text, duplicate }) => { if (mountedRef.current && !duplicate && text !== null && text.trim()) inlineArtifactPool.promote(id) }) }}><Play className="size-3" /><span>{t('artifacts.inlineResume')}</span></Button><span className="text-[11px] text-ink-3">{t('artifacts.inlinePausedHint')}</span></div>
         ) : poolState === 'idle' || resolvedContent === null ? (
           <div data-inline-artifact-placeholder style={{ height: `${measuredHeight}px` }} className="flex flex-col items-center justify-center gap-1.5 bg-canvas/60 px-3 text-center text-[12px] text-ink-3"><IconComp className="size-4 text-ink-3" aria-hidden="true" /><span>{t('artifacts.inlineScrollToLoad')}</span></div>
         ) : (

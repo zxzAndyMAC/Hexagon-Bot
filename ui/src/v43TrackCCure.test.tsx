@@ -383,9 +383,9 @@ describe('V43-TRACK-C: Long-Chat Perf, Search Jump, Preview Keep-Alive & Safe Ty
   it('INV-V43-11: virtualization threshold 24 / 16000 chars, rAF coalescer batching, codeHighlight LRU 160, streaming skips Shiki, snapshot LRU <= 6, artifacts LRU <= 8', async () => {
     expect(CHAT_VIRTUALIZE_THRESHOLD).toBe(24)
     expect(CHAT_VIRTUALIZE_CHAR_THRESHOLD).toBe(16_000)
-    expect(HIGHLIGHT_CACHE_CAP).toBe(160)
-    expect(SNAPSHOT_LRU_CAP).toBe(6)
-    expect(ARTIFACTS_LRU_CAP).toBe(8)
+    expect(HIGHLIGHT_CACHE_CAP).toBe(64)
+    expect(SNAPSHOT_LRU_CAP).toBe(4)
+    expect(ARTIFACTS_LRU_CAP).toBe(4)
 
     // rAF coalescer batches N rapid deltas into 1 flush
     const queuedFrames: Array<() => void> = []

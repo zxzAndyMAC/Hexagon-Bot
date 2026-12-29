@@ -632,7 +632,18 @@ export function createWorkspaceWorkbenchSlice<T extends WorkspaceWorkbenchSliceH
     },
 
     setUnifiedThreadsOpen: (unifiedThreadsOpen) => {
-      set({ unifiedThreadsOpen } as Partial<T>)
+      if (!unifiedThreadsOpen) {
+        const patch: Partial<WorkspaceWorkbenchSlice> = {
+          unifiedThreadsOpen: false,
+          unifiedThreads: [],
+          unifiedThreadsNextCursor: null,
+          unifiedThreadsHasMore: false,
+          unifiedThreadsLoadedFilterKey: null,
+        }
+        set(patch as Partial<T>)
+        return
+      }
+      set({ unifiedThreadsOpen: true } as Partial<T>)
     },
 
     setUnifiedThreadsFilter: (patch) => {

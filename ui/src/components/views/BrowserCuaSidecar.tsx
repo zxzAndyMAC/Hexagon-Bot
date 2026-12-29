@@ -18,7 +18,10 @@ import type {
   ImagePoint,
 } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
-import type { BrowserNavKeyCompat } from '@/stores/browserCuaSlice'
+import {
+  BROWSER_INACTIVE_RELEASE_MS,
+  type BrowserNavKeyCompat,
+} from '@/stores/browserCuaSlice'
 import { bindingFor, isComposingEvent } from '@/keymap'
 import { toastOk } from '@/toast'
 import {
@@ -189,6 +192,7 @@ export function BrowserCuaSidecar({ isVisible = true }: { isVisible?: boolean } 
   const dispatchBrowserInput = useAppStore((s) => s.dispatchBrowserInput)
   const registerBrowserFrameSurface = useAppStore((s) => s.registerBrowserFrameSurface)
   const ackBrowserFrameBlobRendered = useAppStore((s) => s.ackBrowserFrameBlobRendered)
+  const releaseInactiveBrowserResources = useAppStore((s) => s.releaseInactiveBrowserResources)
   const attachElementAnnotation = useAppStore((s) => s.attachElementAnnotation)
   const insertComposerText = useAppStore((s) => s.insertComposerText)
   const openWorkspaceFile = useAppStore((s) => s.openWorkspaceFile)
@@ -235,15 +239,56 @@ export function BrowserCuaSidecar({ isVisible = true }: { isVisible?: boolean } 
   )
   const prevAnnotateModeRef = useRef(false)
   const lastScreencastKeyRef = useRef<string | null>(null)
+  const releasedWhileHiddenRef = useRef(false)
 
   useEffect(() => registerBrowserFrameSurface(), [registerBrowserFrameSurface])
 
   useEffect(() => {
     if (typeof document === 'undefined') return
-    const onVis = () => setDocumentHidden(document.visibilityState === 'hidden')
+    const onVis = () => {
+      const hidden = document.visibilityState === 'hidden'
+      setDocumentHidden(hidden)
+      if (hidden) ackBrowserFrameBlobRendered(null)
+    }
     document.addEventListener('visibilitychange', onVis)
     return () => document.removeEventListener('visibilitychange', onVis)
-  }, [])
+  }, [ackBrowserFrameBlobRendered])
+
+  // INV-V47F6-07 (D16.3): Immediately revoke queued frame Blobs when Browser tab is hidden,
+  // and release active frame Blob + diagnostics if left hidden for > 15s; re-hydrate on return.
+  useEffect(() => {
+    if (!isVisible) {
+      ackBrowserFrameBlobRendered(null)
+      const timer = setTimeout(() => {
+        releasedWhileHiddenRef.current = true
+        releaseInactiveBrowserResources()
+      }, BROWSER_INACTIVE_RELEASE_MS)
+      return () => clearTimeout(timer)
+    }
+    if (
+      releasedWhileHiddenRef.current &&
+      isReady &&
+      activeSessionId &&
+      browserFrame &&
+      !browserFrameBlobUrl &&
+      browserFrame.png_byte_len > 0
+    ) {
+      releasedWhileHiddenRef.current = false
+      void fetchBrowserFrameBlob(activeSessionId, browserFrame)
+    } else if (browserFrameBlobUrl) {
+      releasedWhileHiddenRef.current = false
+    }
+    return undefined
+  }, [
+    isVisible,
+    isReady,
+    activeSessionId,
+    browserFrame,
+    browserFrameBlobUrl,
+    ackBrowserFrameBlobRendered,
+    releaseInactiveBrowserResources,
+    fetchBrowserFrameBlob,
+  ])
 
   // Lifecycle invariant (W2-QA-FIX-UI B1):
   // - NEVER fabricate a fake session ID ('sess-browser-default' is banned by daemon UUIDv7 validation).

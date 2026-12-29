@@ -206,7 +206,9 @@ export interface HighlightedSpan {
   className: SyntaxTokenClass | null
 }
 
-export const HIGHLIGHT_CACHE_CAP = 160 as const
+export const HIGHLIGHT_CACHE_CAP = 64 as const
+export const HIGHLIGHT_MAX_CACHE_ENTRY_BYTES = 24 * 1024
+export const HIGHLIGHT_CACHE_IDLE_MS = 60_000 as const
 
 const COLOR_TO_CLASS: Record<string, SyntaxTokenClass> = {
   '#000001': 'hx-tk-c',
@@ -289,6 +291,34 @@ const HEXAGON_SCOPE_THEME: ThemeRegistrationRaw = {
 let highlighterInstance: HighlighterCore | null = null
 const tokenCache = new Map<string, HighlightedSpan[][]>()
 const loadingLangs = new Map<string, Promise<boolean>>()
+let highlightIdleTimer: ReturnType<typeof setTimeout> | null = null
+const utf8Encoder = new TextEncoder()
+
+function cancelHighlightIdleTimer(): void {
+  if (highlightIdleTimer !== null) {
+    clearTimeout(highlightIdleTimer)
+    highlightIdleTimer = null
+  }
+}
+
+function touchHighlightIdleTimer(): void {
+  cancelHighlightIdleTimer()
+  if (tokenCache.size === 0) return
+  highlightIdleTimer = setTimeout(() => {
+    highlightIdleTimer = null
+    tokenCache.clear()
+  }, HIGHLIGHT_CACHE_IDLE_MS)
+  const maybeNodeTimer = highlightIdleTimer as unknown as { unref?: () => void }
+  maybeNodeTimer.unref?.()
+}
+
+if (typeof document !== 'undefined') {
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') {
+      clearHighlightCache()
+    }
+  })
+}
 
 function hashHighlightCacheKey(lang: string, code: string): string {
   let h1 = 0x811c9dc5
@@ -305,8 +335,13 @@ export function getHighlightCacheSize(): number {
   return tokenCache.size
 }
 
-export function clearHighlightCacheForTest(): void {
+export function clearHighlightCache(): void {
+  cancelHighlightIdleTimer()
   tokenCache.clear()
+}
+
+export function clearHighlightCacheForTest(): void {
+  clearHighlightCache()
 }
 
 function getHighlighter(): HighlighterCore {
@@ -417,20 +452,35 @@ export async function ensureCodeLanguageLoaded(lang?: string): Promise<boolean> 
 
 /**
  * Synchronously tokenizes source code using the pure-JS Shiki regex engine (zero WASM).
- * Uses hash-keyed LRU (cap 160) and scope-mapped theme (zero `includeExplanation` overhead).
+ * Uses hash-keyed LRU (cap 64, skips > 24 KiB blocks, clears on 60s idle / hidden / session switch)
+ * and scope-mapped theme (zero `includeExplanation` overhead).
  * Returns `null` only for plaintext (`'text'`) or languages not yet loaded.
  */
-export function tokenizeCode(code: string, lang?: string): HighlightedSpan[][] | null {
+export function tokenizeCode(
+  code: string,
+  lang?: string,
+  opts?: { skipCache?: boolean },
+): HighlightedSpan[][] | null {
   const normalized = normalizeCodeLang(lang)
   if (!normalized || normalized === 'text') return null
   const cleanCode = code.replace(/\n$/, '')
-  const cacheKey = hashHighlightCacheKey(normalized, cleanCode)
-  const cached = tokenCache.get(cacheKey)
-  if (cached) {
-    // True LRU promotion on hit.
-    tokenCache.delete(cacheKey)
-    tokenCache.set(cacheKey, cached)
-    return cached
+  if (
+    cleanCode.length > HIGHLIGHT_MAX_CACHE_ENTRY_BYTES ||
+    utf8Encoder.encode(cleanCode).byteLength > HIGHLIGHT_MAX_CACHE_ENTRY_BYTES
+  ) {
+    return null
+  }
+  const skipCache = Boolean(opts?.skipCache)
+  const cacheKey = skipCache ? '' : hashHighlightCacheKey(normalized, cleanCode)
+  if (!skipCache) {
+    const cached = tokenCache.get(cacheKey)
+    if (cached) {
+      // True LRU promotion on hit.
+      tokenCache.delete(cacheKey)
+      tokenCache.set(cacheKey, cached)
+      touchHighlightIdleTimer()
+      return cached
+    }
   }
 
   try {
@@ -455,11 +505,14 @@ export function tokenizeCode(code: string, lang?: string): HighlightedSpan[][] |
       }
       return merged
     })
-    if (tokenCache.size >= HIGHLIGHT_CACHE_CAP) {
-      const oldestKey = tokenCache.keys().next().value
-      if (oldestKey !== undefined) tokenCache.delete(oldestKey)
+    if (!skipCache) {
+      if (tokenCache.size >= HIGHLIGHT_CACHE_CAP) {
+        const oldestKey = tokenCache.keys().next().value
+        if (oldestKey !== undefined) tokenCache.delete(oldestKey)
+      }
+      tokenCache.set(cacheKey, lines)
+      touchHighlightIdleTimer()
     }
-    tokenCache.set(cacheKey, lines)
     return lines
   } catch {
     return null

@@ -29,6 +29,7 @@ import { bracketMatching, foldGutter, foldKeymap, indentOnInput } from '@codemir
 import { lintGutter } from '@codemirror/lint'
 import { search } from '@codemirror/search'
 import type { WorkspaceDiagnosticEntry } from '@hexagon/protocol-ts'
+import { useAppStore } from '@/store'
 import { inferIdeLanguage } from '@/lib/codeHighlight'
 import { isMac } from '@/keymap'
 import { Badge } from '@/components/ui/badge'
@@ -105,7 +106,7 @@ const jumpLineField = StateField.define<{ line: number | null; decorations: Deco
   provide: (field) => EditorView.decorations.from(field, (val) => val.decorations),
 })
 
-const MAX_SAVED_STATES = 24
+export const MAX_SAVED_STATES = 8 as const
 
 function rememberEditorState(store: Map<string, EditorState>, key: string, state: EditorState): void {
   store.delete(key)
@@ -141,6 +142,8 @@ export const Cm6CodeSurface = forwardRef<Cm6SurfaceHandle, Cm6CodeSurfaceProps>(
   ref,
 ) {
   const { t } = useTranslation()
+  const openIdeTabs = useAppStore((s) => s.ideOpenTabs)
+  const prevOpenIdeTabsRef = useRef<readonly string[]>(openIdeTabs)
   const containerRef = useRef<HTMLDivElement | null>(null)
   const editorHostRef = useRef<HTMLDivElement | null>(null)
   const viewRef = useRef<EditorView | null>(null)
@@ -529,6 +532,19 @@ export const Cm6CodeSurface = forwardRef<Cm6SurfaceHandle, Cm6CodeSurfaceProps>(
     onViewReadyRef.current?.(stateKey)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [stateKey])
+
+  // Evict closed tabs from component-scoped CM6 EditorState cache immediately (D16.3).
+  useEffect(() => {
+    const prev = prevOpenIdeTabsRef.current
+    prevOpenIdeTabsRef.current = openIdeTabs
+    if (prev.length === 0) return
+    const currentSet = new Set(openIdeTabs)
+    for (const oldPath of prev) {
+      if (!currentSet.has(oldPath)) {
+        savedStatesRef.current.delete(`${scopeKey}:${oldPath}`)
+      }
+    }
+  }, [openIdeTabs, scopeKey])
 
   // Unmount cleanup: destroy EditorView and clear component-scoped EditorState cache.
   useEffect(() => {
