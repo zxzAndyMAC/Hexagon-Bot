@@ -44,8 +44,65 @@ const MAX_CLI_MANIFEST_ARGS = 32
 const MAX_CLI_MANIFEST_ENV_KEYS = 32
 const MANIFEST_ID_RE = /^[A-Za-z0-9._-]{1,128}$/
 const LITERAL_ATOM_RE = /^[A-Za-z0-9._-]+$/
-const ABS_BIN_PATH_RE = /^\/[A-Za-z0-9._/-]+$/
 const TRANSCRIPT_GLOB_RE = /^[A-Za-z0-9._/*?-]+$/
+const UNICODE_CTRL_OR_FMT_RE = /\p{C}/u
+const UNICODE_SEP_OR_SPACE_RE = /[\s\p{Z}]/u
+const FORBIDDEN_INVISIBLE_OR_SLASH_CODEPOINTS = new Set([
+  0x034f, // Combining Grapheme Joiner
+  0x115f, // Hangul Choseong Filler
+  0x1160, // Hangul Jungseong Filler
+  0x17b4, // Khmer Vowel Inherent AQ
+  0x17b5, // Khmer Vowel Inherent AA
+  0x180e, // Mongolian Vowel Separator
+  0x2800, // Braille Pattern Blank
+  0x3164, // Hangul Filler
+  0xffa0, // Halfwidth Hangul Filler
+  0xff0f, // Fullwidth Solidus (／)
+  0xff3c, // Fullwidth Reverse Solidus (＼)
+  0x2215, // Division Slash
+  0x29f5, // Reverse Solidus Operator
+  0x29f8, // Big Solidus
+  0x29f9, // Big Reverse Solidus
+  0xfe68, // Small Reverse Solidus
+])
+
+function isSafeUnicodePathChar(ch: string): boolean {
+  const cp = ch.codePointAt(0)
+  if (cp === undefined) return false
+  if (cp < 0x80) {
+    return (
+      (cp >= 0x30 && cp <= 0x39) || // 0-9
+      (cp >= 0x41 && cp <= 0x5a) || // A-Z
+      (cp >= 0x61 && cp <= 0x7a) || // a-z
+      cp === 0x2e || // .
+      cp === 0x5f || // _
+      cp === 0x2d || // -
+      cp === 0x2f // /
+    )
+  }
+  if (cp <= 0x9f) return false
+  if ((cp >= 0xfe00 && cp <= 0xfe0f) || (cp >= 0xe0100 && cp <= 0xe01ef)) return false
+  if (FORBIDDEN_INVISIBLE_OR_SLASH_CODEPOINTS.has(cp)) return false
+  if (UNICODE_CTRL_OR_FMT_RE.test(ch) || UNICODE_SEP_OR_SPACE_RE.test(ch)) return false
+  return true
+}
+
+/**
+ * Safe Unicode absolute binary path predicate isomorphic to `crates/hex-core/src/cli_interop.rs` (INV-V47-TAIL-08):
+ * allows `/` + ASCII `[A-Za-z0-9._/-]` + printable non-whitespace non-ASCII chars (e.g. `/tmp/山泉/适配器`),
+ * strictly rejecting relative paths, `..`/`.` segments, `//`, trailing `/`, whitespace, shell metachars,
+ * controls/NUL, BiDi/zero-width/invisible fillers, and fullwidth slashes `／`/`＼`.
+ */
+export function isSafeCliAdapterBinPath(binPath: string): boolean {
+  if (!binPath || binPath.length < 2 || binPath.length > 512) return false
+  if (!binPath.startsWith('/') || binPath.endsWith('/') || binPath.includes('//')) return false
+  for (const ch of binPath) {
+    if (!isSafeUnicodePathChar(ch)) return false
+  }
+  const segments = binPath.slice(1).split('/')
+  if (segments.some((seg) => seg === '' || seg === '.' || seg === '..')) return false
+  return true
+}
 
 const FORBIDDEN_DIR_FLAGS = new Set([
   '',
@@ -136,15 +193,7 @@ export function validateCliAdapterManifestDraft(
     return { field: 'display_name', code: 'invalid_display_name' }
   }
   const binPath = manifest.bin_path
-  if (
-    !binPath.startsWith('/') ||
-    binPath.length > 512 ||
-    binPath.endsWith('/') ||
-    hasControlChar(binPath) ||
-    !ABS_BIN_PATH_RE.test(binPath) ||
-    binPath.split('/').slice(1).some((seg) => seg === '' || seg === '.' || seg === '..') ||
-    containsPlaintextCredential(binPath)
-  ) {
+  if (!isSafeCliAdapterBinPath(binPath) || containsPlaintextCredential(binPath)) {
     return { field: 'bin_path', code: 'invalid_bin_path' }
   }
   if (manifest.bin_sha256 != null && manifest.bin_sha256 !== '' && !isValidSha256Hex(manifest.bin_sha256)) {

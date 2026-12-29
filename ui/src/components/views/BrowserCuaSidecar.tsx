@@ -1437,7 +1437,7 @@ export function BrowserCuaSidecar({ isVisible = true }: { isVisible?: boolean } 
           </div>
 
           {annotateMode && isReady && activeSessionId && (
-            <div className="flex flex-col gap-2 px-3 pb-3" data-slot="browser-p2b-visual-workbench">
+            <div className="flex max-h-[42%] shrink-0 flex-col gap-2 overflow-y-auto px-3 pb-3" data-slot="browser-p2b-visual-workbench">
               <VisualOverlayCanvas
                 sessionId={activeSessionId}
                 frameId={activeFrameId()}

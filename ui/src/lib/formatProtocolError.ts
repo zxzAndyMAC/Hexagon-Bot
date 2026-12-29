@@ -73,6 +73,96 @@ const FILE_URL_BLOCKED_RE =
   /(?:file:\/\/[\s\S]{0,80}(?:blocked|not\s+allowed|forbidden|unsupported|security|127\.0\.0\.1)|(?:blocked|not\s+allowed|forbidden|unsupported|built-in\s+browser)[\s\S]{0,80}file:\/\/)/i
 const UNEXPECTED_PROTOCOL_FRAME_RE = /unexpected\s+protocol\s+frame/i
 const STALE_ATTEMPT_EPOCH_RE = /\bstale[_\s-]?attempt[_\s-]?epoch\b/i
+const JSON_RPC_ERROR_PREFIX_RE =
+  /(?:json-?rpc\s+error|rpc\s+error|error\s+code|code)\s*[:=]?\s*\(?-32\d{3}\)?\s*[:：\-—]?\s*/gi
+const JSON_RPC_CODE_TOKEN_RE = /(?:\(\s*-32\d{3}\s*\)|\[\s*-32\d{3}\s*\]|\b-32\d{3}\b\s*[:：\-—]?)/g
+const BRANCH_ALREADY_IN_WORKTREE_RE =
+  /branch\s+is\s+already\s+checked\s+out\s+in\s+another\s+worktree|already\s+used\s+by\s+worktree|already\s+checked\s+out\s+at/i
+const BRANCH_NOT_FOUND_RE =
+  /target\s+branch\s+does\s+not\s+exist|branch\s+[^\n]*does\s+not\s+exist|invalid\s+reference|pathspec\s+[^\n]*did\s+not\s+match/i
+const EXIT_CODE_RE = /exit(?:ed)?(?:\s+with)?(?:\s+(?:status|code))?\s*[:=]?\s*(-?\d+)/i
+const WORKSPACE_ACTION_FAILED_RE = /workspace\s+action\s+denied\s+or\s+failed/i
+
+/** Strips raw JSON-RPC `-32xxx` codes from user-facing error or tool receipt text (INV-V47-TAIL-06). */
+export function stripJsonRpcErrorCode(raw: string): string {
+  return raw
+    .replace(JSON_RPC_ERROR_PREFIX_RE, '')
+    .replace(JSON_RPC_CODE_TOKEN_RE, '')
+    .replace(/\s{2,}/g, ' ')
+    .replace(/^[:：\-—,\s]+/, '')
+    .trim()
+}
+
+export function extractToolExitCode(raw?: string | null): number | null {
+  if (!raw) return null
+  const match = EXIT_CODE_RE.exec(raw)
+  if (!match) return null
+  const code = Number.parseInt(match[1], 10)
+  return Number.isFinite(code) ? code : null
+}
+
+/** Localizes tool receipt summary text, stripping raw JSON-RPC `-32xxx` codes and system/rejection strings. */
+export function localizeToolReceiptSummary(
+  rawSummary: string,
+  opts?: { toolName?: string; failed?: boolean; approved?: boolean },
+): string {
+  const cleaned = stripJsonRpcErrorCode(rawSummary)
+  if (!cleaned) {
+    return opts?.failed ? i18n.t('toolCard.commandExecutionFailed') : ''
+  }
+  const sys = matchSystemRejectionMessage(cleaned)
+  if (sys) {
+    return sys.reason ? `${sys.title} ${sys.reason}` : sys.title
+  }
+  if (cleaned === 'User denied tool execution') {
+    return i18n.t('toolCard.rejectedByUser')
+  }
+  if (WORKSPACE_ACTION_FAILED_RE.test(cleaned)) {
+    return i18n.t('toolCard.commandExecutionFailed')
+  }
+  if (opts?.failed && opts?.approved) {
+    const exitCode = extractToolExitCode(cleaned)
+    if (exitCode !== null && exitCode !== 0) {
+      const strippedExit = cleaned.replace(EXIT_CODE_RE, '').replace(/^[:：\-—,\s]+|[:：\-—,\s]+$/g, '')
+      const prefix = i18n.t('toolCard.executionFailedExitCode', { code: exitCode })
+      return strippedExit ? `${prefix} — ${strippedExit}` : prefix
+    }
+  }
+  return cleaned
+}
+
+export function isBranchAlreadyInWorktreeError(error?: {
+  code?: string | null
+  message?: string | null
+  details?: string | null
+} | null): boolean {
+  if (!error) return false
+  const text = `${error.message ?? ''} ${error.details ?? ''}`
+  return BRANCH_ALREADY_IN_WORKTREE_RE.test(text)
+}
+
+/** Formats branch-switch errors accurately across all 7 locales (INV-V47-TAIL-10). */
+export function formatBranchSwitchError(
+  error: ProtocolError,
+  branchName?: string | null,
+): string {
+  const raw = `${error.message ?? ''} ${error.details ?? ''}`
+  const branch = branchName?.trim() || ''
+  if (BRANCH_ALREADY_IN_WORKTREE_RE.test(raw)) {
+    return branch
+      ? i18n.t('git.branchSwitchAlreadyInWorktreeNamed', { branch })
+      : i18n.t('git.branchSwitchAlreadyInWorktree')
+  }
+  if (error.code === 'not_found' || BRANCH_NOT_FOUND_RE.test(raw)) {
+    return branch
+      ? i18n.t('git.branchSwitchNotFoundNamed', { branch })
+      : i18n.t('git.branchSwitchNotFound')
+  }
+  if (error.code === 'unauthorized') {
+    return i18n.t('git.branchSwitchUnauthorizedRebind')
+  }
+  return formatProtocolErrorMessage(error)
+}
 
 export function hasModifiedWorkspaceFailure(text?: string | null): boolean {
   return Boolean(text && WORKSPACE_MODIFIED_FAILURE_RE.test(text))
@@ -691,13 +781,16 @@ export function parseStructuredChatError(input: {
     }
   }
 
+  const sanitizedMessage = stripJsonRpcErrorCode(message)
   if (code === 'validation_failed') {
     const localizedTitle = i18n.t('errors.validationFailed')
-    const hasHumanDetail = Boolean(message && !BARE_ENUM_RE.test(message) && message !== localizedTitle)
+    const hasHumanDetail = Boolean(
+      sanitizedMessage && !BARE_ENUM_RE.test(sanitizedMessage) && sanitizedMessage !== localizedTitle,
+    )
     return {
       category: 'generic',
       title: localizedTitle,
-      reason: hasHumanDetail ? message : i18n.t('errors.validationFailedHint'),
+      reason: hasHumanDetail ? sanitizedMessage : i18n.t('errors.validationFailedHint'),
       primaryAction: null,
       secondaryAction: null,
       rawCode: code,
@@ -706,11 +799,11 @@ export function parseStructuredChatError(input: {
   }
 
   const normalizedMsg =
-    message && !BARE_ENUM_RE.test(message)
-      ? message
+    sanitizedMessage && !BARE_ENUM_RE.test(sanitizedMessage)
+      ? sanitizedMessage
       : formatProtocolErrorMessage({
           code: (code as ErrorCode) ?? 'internal',
-          message,
+          message: sanitizedMessage,
           details: details || null,
           retryable: false,
           recovery_action: action ?? { kind: 'none' },
@@ -783,6 +876,14 @@ export function formatProtocolErrorMessage(error: ProtocolError): string {
 
   if (isFileUrlBlockedError(raw)) {
     return i18n.t('errors.browserFileUrlBlocked')
+  }
+
+  if (BRANCH_ALREADY_IN_WORKTREE_RE.test(raw)) {
+    return i18n.t('git.branchSwitchAlreadyInWorktree')
+  }
+
+  if (BRANCH_NOT_FOUND_RE.test(raw)) {
+    return i18n.t('git.branchSwitchNotFound')
   }
 
   if (/keychain\s+storage\s+unavailable/i.test(raw)) {
@@ -923,7 +1024,7 @@ export function formatProtocolErrorMessage(error: ProtocolError): string {
       return i18n.t('errors.validationFailed')
     case 'internal':
     default: {
-      const trimmed = (error.message ?? '').trim()
+      const trimmed = stripJsonRpcErrorCode(error.message ?? '')
       const looksLikeRawEnumOrJargon =
         !trimmed ||
         BARE_ENUM_RE.test(trimmed) ||

@@ -958,7 +958,11 @@
     "scSkipHooks": "Ignorar hooks",
     "scPullRebase": "Puxar com rebase",
     "scPushForceWithLease": "Forçar com lease",
-    "branchSwitchUnauthorizedRebind": "O acesso ao espaço de trabalho precisa ser atualizado. Vincule novamente esta pasta no menu do espaço de trabalho e tente trocar de branch outra vez."
+    "branchSwitchUnauthorizedRebind": "O acesso ao espaço de trabalho precisa ser atualizado. Vincule novamente esta pasta no menu do espaço de trabalho e tente trocar de branch outra vez.",
+    "branchSwitchNotFound": "O branch de destino não existe. Verifique o nome e tente novamente.",
+    "branchSwitchNotFoundNamed": "O branch \"{{branch}}\" não existe. Verifique o nome e tente novamente.",
+    "branchSwitchAlreadyInWorktree": "Este branch já está em uso em outra árvore de trabalho. Escolha outro branch ou troque essa árvore primeiro.",
+    "branchSwitchAlreadyInWorktreeNamed": "O branch \"{{branch}}\" já está em uso em outra árvore de trabalho. Escolha outro branch ou troque essa árvore primeiro."
   },
   "mcp": {
     "sectionTitle": "Multiplexador MCP centralizado",
@@ -1859,7 +1863,8 @@
     "restoredPausedBadge": "Restaurado · pronto para enviar",
     "failedPausedBadge": "Pausado após erro anterior",
     "pausedBadge": "Pausado · pronto para enviar",
-    "continueSending": "Continuar enviando"
+    "continueSending": "Continuar enviando",
+    "userStoppedPausedBadge": "Parado manualmente · pronto para enviar"
   },
   "permissions": {
     "kind": {
@@ -1917,7 +1922,10 @@
     "guardianSourceDeterministic": "Regra determinística",
     "guardianSourcePrewarmed": "Guardian pré-aquecido",
     "guardianSourceFallback": "Fallback seguro para aprovação manual",
-    "nativePermissionDeniedLabel": "Permissão bloqueada"
+    "nativePermissionDeniedLabel": "Permissão bloqueada",
+    "executionFailed": "Falha na execução",
+    "executionFailedExitCode": "Falha (código {{code}})",
+    "commandExecutionFailed": "O comando aprovado falhou durante a execução."
   },
   "shell": {
     "nativePromptWaiting": "Aguardando confirmação do sistema…",
@@ -2403,7 +2411,8 @@
     "conflictNewLabel": "Nova solicitação de contratação",
     "conflictContinueBtn": "Continuar entrevista original",
     "conflictReplaceBtn": "Descartar rascunho e iniciar nova",
-    "conflictCancelBtn": "Cancelar"
+    "conflictCancelBtn": "Cancelar",
+    "prestudyCompletedSummary": "{{files}} arquivos analisados em somente leitura (~{{tokens}} tokens)"
   },
   "speech": {
     "diag": {

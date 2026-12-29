@@ -958,7 +958,11 @@
     "scSkipHooks": "Skip hooks",
     "scPullRebase": "Pull with rebase",
     "scPushForceWithLease": "Force with lease",
-    "branchSwitchUnauthorizedRebind": "Workspace access needs to be refreshed. Rebind this folder in the workspace menu, then switch branches again."
+    "branchSwitchUnauthorizedRebind": "Workspace access needs to be refreshed. Rebind this folder in the workspace menu, then switch branches again.",
+    "branchSwitchNotFound": "Target branch does not exist.",
+    "branchSwitchNotFoundNamed": "Branch \"{{branch}}\" does not exist.",
+    "branchSwitchAlreadyInWorktree": "This branch is already checked out in another worktree.",
+    "branchSwitchAlreadyInWorktreeNamed": "Branch \"{{branch}}\" is already checked out in another worktree."
   },
   "mcp": {
     "sectionTitle": "Centralized MCP Multiplexer",
@@ -1859,7 +1863,8 @@
     "restoredPausedBadge": "Restored · ready to send",
     "failedPausedBadge": "Paused after previous error",
     "pausedBadge": "Paused · ready to send",
-    "continueSending": "Continue sending"
+    "continueSending": "Continue sending",
+    "userStoppedPausedBadge": "Stopped manually · ready to send"
   },
   "permissions": {
     "kind": {
@@ -1917,7 +1922,10 @@
     "guardianSourceDeterministic": "Deterministic rule",
     "guardianSourcePrewarmed": "Pre-warmed Guardian",
     "guardianSourceFallback": "Fail-closed fallback",
-    "nativePermissionDeniedLabel": "Permission blocked"
+    "nativePermissionDeniedLabel": "Permission blocked",
+    "executionFailed": "Execution Failed",
+    "executionFailedExitCode": "Failed (exit {{code}})",
+    "commandExecutionFailed": "Approved command failed during execution."
   },
   "shell": {
     "nativePromptWaiting": "Waiting for macOS confirmation…",
@@ -2403,7 +2411,8 @@
     "conflictNewLabel": "New hiring request",
     "conflictContinueBtn": "Continue original interview",
     "conflictReplaceBtn": "Discard old draft & start new",
-    "conflictCancelBtn": "Cancel"
+    "conflictCancelBtn": "Cancel",
+    "prestudyCompletedSummary": "Studied {{files}} files (~{{tokens}} tokens)"
   },
   "speech": {
     "diag": {

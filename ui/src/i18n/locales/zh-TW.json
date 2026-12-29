@@ -958,7 +958,11 @@
     "scSkipHooks": "略過鉤子",
     "scPullRebase": "變基拉取",
     "scPushForceWithLease": "安全強制推送",
-    "branchSwitchUnauthorizedRebind": "目前工作區授權狀態需要重新整理，請先在工作區選單重新綁定此目錄，再切換分支。"
+    "branchSwitchUnauthorizedRebind": "目前工作區授權狀態需要重新整理，請先在工作區選單重新綁定此目錄，再切換分支。",
+    "branchSwitchNotFound": "目標分支不存在，請檢查分支名稱後重試。",
+    "branchSwitchNotFoundNamed": "分支「{{branch}}」不存在，請檢查分支名稱後重試。",
+    "branchSwitchAlreadyInWorktree": "此分支已在其他工作樹中檢出，請改選其他分支或先切換對應工作樹。",
+    "branchSwitchAlreadyInWorktreeNamed": "分支「{{branch}}」已在其他工作樹中檢出，請改選其他分支或先切換對應工作樹。"
   },
   "mcp": {
     "sectionTitle": "集中式 MCP 多工器",
@@ -1859,7 +1863,8 @@
     "restoredPausedBadge": "已恢復 · 待傳送",
     "failedPausedBadge": "上輪失敗 · 已暫停",
     "pausedBadge": "已暫停 · 待傳送",
-    "continueSending": "繼續傳送"
+    "continueSending": "繼續傳送",
+    "userStoppedPausedBadge": "已手動停止 · 待傳送"
   },
   "permissions": {
     "kind": {
@@ -1917,7 +1922,10 @@
     "guardianSourceDeterministic": "確定性規則",
     "guardianSourcePrewarmed": "預熱 Guardian",
     "guardianSourceFallback": "安全回退人工審批",
-    "nativePermissionDeniedLabel": "權限攔截"
+    "nativePermissionDeniedLabel": "權限攔截",
+    "executionFailed": "執行失敗",
+    "executionFailedExitCode": "執行失敗（結束碼 {{code}}）",
+    "commandExecutionFailed": "命令已獲核准，但在執行過程中失敗。"
   },
   "shell": {
     "nativePromptWaiting": "正在等待系統確認…",
@@ -2403,7 +2411,8 @@
     "conflictNewLabel": "本次新職位意向",
     "conflictContinueBtn": "繼續原面試",
     "conflictReplaceBtn": "放棄舊草稿，開始新面試",
-    "conflictCancelBtn": "取消"
+    "conflictCancelBtn": "取消",
+    "prestudyCompletedSummary": "已唯讀預研 {{files}} 個檔案（約 {{tokens}} tokens）"
   },
   "speech": {
     "diag": {

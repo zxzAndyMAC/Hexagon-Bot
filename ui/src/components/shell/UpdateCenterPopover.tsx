@@ -4,6 +4,7 @@ import { createPortal } from 'react-dom'
 import { useTranslation } from 'react-i18next'
 import { ArrowDownToLine, Check, ChevronDown, ChevronUp, Loader2, X } from 'lucide-react'
 import { useAppStore } from '@/store'
+import { APP_VERSION } from '@/lib/appVersion'
 import { projectIdleStageFromStatus } from '@/stores/upgradeOpsHelpers'
 import { formatBytes } from '@/lib/formatBytes'
 import { iconKeyForBackendStatus } from '@/providerIcons'
@@ -110,7 +111,7 @@ export function UpdateCenterPopover({ compact = false }: { compact?: boolean } =
     }
   }, [open])
 
-  const currentVersion = upgradeStatus?.current_version ?? appUpdateInfo?.current_version ?? '0.2.0'
+  const currentVersion = upgradeStatus?.current_version ?? appUpdateInfo?.current_version ?? APP_VERSION
   const effectiveChannel = appUpdateInfo?.channel || appUpdateChannel
   const channelLabel = formatChannelLabel(effectiveChannel, t)
   const downloadedBytes = appUpdateProgress?.downloaded_bytes ?? 0

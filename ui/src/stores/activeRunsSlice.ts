@@ -5,9 +5,9 @@
 import type { ActiveRunEntry, CanonicalSessionSnapshot, SafeU64, SessionId } from '@hexagon/protocol-ts'
 import type { StreamSubscriptionHandle } from '@/transport'
 import { findLastUserIndexInActiveEpoch } from './sessionEpochSlice'
-import type { W3Slice, W3SliceHost } from './w3Types'
+import type { QueuePausedReason, W3Slice, W3SliceHost } from './w3Types'
 
-export type ActiveRunsQueuePausedReason = 'previous_turn_failed' | 'restored_after_restart' | null
+export type ActiveRunsQueuePausedReason = QueuePausedReason | null
 
 const NON_FATAL_SOFT_NOTICE_CODES: ReadonlySet<string> = new Set(['max_bot_hops_reached'])
 

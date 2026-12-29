@@ -10,6 +10,7 @@ import type {
   WorktreeSummary,
 } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
+import { validateGitBranchName } from '@/stores/gitSearchSlice'
 import { selectActiveWorktreeHeadOid } from '@/stores/worktreeGitHubSlice'
 import { Icon } from '@/components/Icon'
 import { Button } from '@/components/ui/button'
@@ -171,6 +172,7 @@ export function WorktreeGitHubPanel({
   const [newBranch, setNewBranch] = useState('')
   const [switchingId, setSwitchingId] = useState<string | null>(null)
   const [switchBranchDraft, setSwitchBranchDraft] = useState('')
+  const [switchValidationError, setSwitchValidationError] = useState<string | null>(null)
   const [prDialogOpen, setPrDialogOpen] = useState(false)
   const mountedRef = useRef(true)
   const prLoadSeqRef = useRef(0)
@@ -195,6 +197,7 @@ export function WorktreeGitHubPanel({
     setSyncedScopeId(scopeId)
     setSwitchingId(null)
     setSwitchBranchDraft('')
+    setSwitchValidationError(null)
     setNewBranch('')
     setPrDialogOpen(false)
   }
@@ -376,6 +379,7 @@ export function WorktreeGitHubPanel({
                         onClick={() => {
                           setSwitchingId(isSwitching ? null : wt.worktree_id)
                           setSwitchBranchDraft(wt.branch_name)
+                          setSwitchValidationError(null)
                         }}
                       >
                         {t('git.switchBranch')}
@@ -395,32 +399,61 @@ export function WorktreeGitHubPanel({
                   </div>
 
                   {isSwitching && (
-                    <form
-                      className="flex items-center gap-1.5 pt-1"
-                      onSubmit={(e) => {
-                        e.preventDefault()
-                        if (!switchBranchDraft.trim()) return
-                        void (async () => {
-                          const updated = await switchWorktreeBranch(wt.worktree_id, scopeId, switchBranchDraft.trim())
-                          if (updated && repoSlug) {
-                            await fetchGitHubDualSummary(scopeId, repoSlug, updated.head_oid ?? null)
+                    <div className="flex flex-col gap-1 pt-1">
+                      <form
+                        className="flex items-center gap-1.5"
+                        onSubmit={(e) => {
+                          e.preventDefault()
+                          const validation = validateGitBranchName(switchBranchDraft)
+                          if (!validation.ok) {
+                            const msg = t(validation.errorKey)
+                            setSwitchValidationError(msg)
+                            useAppStore.getState().pushToast({ tone: 'err', text: msg })
+                            return
                           }
-                        })()
-                        setSwitchingId(null)
-                      }}
-                    >
-                      <Input
-                        data-worktree-switch-input={wt.worktree_id}
-                        value={switchBranchDraft}
-                        onChange={(e) => setSwitchBranchDraft(e.target.value)}
-                        placeholder={t('git.switchBranchPlaceholder')}
-                        aria-label={t('git.switchBranchPlaceholder')}
-                        className="h-7 flex-1 font-mono text-[11.5px]"
-                      />
-                      <Button size="xs" variant="primary" type="submit" data-worktree-switch-submit={wt.worktree_id}>
-                        {t('common.confirm')}
-                      </Button>
-                    </form>
+                          const occupiedByOther = worktrees.find(
+                            (other) =>
+                              other.worktree_id !== wt.worktree_id &&
+                              other.lifecycle.kind === 'active' &&
+                              other.branch_name === validation.name,
+                          )
+                          if (occupiedByOther) {
+                            const msg = t('git.branchSwitchAlreadyInWorktreeNamed', { branch: validation.name })
+                            setSwitchValidationError(msg)
+                            useAppStore.getState().pushToast({ tone: 'err', text: msg })
+                            return
+                          }
+                          setSwitchValidationError(null)
+                          void (async () => {
+                            const updated = await switchWorktreeBranch(wt.worktree_id, scopeId, validation.name)
+                            if (updated && repoSlug) {
+                              await fetchGitHubDualSummary(scopeId, repoSlug, updated.head_oid ?? null)
+                            }
+                          })()
+                          setSwitchingId(null)
+                        }}
+                      >
+                        <Input
+                          data-worktree-switch-input={wt.worktree_id}
+                          value={switchBranchDraft}
+                          onChange={(e) => {
+                            setSwitchBranchDraft(e.target.value)
+                            setSwitchValidationError(null)
+                          }}
+                          placeholder={t('git.switchBranchPlaceholder')}
+                          aria-label={t('git.switchBranchPlaceholder')}
+                          className="h-7 flex-1 font-mono text-[11.5px]"
+                        />
+                        <Button size="xs" variant="primary" type="submit" data-worktree-switch-submit={wt.worktree_id}>
+                          {t('common.confirm')}
+                        </Button>
+                      </form>
+                      {switchValidationError && (
+                        <p role="alert" data-worktree-switch-error className="text-[11px] text-red-ink">
+                          {switchValidationError}
+                        </p>
+                      )}
+                    </div>
                   )}
                 </div>
               )

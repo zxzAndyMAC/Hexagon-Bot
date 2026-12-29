@@ -166,6 +166,10 @@ interface MdastNode {
   type: string
   value?: string
   children?: MdastNode[]
+  data?: {
+    hName?: string
+    hProperties?: Record<string, unknown>
+  }
 }
 
 const SKIP_SOFT_BREAK_NODES = new Set([
@@ -283,8 +287,342 @@ function remarkSafeBrTags() {
   }
 }
 
-const REMARK_PLUGINS_DEFAULT = [remarkGfm, remarkSafeBrTags]
-const REMARK_PLUGINS_SOFT_BREAKS = [remarkGfm, remarkSafeBrTags, remarkSoftBreaks]
+const MAX_DETAILS_DEPTH = 4
+const DETAILS_OR_SUMMARY_HINT_RE = /<\/?(?:details|summary)\b/i
+const DETAILS_TAG_SCAN_RE = /<(\/?)(details|summary)(?:\s+([^>]*?)|(\s*))>/gi
+const DETAILS_BOOLEAN_OPEN_ATTR_RE = /(?:^|\s)open(?:\s*=\s*(?:""|''|"open"|'open'|open))?(?=\s|$)/i
+const FENCE_OPEN_RE = /^[ ]{0,3}(`{3,}|~{3,})/
+const SAFE_INLINE_OPEN_TAG_RE = /^<(strong|b|em|i|code)>$/i
+const SAFE_INLINE_CLOSE_TAG_RE = /^<\/(strong|b|em|i|code)>$/i
+const SKIP_DETAILS_DESCENT_NODES = new Set(['code', 'inlineCode', 'yaml', 'toml', 'definition'])
+
+function normalizeDetailsTagsOutsideInlineCode(line: string): string {
+  if (!DETAILS_OR_SUMMARY_HINT_RE.test(line)) return line
+  let out = ''
+  let i = 0
+  let segStart = 0
+  const flushSegment = (end: number) => {
+    if (end <= segStart) return
+    const seg = line.slice(segStart, end)
+    out += seg.replace(
+      DETAILS_TAG_SCAN_RE,
+      (_match, closing: string, rawTag: string, attrs?: string) => {
+        const tag = rawTag.toLowerCase()
+        if (closing === '/') {
+          return `\n\n</${tag}>\n\n`
+        }
+        if (tag === 'details') {
+          const hasOpen = Boolean(attrs && DETAILS_BOOLEAN_OPEN_ATTR_RE.test(attrs))
+          return hasOpen ? '\n\n<details open>\n\n' : '\n\n<details>\n\n'
+        }
+        return '\n\n<summary>\n\n'
+      },
+    )
+  }
+
+  while (i < line.length) {
+    if (line[i] === '`') {
+      let tickCount = 1
+      while (i + tickCount < line.length && line[i + tickCount] === '`') tickCount += 1
+      const delim = '`'.repeat(tickCount)
+      const closePos = line.indexOf(delim, i + tickCount)
+      if (closePos >= 0) {
+        flushSegment(i)
+        out += line.slice(i, closePos + tickCount)
+        i = closePos + tickCount
+        segStart = i
+        continue
+      }
+      i += tickCount
+      continue
+    }
+    i += 1
+  }
+  flushSegment(line.length)
+  return out
+}
+
+/**
+ * Zero-`rehype-raw` preprocessor (INV-V47-TAIL-11):
+ * - Skips fenced code blocks (`` ``` `` / `~~~`) and inline backtick code spans untouched.
+ * - Normalizes `<details ...>` / `</details>` / `<summary ...>` / `</summary>` into isolated blocks
+ *   so CommonMark parses inner Markdown blocks (lists, blockquotes, paragraphs, nested details).
+ * - Strips every HTML attribute except boolean `open` on `<details>`.
+ */
+function normalizeSafeDetailsBlocks(markdown: string): string {
+  if (!DETAILS_OR_SUMMARY_HINT_RE.test(markdown)) return markdown
+  const lines = markdown.split(/\r\n|\r|\n/)
+  const out: string[] = []
+  let activeFenceChar: '`' | '~' | null = null
+  let activeFenceLen = 0
+
+  for (const line of lines) {
+    if (activeFenceChar !== null) {
+      out.push(line)
+      const trimmed = line.trimStart()
+      const leadSpaces = line.length - trimmed.length
+      if (leadSpaces <= 3 && trimmed.startsWith(activeFenceChar)) {
+        let run = 0
+        while (run < trimmed.length && trimmed[run] === activeFenceChar) run += 1
+        if (run >= activeFenceLen && trimmed.slice(run).trim() === '') {
+          activeFenceChar = null
+          activeFenceLen = 0
+        }
+      }
+      continue
+    }
+
+    const fenceMatch = FENCE_OPEN_RE.exec(line)
+    if (fenceMatch) {
+      const marker = fenceMatch[1]
+      const fenceCh = marker[0] as '`' | '~'
+      const afterFence = line.slice(fenceMatch[0].length)
+      // Backtick info strings cannot contain backticks (CommonMark §4.5).
+      if (fenceCh === '~' || !afterFence.includes('`')) {
+        activeFenceChar = fenceCh
+        activeFenceLen = marker.length
+        out.push(line)
+        continue
+      }
+    }
+
+    out.push(normalizeDetailsTagsOutsideInlineCode(line))
+  }
+
+  return out.join('\n')
+}
+
+function parseDetailsOpenMarker(node: MdastNode): { open: boolean } | null {
+  if (node.type !== 'html' || typeof node.value !== 'string') return null
+  const trimmed = node.value.trim()
+  if (trimmed === '<details>') return { open: false }
+  if (trimmed === '<details open>') return { open: true }
+  return null
+}
+
+function isDetailsCloseMarker(node: MdastNode): boolean {
+  return node.type === 'html' && typeof node.value === 'string' && node.value.trim() === '</details>'
+}
+
+function isSummaryOpenMarker(node: MdastNode): boolean {
+  return node.type === 'html' && typeof node.value === 'string' && node.value.trim() === '<summary>'
+}
+
+function isSummaryCloseMarker(node: MdastNode): boolean {
+  return node.type === 'html' && typeof node.value === 'string' && node.value.trim() === '</summary>'
+}
+
+function extractNodePlainText(nodes: readonly MdastNode[]): string {
+  let out = ''
+  for (const n of nodes) {
+    if (typeof n.value === 'string') out += n.value
+    else if (Array.isArray(n.children)) out += extractNodePlainText(n.children)
+  }
+  return out
+}
+
+function canonicalInlineTagKind(tag: string): 'strong' | 'emphasis' | 'inlineCode' {
+  const lower = tag.toLowerCase()
+  if (lower === 'strong' || lower === 'b') return 'strong'
+  if (lower === 'em' || lower === 'i') return 'emphasis'
+  return 'inlineCode'
+}
+
+function sanitizeInlineHtmlChildren(children: readonly MdastNode[]): MdastNode[] {
+  const out: MdastNode[] = []
+  let i = 0
+  while (i < children.length) {
+    const child = children[i]
+    if (child.type === 'html' && typeof child.value === 'string') {
+      const trimmed = child.value.trim()
+      const openMatch = SAFE_INLINE_OPEN_TAG_RE.exec(trimmed)
+      if (openMatch) {
+        const openTag = openMatch[1].toLowerCase()
+        let nested = 1
+        let closeIdx = -1
+        for (let j = i + 1; j < children.length; j += 1) {
+          const cand = children[j]
+          if (cand.type !== 'html' || typeof cand.value !== 'string') continue
+          const ct = cand.value.trim()
+          const om = SAFE_INLINE_OPEN_TAG_RE.exec(ct)
+          if (om && om[1].toLowerCase() === openTag) {
+            nested += 1
+          } else {
+            const cm = SAFE_INLINE_CLOSE_TAG_RE.exec(ct)
+            if (cm && cm[1].toLowerCase() === openTag) {
+              nested -= 1
+              if (nested === 0) {
+                closeIdx = j
+                break
+              }
+            }
+          }
+        }
+        if (closeIdx > i) {
+          const kind = canonicalInlineTagKind(openTag)
+          const inner = sanitizeInlineHtmlChildren(children.slice(i + 1, closeIdx))
+          if (kind === 'inlineCode') {
+            out.push({ type: 'inlineCode', value: extractNodePlainText(inner) })
+          } else {
+            out.push({ type: kind, children: inner })
+          }
+          i = closeIdx + 1
+          continue
+        }
+      }
+      // Escape all unknown/unsafe HTML (e.g. `<script>`, `<img onerror>`, `<iframe>`, attributed tags) as plain text.
+      out.push({ type: 'text', value: child.value })
+      i += 1
+      continue
+    }
+    if (!SKIP_DETAILS_DESCENT_NODES.has(child.type) && Array.isArray(child.children)) {
+      out.push({ ...child, children: sanitizeInlineHtmlChildren(child.children) })
+    } else {
+      out.push(child)
+    }
+    i += 1
+  }
+  return out
+}
+
+function sanitizeDetailsSubtreeBlocks(nodes: readonly MdastNode[]): MdastNode[] {
+  const out: MdastNode[] = []
+  for (const node of nodes) {
+    if (node.type === 'html' && typeof node.value === 'string') {
+      out.push({ type: 'paragraph', children: [{ type: 'text', value: node.value }] })
+      continue
+    }
+    if (node.type === 'safeDetails' || node.type === 'safeSummary') {
+      out.push(node)
+      continue
+    }
+    if (!SKIP_DETAILS_DESCENT_NODES.has(node.type) && Array.isArray(node.children)) {
+      out.push({ ...node, children: sanitizeInlineHtmlChildren(node.children) })
+    } else {
+      out.push(node)
+    }
+  }
+  return out
+}
+
+function extractSummaryPhrasing(summaryNodes: readonly MdastNode[]): MdastNode[] {
+  const sanitized = sanitizeDetailsSubtreeBlocks(summaryNodes)
+  const phrasing: MdastNode[] = []
+  for (let i = 0; i < sanitized.length; i += 1) {
+    const n = sanitized[i]
+    if (n.type === 'paragraph' && Array.isArray(n.children)) {
+      if (phrasing.length > 0) phrasing.push({ type: 'text', value: ' ' })
+      phrasing.push(...n.children)
+    } else {
+      phrasing.push(n)
+    }
+  }
+  return phrasing
+}
+
+function transformDetailsChildren(nodes: readonly MdastNode[], depth: number): MdastNode[] {
+  const out: MdastNode[] = []
+  let i = 0
+  while (i < nodes.length) {
+    const node = nodes[i]
+    const openInfo = parseDetailsOpenMarker(node)
+    if (openInfo) {
+      let nested = 1
+      let closeIdx = -1
+      for (let j = i + 1; j < nodes.length; j += 1) {
+        if (parseDetailsOpenMarker(nodes[j])) nested += 1
+        else if (isDetailsCloseMarker(nodes[j])) {
+          nested -= 1
+          if (nested === 0) {
+            closeIdx = j
+            break
+          }
+        }
+      }
+      if (closeIdx < 0) {
+        out.push({ type: 'paragraph', children: [{ type: 'text', value: node.value ?? '' }] })
+        i += 1
+        continue
+      }
+      const innerRaw = nodes.slice(i + 1, closeIdx)
+      if (depth >= MAX_DETAILS_DEPTH) {
+        // Exceeds MAX_DETAILS_DEPTH = 4: keep tags escaped as plain text while still sanitizing unsafe HTML.
+        out.push({ type: 'paragraph', children: [{ type: 'text', value: node.value ?? '' }] })
+        out.push(...sanitizeDetailsSubtreeBlocks(innerRaw))
+        out.push({ type: 'paragraph', children: [{ type: 'text', value: nodes[closeIdx].value ?? '' }] })
+        i = closeIdx + 1
+        continue
+      }
+
+      const nestedTransformed = transformDetailsChildren(innerRaw, depth + 1)
+      let sumOpenIdx = -1
+      let sumCloseIdx = -1
+      for (let k = 0; k < nestedTransformed.length; k += 1) {
+        if (isSummaryOpenMarker(nestedTransformed[k])) {
+          sumOpenIdx = k
+          for (let m = k + 1; m < nestedTransformed.length; m += 1) {
+            if (isSummaryCloseMarker(nestedTransformed[m])) {
+              sumCloseIdx = m
+              break
+            }
+          }
+          break
+        }
+      }
+
+      const detailsChildren: MdastNode[] = []
+      if (sumOpenIdx >= 0 && sumCloseIdx > sumOpenIdx) {
+        const beforeSummary = nestedTransformed.slice(0, sumOpenIdx)
+        const summaryInner = nestedTransformed.slice(sumOpenIdx + 1, sumCloseIdx)
+        const afterSummary = nestedTransformed.slice(sumCloseIdx + 1)
+        const summaryNode: MdastNode = {
+          type: 'safeSummary',
+          data: { hName: 'summary', hProperties: {} },
+          children: extractSummaryPhrasing(summaryInner),
+        }
+        detailsChildren.push(summaryNode)
+        detailsChildren.push(...sanitizeDetailsSubtreeBlocks(beforeSummary))
+        detailsChildren.push(...sanitizeDetailsSubtreeBlocks(afterSummary))
+      } else {
+        detailsChildren.push(...sanitizeDetailsSubtreeBlocks(nestedTransformed))
+      }
+
+      out.push({
+        type: 'safeDetails',
+        data: {
+          hName: 'details',
+          hProperties: openInfo.open ? { open: true } : {},
+        },
+        children: detailsChildren,
+      })
+      i = closeIdx + 1
+      continue
+    }
+
+    if (!SKIP_DETAILS_DESCENT_NODES.has(node.type) && Array.isArray(node.children)) {
+      out.push({ ...node, children: transformDetailsChildren(node.children, depth) })
+    } else {
+      out.push(node)
+    }
+    i += 1
+  }
+  return out
+}
+
+/**
+ * Zero-`rehype-raw` mdast plugin that safely transforms `<details>`/`<summary>` blocks up to
+ * `MAX_DETAILS_DEPTH = 4` with safe inline formatting (`strong`/`em`/`code`) and standard Markdown
+ * blocks while escaping all unsafe/unknown HTML as plain text (INV-V47-TAIL-11).
+ */
+function remarkSafeDetails() {
+  return (tree: MdastNode) => {
+    if (!Array.isArray(tree.children)) return
+    tree.children = transformDetailsChildren(tree.children, 0)
+  }
+}
+
+const REMARK_PLUGINS_DEFAULT = [remarkGfm, remarkSafeBrTags, remarkSafeDetails]
+const REMARK_PLUGINS_SOFT_BREAKS = [remarkGfm, remarkSafeBrTags, remarkSafeDetails, remarkSoftBreaks]
 const ALLOWED_URL_SCHEMES = new Set(['http', 'https', 'mailto', 'file'])
 const LINE_FRAGMENT_RE = /^#?L(\d+)(?:-L?\d+)?$/i
 
@@ -824,12 +1162,43 @@ function MarkdownAnchor({ href, children }: { href?: string; children?: ReactNod
   )
 }
 
+function MarkdownDetails({
+  children,
+  open,
+}: {
+  children?: ReactNode
+  open?: boolean
+}) {
+  return (
+    <details
+      open={Boolean(open)}
+      data-slot="markdown-details"
+      className="my-2 rounded-[var(--r-sm)] bg-inset px-3 py-2 text-ink ring-1 ring-line-soft"
+    >
+      {children}
+    </details>
+  )
+}
+
+function MarkdownSummary({ children }: { children?: ReactNode }) {
+  return (
+    <summary
+      data-slot="markdown-summary"
+      className="hx-focus cursor-pointer select-none font-medium text-ink"
+    >
+      {children}
+    </summary>
+  )
+}
+
 /** Frozen module-level component table so React never unmounts/remounts inline previews across renders (INV-V43-13). */
 const MARKDOWN_COMPONENTS: Readonly<Components> = Object.freeze({
   pre: MarkdownPre,
   code: MarkdownCode,
   table: MarkdownTable,
   a: MarkdownAnchor,
+  details: MarkdownDetails,
+  summary: MarkdownSummary,
 })
 
 export const MarkdownBody = memo(function MarkdownBody({
@@ -924,10 +1293,10 @@ export const MarkdownBody = memo(function MarkdownBody({
       inlineMergedFileByFingerprint,
     ],
   )
-  const processedChildren = useMemo(
-    () => (allowInlineArtifactCard && !streaming ? promoteStandaloneSvgBlocks(children) : children),
-    [allowInlineArtifactCard, streaming, children],
-  )
+  const processedChildren = useMemo(() => {
+    const promoted = allowInlineArtifactCard && !streaming ? promoteStandaloneSvgBlocks(children) : children
+    return normalizeSafeDetailsBlocks(promoted)
+  }, [allowInlineArtifactCard, streaming, children])
   const content = (
     <MarkdownRenderContext.Provider value={renderCtx}>
       <ReactMarkdown

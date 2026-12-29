@@ -136,6 +136,8 @@ export function findLastUserIndexInActiveEpoch(entries: readonly TimelineEntry[]
 export interface SessionEpochSliceHost extends SessionEpochSlice {
   client: HexClient; activeSessionId: SessionId | null; snapshots: Record<SessionId, CanonicalSessionSnapshot>
   sessionErrors: Record<SessionId, unknown>
+  draftsBySession?: Record<SessionId, string>
+  onSessionDraftSendAccepted?: (sessionId: SessionId, opts?: { forceClearServerDraft?: boolean }) => void
   pushToast: (t: { tone: 'info' | 'ok' | 'err'; text: string; code?: string }) => number
 }
 
@@ -216,6 +218,9 @@ export function createSessionEpochSlice<T extends SessionEpochSliceHost>(
         if (!isFresh(key, seq, client)) return null
         clearSessionErrorFor(sessionId)
         patchBucket(sessionId, (b) => ({ ...b, busy: false, pendingTransition: null, reminderBanner: null, confirmProposal: null, snoozedUntilCompaction: null, snoozedUntilPct: null }))
+        if (!carryOverPrompt && (get().draftsBySession?.[sessionId] ?? '').length === 0) {
+          get().onSessionDraftSendAccepted?.(sessionId, { forceClearServerDraft: true })
+        }
         await Promise.all([syncSnap(client, sessionId), get().refreshContextEpochs(sessionId, true)])
         return res
       } catch (err) {
@@ -317,6 +322,9 @@ export function createSessionEpochSlice<T extends SessionEpochSliceHost>(
       if (delta.kind === 'context_epoch_rotated') {
         clearSessionErrorFor(delta.session_id)
         patchBucket(delta.session_id, (b) => ({ ...b, pendingTransition: null, reminderBanner: null, confirmProposal: null, snoozedUntilCompaction: null, snoozedUntilPct: null }))
+        if ((get().draftsBySession?.[delta.session_id] ?? '').length === 0) {
+          get().onSessionDraftSendAccepted?.(delta.session_id, { forceClearServerDraft: true })
+        }
         void get().refreshContextEpochs(delta.session_id, true); void syncSnap(client, delta.session_id)
       } else if (delta.kind === 'context_epoch_reverted') {
         void get().refreshContextEpochs(delta.session_id, true); void syncSnap(client, delta.session_id)

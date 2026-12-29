@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Check, Copy, FileText } from 'lucide-react'
 import { useAppStore } from '@/store'
+import { APP_VERSION } from '@/lib/appVersion'
 import type { AppUpdateChannel } from '@/storeW3'
 import { toastOk } from '@/toast'
 import { HexagonLogo } from '@/components/ui/HexagonLogo'
@@ -43,7 +44,7 @@ export function AboutLicensesPanel() {
     [],
   )
 
-  const version = upgradeStatus?.current_version ?? '0.2.0'
+  const version = upgradeStatus?.current_version ?? APP_VERSION
 
   const handleCopySha = () => {
     void navigator.clipboard?.writeText(BUILD_SHA_SHORT).catch(() => {})

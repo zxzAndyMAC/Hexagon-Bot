@@ -2572,7 +2572,8 @@ export const useAppStore = create<AppState>((set, get) => {
         }
         // B4b / B1: revoke composer ObjectURLs ONLY for non-isolated sends after daemon accepts.
         if (!isolateComposer) {
-          get().onSessionDraftSendAccepted(sessionId)
+          const forceClearServerDraft = (res.dispatched_turn_ids?.length ?? 0) === 0
+          get().onSessionDraftSendAccepted(sessionId, { forceClearServerDraft })
           revokeAttachmentObjectUrls(richAttachments)
         }
         if (override) {

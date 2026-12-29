@@ -21,6 +21,7 @@ import {
   type CandidateRejectTag,
   type HiringSessionView,
   type PersonaOverlay,
+  type PreStudyStatus,
 } from '@hexagon/protocol-ts'
 import { CANDIDATE_REJECT_TAGS } from '@/lib/hiringHelpers'
 import { isComposingEvent } from '@/keymap'
@@ -33,6 +34,47 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 import { VoiceDictationControl } from '@/components/voice/VoiceDictationControl'
 import { InterviewPersonaMenu } from './InterviewPersonaMenu'
 import { VoiceInterviewBar } from './VoiceInterviewBar'
+
+const LEGACY_PRESTUDY_TEXT_RE = /^Studied\s+(\d+)\s+files?\s*\(~?(\d+)\s+tokens?\)\.?$/i
+
+function formatPrestudyDisplaySummary(
+  status: PreStudyStatus | undefined,
+  rawSummary: string | null | undefined,
+  t: (key: string, opts?: Record<string, unknown>) => string,
+): string | null {
+  const trimmed = rawSummary?.trim() ?? ''
+  if (status?.kind === 'completed') {
+    const localized = t('hiring.prestudyCompletedSummary', {
+      files: status.scanned_files,
+      tokens: status.estimated_tokens,
+    })
+    if (!trimmed || LEGACY_PRESTUDY_TEXT_RE.test(trimmed)) return localized
+    const withoutPrefix = trimmed
+      .replace(/^Studied\s+\d+\s+files?\s*\(~?\d+\s+tokens?\)[.:：\s-]*/i, '')
+      .trim()
+    return withoutPrefix ? `${localized} · ${withoutPrefix}` : localized
+  }
+  if (status?.kind === 'truncated') {
+    return t('hiring.prestudyTruncatedDesc', {
+      scanned: status.scanned,
+      total: status.total_seen,
+    })
+  }
+  if (status?.kind === 'empty_workspace') {
+    return t('hiring.prestudyEmptyDesc')
+  }
+  if (trimmed) {
+    const legacyMatch = LEGACY_PRESTUDY_TEXT_RE.exec(trimmed)
+    if (legacyMatch) {
+      return t('hiring.prestudyCompletedSummary', {
+        files: Number(legacyMatch[1]),
+        tokens: Number(legacyMatch[2]),
+      })
+    }
+    return trimmed
+  }
+  return null
+}
 
 export interface CandidateInterviewStageProps {
   session: HiringSessionView
@@ -128,6 +170,12 @@ export function CandidateInterviewStage({
     setSwapOpen(false)
     setResumeOverride(null)
   }
+
+  const prestudyDisplaySummary = formatPrestudyDisplaySummary(
+    session.prestudy_status,
+    session.prestudy_summary,
+    t,
+  )
 
   return (
     <div data-slot="candidate-interview-stage" className="flex min-h-0 flex-1 flex-col overflow-hidden">
@@ -352,9 +400,12 @@ export function CandidateInterviewStage({
             {resumeExpanded && (
               <div className="mt-2.5 flex flex-col gap-2 border-t border-line-soft/70 pt-2.5 text-[12px] text-ink-2">
                 <p className="leading-relaxed">{candidate.work_soul_summary}</p>
-                {session.prestudy_summary && (
-                  <p className="rounded-[var(--r-xs)] bg-inset px-2.5 py-1.5 text-[11.5px] text-ink-3">
-                    {session.prestudy_summary}
+                {prestudyDisplaySummary && (
+                  <p
+                    data-hiring-prestudy-summary
+                    className="rounded-[var(--r-xs)] bg-inset px-2.5 py-1.5 text-[11.5px] text-ink-3"
+                  >
+                    {prestudyDisplaySummary}
                   </p>
                 )}
                 <p className="flex items-center gap-1.5 text-[11px] text-ink-3">

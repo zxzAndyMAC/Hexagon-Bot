@@ -135,6 +135,8 @@ export interface NotificationPrefs {
   mutedSessions: Record<string, boolean>
 }
 
+export type QueuePausedReason = 'previous_turn_failed' | 'restored_after_restart' | 'user_stopped'
+
 export interface QueuedComposerMessage {
   id: string
   sessionId: SessionId
@@ -514,7 +516,7 @@ export interface ComposerQueueSlice {
   beginPendingUserSend: (sessionId: SessionId) => void
   endPendingUserSend: (sessionId: SessionId) => void
   onSessionDraftSendOptimisticClear: (sessionId: SessionId) => void
-  onSessionDraftSendAccepted: (sessionId: SessionId) => void
+  onSessionDraftSendAccepted: (sessionId: SessionId, opts?: { forceClearServerDraft?: boolean }) => void
   onSessionDraftSendFailed: (sessionId: SessionId, restoredDraft: string) => void
   clearSessionDraftPersistence: (sessionId: SessionId) => void
   migrateSessionDraftPersistence: (fromSessionId: SessionId, toSessionId: SessionId, carriedDraft: string) => void

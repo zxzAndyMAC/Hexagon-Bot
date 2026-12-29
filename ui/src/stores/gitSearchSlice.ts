@@ -21,7 +21,11 @@ import type {
   WorkspaceScopeId,
 } from '@hexagon/protocol-ts'
 import i18n from '@/i18n'
-import { formatProtocolErrorMessage } from '@/lib/formatProtocolError'
+import {
+  formatBranchSwitchError,
+  formatProtocolErrorMessage,
+  isBranchAlreadyInWorktreeError,
+} from '@/lib/formatProtocolError'
 import { validateSafeFindRegex } from '@/components/views/ide/regexSafety'
 import {
   normalizeProtocolError,
@@ -834,23 +838,31 @@ export function createGitSearchSlice<T extends GitSearchSliceHost>(
             void get().listGitStashes(scopeId)
             return { ok: false, stashRef, errorMessage: pe.message }
           }
+          if (isBranchAlreadyInWorktreeError(pe)) {
+            const msg = formatBranchSwitchError(pe, branchName)
+            patchBucket(scopeId, (b) => ({
+              ...b,
+              branchSwitchNotice: { kind: 'conflict', message: msg },
+            }))
+            get().pushToast({ tone: 'err', text: msg, code: pe.code })
+            return { ok: false, conflict: true, errorMessage: msg }
+          }
           if (pe.code === 'conflict') {
-            const msg = stashDirty ? formatProtocolErrorMessage(pe) : i18n.t('git.branchSwitchConflictAborted')
+            const msg = stashDirty ? formatBranchSwitchError(pe, branchName) : i18n.t('git.branchSwitchConflictAborted')
             patchBucket(scopeId, (b) => ({
               ...b,
               branchSwitchNotice: { kind: 'conflict', message: msg },
             }))
             return { ok: false, conflict: true, errorMessage: msg }
           }
-          const localizedMessage =
-            pe.code === 'unauthorized'
-              ? i18n.t('git.branchSwitchUnauthorizedRebind')
-              : formatProtocolErrorMessage(pe)
+          const localizedMessage = formatBranchSwitchError(pe, branchName)
           patchBucket(scopeId, (b) => ({
             ...b,
             branchSwitchNotice: { kind: 'error', message: localizedMessage },
           }))
-          notifyErr(err)
+          if (pe.code !== 'user_cancelled') {
+            get().pushToast({ tone: 'err', text: localizedMessage, code: pe.code })
+          }
           return { ok: false, errorMessage: localizedMessage }
         }
       }),

@@ -134,12 +134,22 @@ export function ComposerQueueBar({
                   variant={pausedReason === 'previous_turn_failed' ? 'warn' : 'neutral'}
                   data-queue-paused-badge={pausedReason ?? 'paused'}
                 >
-                  <Dot tone={pausedReason === 'restored_after_restart' ? 'info' : 'warn'} />
+                  <Dot
+                    tone={
+                      pausedReason === 'previous_turn_failed'
+                        ? 'warn'
+                        : pausedReason === 'restored_after_restart'
+                          ? 'info'
+                          : 'neutral'
+                    }
+                  />
                   {pausedReason === 'restored_after_restart'
                     ? t('composerQueue.restoredPausedBadge')
                     : pausedReason === 'previous_turn_failed'
                       ? t('composerQueue.failedPausedBadge')
-                      : t('composerQueue.pausedBadge')}
+                      : pausedReason === 'user_stopped'
+                        ? t('composerQueue.userStoppedPausedBadge')
+                        : t('composerQueue.pausedBadge')}
                 </Badge>
               )}
             </span>

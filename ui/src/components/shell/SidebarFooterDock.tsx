@@ -5,6 +5,7 @@ import { useTranslation } from 'react-i18next'
 import { Coffee, MoreHorizontal, Zap } from 'lucide-react'
 import type { KeepAwakeMode } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
+import { APP_VERSION } from '@/lib/appVersion'
 import { Icon } from '@/components/Icon'
 import { partitionQuotaWindows } from '@/lib/quotaWindows'
 import { computeUpwardPopoverStyle } from './popoverPosition'
@@ -178,7 +179,7 @@ export function SidebarFooterDock({ collapsed }: { collapsed: boolean }) {
     return `${String(Math.floor(secs / 60)).padStart(2, '0')}:${String(secs % 60).padStart(2, '0')}`
   }
   const { vendorWindows, globalSpendWarn } = partitionQuotaWindows(quotaWindows)
-  const appVersion = upgradeStatus?.current_version ?? '0.2.0'
+  const appVersion = upgradeStatus?.current_version ?? APP_VERSION
 
   const toggleMenu = (kind: Exclude<FooterMenuKind, null>) => {
     setLangSubOpen(false)

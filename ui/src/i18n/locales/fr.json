@@ -958,7 +958,11 @@
     "scSkipHooks": "Ignorer les hooks",
     "scPullRebase": "Tirer avec rebase",
     "scPushForceWithLease": "Forcer avec lease",
-    "branchSwitchUnauthorizedRebind": "L'accès à l'espace de travail doit être actualisé. Associez à nouveau ce dossier depuis le menu de l'espace de travail, puis réessayez de changer de branche."
+    "branchSwitchUnauthorizedRebind": "L'accès à l'espace de travail doit être actualisé. Associez à nouveau ce dossier depuis le menu de l'espace de travail, puis réessayez de changer de branche.",
+    "branchSwitchNotFound": "La branche cible n’existe pas. Vérifiez son nom puis réessayez.",
+    "branchSwitchNotFoundNamed": "La branche « {{branch}} » n’existe pas. Vérifiez son nom puis réessayez.",
+    "branchSwitchAlreadyInWorktree": "Cette branche est déjà extraite dans un autre arbre de travail. Choisissez une autre branche ou changez d’abord cet arbre.",
+    "branchSwitchAlreadyInWorktreeNamed": "La branche « {{branch}} » est déjà extraite dans un autre arbre de travail. Choisissez une autre branche ou changez d’abord cet arbre."
   },
   "mcp": {
     "sectionTitle": "Multiplexeur MCP centralisé",
@@ -1859,7 +1863,8 @@
     "restoredPausedBadge": "Restauré · prêt à envoyer",
     "failedPausedBadge": "En pause après une erreur précédente",
     "pausedBadge": "En pause · prêt à envoyer",
-    "continueSending": "Continuer l’envoi"
+    "continueSending": "Continuer l’envoi",
+    "userStoppedPausedBadge": "Arrêté manuellement · prêt à envoyer"
   },
   "permissions": {
     "kind": {
@@ -1917,7 +1922,10 @@
     "guardianSourceDeterministic": "Règle déterministe",
     "guardianSourcePrewarmed": "Guardian préchauffé",
     "guardianSourceFallback": "Repli sécurisé vers approbation manuelle",
-    "nativePermissionDeniedLabel": "Autorisation bloquée"
+    "nativePermissionDeniedLabel": "Autorisation bloquée",
+    "executionFailed": "Échec d’exécution",
+    "executionFailedExitCode": "Échec (code {{code}})",
+    "commandExecutionFailed": "La commande approuvée a échoué lors de son exécution."
   },
   "shell": {
     "nativePromptWaiting": "En attente de confirmation système…",
@@ -2403,7 +2411,8 @@
     "conflictNewLabel": "Nouvelle demande de recrutement",
     "conflictContinueBtn": "Continuer l’entretien initial",
     "conflictReplaceBtn": "Abandonner le brouillon et démarrer",
-    "conflictCancelBtn": "Annuler"
+    "conflictCancelBtn": "Annuler",
+    "prestudyCompletedSummary": "{{files}} fichiers analysés en lecture seule (~{{tokens}} jetons)"
   },
   "speech": {
     "diag": {

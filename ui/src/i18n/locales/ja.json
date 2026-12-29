@@ -958,7 +958,11 @@
     "scSkipHooks": "フックをスキップ",
     "scPullRebase": "リベースでプル",
     "scPushForceWithLease": "安全な強制プッシュ",
-    "branchSwitchUnauthorizedRebind": "ワークスペースへのアクセス権限を再確認する必要があります。ワークスペースメニューからこのフォルダを再接続してから、もう一度ブランチを切り替えてください。"
+    "branchSwitchUnauthorizedRebind": "ワークスペースへのアクセス権限を再確認する必要があります。ワークスペースメニューからこのフォルダを再接続してから、もう一度ブランチを切り替えてください。",
+    "branchSwitchNotFound": "対象のブランチが存在しません。ブランチ名を確認して再試行してください。",
+    "branchSwitchNotFoundNamed": "ブランチ「{{branch}}」は存在しません。ブランチ名を確認して再試行してください。",
+    "branchSwitchAlreadyInWorktree": "このブランチは別のワークツリーで既にチェックアウトされています。別のブランチを選ぶか、対象ワークツリーを切り替えてください。",
+    "branchSwitchAlreadyInWorktreeNamed": "ブランチ「{{branch}}」は別のワークツリーで既にチェックアウトされています。別のブランチを選ぶか、対象ワークツリーを切り替えてください。"
   },
   "mcp": {
     "sectionTitle": "集中型 MCP マルチプレクサ",
@@ -1859,7 +1863,8 @@
     "restoredPausedBadge": "復元済み・送信待ち",
     "failedPausedBadge": "前回のエラーにより一時停止",
     "pausedBadge": "一時停止中・送信待ち",
-    "continueSending": "送信を続ける"
+    "continueSending": "送信を続ける",
+    "userStoppedPausedBadge": "手動停止 · 送信待機中"
   },
   "permissions": {
     "kind": {
@@ -1917,7 +1922,10 @@
     "guardianSourceDeterministic": "決定論的ルール",
     "guardianSourcePrewarmed": "プリウォーム Guardian",
     "guardianSourceFallback": "安全フォールバック手動承認",
-    "nativePermissionDeniedLabel": "権限によりブロック"
+    "nativePermissionDeniedLabel": "権限によりブロック",
+    "executionFailed": "実行失敗",
+    "executionFailedExitCode": "実行失敗（終了コード {{code}}）",
+    "commandExecutionFailed": "承認済みコマンドの実行中にエラーが発生しました。"
   },
   "shell": {
     "nativePromptWaiting": "システム確認を待機中…",
@@ -2403,7 +2411,8 @@
     "conflictNewLabel": "新しい募集リクエスト",
     "conflictContinueBtn": "元の面接を続ける",
     "conflictReplaceBtn": "旧下書きを破棄して新規開始",
-    "conflictCancelBtn": "キャンセル"
+    "conflictCancelBtn": "キャンセル",
+    "prestudyCompletedSummary": "{{files}} 件のファイルを読み取り専用で事前確認しました（約 {{tokens}} トークン）"
   },
   "speech": {
     "diag": {

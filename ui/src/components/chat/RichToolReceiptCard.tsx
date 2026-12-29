@@ -5,7 +5,11 @@ import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Ban, Check, XCircle } from 'lucide-react'
 import type { SessionId, ToolApprovalResolution, ToolReceiptPayload, ToolReceiptSummary } from '@hexagon/protocol-ts'
-import { matchSystemRejectionMessage } from '@/lib/formatProtocolError'
+import {
+  extractToolExitCode,
+  localizeToolReceiptSummary,
+  matchSystemRejectionMessage,
+} from '@/lib/formatProtocolError'
 import { Icon } from '@/components/Icon'
 import { FileTypeIcon } from '@/components/FileTypeIcon'
 import { Badge } from '@/components/ui/badge'
@@ -64,19 +68,28 @@ export function RichToolReceiptCard({
   const isFailed = receipt.status === 'failed'
   const isUserRejected =
     isFailed && payload?.kind === 'approval' && payload.resolution === 'rejected'
+  const isApprovedResolution =
+    payload?.kind === 'approval' &&
+    (payload.resolution === 'approved_once' || payload.resolution === 'approved_session')
+  const isApprovedThenFailed = isFailed && isApprovedResolution
   const isExecutionFailed = isFailed && !isUserRejected
   const isUnknown = receipt.status === 'outcome_unknown'
+  const failedExitCode = isApprovedThenFailed ? extractToolExitCode(receipt.summary) : null
 
   const statusText =
     receipt.status === 'committed'
       ? t('chat.toolStatusCommitted')
       : isUserRejected
         ? t('toolCard.rejected')
-        : isExecutionFailed
-          ? t('chat.toolStatusFailed')
-          : isUnknown
-            ? t('chat.toolStatusUnknown')
-            : t('chat.toolStatusRunning')
+        : isApprovedThenFailed
+          ? failedExitCode !== null && failedExitCode !== 0
+            ? t('toolCard.executionFailedExitCode', { code: failedExitCode })
+            : t('toolCard.executionFailed')
+          : isExecutionFailed
+            ? t('chat.toolStatusFailed')
+            : isUnknown
+              ? t('chat.toolStatusUnknown')
+              : t('chat.toolStatusRunning')
 
   const cleanedNativeTarget =
     (receipt.tool_name === 'native_write' || receipt.tool_name === 'native_command') &&
@@ -93,6 +106,12 @@ export function RichToolReceiptCard({
       ? matchSystemRejectionMessage(rejectionProbe)
       : null
 
+  const localizedSummary = localizeToolReceiptSummary(receipt.summary, {
+    toolName: receipt.tool_name,
+    failed: isFailed,
+    approved: isApprovedResolution,
+  })
+
   const displayToolName =
     receipt.tool_name === 'native_permission_denied'
       ? t('toolCard.nativePermissionDeniedLabel')
@@ -102,7 +121,11 @@ export function RichToolReceiptCard({
     ? systemRejection.title
     : isUserRejected && receipt.summary.trim() === 'User denied tool execution'
       ? t('toolCard.rejectedByUser')
-      : cleanedNativeTarget || receipt.summary
+      : cleanedNativeTarget || localizedSummary
+
+  const isApprovedFailedCommand =
+    isApprovedThenFailed &&
+    (receipt.tool_name === 'native_command' || payload?.tool_name === 'native_command')
 
   const headerIcon =
     payload?.kind === 'explore'
@@ -111,9 +134,11 @@ export function RichToolReceiptCard({
         ? 'edit'
         : payload?.kind === 'mcp'
           ? 'plug'
-          : payload?.kind === 'approval'
-            ? 'shield'
-            : 'terminal'
+          : isApprovedFailedCommand
+            ? 'terminal'
+            : payload?.kind === 'approval'
+              ? 'shield'
+              : 'terminal'
 
   return (
     <div
@@ -122,6 +147,7 @@ export function RichToolReceiptCard({
       data-tool-call-id={receipt.call_id}
       data-tool-turn-id={turnId}
       data-tool-payload-kind={payload?.kind ?? 'generic'}
+      data-tool-header-icon={headerIcon}
       data-tool-expanded={isOpen ? 'true' : 'false'}
       data-tool-highlighted={highlighted ? 'true' : undefined}
       className={[
@@ -194,6 +220,7 @@ export function RichToolReceiptCard({
               payload={payload}
               sessionId={sessionId}
               resolvingApprovalId={resolvingApprovalId}
+              executionFailureDetail={isApprovedThenFailed ? localizedSummary : null}
               onOpenFile={onOpenFile}
               onResolveApproval={onResolveApproval}
             />
@@ -220,7 +247,7 @@ export function RichToolReceiptCard({
                   ? systemRejection.reason
                     ? `${systemRejection.title} ${systemRejection.reason}`
                     : systemRejection.title
-                  : receipt.summary}
+                  : localizedSummary}
               </div>
             </>
           )}
@@ -273,12 +300,14 @@ function PayloadBody({
   payload,
   sessionId,
   resolvingApprovalId,
+  executionFailureDetail,
   onOpenFile,
   onResolveApproval,
 }: {
   payload: ToolReceiptPayload
   sessionId: SessionId | null
   resolvingApprovalId: string | null
+  executionFailureDetail?: string | null
   onOpenFile?: (relPath: string, line?: number) => void
   onResolveApproval?: RichToolReceiptCardProps['onResolveApproval']
 }) {
@@ -577,20 +606,31 @@ function PayloadBody({
       />
 
       {settled ? (
-        <span
-          data-approval-resolution={payload.resolution}
-          className="inline-flex h-[22px] w-fit items-center gap-1.5 rounded-full bg-surface px-2 text-[11.5px] font-medium text-ink-2 ring-1 ring-line-soft"
-        >
+        <div className="flex flex-col gap-1.5">
           <span
-            className={`size-1.5 rounded-full ${payload.resolution === 'rejected' ? 'bg-ink-3' : 'bg-green'}`}
-            aria-hidden="true"
-          />
-          {payload.resolution === 'approved_once'
-            ? t('toolCard.approvedOnce')
-            : payload.resolution === 'approved_session'
-              ? t('toolCard.approvedSession')
-              : t('toolCard.rejected')}
-        </span>
+            data-approval-resolution={payload.resolution}
+            className="inline-flex h-[22px] w-fit items-center gap-1.5 rounded-full bg-surface px-2 text-[11.5px] font-medium text-ink-2 ring-1 ring-line-soft"
+          >
+            <span
+              className={`size-1.5 rounded-full ${payload.resolution === 'rejected' ? 'bg-ink-3' : 'bg-green'}`}
+              aria-hidden="true"
+            />
+            {payload.resolution === 'approved_once'
+              ? t('toolCard.approvedOnce')
+              : payload.resolution === 'approved_session'
+                ? t('toolCard.approvedSession')
+                : t('toolCard.rejected')}
+          </span>
+          {executionFailureDetail && (
+            <div
+              role="alert"
+              data-approval-execution-failed
+              className="rounded-[var(--r-xs)] border-l-2 border-l-[var(--red)] bg-red-tint/50 px-2.5 py-1.5 text-[11.5px] leading-relaxed text-red-ink"
+            >
+              {executionFailureDetail}
+            </div>
+          )}
+        </div>
       ) : (
         <div
           className="flex flex-wrap items-center justify-end gap-1.5"
