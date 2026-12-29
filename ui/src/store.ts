@@ -828,6 +828,7 @@ export const useAppStore = create<AppState>((set, get) => {
       set((s) => {
         const nextSnapshots = { ...s.snapshots }
         const nextLiveTurns = { ...s.liveTurns }
+        const nextLiveTurnsBySession = { ...s.liveTurnsBySession }
         const nextSessions = sessRes && sessRes.op === 'session_list' ? sessRes.sessions : s.sessions
         const nextBots = botsRes && botsRes.op === 'bot_list' ? botsRes.bots : s.bots
         const nextChains = chainsRes && chainsRes.op === 'fallback_chain_list' ? chainsRes.chains : s.fallbackChains
@@ -843,6 +844,7 @@ export const useAppStore = create<AppState>((set, get) => {
           nextSnapshots[activeSessionId] = mergedSnap.snapshot
           nextPlanVersions = mergedSnap.planVersionById
           delete nextLiveTurns[activeSessionId]
+          delete nextLiveTurnsBySession[activeSessionId]
           if (activeSessSnap.active_cua !== undefined) {
             nextCua = activeSessSnap.active_cua ?? nextCua
           }
@@ -882,6 +884,7 @@ export const useAppStore = create<AppState>((set, get) => {
           snapshots: nextSnapshots,
           planVersionById: nextPlanVersions,
           liveTurns: nextLiveTurns,
+          liveTurnsBySession: nextLiveTurnsBySession,
           cuaGlobalSnapshot: nextCuaGlobal,
           cuaSnapshot: nextCua,
         }
@@ -2081,7 +2084,16 @@ export const useAppStore = create<AppState>((set, get) => {
       get().onManagedProcSessionChanged(sessionId)
     }
     const token = ++sessionLoadToken
-    set({ activeSessionId: sessionId })
+    set((s) => {
+      if (!prevSessionId || prevSessionId === sessionId || (!s.liveTurns[prevSessionId] && !s.liveTurnsBySession[prevSessionId])) {
+        return { activeSessionId: sessionId }
+      }
+      const nextLive = { ...s.liveTurns }
+      const nextBySess = { ...s.liveTurnsBySession }
+      delete nextLive[prevSessionId]
+      delete nextBySess[prevSessionId]
+      return { activeSessionId: sessionId, liveTurns: nextLive, liveTurnsBySession: nextBySess }
+    })
     if (get().activeView === 'chat') {
       void get().syncNotificationContext(sessionId)
     }
@@ -2553,6 +2565,7 @@ export const useAppStore = create<AppState>((set, get) => {
       }
       const res = await state.client.command(sendCmd)
       if (res.op === 'message_accepted') {
+        get().registerDispatchedTurns(sessionId, res.dispatched_turn_ids ?? [])
         set((s) => ({ sessionErrors: clearSessionError(s.sessionErrors, sessionId) }))
         if (text.trim()) {
           get().recordSentPrompt(sessionId, text)
@@ -2768,6 +2781,7 @@ export const useAppStore = create<AppState>((set, get) => {
 
     switch (delta.kind) {
       case 'turn_started': {
+        if (get().isStaleReplayedTurnStarted(sessionId, delta.turn_id, delta.timestamp_ms)) break
         streamCoalescer.clear(sessionId)
         const fresh: LiveTurnState = {
           session_id: sessionId,
@@ -2968,7 +2982,9 @@ export const useAppStore = create<AppState>((set, get) => {
         const ws = st.snapshots[sessionId]?.summary.workspace ?? st.sessions.find((x) => x.session_id === sessionId)?.workspace
         if (ws && ws.kind !== 'unbound') st.bumpWorkspaceTreeVersion(ws.scope_id)
         get().clearCompletedWhileSteering(sessionId)
-        get().noteWaveTurnSettled(sessionId, delta.turn_id, 'cancelled')
+        if (st.liveTurnsBySession[sessionId]?.[delta.turn_id] || st.liveTurns[sessionId]?.turn_id === delta.turn_id) {
+          get().noteWaveTurnSettled(sessionId, delta.turn_id, 'cancelled')
+        }
         break
       }
 

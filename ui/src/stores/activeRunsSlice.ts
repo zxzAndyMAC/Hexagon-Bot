@@ -9,11 +9,14 @@ import type { W3Slice, W3SliceHost } from './w3Types'
 
 export type ActiveRunsQueuePausedReason = 'previous_turn_failed' | 'restored_after_restart' | null
 
+const NON_FATAL_SOFT_NOTICE_CODES: ReadonlySet<string> = new Set(['max_bot_hops_reached'])
+
 export function hasUnresolvedTrailingFailure(
   snapshot: CanonicalSessionSnapshot | null | undefined,
 ): boolean {
   const entries = snapshot?.entries
   if (!entries || entries.length === 0) return false
+  if (snapshot.truncated || snapshot.head_seq > entries[entries.length - 1].seq) return false
   const lastUserIdx = findLastUserIndexInActiveEpoch(entries)
   const trailing = lastUserIdx >= 0 ? entries.slice(lastUserIdx + 1) : entries.slice(-6)
   if (trailing.length === 0) return false
@@ -26,7 +29,9 @@ export function hasUnresolvedTrailingFailure(
       sawFailure = false
     } else if (entry.kind.kind === 'system_notice') {
       if (entry.kind.code === 'unknown_side_effect_in_flight') return true
-      if (entry.kind.code && entry.kind.code.trim().length > 0) {
+      if (entry.kind.severity === 'info') continue
+      const code = entry.kind.code?.trim() ?? ''
+      if (code.length > 0 && !NON_FATAL_SOFT_NOTICE_CODES.has(code)) {
         sawFailure = true
       }
     }
@@ -109,16 +114,18 @@ export function createActiveRunsSlice<T extends W3Slice & W3SliceHost>(
       if (pendingBackgroundDrainChecks.has(sid)) continue
       if (ext.queuePausedReasonBySession?.[sid] != null) continue
       if (state.isQueueDispatchInFlight(sid)) continue
-      const hasLive =
-        Boolean(state.liveTurns[sid]) ||
-        Object.keys(ext.liveTurnsBySession?.[sid] ?? {}).length > 0
-      if (hasLive) continue
+      const isBackground = sid !== state.activeSessionId
+      if (!isBackground) {
+        const hasLive =
+          Boolean(state.liveTurns[sid]) ||
+          Object.keys(ext.liveTurnsBySession?.[sid] ?? {}).length > 0
+        if (hasLive) continue
+      }
 
       const wasRunning =
         prevRunIds.has(sid) ||
         Boolean(state.sessions.find((s) => s.session_id === sid)?.is_running) ||
         Boolean(state.snapshots[sid]?.summary.is_running)
-      const isBackground = sid !== state.activeSessionId
       if (!wasRunning && !isBackground) continue
 
       pendingBackgroundDrainChecks.add(sid)

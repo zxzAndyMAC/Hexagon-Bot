@@ -177,6 +177,7 @@ export function BrowserCuaSidecar({ isVisible = true }: { isVisible?: boolean } 
   const openBrowserSession = useAppStore((s) => s.openBrowserSession)
   const closeBrowserSession = useAppStore((s) => s.closeBrowserSession)
   const setBrowserScreencastActive = useAppStore((s) => s.setBrowserScreencastActive)
+  const freezeBrowserForAnnotation = useAppStore((s) => s.freezeBrowserForAnnotation)
   const navigateBrowser = useAppStore((s) => s.navigateBrowser)
   const captureBrowserFrame = useAppStore((s) => s.captureBrowserFrame)
   const fetchBrowserFrameBlob = useAppStore((s) => s.fetchBrowserFrameBlob)
@@ -208,8 +209,8 @@ export function BrowserCuaSidecar({ isVisible = true }: { isVisible?: boolean } 
   const isReopenBusy = browserLifecycle === 'opening' || browserLifecycle === 'closing' || browserClosingPending
   const isDemoMode = clientMode === 'demo'
 
-  const [history, setHistory] = useState<string[]>([browserUrl])
-  const [historyIdx, setHistoryIdx] = useState(0)
+  const [history, setHistory] = useState<string[]>([])
+  const [historyIdx, setHistoryIdx] = useState(-1)
   const [urlDraft, setUrlDraft] = useState(browserUrl)
   const [loading, setLoading] = useState(false)
   const [stoppingCua, setStoppingCua] = useState(false)
@@ -301,16 +302,27 @@ export function BrowserCuaSidecar({ isVisible = true }: { isVisible?: boolean } 
   const navigate = async (raw: string) => {
     if (!activeSessionId) return
     const nextUrl = raw.trim() || 'http://localhost:1420/demo-app'
+    const prevUrl = browserUrl
+    const prevDraft = urlDraft
     setBrowserUrl(nextUrl)
     setUrlDraft(nextUrl)
     setLoading(true)
     try {
       const ready = await ensureReadySession()
-      if (!ready) return
-      const nextHist = [...history.slice(0, historyIdx + 1), nextUrl]
-      setHistory(nextHist)
-      setHistoryIdx(nextHist.length - 1)
-      await navigateBrowser(activeSessionId, { kind: 'navigate', url: nextUrl })
+      if (!ready) {
+        setBrowserUrl(prevUrl)
+        setUrlDraft(prevDraft)
+        return
+      }
+      const ok = await navigateBrowser(activeSessionId, { kind: 'navigate', url: nextUrl })
+      if (ok) {
+        const nextHist = [...history.slice(0, historyIdx + 1), nextUrl]
+        setHistory(nextHist)
+        setHistoryIdx(nextHist.length - 1)
+      } else {
+        setBrowserUrl(prevUrl)
+        setUrlDraft(prevDraft)
+      }
     } finally {
       setLoading(false)
     }
@@ -318,20 +330,38 @@ export function BrowserCuaSidecar({ isVisible = true }: { isVisible?: boolean } 
 
   const goBack = async () => {
     if (!activeSessionId || !isReady || historyIdx <= 0) return
+    const prevIdx = historyIdx
+    const prevUrl = browserUrl
+    const prevDraft = urlDraft
     const next = historyIdx - 1
-    setHistoryIdx(next)
-    setBrowserUrl(history[next])
-    setUrlDraft(history[next])
-    await navigateBrowser(activeSessionId, { kind: 'back' })
+    const ok = await navigateBrowser(activeSessionId, { kind: 'back' })
+    if (ok) {
+      setHistoryIdx(next)
+      setBrowserUrl(history[next])
+      setUrlDraft(history[next])
+    } else {
+      setHistoryIdx(prevIdx)
+      setBrowserUrl(prevUrl)
+      setUrlDraft(prevDraft)
+    }
   }
 
   const goForward = async () => {
     if (!activeSessionId || !isReady || historyIdx >= history.length - 1) return
+    const prevIdx = historyIdx
+    const prevUrl = browserUrl
+    const prevDraft = urlDraft
     const next = historyIdx + 1
-    setHistoryIdx(next)
-    setBrowserUrl(history[next])
-    setUrlDraft(history[next])
-    await navigateBrowser(activeSessionId, { kind: 'forward' })
+    const ok = await navigateBrowser(activeSessionId, { kind: 'forward' })
+    if (ok) {
+      setHistoryIdx(next)
+      setBrowserUrl(history[next])
+      setUrlDraft(history[next])
+    } else {
+      setHistoryIdx(prevIdx)
+      setBrowserUrl(prevUrl)
+      setUrlDraft(prevDraft)
+    }
   }
 
   const reload = async () => {
@@ -548,26 +578,30 @@ export function BrowserCuaSidecar({ isVisible = true }: { isVisible?: boolean } 
   }
 
   const trimmedOrigin = browserFrame?.origin?.trim() ?? ''
-  const isAboutBlankOrigin =
-    !browserFrame ||
-    !trimmedOrigin ||
-    trimmedOrigin === 'about:blank' ||
-    trimmedOrigin === 'null'
+  const hasNavigatedInGen = browserNavigatedInGen === browserAttemptGen
+  const isInitialAboutBlankLanding =
+    !hasNavigatedInGen &&
+    (!browserFrame ||
+      !trimmedOrigin ||
+      trimmedOrigin === 'about:blank' ||
+      trimmedOrigin === 'null')
   const shouldStreamLive = Boolean(
-    isReady && activeSessionId && !annotateMode && isVisible && !documentHidden && !isAboutBlankOrigin,
+    isReady && activeSessionId && !annotateMode && isVisible && !documentHidden && !isInitialAboutBlankLanding,
   )
 
-  // INV-V45-09: Entering annotation mode on a loaded page automatically freezes a crisp PNG frame so brush/pick never drift.
+  // INV-V45-09 + INV-V46-UI-03: Entering annotation mode serially pauses screencast, captures a crisp PNG,
+  // and finishes Blob/SHA-256 hydration under `browserFreezePending` so brush/pick never drift.
   useEffect(() => {
     const wasAnnotating = prevAnnotateModeRef.current
     prevAnnotateModeRef.current = annotateMode
-    if (annotateMode && !wasAnnotating && isReady && activeSessionId && !isAboutBlankOrigin) {
-      void captureBrowserFrame(activeSessionId)
+    if (annotateMode && !wasAnnotating && isReady && activeSessionId && !isInitialAboutBlankLanding) {
+      lastScreencastKeyRef.current = `${activeSessionId}:${browserAttemptGen}:0`
+      void freezeBrowserForAnnotation(activeSessionId)
     }
-  }, [annotateMode, isReady, activeSessionId, isAboutBlankOrigin, captureBrowserFrame])
+  }, [annotateMode, isReady, activeSessionId, browserAttemptGen, isInitialAboutBlankLanding, freezeBrowserForAnnotation])
 
-  // INV-V45-10: Single declarative live-stream synchronizer:
-  // - Exiting annotation mode immediately resumes screencast
+  // INV-V45-10 + INV-V46-UI-03: Declarative live-stream synchronizer with static-page unfreeze retry (120ms):
+  // - Only caches `lastScreencastKeyRef` after the RPC succeeds (never poisons on transient conflict)
   // - Hiding/switching away from browser tab stops screencast (0% background CPU)
   useEffect(() => {
     if (!isReady || !activeSessionId) {
@@ -576,8 +610,27 @@ export function BrowserCuaSidecar({ isVisible = true }: { isVisible?: boolean } 
     }
     const syncKey = `${activeSessionId}:${browserAttemptGen}:${shouldStreamLive ? '1' : '0'}`
     if (lastScreencastKeyRef.current === syncKey) return
-    lastScreencastKeyRef.current = syncKey
-    void setBrowserScreencastActive(activeSessionId, shouldStreamLive)
+    let cancelled = false
+    let retryTimer: ReturnType<typeof setTimeout> | null = null
+    const runSync = async (allowRetry: boolean) => {
+      const ok = await setBrowserScreencastActive(activeSessionId, shouldStreamLive)
+      if (cancelled) return
+      if (ok) {
+        lastScreencastKeyRef.current = syncKey
+        return
+      }
+      if (allowRetry) {
+        retryTimer = setTimeout(() => {
+          retryTimer = null
+          if (!cancelled) void runSync(false)
+        }, 120)
+      }
+    }
+    void runSync(true)
+    return () => {
+      cancelled = true
+      if (retryTimer !== null) clearTimeout(retryTimer)
+    }
   }, [isReady, activeSessionId, browserAttemptGen, shouldStreamLive, setBrowserScreencastActive])
 
   const lifecycleMeta = lifecycleBadgeMeta(
@@ -586,7 +639,7 @@ export function BrowserCuaSidecar({ isVisible = true }: { isVisible?: boolean } 
       annotateMode,
       screencastActive: browserScreencastActive,
       shouldStreamLive,
-      isAboutBlankOrigin,
+      isAboutBlankOrigin: isInitialAboutBlankLanding,
     },
     t,
   )
@@ -630,14 +683,29 @@ export function BrowserCuaSidecar({ isVisible = true }: { isVisible?: boolean } 
     const elemCount = st.pickedElements.length
     const strokeCount = st.brushStrokes.length
     const cssCount = st.cssDiffPatch?.entries?.length ?? 0
-    insertComposerText(
-      t('browser.visualBundleSentDraft', {
-        url: trimmedOrigin || browserUrl,
-        elements: elemCount,
-        strokes: strokeCount,
-        css: cssCount,
-      }),
-    )
+    const frameId = st.browserFrame?.frame_id ?? activeFrameId()
+    const firstEl = st.pickedElements[0]
+    const summaryText = t('browser.visualBundleSentDraft', {
+      url: trimmedOrigin || browserUrl,
+      elements: elemCount,
+      strokes: strokeCount,
+      css: cssCount,
+    })
+    const annotation: ElementAnnotation = {
+      trust: 'untrusted_web_content',
+      url: trimmedOrigin || browserUrl,
+      css_selector: firstEl?.css_selector ?? 'body',
+      fallback_locator: firstEl ? `${firstEl.tag}#1` : 'visual-overlay-bundle',
+      dom_snippet: firstEl ? `<${firstEl.tag}>${firstEl.css_selector}</${firstEl.tag}>` : '',
+      bbox: firstEl?.bbox ?? { x: 0, y: 0, width: viewportWidth, height: viewportHeight },
+      viewport_dpr: typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1,
+      cropped_png_ref: st.brushScreenshotRef ?? null,
+      user_note: summaryText,
+      document_epoch: st.visualDocumentEpoch ?? frameId?.document_epoch ?? 1,
+      frame_seq: frameId?.sequence ?? 1,
+    }
+    attachElementAnnotation(annotation)
+    insertComposerText(summaryText)
     setActiveView('chat')
     toastOk(t('browser.annotateInserted'))
   }
@@ -1004,7 +1072,7 @@ export function BrowserCuaSidecar({ isVisible = true }: { isVisible?: boolean } 
               {/* R3 real-machine QA tail fix: reopened session lands safely on about:blank while keeping prior URL in bar.
                   Never silently auto-navigate; show explicit gentle prompt to press Enter or click Load. */}
               {isReady &&
-                isAboutBlankOrigin &&
+                isInitialAboutBlankLanding &&
                 urlDraft.trim().length > 0 &&
                 urlDraft.trim() !== 'about:blank' && (
                   <div

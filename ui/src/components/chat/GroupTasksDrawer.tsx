@@ -14,6 +14,7 @@ import type {
   SessionId,
 } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
+import { useAvatarResolver } from '@/lib/useResolvedAvatar'
 import { BotAvatarWithPresence } from '@/components/ui/BotAvatarWithPresence'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -79,6 +80,9 @@ function GroupTasksDrawerContent({
   onClose: () => void
 }) {
   const { t } = useTranslation()
+  const resolveAvatar = useAvatarResolver(
+    useMemo(() => memberBots.map((b) => b.avatar?.hash), [memberBots]),
+  )
   const groupTasksById = useAppStore((s) => s.groupTasksById)
   const taskIds = useAppStore((s) => s.groupTaskIdsByGroup[group.group_id])
   const listMeta = useAppStore((s) => s.groupTaskMetaByGroup[group.group_id])
@@ -478,6 +482,7 @@ function GroupTasksDrawerContent({
                                       id={ownerBot.bot_id}
                                       name={ownerBot.display_name}
                                       colorToken={ownerBot.color_token}
+                                      customAvatar={resolveAvatar('bot', ownerBot.bot_id, ownerBot.avatar?.hash)}
                                       status="working"
                                       variant="list"
                                       cutoutBg="surface"

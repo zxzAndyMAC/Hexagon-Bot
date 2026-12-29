@@ -957,7 +957,8 @@
     "scAdvancedOptions": "Options",
     "scSkipHooks": "Ignorer les hooks",
     "scPullRebase": "Tirer avec rebase",
-    "scPushForceWithLease": "Forcer avec lease"
+    "scPushForceWithLease": "Forcer avec lease",
+    "branchSwitchUnauthorizedRebind": "L'accès à l'espace de travail doit être actualisé. Associez à nouveau ce dossier depuis le menu de l'espace de travail, puis réessayez de changer de branche."
   },
   "mcp": {
     "sectionTitle": "Multiplexeur MCP centralisé",
@@ -1154,7 +1155,11 @@
     "policyDeniedHint": "Vérifiez les autorisations de l’espace et les dépôts liés en lecture seule.",
     "schemaRejectedTitle": "La requête de l’outil {{tool}} a échoué à la validation de sécurité.",
     "schemaRejectedGenericTitle": "La requête d’outil a échoué à la validation de sécurité.",
-    "schemaRejectedHint": "Vérifiez les paramètres demandés ou réessayez avec un chemin explicite dans cet espace."
+    "schemaRejectedHint": "Vérifiez les paramètres demandés ou réessayez avec un chemin explicite dans cet espace.",
+    "commandPolicyDeniedTitle": "Commande bloquée par les règles de sécurité de l'espace de travail",
+    "commandPolicyDeniedHint": "Utilisez l'outil d'édition de fichiers intégré pour modifier les fichiers ou utilisez une commande sûre.",
+    "nativePermissionDeniedTitle": "Action bloquée par les règles d'autorisation de l'espace de travail",
+    "nativePermissionDeniedHint": "Vérifiez le mode d'autorisation actuel ou validez l'opération dans un dossier autorisé."
   },
   "attachments": {
     "clickPreviewIde": "Cliquer pour prévisualiser dans l’IDE",
@@ -1905,7 +1910,8 @@
     "showFewerPaths": "Afficher moins de chemins",
     "guardianSourceDeterministic": "Règle déterministe",
     "guardianSourcePrewarmed": "Guardian préchauffé",
-    "guardianSourceFallback": "Repli sécurisé vers approbation manuelle"
+    "guardianSourceFallback": "Repli sécurisé vers approbation manuelle",
+    "nativePermissionDeniedLabel": "Autorisation bloquée"
   },
   "shell": {
     "nativePromptWaiting": "En attente de confirmation système…",
@@ -3116,7 +3122,13 @@
       "checkTool": "Vérifiez l’outil de développement installé et connectez-vous.",
       "unlockPasswords": "Déverrouillez les mots de passe enregistrés.",
       "freeSpace": "Libérez de l’espace avant de compiler.",
-      "checkConnection": "Vérifiez votre connexion réseau."
+      "checkConnection": "Vérifiez votre connexion réseau.",
+      "ok": "Aucun problème détecté."
+    },
+    "fix": {
+      "enginesUpdated": "La liste des moteurs disponibles a été mise à jour.",
+      "manualStep": "Une action manuelle est nécessaire pour terminer cette vérification.",
+      "scanNotSaved": "L'analyse de l'environnement est terminée, mais le résultat n'a pas pu être enregistré."
     }
   }
 }

@@ -46,7 +46,7 @@ export interface StructuredErrorModel {
 }
 
 const BARE_ENUM_RE =
-  /^(?:BackendUnavailable|PolicyHardRefusal|AuthExpired|QuotaExhausted|RateLimited|ValidationFailed|Unauthorized|NotFound|Conflict|BackendBlocked|BackendAmbiguous|ContextOverflow|UnknownSideEffectInFlight|UnboundWorkspaceMemoryDenied|SecretRedactionBlocked|UserCancelled|Unsupported|InvalidFrame|MaxBotHopsReached|Internal|backend_unavailable|policy_hard_refusal|auth_expired|quota_exhausted|rate_limited|validation_failed|unauthorized|secret_redaction_blocked|user_cancelled|unsupported|invalid_frame|max_bot_hops_reached)$/i
+  /^(?:BackendUnavailable|PolicyHardRefusal|AuthExpired|QuotaExhausted|RateLimited|ValidationFailed|Unauthorized|NotFound|Conflict|BackendBlocked|BackendAmbiguous|ContextOverflow|UnknownSideEffectInFlight|UnboundWorkspaceMemoryDenied|SecretRedactionBlocked|UserCancelled|Unsupported|InvalidFrame|MaxBotHopsReached|Internal|ProtectedPathDenied|SchemaRejected|CommandPolicyDenied|NativePermissionDenied|backend_unavailable|policy_hard_refusal|auth_expired|quota_exhausted|rate_limited|validation_failed|unauthorized|secret_redaction_blocked|user_cancelled|unsupported|invalid_frame|max_bot_hops_reached|protected_path_denied|schema_rejected|command_policy_denied|native_permission_denied)$/i
 
 const BOT_PREFIX_RE = /^\[([^[\]\r\n]{1,64})\]\s+(.+)$/s
 
@@ -61,6 +61,9 @@ const READ_ONLY_PLAN_DENIED_RE =
   /\bread[_\s-]?only[_\s-]?plan(?:[_\s-]?denied)?\b|blocked\s+in\s+read-only\s+plan\s+mode/i
 const PROTECTED_PATH_DENIED_RE =
   /(?:protected[_\s-]?path[_\s-]?denied\s*[:：]\s*|protected\s+path\s+[`'"‘“]?)([^\s`'"’”,;()]+)?/i
+const COMMAND_POLICY_DENIED_RE =
+  /(?:command[_\s-]?policy[_\s-]?denied\s*[:：]?\s*)(.*)/i
+const NATIVE_PERMISSION_DENIED_RE = /\bnative[_\s-]?permission[_\s-]?denied\b/i
 const POLICY_DENIED_RE =
   /(?:policy[_\s-]?denied\s*[:：]\s*|blocked\s+by\s+(?:workspace\s+|host\s+)?policy\s*[:：]?\s*)(.*)/i
 const SCHEMA_REJECTED_RE =
@@ -247,6 +250,8 @@ export function isStructuredSystemNoticeError(
     /^(?:backend_blocked|cli_unauthenticated|workspace_required|backend_transient)\b/i.test(msg) ||
     READ_ONLY_PLAN_DENIED_RE.test(msg) ||
     /protected[_\s-]?path[_\s-]?denied|protected\s+path\b/i.test(msg) ||
+    COMMAND_POLICY_DENIED_RE.test(msg) ||
+    NATIVE_PERMISSION_DENIED_RE.test(msg) ||
     POLICY_DENIED_RE.test(msg) ||
     SCHEMA_REJECTED_RE.test(msg) ||
     REJECTED_ACTION_RE.test(msg) ||
@@ -284,6 +289,13 @@ export function matchSystemRejectionMessage(
       rawCode: 'policy_hard_refusal',
     }
   }
+  if (COMMAND_POLICY_DENIED_RE.test(trimmed)) {
+    return {
+      title: i18n.t('errors.commandPolicyDeniedTitle'),
+      reason: i18n.t('errors.commandPolicyDeniedHint'),
+      rawCode: 'policy_hard_refusal',
+    }
+  }
   const schemaMatch = SCHEMA_REJECTED_RE.exec(trimmed)
   if (schemaMatch) {
     const tool = schemaMatch[1]?.replace(/[.。]+$/, '') ?? ''
@@ -293,6 +305,13 @@ export function matchSystemRejectionMessage(
         : i18n.t('errors.schemaRejectedGenericTitle'),
       reason: i18n.t('errors.schemaRejectedHint'),
       rawCode: 'validation_failed',
+    }
+  }
+  if (NATIVE_PERMISSION_DENIED_RE.test(trimmed)) {
+    return {
+      title: i18n.t('errors.nativePermissionDeniedTitle'),
+      reason: i18n.t('errors.nativePermissionDeniedHint'),
+      rawCode: 'policy_hard_refusal',
     }
   }
   const policyMatch = POLICY_DENIED_RE.exec(trimmed)
@@ -319,6 +338,29 @@ export function localizeAssistantRejectionText(text: string): string | null {
     return i18n.t('chat.rejectedActionSettled')
   }
   return null
+}
+
+const RECOMMENDED_OPTION_SUFFIX_RE =
+  /(?:\s*[([（【]\s*recommended\s*[)\]）】]|\s*(?:[-–—]|,|，)\s*recommended)\s*$/i
+const RECOMMENDED_OPTION_PREFIX_RE =
+  /^\s*(?:[([（【]\s*recommended\s*[)\]）】]|recommended\s*[:：\-–—])\s*/i
+
+/** Strips English `(Recommended)` / dash / comma markers from option labels so UI renders a localized badge. */
+export function parseOptionRecommendedLabel(
+  rawLabel: string,
+  recommended?: boolean,
+): { cleanLabel: string; isRecommended: boolean } {
+  let clean = rawLabel.trim()
+  let isRecommended = Boolean(recommended)
+  while (RECOMMENDED_OPTION_SUFFIX_RE.test(clean)) {
+    clean = clean.replace(RECOMMENDED_OPTION_SUFFIX_RE, '').trim()
+    isRecommended = true
+  }
+  while (RECOMMENDED_OPTION_PREFIX_RE.test(clean)) {
+    clean = clean.replace(RECOMMENDED_OPTION_PREFIX_RE, '').trim()
+    isRecommended = true
+  }
+  return { cleanLabel: clean || rawLabel, isRecommended }
 }
 
 export function enrichTurnFailedProtocolError(

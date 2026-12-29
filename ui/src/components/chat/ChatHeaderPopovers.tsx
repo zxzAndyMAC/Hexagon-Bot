@@ -1,12 +1,13 @@
 // Extracted Target Bot/Group & Workspace/Branch Popovers for ChatHeader (P0-1 / D40).
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { BotId, SessionId, WorkspaceScope } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
 import { stripLeadingEmoji } from '@/lib/grapheme'
+import { useAvatarResolver } from '@/lib/useResolvedAvatar'
 import { makeDemoWorkspaceFromPath, readableWorkspaceName, type BoundWorkspaceScope } from '@/lib/workspaceScope'
 import { Icon } from '@/components/Icon'
-import { Avatar } from '@/components/ui/avatar'
+import { BotAvatarWithPresence } from '@/components/ui/BotAvatarWithPresence'
 import { Button } from '@/components/ui/button'
 import { IconButton } from '@/components/ui/icon-button'
 import { Input } from '@/components/ui/input'
@@ -37,6 +38,9 @@ export function ChatTargetPopover({
   const { t } = useTranslation()
   const bots = useAppStore((s) => s.bots)
   const groups = useAppStore((s) => s.groups)
+  const resolveAvatar = useAvatarResolver(
+    useMemo(() => bots.map((b) => b.avatar?.hash), [bots]),
+  )
 
   return (
     <Popover open={open} onOpenChange={onOpenChange}>
@@ -80,7 +84,14 @@ export function ChatTargetPopover({
                 isCurrent ? 'bg-hover-2 font-medium text-ink' : 'text-ink-2 hover:text-ink',
               ].join(' ')}
             >
-              <Avatar agentId={b.bot_id} name={b.display_name} size={18} />
+              <BotAvatarWithPresence
+                id={b.bot_id}
+                name={b.display_name}
+                colorToken={b.color_token}
+                customAvatar={resolveAvatar('bot', b.bot_id, b.avatar?.hash)}
+                variant="menu"
+                cutoutBg="surface"
+              />
               <span className="min-w-0 flex-1 truncate">{stripLeadingEmoji(b.display_name)}</span>
               {isCurrent ? (
                 <Icon name="check" size={13} className="shrink-0 text-ink" />

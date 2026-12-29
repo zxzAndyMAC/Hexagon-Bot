@@ -835,19 +835,23 @@ export function createGitSearchSlice<T extends GitSearchSliceHost>(
             return { ok: false, stashRef, errorMessage: pe.message }
           }
           if (pe.code === 'conflict') {
-            const msg = stashDirty ? pe.message : i18n.t('git.branchSwitchConflictAborted')
+            const msg = stashDirty ? formatProtocolErrorMessage(pe) : i18n.t('git.branchSwitchConflictAborted')
             patchBucket(scopeId, (b) => ({
               ...b,
               branchSwitchNotice: { kind: 'conflict', message: msg },
             }))
             return { ok: false, conflict: true, errorMessage: msg }
           }
+          const localizedMessage =
+            pe.code === 'unauthorized'
+              ? i18n.t('git.branchSwitchUnauthorizedRebind')
+              : formatProtocolErrorMessage(pe)
           patchBucket(scopeId, (b) => ({
             ...b,
-            branchSwitchNotice: { kind: 'error', message: pe.message },
+            branchSwitchNotice: { kind: 'error', message: localizedMessage },
           }))
           notifyErr(err)
-          return { ok: false, errorMessage: pe.message }
+          return { ok: false, errorMessage: localizedMessage }
         }
       }),
 

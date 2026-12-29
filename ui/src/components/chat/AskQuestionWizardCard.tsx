@@ -28,6 +28,7 @@ import type {
   QuestionBubbleView,
 } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
+import { parseOptionRecommendedLabel } from '@/lib/formatProtocolError'
 import {
   EMPTY_WIZARD_DRAFT_ANSWER,
   wizardDraftKey,
@@ -44,26 +45,6 @@ export interface AskQuestionWizardCardProps {
   surface?: 'chat' | 'needs_you'
   onOpenNeedsYou?: (itemId?: string | null) => void
   onOpenFile?: (path: string, line?: number) => void
-}
-
-const RECOMMENDED_SUFFIX_RE = /\s*[([（【]\s*recommended\s*[)\]）】]\s*$/i
-const RECOMMENDED_PREFIX_RE = /^\s*[([（【]\s*recommended\s*[)\]）】]\s*/i
-
-function parseWizardOptionLabel(
-  rawLabel: string,
-  recommended?: boolean,
-): { cleanLabel: string; isRecommended: boolean } {
-  let clean = rawLabel.trim()
-  let isRecommended = Boolean(recommended)
-  if (RECOMMENDED_SUFFIX_RE.test(clean)) {
-    clean = clean.replace(RECOMMENDED_SUFFIX_RE, '').trim()
-    isRecommended = true
-  }
-  if (RECOMMENDED_PREFIX_RE.test(clean)) {
-    clean = clean.replace(RECOMMENDED_PREFIX_RE, '').trim()
-    isRecommended = true
-  }
-  return { cleanLabel: clean || rawLabel, isRecommended }
 }
 
 function wizardStateBadgeMeta(
@@ -322,7 +303,7 @@ export function AskQuestionWizardCard({
         >
           {currentQuestion.options.map((opt) => {
             const selected = (currentDraft.selected_option_ids ?? []).includes(opt.option_id)
-            const { cleanLabel, isRecommended } = parseWizardOptionLabel(opt.label, opt.recommended)
+            const { cleanLabel, isRecommended } = parseOptionRecommendedLabel(opt.label, opt.recommended)
             return (
               <SelectableOptionCard
                 key={opt.option_id}

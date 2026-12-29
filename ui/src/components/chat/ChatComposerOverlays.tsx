@@ -1,10 +1,12 @@
 // Extracted @ mention popover, # path popover, and collapsed long-paste capsules for ChatComposer (D40).
+import { useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { Bot, BotId, WorkspaceScope } from '@hexagon/protocol-ts'
 import type { PastedSnippet } from '@/lib/markdownComposer'
+import { useAvatarResolver } from '@/lib/useResolvedAvatar'
 import { Icon } from '@/components/Icon'
 import { FileTypeIcon } from '@/components/FileTypeIcon'
-import { Avatar } from '@/components/ui/avatar'
+import { BotAvatarWithPresence } from '@/components/ui/BotAvatarWithPresence'
 import { Button } from '@/components/ui/button'
 import { IconButton } from '@/components/ui/icon-button'
 
@@ -26,6 +28,9 @@ export function ComposerMentionPopover({
   onPick: (botId: BotId, name: string) => void
 }) {
   const { t } = useTranslation()
+  const resolveAvatar = useAvatarResolver(
+    useMemo(() => filteredMentions.map((b) => b.avatar?.hash), [filteredMentions]),
+  )
   return (
     <div
       role="listbox"
@@ -53,7 +58,14 @@ export function ComposerMentionPopover({
                   selected ? 'bg-hover text-ink' : 'text-ink-2 hover:bg-hover hover:text-ink',
                 ].join(' ')}
               >
-                <Avatar agentId={b.bot_id} name={b.display_name} size={18} />
+                <BotAvatarWithPresence
+                  id={b.bot_id}
+                  name={b.display_name}
+                  colorToken={b.color_token}
+                  customAvatar={resolveAvatar('bot', b.bot_id, b.avatar?.hash)}
+                  variant="menu"
+                  cutoutBg="surface"
+                />
                 <span className="truncate">@{b.display_name}</span>
               </button>
               {idx === recentMentionSplitIndex && (

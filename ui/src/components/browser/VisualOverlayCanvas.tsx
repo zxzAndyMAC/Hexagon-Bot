@@ -332,6 +332,8 @@ export function VisualOverlayCanvas({
   const brushStrokes = useAppStore((s) => s.brushStrokes ?? EMPTY_BRUSH_STROKES)
   const brushScreenshotRef = useAppStore((s) => s.brushScreenshotRef)
   const visualSubmitting = useAppStore((s) => s.visualSubmitting)
+  const browserFreezePending = useAppStore((s) => s.browserFreezePending)
+  const browserFrameLoading = useAppStore((s) => s.browserFrameLoading)
   const visualError = useAppStore((s) => s.visualError)
   const removePickedElement = useAppStore((s) => s.removePickedElement)
   const undoBrushStroke = useAppStore((s) => s.undoBrushStroke)
@@ -347,12 +349,13 @@ export function VisualOverlayCanvas({
 
   // Contract §2.2: When `elements.length === 0`, Send is enabled ONLY with non-empty brush strokes
   // backed by a valid 64-hex latest-frame PNG SHA-256 `screenshot_ref` (pure CSS with 0 elements is rejected).
+  const isFrameSettling = Boolean(browserFreezePending || browserFrameLoading)
   const hasValidBrush =
     brushStrokes.length > 0 && Boolean(brushScreenshotRef && isValidSha256Hex(brushScreenshotRef))
-  const canSendVisual = Boolean(sessionId && (pickedElements.length > 0 || hasValidBrush))
+  const canSendVisual = Boolean(sessionId && !isFrameSettling && (pickedElements.length > 0 || hasValidBrush))
 
   const handleHumanConfirmSend = async () => {
-    if (!sessionId) return
+    if (!sessionId || isFrameSettling) return
     const ok = await submitVisualAnnotationBundle(sessionId, true)
     if (ok) onSent?.()
   }
@@ -436,7 +439,7 @@ export function VisualOverlayCanvas({
           <Button
             size="xs"
             variant="primary"
-            loading={visualSubmitting}
+            loading={visualSubmitting || isFrameSettling}
             disabled={!canSendVisual}
             data-visual-send-btn
             onClick={() => void handleHumanConfirmSend()}

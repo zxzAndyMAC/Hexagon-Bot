@@ -9,6 +9,7 @@ import { useTranslation } from 'react-i18next'
 import { Check, ChevronDown, GitBranch, Plus, Search } from 'lucide-react'
 import type { SessionId, WorkspaceScope, WorkspaceScopeId, WorktreeSummary } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
+import { formatProtocolErrorMessage } from '@/lib/formatProtocolError'
 import { selectGitSearchBucket, validateGitBranchName } from '@/stores/gitSearchSlice'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -52,6 +53,8 @@ export function BranchWorktreePopover({
   const ideGitStatusByScope = useAppStore((s) => s.ideGitStatusByScope)
   const worktreesByScope = useAppStore((s) => s.worktreesByScope)
   const boundWorkspaces = useAppStore((s) => s.boundWorkspaces)
+  const sessions = useAppStore((s) => s.sessions)
+  const snapshots = useAppStore((s) => s.snapshots)
   const listGitBranches = useAppStore((s) => s.listGitBranches)
   const refreshGitWorkingStatus = useAppStore((s) => s.refreshGitWorkingStatus)
   const refreshWorktrees = useAppStore((s) => s.refreshWorktrees)
@@ -106,6 +109,19 @@ export function BranchWorktreePopover({
   )
 
   const isBusy = busy || bucket.gitOpBusy
+  const effectiveSessionId = useMemo<SessionId | null>(() => {
+    if (!scopeId) return sessionId
+    const matchesScope = (s: { archived?: boolean; workspace?: WorkspaceScope } | undefined) =>
+      Boolean(s && !s.archived && s.workspace && s.workspace.kind !== 'unbound' && s.workspace.scope_id === scopeId)
+    const currentSummary = sessionId
+      ? (snapshots[sessionId]?.summary ?? sessions.find((s) => s.session_id === sessionId))
+      : undefined
+    if (!currentSummary) return sessionId
+    if (matchesScope(currentSummary)) return sessionId
+    const matching = sessions.find((s) => matchesScope(s))
+    return matching?.session_id ?? null
+  }, [sessionId, scopeId, sessions, snapshots])
+  const [scopeMismatchNotice, setScopeMismatchNotice] = useState<string | null>(null)
 
   useEffect(() => {
     if (!open || !scopeId || !isGitRepo) return
@@ -218,8 +234,13 @@ export function BranchWorktreePopover({
   const isWorktreeCapsule = worktreeItems.some((w) => w.isCurrent)
 
   const runBranchSwitch = async (targetBranch: string, stashDirty: boolean) => {
-    if (!sessionId || !scopeId) return
-    const outcome = await switchGitBranch(sessionId, scopeId, targetBranch, stashDirty)
+    if (!scopeId) return
+    if (!effectiveSessionId) {
+      setScopeMismatchNotice(t('git.branchSwitchUnauthorizedRebind'))
+      return
+    }
+    setScopeMismatchNotice(null)
+    const outcome = await switchGitBranch(effectiveSessionId, scopeId, targetBranch, stashDirty)
     if (outcome.ok) {
       setPendingBranch(null)
       setPromptStage('none')
@@ -228,7 +249,7 @@ export function BranchWorktreePopover({
   }
 
   const executeBranchSwitch = async (targetBranch: string, stashDirty: boolean) => {
-    if (!sessionId || !scopeId || isBusy) return
+    if (!scopeId || isBusy) return
     setBusy(true)
     try {
       await runBranchSwitch(targetBranch, stashDirty)
@@ -238,7 +259,12 @@ export function BranchWorktreePopover({
   }
 
   const handleSelectBranch = (targetBranch: string, isCurrent: boolean) => {
-    if (isCurrent || isDestructiveGitBlocked || isBusy || !sessionId || !scopeId) return
+    if (isCurrent || isDestructiveGitBlocked || isBusy || !scopeId) return
+    if (!effectiveSessionId) {
+      setScopeMismatchNotice(t('git.branchSwitchUnauthorizedRebind'))
+      return
+    }
+    setScopeMismatchNotice(null)
     clearBranchSwitchNotice(scopeId)
     if (hasUnsavedIdeDrafts) {
       setPendingBranch(targetBranch)
@@ -291,16 +317,21 @@ export function BranchWorktreePopover({
   }
 
   const handleCreateBranchSubmit = async () => {
-    if (!sessionId || !scopeId || isBusy || isDestructiveGitBlocked) return
+    if (!scopeId || isBusy || isDestructiveGitBlocked) return
+    if (!effectiveSessionId) {
+      setScopeMismatchNotice(t('git.branchSwitchUnauthorizedRebind'))
+      return
+    }
     const check = validateGitBranchName(newBranchName)
     if (!check.ok) {
       setNewBranchError(t(check.errorKey))
       return
     }
     setNewBranchError(null)
+    setScopeMismatchNotice(null)
     setBusy(true)
     try {
-      const created = await createGitBranch(sessionId, scopeId, check.name, null, true)
+      const created = await createGitBranch(effectiveSessionId, scopeId, check.name, null, true)
       if (created) {
         setNewBranchName('')
         setNewBranchOpen(false)
@@ -416,15 +447,28 @@ export function BranchWorktreePopover({
           </div>
         )}
 
-        {/* Branch Switch Notice (conflict abort / stash kept) */}
-        {bucket.branchSwitchNotice && (
+        {/* Branch Switch Notice (conflict abort / stash kept / localized error) */}
+        {(scopeMismatchNotice || bucket.branchSwitchNotice) && (
           <div
             role="alert"
-            data-branch-switch-notice={bucket.branchSwitchNotice.kind}
+            data-branch-switch-notice={scopeMismatchNotice ? 'error' : bucket.branchSwitchNotice?.kind}
             className="shrink-0 rounded-[var(--r-xs)] border-l-2 border-l-[var(--orange)] bg-inset px-2 py-1.5 text-[11px] text-ink"
           >
-            <p>{bucket.branchSwitchNotice.message}</p>
-            {bucket.branchSwitchNotice.stashRef && (
+            <p>
+              {scopeMismatchNotice ??
+                (bucket.branchSwitchNotice &&
+                /^unauthorized$/i.test(bucket.branchSwitchNotice.message.trim())
+                  ? t('git.branchSwitchUnauthorizedRebind')
+                  : bucket.branchSwitchNotice?.kind === 'error'
+                    ? formatProtocolErrorMessage({
+                        code: 'internal',
+                        message: bucket.branchSwitchNotice.message,
+                        retryable: false,
+                        recovery_action: { kind: 'none' },
+                      })
+                    : bucket.branchSwitchNotice?.message)}
+            </p>
+            {!scopeMismatchNotice && bucket.branchSwitchNotice?.stashRef && (
               <code data-branch-stash-ref className="mt-0.5 block font-mono text-[10.5px] text-ink-2">
                 {bucket.branchSwitchNotice.stashRef}
               </code>

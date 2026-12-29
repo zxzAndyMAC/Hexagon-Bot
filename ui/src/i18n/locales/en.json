@@ -957,7 +957,8 @@
     "scAdvancedOptions": "Options",
     "scSkipHooks": "Skip hooks",
     "scPullRebase": "Pull with rebase",
-    "scPushForceWithLease": "Force with lease"
+    "scPushForceWithLease": "Force with lease",
+    "branchSwitchUnauthorizedRebind": "Workspace access needs to be refreshed. Rebind this folder in the workspace menu, then switch branches again."
   },
   "mcp": {
     "sectionTitle": "Centralized MCP Multiplexer",
@@ -1154,7 +1155,11 @@
     "policyDeniedHint": "Check your workspace permissions and linked repository write settings.",
     "schemaRejectedTitle": "Tool request for {{tool}} failed safety validation.",
     "schemaRejectedGenericTitle": "Tool request failed safety validation.",
-    "schemaRejectedHint": "Review the requested parameters or retry with an explicit path inside this workspace."
+    "schemaRejectedHint": "Review the requested parameters or retry with an explicit path inside this workspace.",
+    "commandPolicyDeniedTitle": "Command blocked by workspace safety rules",
+    "commandPolicyDeniedHint": "Use the built-in file editing tool to change files, or split this into a safe command.",
+    "nativePermissionDeniedTitle": "Action blocked by workspace permission rules",
+    "nativePermissionDeniedHint": "Review the current permission mode or approve the operation in a permitted folder."
   },
   "attachments": {
     "clickPreviewIde": "Click to preview in IDE",
@@ -1905,7 +1910,8 @@
     "showFewerPaths": "Show fewer paths",
     "guardianSourceDeterministic": "Deterministic rule",
     "guardianSourcePrewarmed": "Pre-warmed Guardian",
-    "guardianSourceFallback": "Fail-closed fallback"
+    "guardianSourceFallback": "Fail-closed fallback",
+    "nativePermissionDeniedLabel": "Permission blocked"
   },
   "shell": {
     "nativePromptWaiting": "Waiting for macOS confirmation…",
@@ -3116,7 +3122,13 @@
       "checkTool": "Check the installed coding tool and sign in.",
       "unlockPasswords": "Unlock saved passwords.",
       "freeSpace": "Free up space before building.",
-      "checkConnection": "Check your connection."
+      "checkConnection": "Check your connection.",
+      "ok": "No issues found."
+    },
+    "fix": {
+      "enginesUpdated": "Updated the list of available engines.",
+      "manualStep": "A manual step is required to finish this check.",
+      "scanNotSaved": "Environment scan completed, but the result could not be saved."
     }
   }
 }

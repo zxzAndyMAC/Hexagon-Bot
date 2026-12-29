@@ -6,6 +6,7 @@ import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { CheckCircle2, Copy, RefreshCw, Sparkles, Stethoscope, TriangleAlert, Wrench, X } from 'lucide-react'
 import type { DoctorSeverity } from '@hexagon/protocol-ts'
+import i18n from '@/i18n'
 import { useAppStore } from '@/store'
 import { formatProtocolErrorMessage } from '@/lib/formatProtocolError'
 import {
@@ -33,25 +34,44 @@ const DOCTOR_DETAIL_I18N_MAP: Readonly<Record<string, string>> = Object.freeze({
   'Unlock saved passwords.': 'doctor.detail.unlockPasswords',
   'Free up space before building.': 'doctor.detail.freeSpace',
   'Check your connection.': 'doctor.detail.checkConnection',
+  'doctor.detail.appRestart': 'doctor.detail.appRestart',
+  'doctor.detail.signInSync': 'doctor.detail.signInSync',
+  'doctor.detail.checkTool': 'doctor.detail.checkTool',
+  'doctor.detail.unlockPasswords': 'doctor.detail.unlockPasswords',
+  'doctor.detail.freeSpace': 'doctor.detail.freeSpace',
+  'doctor.detail.checkConnection': 'doctor.detail.checkConnection',
+  'doctor.detail.ok': 'doctor.detail.ok',
 })
 
 const DOCTOR_FIX_SUMMARY_I18N_MAP: Readonly<Record<string, string>> = Object.freeze({
   'Probe cache refreshed.': 'doctor.fixProbeCacheRefreshed',
   'Manual action required.': 'doctor.fixManualActionRequired',
+  'Updated the list of available engines.': 'doctor.fix.enginesUpdated',
+  'Manual step required.': 'doctor.fix.manualStep',
+  'Environment scan complete, but could not be saved.': 'doctor.fix.scanNotSaved',
+  'doctor.fix.enginesUpdated': 'doctor.fix.enginesUpdated',
+  'doctor.fix.manualStep': 'doctor.fix.manualStep',
+  'doctor.fix.scanNotSaved': 'doctor.fix.scanNotSaved',
+  'doctor.fixProbeCacheRefreshed': 'doctor.fixProbeCacheRefreshed',
+  'doctor.fixManualActionRequired': 'doctor.fixManualActionRequired',
 })
 
 function localizeDoctorDetail(raw: string, t: (key: string) => string): string {
   const safe = sanitizeDoctorDetail(raw)
   if (!safe) return ''
   const mappedKey = DOCTOR_DETAIL_I18N_MAP[safe]
-  return mappedKey ? t(mappedKey) : safe
+  if (mappedKey) return t(mappedKey)
+  if (safe.startsWith('doctor.detail.') && i18n.exists(safe)) return t(safe)
+  return safe
 }
 
 function localizeDoctorFixSummary(raw: string, t: (key: string) => string): string {
   const safe = sanitizeDoctorDetail(raw)
   if (!safe) return ''
   const mappedKey = DOCTOR_FIX_SUMMARY_I18N_MAP[safe]
-  return mappedKey ? t(mappedKey) : safe
+  if (mappedKey) return t(mappedKey)
+  if (safe.startsWith('doctor.fix.') && i18n.exists(safe)) return t(safe)
+  return safe
 }
 
 function severityVariant(sev: DoctorSeverity | undefined): 'ok' | 'warn' | 'err' {

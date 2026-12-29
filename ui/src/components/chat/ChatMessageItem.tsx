@@ -354,6 +354,11 @@ export const ChatMessageItem = memo(function ChatMessageItem({
     const ws = s.snapshots[sessionId]?.summary.workspace ?? s.sessions.find((item) => item.session_id === sessionId)?.workspace
     return ws && ws.kind !== 'unbound' ? ws.scope_id : null
   })
+  const workspaceDisplayName = useAppStore((s) => {
+    if (!sessionId) return null
+    const ws = s.snapshots[sessionId]?.summary.workspace ?? s.sessions.find((item) => item.session_id === sessionId)?.workspace
+    return ws && ws.kind !== 'unbound' ? ws.display_name.trim() || null : null
+  })
   const workspaceScopeId = propWorkspaceScopeId !== undefined ? propWorkspaceScopeId : fallbackWorkspaceScopeId
   const { t } = useTranslation()
   const [editing, setEditing] = useState(false)
@@ -483,6 +488,7 @@ export const ChatMessageItem = memo(function ChatMessageItem({
                 <MarkdownBody
                   preserveLineBreaks
                   workspaceRootPath={workspaceRootPath}
+                  workspaceDisplayName={workspaceDisplayName}
                   inlineSessionId={sessionId}
                   inlineWorkspaceScopeId={workspaceScopeId}
                   onOpenFile={onOpenFile}
@@ -791,27 +797,30 @@ export const ChatMessageItem = memo(function ChatMessageItem({
               onDuplicateDetected={handleDuplicateReceipt}
             />
           ))}
-          <MessageContextMenu
-            messageKey={`asst-${entry.seq}`}
-            body={k.text}
-            onQuickReply={triggerAssistantReply}
-            onForkFromHere={onForkFromHere ? () => void onForkFromHere(entry.seq) : undefined}
-            forkDisabled={liveTurnActive}
-            className="msg-body min-w-0 w-full max-w-full border-0 bg-transparent p-0"
-          >
-            <MarkdownBody
-              workspaceRootPath={workspaceRootPath}
-              onOpenFile={onOpenFile}
-              onOpenLocalPreviewFile={onOpenLocalPreviewFile}
-              allowInlineArtifactCard
-              inlineArtifactPrefix={inlinePrefix}
-              inlineSessionId={sessionId}
-              inlineWorkspaceScopeId={workspaceScopeId}
-              inlineMergedFileByFingerprint={inlineMergedFileByFingerprint}
+          {(displayAssistantText.trim().length > 0 || k.tool_receipts.length === 0) && (
+            <MessageContextMenu
+              messageKey={`asst-${entry.seq}`}
+              body={k.text}
+              onQuickReply={triggerAssistantReply}
+              onForkFromHere={onForkFromHere ? () => void onForkFromHere(entry.seq) : undefined}
+              forkDisabled={liveTurnActive}
+              className="msg-body min-w-0 w-full max-w-full border-0 bg-transparent p-0"
             >
-              {displayAssistantText}
-            </MarkdownBody>
-          </MessageContextMenu>
+              <MarkdownBody
+                workspaceRootPath={workspaceRootPath}
+                workspaceDisplayName={workspaceDisplayName}
+                onOpenFile={onOpenFile}
+                onOpenLocalPreviewFile={onOpenLocalPreviewFile}
+                allowInlineArtifactCard
+                inlineArtifactPrefix={inlinePrefix}
+                inlineSessionId={sessionId}
+                inlineWorkspaceScopeId={workspaceScopeId}
+                inlineMergedFileByFingerprint={inlineMergedFileByFingerprint}
+              >
+                {displayAssistantText}
+              </MarkdownBody>
+            </MessageContextMenu>
+          )}
         </div>
 
         <MessageActionBar
@@ -881,6 +890,11 @@ export const LiveTurnMessageItem = memo(function LiveTurnMessageItem({
     if (propWorkspaceScopeId !== undefined || !sessionId) return null
     const ws = s.snapshots[sessionId]?.summary.workspace ?? s.sessions.find((item) => item.session_id === sessionId)?.workspace
     return ws && ws.kind !== 'unbound' ? ws.scope_id : null
+  })
+  const workspaceDisplayName = useAppStore((s) => {
+    if (!sessionId) return null
+    const ws = s.snapshots[sessionId]?.summary.workspace ?? s.sessions.find((item) => item.session_id === sessionId)?.workspace
+    return ws && ws.kind !== 'unbound' ? ws.display_name.trim() || null : null
   })
   const workspaceScopeId = propWorkspaceScopeId !== undefined ? propWorkspaceScopeId : fallbackWorkspaceScopeId
   const wizardIds = useAppStore((s) =>
@@ -982,6 +996,7 @@ export const LiveTurnMessageItem = memo(function LiveTurnMessageItem({
             <div className="msg-body live min-w-0 w-full max-w-full border-0 bg-transparent p-0" data-streaming-caret="true">
               <MarkdownBody
                 workspaceRootPath={workspaceRootPath}
+                workspaceDisplayName={workspaceDisplayName}
                 inlineSessionId={sessionId}
                 inlineWorkspaceScopeId={workspaceScopeId ?? null}
                 onOpenFile={onOpenFile}

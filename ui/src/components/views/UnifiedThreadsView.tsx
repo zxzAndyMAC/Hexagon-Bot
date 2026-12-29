@@ -2,7 +2,7 @@
 // Displays multi-facet filters (Running / NeedsYou / VerifyAlert / Failed / Workspace / Engine),
 // cursor pagination, and full keyboard navigation (ArrowUp / ArrowDown / Enter / Escape).
 // Strictly never hydrates message bodies (`INV-P2-11`).
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { AlertTriangle, BellDot, GitBranch, Layers, RefreshCw, X } from 'lucide-react'
 import type { ThreadStatusFacet } from '@hexagon/protocol-ts'
@@ -72,6 +72,8 @@ export function UnifiedThreadsView() {
   const [selectedIndex, setSelectedIndex] = useState(0)
   const [workspaceSelectOpen, setWorkspaceSelectOpen] = useState(false)
   const [engineSelectOpen, setEngineSelectOpen] = useState(false)
+  const listBoxRef = useRef<HTMLDivElement | null>(null)
+  const pendingFocusResultsRef = useRef(false)
   const currentFilterKey = unifiedThreadsFilterKey(filter)
   const [prevFilterKey, setPrevFilterKey] = useState(currentFilterKey)
   const [prevOpen, setPrevOpen] = useState(open)
@@ -91,9 +93,37 @@ export function UnifiedThreadsView() {
   }
 
   useEffect(() => {
-    if (!open) return
+    if (!open) {
+      pendingFocusResultsRef.current = false
+      return
+    }
     void refreshUnifiedThreads({ append: false })
   }, [open, filter.statusFacet, filter.workspaceScopeId, filter.backendId, refreshUnifiedThreads])
+
+  const focusResultsTarget = useCallback(() => {
+    const box = listBoxRef.current
+    if (!box) return
+    const firstRow = box.querySelector<HTMLButtonElement>('[data-unified-thread-row]')
+    if (!loading && loadedFilterKey === currentFilterKey && firstRow) {
+      firstRow.focus({ preventScroll: true })
+      pendingFocusResultsRef.current = false
+      return
+    }
+    box.focus({ preventScroll: true })
+  }, [loading, loadedFilterKey, currentFilterKey])
+
+  useEffect(() => {
+    if (!open || !pendingFocusResultsRef.current) return
+    if (loading || loadedFilterKey !== currentFilterKey) return
+    const box = listBoxRef.current
+    const firstRow = box?.querySelector<HTMLButtonElement>('[data-unified-thread-row]')
+    if (firstRow) {
+      firstRow.focus({ preventScroll: true })
+    } else {
+      box?.focus({ preventScroll: true })
+    }
+    pendingFocusResultsRef.current = false
+  }, [open, loading, loadedFilterKey, currentFilterKey, rows.length])
 
   const clampedIdx = rows.length > 0 ? Math.min(selectedIndex, rows.length - 1) : 0
 
@@ -112,10 +142,12 @@ export function UnifiedThreadsView() {
           if (e.defaultPrevented || isComposingEvent(e)) return
           if (workspaceSelectOpen || engineSelectOpen) return
           const target = e.target as HTMLElement | null
-          const isThreadRow = Boolean(target?.closest('[data-unified-thread-row]'))
+          const isThreadListTarget = Boolean(
+            target?.closest('[data-unified-thread-row], [data-unified-threads-listbox]'),
+          )
           if (
             target &&
-            !isThreadRow &&
+            !isThreadListTarget &&
             Boolean(
               target.closest(
                 '[data-slot="select-content"], [data-slot="select-trigger"], [role="combobox"], [role="listbox"], button',
@@ -126,10 +158,22 @@ export function UnifiedThreadsView() {
           }
           if (e.key === 'ArrowDown') {
             e.preventDefault()
-            setSelectedIndex((prev) => (rows.length > 0 ? Math.min(rows.length - 1, prev + 1) : 0))
+            const nextIdx = rows.length > 0 ? Math.min(rows.length - 1, clampedIdx + 1) : 0
+            setSelectedIndex(nextIdx)
+            if (isThreadListTarget) {
+              listBoxRef.current
+                ?.querySelectorAll<HTMLButtonElement>('[data-unified-thread-row]')
+                [nextIdx]?.focus({ preventScroll: true })
+            }
           } else if (e.key === 'ArrowUp') {
             e.preventDefault()
-            setSelectedIndex((prev) => Math.max(0, prev - 1))
+            const nextIdx = Math.max(0, clampedIdx - 1)
+            setSelectedIndex(nextIdx)
+            if (isThreadListTarget) {
+              listBoxRef.current
+                ?.querySelectorAll<HTMLButtonElement>('[data-unified-thread-row]')
+                [nextIdx]?.focus({ preventScroll: true })
+            }
           } else if (
             e.key === 'Enter' &&
             !loading &&
@@ -203,6 +247,7 @@ export function UnifiedThreadsView() {
               onOpenChange={setWorkspaceSelectOpen}
               value={filter.workspaceScopeId ?? '__all__'}
               onValueChange={(v) => {
+                pendingFocusResultsRef.current = true
                 setSelectedIndex(0)
                 setUnifiedThreadsFilter({ workspaceScopeId: v === '__all__' ? null : v })
               }}
@@ -210,7 +255,13 @@ export function UnifiedThreadsView() {
               <SelectTrigger aria-label={t('p2b.filterWorkspace')} data-threads-workspace-filter>
                 <SelectValue placeholder={t('p2b.allWorkspaces')} />
               </SelectTrigger>
-              <SelectContent>
+              <SelectContent
+                onCloseAutoFocus={(e) => {
+                  if (!pendingFocusResultsRef.current) return
+                  e.preventDefault()
+                  focusResultsTarget()
+                }}
+              >
                 <SelectItem value="__all__">{t('p2b.allWorkspaces')}</SelectItem>
                 {boundWorkspaces.map((ws) => (
                   <SelectItem key={ws.scope_id} value={ws.scope_id}>
@@ -225,6 +276,7 @@ export function UnifiedThreadsView() {
               onOpenChange={setEngineSelectOpen}
               value={filter.backendId ?? '__all__'}
               onValueChange={(v) => {
+                pendingFocusResultsRef.current = true
                 setSelectedIndex(0)
                 setUnifiedThreadsFilter({ backendId: v === '__all__' ? null : v })
               }}
@@ -232,7 +284,13 @@ export function UnifiedThreadsView() {
               <SelectTrigger aria-label={t('p2b.filterEngine')} data-threads-engine-filter>
                 <SelectValue placeholder={t('p2b.allEngines')} />
               </SelectTrigger>
-              <SelectContent>
+              <SelectContent
+                onCloseAutoFocus={(e) => {
+                  if (!pendingFocusResultsRef.current) return
+                  e.preventDefault()
+                  focusResultsTarget()
+                }}
+              >
                 <SelectItem value="__all__">{t('p2b.allEngines')}</SelectItem>
                 {backends.map((b) => (
                   <SelectItem key={b.backend_id} value={b.backend_id}>
@@ -244,7 +302,14 @@ export function UnifiedThreadsView() {
           </div>
         </div>
 
-        <div className="min-h-0 flex-1 overflow-y-auto px-5 py-3" role="listbox" aria-label={t('p2b.unifiedThreadsTitle')}>
+        <div
+          ref={listBoxRef}
+          tabIndex={-1}
+          data-unified-threads-listbox
+          className="min-h-0 flex-1 overflow-y-auto px-5 py-3 outline-none"
+          role="listbox"
+          aria-label={t('p2b.unifiedThreadsTitle')}
+        >
           {rows.length === 0 ? (
             <div className="rounded-[var(--r-card)] bg-inset px-4 py-8 text-center text-[12.5px] text-ink-3">
               {loading ? t('p2b.unifiedThreadsLoading') : t('p2b.unifiedThreadsEmpty')}

@@ -38,6 +38,7 @@ export function HiringDrawer() {
 
   const hiringSession = useAppStore((s) => s.hiringSession)
   const hiringSubmitting = useAppStore((s) => s.hiringSubmitting)
+  const hiringError = useAppStore((s) => s.hiringError)
   const hiringPreStudyStep = useAppStore((s) => s.hiringPreStudyStep)
   const hiringStreamingText = useAppStore((s) => s.hiringStreamingText)
   const hiringPeerReviewOpen = useAppStore((s) => s.hiringPeerReviewOpen)
@@ -161,6 +162,12 @@ export function HiringDrawer() {
   }, [hiringSession?.target_group_id, selectedGroupId, groups, bots])
 
   const activeCandidate = hiringSession?.current_candidate ?? null
+  const activeCandidateId = activeCandidate?.candidate_id ?? null
+  const [prevCandidateId, setPrevCandidateId] = useState<string | null>(activeCandidateId)
+  if (activeCandidateId !== prevCandidateId) {
+    setPrevCandidateId(activeCandidateId)
+    if (composerDraft) setComposerDraft('')
+  }
   const effectivePersona = useMemo(
     () =>
       activeCandidate
@@ -309,11 +316,15 @@ export function HiringDrawer() {
           }}
           streamingText={hiringStreamingText}
           submitting={hiringSubmitting}
+          hiringError={hiringError}
           hasEligibleVeterans={eligibleVeterans.length > 0}
           composerDraft={composerDraft}
           onComposerDraftChange={setComposerDraft}
           onSendTurn={(text, speakReply) => void sendHiringInterviewTurn({ text, speakReply })}
-          onSwapCandidate={(tags, note) => void swapHiringCandidate({ negativeTags: tags, note })}
+          onSwapCandidate={(tags, note) => {
+            setComposerDraft('')
+            void swapHiringCandidate({ negativeTags: tags, note })
+          }}
           onOpenPeerReview={() => {
             if (!hiringSubmitting) setHiringPeerReviewOpen(true)
           }}

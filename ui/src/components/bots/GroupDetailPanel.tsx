@@ -7,9 +7,10 @@ import { useAppStore } from '@/store'
 import { stripLeadingEmoji } from '@/lib/grapheme'
 import { resolveEffectiveBotRoute } from '@/lib/botReasoningPrefs'
 import { saveBotPrimaryRoute } from '@/lib/botRoutePersistence'
+import { useAvatarResolver } from '@/lib/useResolvedAvatar'
 import { Icon } from '@/components/Icon'
 import { Button } from '@/components/ui/button'
-import { Avatar } from '@/components/ui/avatar'
+import { BotAvatarWithPresence } from '@/components/ui/BotAvatarWithPresence'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Field } from '@/components/ui/input'
 import { StyledSelect } from '@/components/ui/native-select'
@@ -44,6 +45,9 @@ export function GroupDetailPanel({
         .map((id) => bots.find((b) => b.bot_id === id))
         .filter((b): b is Bot => Boolean(b)),
     [group.member_bot_ids, bots],
+  )
+  const resolveAvatar = useAvatarResolver(
+    useMemo(() => memberBots.map((b) => b.avatar?.hash), [memberBots]),
   )
 
   const handleMemberRouteChange = async (
@@ -190,7 +194,14 @@ export function GroupDetailPanel({
                       className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-sm)] bg-inset px-2.5 py-2 ring-1 ring-line-soft"
                     >
                       <div className="flex min-w-[120px] items-center gap-2">
-                        <Avatar agentId={member.bot_id} name={member.display_name} size={20} />
+                        <BotAvatarWithPresence
+                          id={member.bot_id}
+                          name={member.display_name}
+                          colorToken={member.color_token}
+                          customAvatar={resolveAvatar('bot', member.bot_id, member.avatar?.hash)}
+                          variant="menu"
+                          cutoutBg="inset"
+                        />
                         <span className="truncate text-[12px] font-medium text-ink" title={member.display_name}>
                           {stripLeadingEmoji(member.display_name)}
                         </span>

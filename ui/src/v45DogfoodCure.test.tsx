@@ -24,7 +24,7 @@ import type {
 import i18n from '@/i18n'
 import { useAppStore } from '@/store'
 import { DemoTransport, ProtocolErrorException, TauriTransport, type HexClient } from '@/transport'
-import { canAutoDrainAfterSnapshot } from '@/stores/activeRunsSlice'
+import { canAutoDrainAfterSnapshot, hasUnresolvedTrailingFailure } from '@/stores/activeRunsSlice'
 import { validateDraftForSave } from '@/stores/draftPersistence'
 import {
   formatBotDisplayNameForUi,
@@ -981,17 +981,19 @@ describe('INV-V45-11 & INV-V45-12: Emoji avatar persistence & UnifiedThreadsView
       },
     })
 
+    const origSelectSession = useAppStore.getState().selectSession
     await useAppStore.getState().setClient(client)
-    useAppStore.setState({
-      unifiedThreadsOpen: true,
-      unifiedThreads: [makeRow('sess-old', 'Old Joinery Thread')],
-      unifiedThreadsLoadedFilterKey: 'all|all|all',
-      boundWorkspaces: [
-        { kind: 'git_repo', scope_id: 'ws-a', common_dir_hash: 'a'.repeat(64), display_name: '/ws/joinery-studio', branch: 'main', dirty_count: 0 },
-        { kind: 'git_repo', scope_id: 'ws-b', common_dir_hash: 'b'.repeat(64), display_name: '/ws/new-repo', branch: 'main', dirty_count: 0 },
-      ],
-      selectSession: selectSessionSpy,
-    })
+    try {
+      useAppStore.setState({
+        unifiedThreadsOpen: true,
+        unifiedThreads: [makeRow('sess-old', 'Old Joinery Thread')],
+        unifiedThreadsLoadedFilterKey: 'all|all|all',
+        boundWorkspaces: [
+          { kind: 'git_repo', scope_id: 'ws-a', common_dir_hash: 'a'.repeat(64), display_name: '/ws/joinery-studio', branch: 'main', dirty_count: 0 },
+          { kind: 'git_repo', scope_id: 'ws-b', common_dir_hash: 'b'.repeat(64), display_name: '/ws/new-repo', branch: 'main', dirty_count: 0 },
+        ],
+        selectSession: selectSessionSpy,
+      })
 
     await mountNode(<UnifiedThreadsView />)
     const trigger = document.body.querySelector<HTMLButtonElement>('[data-threads-workspace-filter]')!
@@ -1022,6 +1024,11 @@ describe('INV-V45-11 & INV-V45-12: Emoji avatar persistence & UnifiedThreadsView
     })
     await flushMicrotasks()
     expect(useAppStore.getState().unifiedThreads.map((r) => r.session_id)).toEqual(['sess-new'])
+    } finally {
+      await act(async () => {
+        useAppStore.setState({ selectSession: origSelectSession })
+      })
+    }
   })
 })
 
@@ -1170,5 +1177,449 @@ describe('INV-V45-14: Chinese hiring phrases, Offline demo deprioritization & 7-
         }
       }
     }
+  })
+})
+
+describe('INV-V46-Q-01..06: Queue lifecycle & wire_log replay protection', () => {
+  it('INV-V46-Q-01: selectSession clears prev liveTurns* without mutating sessions[prev].is_running so ActiveRuns auto-drains background queue', async () => {
+    const sidA = 'sess-v46-q01-a'
+    const sidB = 'sess-v46-q01-b'
+    const sent: Array<{ session_id: string; text: string }> = []
+    const client = createLiveMockClient({
+      query: async (req): Promise<QueryResponse> => {
+        if (req.op === 'load_session') {
+          return {
+            op: 'session_loaded',
+            snapshot: makeSnapshot(req.session_id, {
+              head_seq: 12,
+              summary: makeSessionSummary(req.session_id, { is_running: false }),
+              active_turns: [],
+            }),
+          }
+        }
+        return { op: 'session_draft', draft: null }
+      },
+      command: async (req): Promise<CommandResponse> => {
+        if (req.op === 'send_message') {
+          sent.push({ session_id: req.session_id, text: req.text })
+          return makeMessageAcceptedAck(req.session_id, 13)
+        }
+        return makeDraftSavedAck(sidA, 1, 100)
+      },
+    })
+
+    await useAppStore.getState().setClient(client)
+    useAppStore.setState({
+      activeSessionId: sidA,
+      sessions: [
+        makeSessionSummary(sidA, { is_running: true }),
+        makeSessionSummary(sidB, { is_running: false }),
+      ],
+      snapshots: {
+        [sidA]: makeSnapshot(sidA, {
+          head_seq: 10,
+          summary: makeSessionSummary(sidA, { is_running: true }),
+        }),
+        [sidB]: makeSnapshot(sidB, { head_seq: 1 }),
+      },
+      queuedMessagesBySession: {
+        [sidA]: [{ id: 'q-bg-auto', sessionId: sidA, text: 'Background auto-drain item', mentions: [], createdAtMs: 1 }],
+      },
+    })
+
+    useAppStore.getState().applyStreamDelta({
+      kind: 'turn_started',
+      session_id: sidA,
+      turn_id: 'turn-q01',
+      bot_id: 'bot-real',
+      attempt_epoch: 1,
+      seq: 1,
+      backend_id: 'codex-cli',
+      model_id: 'gpt-5',
+      timestamp_ms: 1_700_000_000_500,
+    })
+    expect(useAppStore.getState().liveTurns[sidA]?.turn_id).toBe('turn-q01')
+
+    // Switch away to sidB (Cmd+N / session switch): clears liveTurns*[sidA], preserves sessions[sidA].is_running === true
+    await useAppStore.getState().selectSession(sidB)
+    expect(useAppStore.getState().liveTurns[sidA]).toBeUndefined()
+    expect(useAppStore.getState().liveTurnsBySession[sidA]).toBeUndefined()
+    expect(useAppStore.getState().sessions.find((s) => s.session_id === sidA)?.is_running).toBe(true)
+
+    // Authoritative ActiveRuns transitions from [sidA] -> [] -> background sidA drains immediately!
+    useAppStore.getState().applyActiveRunsChanged(
+      [
+        {
+          session_id: sidA,
+          session_title: 'A',
+          turn_id: 'turn-q01',
+          bot_id: 'bot-real',
+          started_at_ms: 100,
+          updated_at_ms: 100,
+          current_tool_name: null,
+          phase: 'streaming',
+        },
+      ],
+      5_000,
+    )
+    useAppStore.getState().applyActiveRunsChanged([], 6_000)
+    await flushMicrotasks()
+
+    expect(sent).toEqual([{ session_id: sidA, text: 'Background auto-drain item' }])
+  })
+
+  it('INV-V46-Q-02 & INV-V46-Q-03: historical wire_log replay is rejected and warm-restart restored_after_restart is preserved across TurnCancelled/TurnFailed replay', async () => {
+    const sid = 'sess-v46-q02-warm'
+    const baseSnap = makeSnapshot(sid, {
+      head_seq: 25,
+      summary: makeSessionSummary(sid, { is_running: false, updated_at_ms: 1_700_000_010_000 }),
+      entries: [
+        {
+          session_id: sid,
+          seq: 24,
+          timestamp_ms: 1_700_000_009_000,
+          kind: {
+            kind: 'assistant_message',
+            bot_id: 'bot-real',
+            turn_id: 'turn-old-committed',
+            attempt_epoch: 1,
+            backend_id: 'codex-cli',
+            model_id: 'gpt-5',
+            text: 'Prior reply',
+            tool_receipts: [],
+          },
+        },
+      ],
+    })
+    const client = createLiveMockClient({
+      query: async (req): Promise<QueryResponse> => {
+        if (req.op === 'load_session') return { op: 'session_loaded', snapshot: baseSnap }
+        return { op: 'session_draft', draft: null }
+      },
+    })
+    await useAppStore.getState().setClient(client)
+    useAppStore.setState({
+      sessions: [baseSnap.summary],
+      snapshots: { [sid]: baseSnap },
+      queuedMessagesBySession: {
+        [sid]: [{ id: 'q-warm-1', sessionId: sid, text: 'Restored prompt', mentions: [], createdAtMs: 1 }],
+      },
+      queuePausedReasonBySession: { [sid]: 'restored_after_restart' },
+    })
+    useAppStore.getState().reconcileSessionQueueAfterSnapshot(sid, baseSnap, { recordInitialHeadSeq: true })
+
+    // 1. Replayed historical turn_started (committed turn or timestamp <= updated_at_ms on idle baseline) is dropped
+    useAppStore.getState().applyStreamDelta({
+      kind: 'turn_started',
+      session_id: sid,
+      turn_id: 'turn-old-committed',
+      bot_id: 'bot-real',
+      attempt_epoch: 1,
+      seq: 1,
+      backend_id: 'codex-cli',
+      model_id: 'gpt-5',
+      timestamp_ms: 1_700_000_008_000,
+    })
+    useAppStore.getState().applyStreamDelta({
+      kind: 'turn_started',
+      session_id: sid,
+      turn_id: 'turn-old-cancelled',
+      bot_id: 'bot-real',
+      attempt_epoch: 1,
+      seq: 2,
+      backend_id: 'codex-cli',
+      model_id: 'gpt-5',
+      timestamp_ms: 1_700_000_009_500,
+    })
+    expect(useAppStore.getState().liveTurns[sid]).toBeUndefined()
+    expect(useAppStore.getState().liveTurnsBySession[sid]).toBeUndefined()
+
+    // 2. Replayed turn_completed checks baseline first -> returns true (stale!)
+    expect(useAppStore.getState().isStaleReplayedTurnCompleted(sid, 'turn-old-committed', 24)).toBe(true)
+
+    // 3. Replayed turn_cancelled and inactive turn_failed NEVER overwrite 'restored_after_restart'
+    useAppStore.getState().applyStreamDelta({
+      kind: 'turn_cancelled',
+      session_id: sid,
+      turn_id: 'turn-old-cancelled',
+      bot_id: 'bot-real',
+      attempt_epoch: 1,
+      seq: 3,
+      cleanup: 'confirmed',
+    })
+    useAppStore.getState().applyStreamDelta({
+      kind: 'turn_failed',
+      session_id: sid,
+      turn_id: 'turn-old-failed',
+      bot_id: 'bot-real',
+      attempt_epoch: 1,
+      seq: 4,
+      failure: 'chain_exhausted',
+      error: {
+        code: 'backend_unavailable',
+        message: 'Old error',
+        retryable: true,
+        recovery_action: { kind: 'retry' },
+      },
+      per_slot_reasons: [],
+    })
+    expect(useAppStore.getState().queuePausedReasonBySession[sid]).toBe('restored_after_restart')
+  })
+
+  it('INV-V46-Q-04: TauriTransport preserves sibling session_timeline lastSeq on resync_required, draftPersistence skips self retire_draft echo, and fast reply during relayNextQueuedMessage drains #2', async () => {
+    // Part A: TauriTransport preserves sibling lastSeq on same-epoch resync_required
+    let frameHandler: ((ev: { payload: unknown }) => void) | null = null
+    const subCalls: Array<Record<string, unknown>> = []
+    const transport = new TauriTransport({
+      listen: async (event, cb) => {
+        if (event === 'hex://server-frame') frameHandler = cb as (ev: { payload: unknown }) => void
+        return () => {}
+      },
+      invoke: async <T,>(cmd: string, args?: Record<string, unknown>) => {
+        if (cmd === 'hex_stream_subscribe') {
+          subCalls.push(args ?? {})
+          return (args?.subscriptionId as string) as T
+        }
+        return undefined as T
+      },
+    })
+    transport.setResyncHandler(async () => {})
+    await transport.subscribe(
+      { kind: 'active_runs' },
+      { onEvent: () => {} },
+      { subscriptionId: 'sub_runs_1', sinceSeq: 5 },
+    )
+    await transport.subscribe(
+      { kind: 'session_timeline', session_id: 'sess-sibling' },
+      { onEvent: () => {} },
+      { subscriptionId: 'sub_timeline_1', sinceSeq: 42 },
+    )
+    frameHandler!({
+      payload: {
+        type: 'resync_required',
+        subscription_id: 'sub_runs_1',
+        reason: 'ring_buffer_lagged',
+        current_head_seq: 18,
+      },
+    })
+    await transport.waitForIdle()
+    const timelineResub = subCalls.filter(
+      (c) => (c.topic as { kind?: string } | undefined)?.kind === 'session_timeline',
+    )
+    expect(timelineResub).toHaveLength(2)
+    expect(timelineResub[1].sinceSeq).toBe(42)
+    await transport.dispose()
+
+    // Part B: Fast reply completing WHILE relayNextQueuedMessage awaits load_session still drains #2,
+    // and self-emitted retire_draft echo at currentRev with !writer_window_id && !cleared does NOT re-hydrate.
+    const sid = 'sess-v46-q04-fast'
+    const sentTexts: string[] = []
+    let draftQueryCount = 0
+    let resolveFirstLoad!: (snap: CanonicalSessionSnapshot) => void
+    let loadCallIdx = 0
+    const client = createLiveMockClient({
+      query: async (req): Promise<QueryResponse> => {
+        if (req.op === 'get_session_draft') {
+          draftQueryCount += 1
+          return { op: 'session_draft', draft: null }
+        }
+        if (req.op === 'load_session') {
+          loadCallIdx += 1
+          if (loadCallIdx === 1) {
+            const snap = await new Promise<CanonicalSessionSnapshot>((resolve) => {
+              resolveFirstLoad = resolve
+            })
+            return { op: 'session_loaded', snapshot: snap }
+          }
+          return {
+            op: 'session_loaded',
+            snapshot: makeSnapshot(sid, {
+              head_seq: 20 + loadCallIdx,
+              summary: makeSessionSummary(sid, { is_running: false }),
+              active_turns: [],
+            }),
+          }
+        }
+        return { op: 'session_draft', draft: null }
+      },
+      command: async (req): Promise<CommandResponse> => {
+        if (req.op === 'send_message') {
+          sentTexts.push(req.text)
+          const seq = 20 + sentTexts.length
+          return makeMessageAcceptedAck(sid, seq)
+        }
+        return makeDraftSavedAck(sid, 5, 100)
+      },
+    })
+
+    await useAppStore.getState().setClient(client)
+    useAppStore.setState({
+      sessions: [makeSessionSummary(sid, { is_running: false })],
+      snapshots: { [sid]: makeSnapshot(sid, { head_seq: 10 }) },
+      draftRevisionBySession: { [sid]: 5 },
+      queuedMessagesBySession: {
+        [sid]: [
+          { id: 'q-fast-1', sessionId: sid, text: 'Fast item #1', mentions: [], createdAtMs: 1 },
+          { id: 'q-fast-2', sessionId: sid, text: 'Fast item #2', mentions: [], createdAtMs: 2 },
+        ],
+      },
+      queuePausedReasonBySession: { [sid]: 'restored_after_restart' },
+    })
+
+    // Self-emitted retire_draft echo at rev 5 (!writer_window_id && !cleared) is skipped (0 get_session_draft calls)
+    useAppStore.getState().applyStreamDelta({
+      kind: 'session_draft_updated',
+      session_id: sid,
+      revision: 5,
+      updated_at_ms: 200,
+      cleared: false,
+      writer_window_id: undefined,
+      seq: 1,
+    })
+    await flushMicrotasks()
+    expect(draftQueryCount).toBe(0)
+
+    // Start continueQueuedMessages -> sends #1 -> fast turn_started + turn_completed arrive while load_session #1 is pending!
+    const relayPromise = useAppStore.getState().continueQueuedMessages(sid)
+    await flushMicrotasks()
+    expect(sentTexts).toEqual(['Fast item #1'])
+
+    useAppStore.getState().applyStreamDelta({
+      kind: 'turn_started',
+      session_id: sid,
+      turn_id: 'turn-21',
+      bot_id: 'bot-real',
+      attempt_epoch: 1,
+      seq: 1,
+      backend_id: 'codex-cli',
+      model_id: 'gpt-5',
+      timestamp_ms: 1_700_000_050_000,
+    })
+    useAppStore.getState().applyStreamDelta({
+      kind: 'turn_completed',
+      session_id: sid,
+      turn_id: 'turn-21',
+      bot_id: 'bot-real',
+      attempt_epoch: 1,
+      seq: 2,
+      committed_seq: 21,
+      active_generation_ms: 25,
+      output_tokens: 5,
+      live_tok_per_sec: null,
+    })
+    resolveFirstLoad(
+      makeSnapshot(sid, {
+        head_seq: 21,
+        summary: makeSessionSummary(sid, { is_running: false }),
+        active_turns: [],
+      }),
+    )
+    await relayPromise
+    await flushMicrotasks()
+
+    expect(sentTexts).toEqual(['Fast item #1', 'Fast item #2'])
+  })
+
+  it('INV-V46-Q-05 & INV-V46-Q-06: new wave clears sticky pause, and hasUnresolvedTrailingFailure guards truncated snapshots & soft info notices', () => {
+    const sid = 'sess-v46-q05'
+    useAppStore.setState({
+      sessions: [makeSessionSummary(sid)],
+      queuePausedReasonBySession: { [sid]: 'previous_turn_failed' },
+    })
+    useAppStore.getState().noteWaveTurnStarted(sid, 'turn-fresh', {
+      session_id: sid,
+      turn_id: 'turn-fresh',
+      bot_id: 'bot-real',
+      attempt_epoch: 1,
+      last_seq: 1,
+      backend_id: 'codex-cli',
+      model_id: 'gpt-5',
+      text: '',
+      reasoning: '',
+      reasoning_elapsed_ms: 0,
+      live_tok_per_sec: null,
+      tool_receipts: [],
+      status: 'streaming',
+      error: null,
+    })
+    expect(useAppStore.getState().queuePausedReasonBySession[sid]).toBeNull()
+
+    // INV-V46-Q-06: Truncated or non-head snapshot returns false
+    const truncatedSnap = makeSnapshot(sid, {
+      head_seq: 100,
+      truncated: true,
+      entries: [
+        {
+          session_id: sid,
+          seq: 10,
+          timestamp_ms: 100,
+          kind: {
+            kind: 'system_notice',
+            code: 'backend_unavailable',
+            message: 'Old error',
+            severity: 'alert',
+          },
+        },
+      ],
+    })
+    expect(hasUnresolvedTrailingFailure(truncatedSnap)).toBe(false)
+
+    const nonHeadSnap = makeSnapshot(sid, {
+      head_seq: 50,
+      truncated: false,
+      entries: [
+        {
+          session_id: sid,
+          seq: 10,
+          timestamp_ms: 100,
+          kind: {
+            kind: 'system_notice',
+            code: 'backend_unavailable',
+            message: 'Old error',
+            severity: 'alert',
+          },
+        },
+      ],
+    })
+    expect(hasUnresolvedTrailingFailure(nonHeadSnap)).toBe(false)
+
+    // Non-fatal soft info SystemNotice is ignored; real warning/alert error notice returns true
+    const softInfoSnap = makeSnapshot(sid, {
+      head_seq: 10,
+      truncated: false,
+      entries: [
+        {
+          session_id: sid,
+          seq: 10,
+          timestamp_ms: 100,
+          kind: {
+            kind: 'system_notice',
+            code: 'backend_unavailable',
+            message: 'Informational notice',
+            severity: 'info',
+          },
+        },
+      ],
+    })
+    expect(hasUnresolvedTrailingFailure(softInfoSnap)).toBe(false)
+
+    const realFailSnap = makeSnapshot(sid, {
+      head_seq: 10,
+      truncated: false,
+      entries: [
+        {
+          session_id: sid,
+          seq: 10,
+          timestamp_ms: 100,
+          kind: {
+            kind: 'system_notice',
+            code: 'backend_unavailable',
+            message: 'Upstream down',
+            severity: 'warning',
+          },
+        },
+      ],
+    })
+    expect(hasUnresolvedTrailingFailure(realFailSnap)).toBe(true)
   })
 })

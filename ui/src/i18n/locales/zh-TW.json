@@ -957,7 +957,8 @@
     "scAdvancedOptions": "選項",
     "scSkipHooks": "略過鉤子",
     "scPullRebase": "變基拉取",
-    "scPushForceWithLease": "安全強制推送"
+    "scPushForceWithLease": "安全強制推送",
+    "branchSwitchUnauthorizedRebind": "目前工作區授權狀態需要重新整理，請先在工作區選單重新綁定此目錄，再切換分支。"
   },
   "mcp": {
     "sectionTitle": "集中式 MCP 多工器",
@@ -1154,7 +1155,11 @@
     "policyDeniedHint": "請檢查目前工作區權限或唯讀關聯儲存庫設定。",
     "schemaRejectedTitle": "工具 {{tool}} 的參數未通過安全驗證。",
     "schemaRejectedGenericTitle": "工具呼叫參數未通過安全驗證。",
-    "schemaRejectedHint": "請檢查參數內容，或使用目前工作區內的明確路徑重試。"
+    "schemaRejectedHint": "請檢查參數內容，或使用目前工作區內的明確路徑重試。",
+    "commandPolicyDeniedTitle": "此命令已被工作區安全策略攔截",
+    "commandPolicyDeniedHint": "請改用內建檔案編輯工具修改檔案，或拆分為安全命令後重試。",
+    "nativePermissionDeniedTitle": "此操作已被工作區權限策略攔截",
+    "nativePermissionDeniedHint": "請檢查目前的權限模式，或在已授權的工作區目錄中操作。"
   },
   "attachments": {
     "clickPreviewIde": "點擊在右側 IDE 預覽",
@@ -1905,7 +1910,8 @@
     "showFewerPaths": "收合路徑列表",
     "guardianSourceDeterministic": "確定性規則",
     "guardianSourcePrewarmed": "預熱 Guardian",
-    "guardianSourceFallback": "安全回退人工審批"
+    "guardianSourceFallback": "安全回退人工審批",
+    "nativePermissionDeniedLabel": "權限攔截"
   },
   "shell": {
     "nativePromptWaiting": "正在等待系統確認…",
@@ -3116,7 +3122,13 @@
       "checkTool": "請檢查已安裝的程式開發工具並完成登入。",
       "unlockPasswords": "請先解鎖已儲存的系統憑證。",
       "freeSpace": "建置前請先釋放部分磁碟空間。",
-      "checkConnection": "請檢查目前的網路連線。"
+      "checkConnection": "請檢查目前的網路連線。",
+      "ok": "未發現異常。"
+    },
+    "fix": {
+      "enginesUpdated": "已更新可用引擎清單。",
+      "manualStep": "此項目需要你手動完成後續步驟。",
+      "scanNotSaved": "環境體檢已完成，但結果未能儲存。"
     }
   }
 }

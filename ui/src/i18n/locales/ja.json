@@ -957,7 +957,8 @@
     "scAdvancedOptions": "オプション",
     "scSkipHooks": "フックをスキップ",
     "scPullRebase": "リベースでプル",
-    "scPushForceWithLease": "安全な強制プッシュ"
+    "scPushForceWithLease": "安全な強制プッシュ",
+    "branchSwitchUnauthorizedRebind": "ワークスペースへのアクセス権限を再確認する必要があります。ワークスペースメニューからこのフォルダを再接続してから、もう一度ブランチを切り替えてください。"
   },
   "mcp": {
     "sectionTitle": "集中型 MCP マルチプレクサ",
@@ -1154,7 +1155,11 @@
     "policyDeniedHint": "ワークスペース権限および読み取り専用の連携リポジトリ設定を確認してください。",
     "schemaRejectedTitle": "ツール {{tool}} の呼び出しは安全検証で拒否されました。",
     "schemaRejectedGenericTitle": "ツール呼び出しが安全検証で拒否されました。",
-    "schemaRejectedHint": "パラメータを確認するか、このワークスペース内の明示的なパスで再試行してください。"
+    "schemaRejectedHint": "パラメータを確認するか、このワークスペース内の明示的なパスで再試行してください。",
+    "commandPolicyDeniedTitle": "このコマンドはワークスペースの安全ルールにより制限されました",
+    "commandPolicyDeniedHint": "ファイルの変更には内蔵のファイル編集ツールを使うか、安全なコマンドに分けて実行してください。",
+    "nativePermissionDeniedTitle": "この操作はワークスペースの権限ルールによりブロックされました",
+    "nativePermissionDeniedHint": "現在の権限モードを確認するか、許可されたフォルダ内で再度実行してください。"
   },
   "attachments": {
     "clickPreviewIde": "クリックして IDE でプレビュー",
@@ -1905,7 +1910,8 @@
     "showFewerPaths": "パス一覧を折りたたむ",
     "guardianSourceDeterministic": "決定論的ルール",
     "guardianSourcePrewarmed": "プリウォーム Guardian",
-    "guardianSourceFallback": "安全フォールバック手動承認"
+    "guardianSourceFallback": "安全フォールバック手動承認",
+    "nativePermissionDeniedLabel": "権限によりブロック"
   },
   "shell": {
     "nativePromptWaiting": "システム確認を待機中…",
@@ -3116,7 +3122,13 @@
       "checkTool": "インストール済みの開発ツールを確認してサインインしてください。",
       "unlockPasswords": "保存済みのパスワードをロック解除してください。",
       "freeSpace": "ビルド前にディスクの空き容量を確保してください。",
-      "checkConnection": "ネットワーク接続を確認してください。"
+      "checkConnection": "ネットワーク接続を確認してください。",
+      "ok": "問題は見つかりませんでした。"
+    },
+    "fix": {
+      "enginesUpdated": "利用可能なエンジンの一覧を更新しました。",
+      "manualStep": "この確認を完了するには手動操作が必要です。",
+      "scanNotSaved": "環境チェックは完了しましたが、結果を保存できませんでした。"
     }
   }
 }
