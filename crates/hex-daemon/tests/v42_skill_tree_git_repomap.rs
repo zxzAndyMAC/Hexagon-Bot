@@ -456,10 +456,14 @@ fn real_chrome_manual_brush_binds_latest_png_then_eight_picks_css_and_revert() -
         {"ref_index":1,"selector":"#card0","property":"background-color","value":"white"}
     ]});
     let patch = rpc(c, "command", edits)?["patch"].take();
-    assert_eq!(patch["entries"][0]["before"], "red");
-    assert_eq!(patch["entries"][0]["after"], "blue");
-    assert_eq!(patch["entries"][1]["before"], "");
-    assert_eq!(patch["entries"][1]["after"], "white");
+    // INV-V46-BR-02 orders the complete ledger by (ref_index, property).
+    assert_eq!(patch["entries"].as_array().ok_or("entries")?.len(), 2);
+    assert_eq!(patch["entries"][0]["property"], "background-color");
+    assert_eq!(patch["entries"][0]["before"], "");
+    assert_eq!(patch["entries"][0]["after"], "white");
+    assert_eq!(patch["entries"][1]["property"], "color");
+    assert_eq!(patch["entries"][1]["before"], "red");
+    assert_eq!(patch["entries"][1]["after"], "blue");
     let (edited, changed) = capture(c, &sid)?;
     assert_eq!(edited["document_epoch"], *epoch);
     assert_ne!(changed, digest);

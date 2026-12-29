@@ -41,15 +41,15 @@ pub fn aggregate(ready: bool, obs: &Observations, redactor: &SecretRedactor) -> 
     use DoctorDomain::*;
     DoctorDomain::ALL.map(|domain| {
         let (ok, detail) = match domain {
-            RuntimeAndSandbox => (obs.runtime_ready, "The app needs to restart."),
-            GitSshAuth => (obs.git_signed_in, "Sign in to sync changes."),
-            CliAcpEngines => (ready, "Check the installed coding tool and sign in."),
-            KeychainAndSecrets => (obs.secrets_unlocked, "Unlock saved passwords."),
+            RuntimeAndSandbox => (obs.runtime_ready, "doctor.detail.restart"),
+            GitSshAuth => (obs.git_signed_in, "doctor.detail.signIn"),
+            CliAcpEngines => (ready, "doctor.detail.engines"),
+            KeychainAndSecrets => (obs.secrets_unlocked, "doctor.detail.unlock"),
             DiskAndBuildCache => (
                 obs.free_bytes >= hex_core::MIN_COW_FREE_BYTES,
-                "Free up space before building.",
+                "doctor.detail.diskSpace",
             ),
-            NetworkAndProxy => (obs.reachable, "Check your connection."),
+            NetworkAndProxy => (obs.reachable, "doctor.detail.connection"),
         };
         if ok {
             domain.check(DoctorSeverity::Ok, "", redactor)
@@ -68,4 +68,27 @@ pub fn apply(
         return Err(crate::Error::Denied);
     }
     run(id)
+}
+
+#[test]
+fn inv_v46_doctor_warning_keys() {
+    let obs = Observations {
+        runtime_ready: false,
+        git_signed_in: false,
+        secrets_unlocked: false,
+        free_bytes: 0,
+        reachable: false,
+    };
+    let checks = aggregate(false, &obs, &SecretRedactor::new());
+    assert_eq!(
+        checks.map(|check| check.detail_redacted),
+        [
+            "doctor.detail.restart",
+            "doctor.detail.signIn",
+            "doctor.detail.engines",
+            "doctor.detail.unlock",
+            "doctor.detail.diskSpace",
+            "doctor.detail.connection",
+        ]
+    );
 }

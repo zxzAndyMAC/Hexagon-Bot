@@ -101,6 +101,16 @@ fn git(path: &Path, args: &[&str]) -> Result<String> {
         .args(args)
         .output()?;
     if !out.status.success() {
+        if args.first() == Some(&"switch") {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(
+                if stderr.contains("invalid reference") || stderr.contains("did not match any") {
+                    Error::Rpc(hex_protocol::ErrorCode::NotFound)
+                } else {
+                    Error::Stale
+                },
+            );
+        }
         return Err(Error::Denied);
     }
     Ok(String::from_utf8(out.stdout)
@@ -511,51 +521,48 @@ impl<'a> Worktrees<'a> {
         check: Option<ReclaimPrecheck>,
         f: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
-        let _exclusive = self
-            .db
-            .scm
-            .admission
-            .try_write()
-            .map_err(|_| Error::Denied)?;
-        let common_lock = self
-            .db
-            .scm
-            .common_dir
-            .try_lock()
-            .map_err(|_| Error::Denied)?;
+        let conflict = || {
+            if kind == GitMutationKind::CheckoutBranch {
+                Error::Stale
+            } else {
+                Error::Denied
+            }
+        };
+        let _exclusive = self.db.scm.admission.try_write().map_err(|_| conflict())?;
+        let common_lock = self.db.scm.common_dir.try_lock().map_err(|_| conflict())?;
         let mut st = self
             .db
             .scm
             .state
             .lock_after(common_lock.token())
-            .map_err(|_| Error::Denied)?;
+            .map_err(|_| conflict())?;
         self.verify(c)?;
         let id = c.spec.worktree_id();
         st.active
             .check_git_mutation(id, c.spec.kind(), kind)
-            .map_err(|_| Error::Denied)?;
+            .map_err(|_| conflict())?;
         // The core guard enforces shared checkout policy. TurnStart and
         // GitMutate are distinct lease slots, so enforce the physical
         // checkout invariant for managed worktrees under the same lock.
         if kind.is_destructive() && (st.active.active_turn_count(id) > 0 || self.busy(c)?) {
-            return Err(Error::Denied);
+            return Err(conflict());
         }
         let common = st
             .leases
             .acquire(LeaseTarget::CommonDirWrite(c.spec.common_dir_id()))
-            .map_err(|_| Error::Denied)?;
+            .map_err(|_| conflict())?;
         let result = (|| {
             let mut staged = None;
             let slot = if let Some(check) = check {
                 let mut plan = WorktreeStateMachine::new(c.spec.clone());
-                plan.begin_quiesce().map_err(|_| Error::Denied)?;
+                plan.begin_quiesce().map_err(|_| conflict())?;
                 plan.tombstone_to_trash(
                     &check,
                     &st.active,
                     &st.leases,
                     LogicalTime::new(crate::upgrade::now()?),
                 )
-                .map_err(|_| Error::Denied)?;
+                .map_err(|_| conflict())?;
                 staged = Some(plan);
                 WorktreeLeaseSlot::WorkspaceDelete
             } else {
@@ -568,13 +575,13 @@ impl<'a> Worktrees<'a> {
                     slot,
                     level: LeaseLevel::ExclusiveWrite,
                 })
-                .map_err(|_| Error::Denied)?;
+                .map_err(|_| conflict())?;
             let _checkout_lock = self
                 .db
                 .scm
                 .checkout
                 .lock_after(st.token())
-                .map_err(|_| Error::Denied)?;
+                .map_err(|_| conflict())?;
             let result = f();
             if result.is_ok()
                 && let Some(plan) = staged
@@ -637,7 +644,7 @@ impl<'a> Worktrees<'a> {
                     )?)
                 })?;
                 if !current {
-                    return Err(Error::Denied);
+                    return Err(Error::Stale);
                 }
             }
             git(&c.path, &["switch", "--no-guess", "--", name])?;

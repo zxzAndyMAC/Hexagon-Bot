@@ -1414,6 +1414,7 @@ impl Lane {
             &self.active.session_id,
         );
         let redactor = core::SecretRedactor::new();
+        let details = details.map(|v| redactor.redact_for_diagnostic(&v));
         let resolved_msg = custom_message
             .filter(|m| !m.trim().is_empty())
             .map(|m| redactor.redact_for_diagnostic(&m))
@@ -1447,7 +1448,7 @@ impl Lane {
             &mut s,
             TimelineEntryKind::SystemNotice {
                 code: Some(code),
-                message: notice_msg,
+                message: failure_notice(notice_msg, details.as_deref()),
                 severity: NoticeSeverity::Warning,
             },
         )?;
@@ -2284,5 +2285,35 @@ mod d74_preserve_terminal_tests {
             );
             Ok(())
         })
+    }
+}
+
+fn failure_notice(message: String, details: Option<&str>) -> String {
+    match details {
+        Some(tag)
+            if tag.starts_with("backend_transient:")
+                && tag.len() <= 160
+                && tag
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b":._/-".contains(&b)) =>
+        {
+            format!("{message} {tag}")
+        }
+        _ => message,
+    }
+}
+
+#[test]
+fn inv_v46_model_notice_is_bounded() {
+    assert_eq!(
+        failure_notice("failed".into(), Some("backend_transient:codex:gpt-5.4")),
+        "failed backend_transient:codex:gpt-5.4"
+    );
+    for tag in [
+        "native_blocked:codex",
+        "backend_transient:agy:x\nsecret",
+        "backend_transient:api:[redacted]",
+    ] {
+        assert_eq!(failure_notice("failed".into(), Some(tag)), "failed");
     }
 }

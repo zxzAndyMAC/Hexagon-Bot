@@ -201,14 +201,29 @@ fn cmd_doctor(as_json: bool) -> Result<(), String> {
     ))
 }
 
+fn bundled_app(exe: &Path) -> Option<&Path> {
+    let bin = exe.parent()?;
+    if !exe.is_absolute() || !bin.ends_with("Contents/MacOS") || !bin.join("hex-daemon").is_file() {
+        return None;
+    }
+    bin.ancestors()
+        .nth(2)
+        .filter(|p| p.extension().is_some_and(|e| e == "app"))
+}
+
 fn cmd_open(args: &[String]) -> Result<(), String> {
     let raw = args.first().map_or(".", String::as_str);
     if raw.contains('\0') {
         return Err("path contains NUL byte".into());
     }
     let canonical = fs::canonicalize(raw).map_err(|e| format!("cannot resolve '{raw}': {e}"))?;
+    let exe = env::current_exe()
+        .and_then(fs::canonicalize)
+        .map_err(|_| "cannot locate hex")?;
+    let app = bundled_app(&exe);
     let status = Command::new("/usr/bin/open")
-        .args(["-a", "Hexagon"])
+        .arg("-a")
+        .arg(app.unwrap_or(Path::new("Hexagon")))
         .arg(&canonical)
         .status()
         .map_err(|e| format!("failed to launch Hexagon: {e}"))?;
@@ -333,4 +348,18 @@ fn cmd_upgrade_status(as_json: bool) -> Result<(), String> {
         "Upgrade status: version={} phase={:?}",
         status.current_version, status.phase
     ))
+}
+
+#[test]
+fn inv_v46_open_uses_sibling_daemon_bundle() -> std::io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let app = tmp.path().join("Hexagon Demo.app");
+    let bin = app.join("Contents/MacOS");
+    fs::create_dir_all(&bin)?;
+    let cli = bin.join("hex");
+    assert_eq!(bundled_app(&cli), None);
+    fs::write(bin.join("hex-daemon"), b"fixture")?;
+    assert_eq!(bundled_app(&cli), Some(app.as_path()));
+    assert_eq!(bundled_app(Path::new("Contents/MacOS/hex")), None);
+    Ok(())
 }

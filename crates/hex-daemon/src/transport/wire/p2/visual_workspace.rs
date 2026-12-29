@@ -101,7 +101,8 @@ pub(in crate::transport::wire) type Frame = (Arc<br::Snapshot>, BrowserFrameSumm
 pub(in crate::transport::wire) struct Visual {
     pub(in crate::transport::wire) latest: Option<Frame>,
     sequences: std::ops::Range<u64>,
-    previous: Option<Frame>,
+    previous: std::collections::VecDeque<Frame>,
+    pub(in crate::transport::wire) pending: Option<browser::VisualDelivery>,
     frames: Vec<(h::ContentDigest, br::FrameId)>,
     picks: Vec<(PickedElement, Option<br::StyleTarget>)>,
     draft: Option<br::VisualDraft>,
@@ -119,8 +120,7 @@ impl Visual {
     }
 
     pub(in crate::transport::wire) fn clear_frames(&mut self) {
-        self.latest = None;
-        self.previous = None;
+        *self = Self::default();
     }
 
     pub(in crate::transport::wire) fn install(
@@ -147,8 +147,10 @@ impl Visual {
                 self.frames.remove(0);
             }
         }
-        self.brush_draft = None;
-        self.previous = self.latest.replace((Arc::new(shot), frame.clone()));
+        if let Some(old) = self.latest.replace((Arc::new(shot), frame.clone())) {
+            self.previous.push_front(old);
+            self.previous.truncate(7);
+        }
         Ok(frame)
     }
 
@@ -183,25 +185,53 @@ impl Visual {
             bundle,
             human_confirmed,
         } = &mut c
-            && let Some(brush) = &mut bundle.brush
-            && let Some((shot, summary)) = &self.latest
-            && shot.format == br::FrameFormat::Jpeg
         {
+            let (shot, summary) = self.latest.as_ref().ok_or(Error::Stale)?;
             let epoch = summary.frame_id.document_epoch;
             require(
                 *human_confirmed
                     && *session_id == summary.frame_id.session_id
-                    && bundle.document_epoch == epoch
-                    && brush.document_epoch == epoch
                     && bundle.trust == TRUST
-                    && brush.trust == TRUST
-                    && brush.requires_human_confirmation
-                    && bundle.requires_human_confirmation
-                    && brush.screenshot_ref.as_str() == h::sha256(shot.host_bytes()).to_hex(),
+                    && bundle.requires_human_confirmation,
             )?;
-            let frozen = engine.freeze_frame(shot.id).map_err(map)?;
-            brush.screenshot_ref = h::sha256(frozen.host_bytes()).to_hex().into();
-            self.install(store, session_id.clone(), frozen)?;
+            if bundle.document_epoch != epoch {
+                return Err(Error::Stale);
+            }
+            if let Some(brush) = &bundle.brush {
+                require(brush.trust == TRUST && brush.requires_human_confirmation)?;
+                // Only unanchored strokes may follow the live stream to a newer frame.
+                let pure_brush = bundle.elements.is_empty()
+                    && bundle.css_diffs.is_none()
+                    && bundle.cursor_trace.is_none();
+                if brush.document_epoch != epoch
+                    || (!pure_brush
+                        && h::sha256(shot.host_bytes()).to_hex() != brush.screenshot_ref.as_str())
+                    || !self.latest.iter().chain(&self.previous).any(|(s, f)| {
+                        f.frame_id.document_epoch == epoch
+                            && f.frame_id.session_id == *session_id
+                            && h::sha256(s.host_bytes()).to_hex() == brush.screenshot_ref.as_str()
+                    })
+                {
+                    return Err(Error::Stale);
+                }
+            }
+            engine.validate_frame_epoch(shot.id).map_err(map)?;
+            if shot.format == br::FrameFormat::Jpeg
+                || engine.is_screencast_active()
+                || bundle.brush.as_ref().is_some_and(|b| {
+                    b.screenshot_ref.as_str() != h::sha256(shot.host_bytes()).to_hex()
+                })
+            {
+                let frozen = engine.capture_frozen().map_err(map)?;
+                if frozen.id.document_epoch() != epoch.get() {
+                    self.clear_frames();
+                    return Err(Error::Stale);
+                }
+                if let Some(brush) = &mut bundle.brush {
+                    brush.screenshot_ref = h::sha256(frozen.host_bytes()).to_hex().into();
+                }
+                self.install(store, session_id.clone(), frozen)?;
+            }
         }
         let (shot, current) = self.current(engine)?.ok_or(Error::Stale)?;
         let (frame, epoch) = (shot.id, current.frame_id.document_epoch);
@@ -371,6 +401,12 @@ impl Visual {
                                 })
                         }),
                 )?;
+                let frozen = Arc::clone(shot);
+                let mut context = if count == 0 {
+                    json(&bundle)?
+                } else {
+                    String::new()
+                };
                 // Consume each host pick at most once, in the original order.
                 let mut picks = self.picks.iter().enumerate();
                 let mut selected = Vec::with_capacity(count);
@@ -536,9 +572,14 @@ impl Visual {
                         .visual_draft_selected(frame, &selected, brush, trace)
                         .map_err(map)?;
                     require(!draft.bundle().auto_send_allowed())?;
+                    context = draft.to_json_string().map_err(map)?;
                     self.draft = Some(draft);
                     self.brush_draft = None;
                 }
+                h::SecretRedactor::new()
+                    .inspect_workspace_source(&context)
+                    .map_err(|_| Error::Rpc(ErrorCode::SecretRedactionBlocked))?;
+                self.pending = Some(Arc::new(Mutex::new(Some((frozen, context)))));
                 Ok(A::VisualAnnotationBundleAccepted {
                     session_id,
                     document_epoch: epoch,
@@ -547,5 +588,170 @@ impl Visual {
             }
             _ => Err(Error::Invalid),
         }
+    }
+}
+
+#[cfg(test)]
+mod v46_frames {
+    use super::*;
+    use serde_json::{Value, json};
+    use std::{
+        net::{IpAddr, SocketAddr},
+        time::{Duration, Instant},
+    };
+    type Test<T = ()> = std::result::Result<T, br::BrowserError>;
+
+    struct Offline;
+    impl br::DevSocket for Offline {
+        fn direct_peer(&self) -> Option<SocketAddr> {
+            None
+        }
+        fn submit(&mut self, _: br::DevHop, _: &str) -> Test {
+            Err(br::BrowserError::Denied)
+        }
+    }
+    impl br::DevConnector for Offline {
+        type Socket = Self;
+        fn grant(&self, _: h::SessionId, _: &str) -> Option<br::DevGrant> {
+            None
+        }
+        fn resolve_all(&self, _: &str) -> Test<Vec<IpAddr>> {
+            Err(br::BrowserError::Denied)
+        }
+        fn connect_direct(&mut self, _: SocketAddr) -> Test<Self> {
+            Err(br::BrowserError::Denied)
+        }
+    }
+
+    #[derive(Default)]
+    struct StaticPage {
+        queue: std::collections::VecDeque<Value>,
+        generation: u32,
+    }
+    impl br::DevCdpTransport for StaticPage {
+        fn send(&mut self, msg: Value) -> Test {
+            let result = match msg["method"].as_str().ok_or(br::BrowserError::Protocol)? {
+                "Target.getTargets" => {
+                    json!({"targetInfos":[{"type":"page","targetId":"t","attached":false,"url":"about:blank"}]})
+                }
+                "Target.attachToTarget" => json!({"sessionId":"s"}),
+                "Page.getFrameTree" => {
+                    json!({"frameTree":{"frame":{"id":"f","loaderId":self.generation.to_string(),"url":"about:blank"}}})
+                }
+                "Page.getLayoutMetrics" => {
+                    json!({"cssVisualViewport":{"scale":1,"offsetX":0,"offsetY":0},"cssLayoutViewport":{"pageX":0,"pageY":0}})
+                }
+                "Page.captureScreenshot" => {
+                    json!({"data":"iVBORw0KGgoAAAANSUhEUgAABkAAAASwSUVORK5CYII="})
+                }
+                "Page.getNavigationHistory" => {
+                    json!({"currentIndex":if self.generation==0 {1} else {0},"entries":[{"id":1,"url":"about:blank"},{"id":2,"url":"about:blank"}]})
+                }
+                "Page.reload" | "Page.navigateToHistoryEntry" => {
+                    self.generation += 1;
+                    let loader = self.generation.to_string();
+                    for (method, params) in [
+                        ("Page.frameStartedNavigating", json!({"frameId":"f"})),
+                        (
+                            "Page.frameNavigated",
+                            json!({"frame":{"id":"f","loaderId":loader}}),
+                        ),
+                        (
+                            "Page.lifecycleEvent",
+                            json!({"name":"load","frameId":"f","loaderId":loader}),
+                        ),
+                    ] {
+                        self.queue
+                            .push_back(json!({"sessionId":"s","method":method,"params":params}));
+                    }
+                    json!({})
+                }
+                _ => json!({}),
+            };
+            let mut reply = json!({"id":msg["id"],"result":result});
+            if msg.get("sessionId").is_some() {
+                reply["sessionId"] = json!("s");
+            }
+            self.queue.push_back(reply);
+            Ok(())
+        }
+        fn receive(&mut self) -> Test<Option<Value>> {
+            if self.queue.is_empty() {
+                std::thread::sleep(Duration::from_micros(100));
+            }
+            Ok(self.queue.pop_front())
+        }
+        fn shutdown(&mut self) -> Test {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn inv_v46_br_history_ring_and_static_resume()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let id = h::SessionId::generate(&mut h::DeterministicIdGen::new(1_700_000_000_000, 46));
+        let mut engine = br::BrowserSession::open_dev_with_transport(
+            id,
+            br::DevProxy::start(id, Offline)?,
+            Box::<StaticPage>::default(),
+            h::SecretRedactor::new(),
+            &br::OpenCancel::default(),
+        )?;
+        engine.go_back()?;
+        engine.reload()?;
+        let tmp = tempfile::tempdir()?;
+        let store = Store::open(tmp.path())?;
+        let session: SessionId = uuid::Uuid::now_v7().to_string().into();
+        let mut visual = Visual {
+            sequences: 1..32,
+            ..Default::default()
+        };
+        let mut epoch = safe(0)?;
+        let mut digest = String::new();
+        for _ in 0..9 {
+            let shot = engine.capture_frozen()?;
+            digest = h::sha256(shot.host_bytes()).to_hex();
+            let summary = visual.install(&store, session.clone(), shot)?;
+            assert_eq!(summary.origin, "about:blank");
+            epoch = summary.frame_id.document_epoch;
+        }
+        assert!(visual.read(safe(1)?).is_none());
+        assert!(visual.read(safe(2)?).is_some());
+        let send = C::SubmitVisualAnnotationBundle {
+            session_id: session,
+            human_confirmed: true,
+            bundle: Box::new(MultiElementAnnotationBundle {
+                trust: TRUST,
+                document_epoch: epoch,
+                elements: vec![],
+                css_diffs: None,
+                cursor_trace: None,
+                requires_human_confirmation: true,
+                brush: Some(BrushAnnotationLayer {
+                    trust: TRUST,
+                    document_epoch: epoch,
+                    screenshot_ref: digest.into(),
+                    requires_human_confirmation: true,
+                    strokes: vec![BrushStroke {
+                        kind: BrushStrokeKind::Freehand,
+                        points: vec![BrushPoint::default()],
+                        anchored_element_indices: vec![],
+                    }],
+                }),
+            }),
+        };
+        engine.start_screencast(|| {})?;
+        visual.command(&mut engine, &store, send.clone())?;
+        assert!(!engine.is_screencast_active());
+        let start = Instant::now();
+        engine.start_screencast(|| {})?;
+        assert!(engine.is_screencast_active() && start.elapsed() < Duration::from_millis(200));
+        engine.reload()?;
+        assert!(matches!(
+            visual.command(&mut engine, &store, send),
+            Err(Error::Stale)
+        ));
+        engine.close()?;
+        Ok(())
     }
 }

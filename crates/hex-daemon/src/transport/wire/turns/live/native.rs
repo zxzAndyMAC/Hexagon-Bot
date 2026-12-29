@@ -177,6 +177,28 @@ fn uncovered_writes(
         .collect()
 }
 
+fn approved_skill_targets(receipt: &ToolReceiptSummary, generation: u64) -> Option<&str> {
+    let ToolReceiptPayload::Approval {
+        tool_name,
+        target,
+        requires_host_approval_receipt: true,
+        resolution:
+            Some(ToolApprovalResolution::ApprovedOnce | ToolApprovalResolution::ApprovedSession),
+        ..
+    } = receipt.payload.as_ref()?
+    else {
+        return None;
+    };
+    let suffix = format!(" [{}/{generation}]", receipt.call_id);
+    let exact = target.strip_suffix(&suffix).unwrap_or(target);
+    // A mixed batch or a partial path cannot attest a skill write.
+    (tool_name == "native_write"
+        && exact
+            .split(", ")
+            .all(|p| core::privacy_shield::is_safe_workspace_skill_path(p, false)))
+    .then_some(exact)
+}
+
 fn preserve_native_failure_state(
     db: &Connection,
     active: &Active,
@@ -661,10 +683,23 @@ impl Host {
         if bridge.registered.load(Ordering::Acquire) {
             self.native_spawn_attempted = true;
         }
-        let result = bridge.private.finish(result).and_then(|reply| {
-            bridge.anchor.verify(&self.rt.store.root)?;
-            Ok(reply)
-        });
+        let result = if bridge.clean.load(Ordering::Acquire) && result.is_ok() {
+            // close logs and quarantines a failed removal. The anchor still fences success.
+            let _ = bridge.private.close();
+            bridge
+                .anchor
+                .verify(&self.rt.store.root)
+                .map_err(|_| Error::Stale)
+                .and(result)
+        } else {
+            bridge.private.finish(result).and_then(|reply| {
+                bridge
+                    .anchor
+                    .verify(&self.rt.store.root)
+                    .map_err(|_| Error::Stale)?;
+                Ok(reply)
+            })
+        };
         let revoked_without_effect =
             !bridge.channel.current() && !bridge.effect_dispatched.load(Ordering::Acquire);
         if result.is_err() {
@@ -1051,6 +1086,49 @@ fn load_group_room_history(
     Ok(entries)
 }
 
+fn wait_live_approval(
+    rx: &std::sync::mpsc::Receiver<ToolApprovalResolution>,
+    live: impl Fn() -> bool,
+) -> bool {
+    while live() {
+        match rx.recv_timeout(Duration::from_millis(25)) {
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Ok(ToolApprovalResolution::ApprovedOnce | ToolApprovalResolution::ApprovedSession) => {
+                return live();
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+#[test]
+fn inv_v46_cancel_approval_under_500ms() {
+    for revoke in [false, true] {
+        let (_tx, rx) = std::sync::mpsc::sync_channel(1);
+        let guard = AgentTreeTeardownGuard::new(TeardownScope::Turn, None);
+        let cancel = guard.cancel_token();
+        let revoked = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let flag = &revoked;
+            let worker = scope.spawn(move || {
+                wait_live_approval(&rx, || {
+                    !cancel.is_cancelled() && !flag.load(Ordering::Acquire)
+                })
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            let start = Instant::now();
+            if revoke {
+                revoked.store(true, Ordering::Release);
+            } else {
+                guard.trigger();
+            }
+            assert!(matches!(worker.join(), Ok(false)));
+            assert!(start.elapsed() <= Duration::from_millis(500));
+        });
+    }
+}
+
 impl NativeRun {
     fn controlled_tool(
         &self,
@@ -1067,6 +1145,13 @@ impl NativeRun {
         let active = ctx.active;
         let root = ctx.root;
         let secret = ctx.secret;
+        let cancel = ctx.cancel;
+        let live = || {
+            !self.parent.is_cancelled()
+                && !cancel.is_cancelled()
+                && !revoked.load(Ordering::Acquire)
+                && self.channel.current()
+        };
         let check = || {
             require(
                 self.binding.protocol == NativeProtocol::CodexAppServer
@@ -1074,7 +1159,7 @@ impl NativeRun {
                     && self.binding.ade.is_some()
                     && self.registered.load(Ordering::Acquire)
                     && self.active.load(Ordering::Acquire)
-                    && !revoked.load(Ordering::Acquire),
+                    && live(),
             )?;
             self.current()?;
             self.installation.recheck()
@@ -1240,11 +1325,12 @@ impl NativeRun {
                     .approvals
                     .register_with_bucket(&self.rt, spec, bucket)?;
                 pending_grant = bucket.map(|_| id.clone());
-                let decision = tools::wait_for_approval(&rx, &self.parent, &self.approvals, &id)?;
-                require(matches!(
-                    decision,
-                    ToolApprovalResolution::ApprovedOnce | ToolApprovalResolution::ApprovedSession
-                ))?;
+                let approved = wait_live_approval(&rx, live);
+                self.approvals.remove(&id)?;
+                if !live() {
+                    return Err(Error::Stale);
+                }
+                require(approved)?;
                 confirmed = Some(id);
                 let a = active.clone();
                 let key = call_id.clone();
@@ -1389,18 +1475,7 @@ impl NativeRun {
                 mcp_min_autonomy: Some(AutonomyTier::L2),
             },
         )?;
-        let approved = loop {
-            if !live() {
-                break false;
-            }
-            match rx.recv_timeout(Duration::from_millis(25)) {
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                Ok(
-                    ToolApprovalResolution::ApprovedOnce | ToolApprovalResolution::ApprovedSession,
-                ) => break true,
-                _ => break false,
-            }
-        };
+        let approved = wait_live_approval(&rx, live);
         drop(wait);
         self.approvals.remove(&id)?;
         require(approved && live())?;

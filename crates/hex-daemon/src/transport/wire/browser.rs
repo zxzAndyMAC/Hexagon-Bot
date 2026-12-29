@@ -96,6 +96,8 @@ pub(in crate::transport) struct Browser {
     view: Mutex<std::collections::HashMap<SessionId, (SafeU64, Owner, BrowserStatusEvent)>>,
 }
 
+pub(super) type VisualDelivery = Arc<Mutex<Option<(Arc<br::Snapshot>, String)>>>;
+
 pub(super) type DevSessions = Arc<Mutex<std::collections::HashMap<SessionId, Active>>>;
 
 struct VerifiedDevSocket(std::net::SocketAddr);
@@ -442,6 +444,10 @@ impl Browser {
         let session_id = owner.session.clone().ok_or(Error::Invalid)?;
         let mut v = self.view.lock().map_err(|_| Error::Stopped)?;
         let seq = v.get(&session_id).map_or(1, |(n, _, _)| n.get()) + 1;
+        let previous = v
+            .get(&session_id)
+            .map_or(0, |(_, _, e)| e.updated_at_ms.get());
+        let updated_at_ms = safe(now()?.get().max(previous.saturating_add(1)))?;
         v.insert(
             session_id.clone(),
             (
@@ -454,7 +460,7 @@ impl Browser {
                     latest_frame,
                     cleanup,
                     reason: reason.map(str::to_owned),
-                    updated_at_ms: now()?,
+                    updated_at_ms,
                 },
             ),
         );
@@ -639,6 +645,37 @@ impl Kernel {
             })
         })
     }
+    pub(super) fn visual_delivery(
+        &self,
+        s: &Session,
+        id: &SessionId,
+    ) -> Result<Option<VisualDelivery>> {
+        let browser = &self.resources.browser;
+        let sessions = browser.dev_sessions.lock().map_err(|_| Error::Stopped)?;
+        let Some(active) = sessions.get(id) else {
+            return Ok(None);
+        };
+        let Some(delivery) = &active.visual.pending else {
+            return Ok(None);
+        };
+        let mut pending = delivery.try_lock().map_err(|_| Error::Stale)?;
+        let Some((shot, _)) = pending.as_ref() else {
+            return Ok(None);
+        };
+        active.engine.check_ready(&core(id)?).map_err(map)?;
+        if let Err(error) = active.engine.validate_frame_epoch(shot.id) {
+            if error == B::StaleFrame {
+                *pending = None;
+            }
+            return Err(map(error));
+        }
+        let (owner, ticket) = (active.owner.clone(), delivery.clone());
+        drop(pending);
+        drop(sessions);
+        require(owner == self.browser_owner(s, id)?)?;
+        Ok(Some(ticket))
+    }
+
     pub(super) fn browser_status(
         &self,
         s: &Session,
@@ -1759,8 +1796,6 @@ pub(super) fn summary(
         width: f64::from(shot.viewport.width),
         height: f64::from(shot.viewport.height),
     };
-    // Snapshot has no authoritative origin. Never promote a
-    // subresource or pre-redirect request URL into page identity.
     let frame = BrowserFrameSummary {
         frame_id,
         viewport: BrowserViewport {
@@ -1769,7 +1804,7 @@ pub(super) fn summary(
             dpr_milli: shot.viewport.dpr_milli,
         },
         viewport_box,
-        origin: String::new(),
+        origin: shot.origin.clone(),
         png_byte_len: safe(shot.host_bytes().len() as u64)?,
         captured_at_ms: now()?,
     };
@@ -2108,4 +2143,28 @@ mod tests {
         assert!(state.check(next).is_err());
         Ok(())
     }
+}
+
+#[test]
+fn inv_v46_static_page_resume_publishes_without_damage() -> Result<()> {
+    let browser = Browser::default();
+    let id = SessionId::new(fresh());
+    let owner = Owner {
+        app: Uuid::now_v7(),
+        session: Some(id.clone()),
+        scope: None,
+        generation: None,
+    };
+    let started = Instant::now();
+    let mut previous = (0, 0);
+    for casting in [true, false, true] {
+        browser.publish(&owner, State::Ready, None, casting, None, None)?;
+        let view = browser.view.lock().map_err(|_| Error::Stopped)?;
+        let (seq, _, event) = view.get(&id).ok_or(Error::Invalid)?;
+        assert_eq!(event.screencast_active, Some(casting));
+        assert!(seq.get() > previous.0 && event.updated_at_ms.get() > previous.1);
+        previous = (seq.get(), event.updated_at_ms.get());
+    }
+    assert!(started.elapsed() < Duration::from_millis(200));
+    Ok(())
 }

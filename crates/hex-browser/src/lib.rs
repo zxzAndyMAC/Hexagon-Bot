@@ -156,8 +156,9 @@ pub enum NavKey {
 }
 
 /// Memory-only. Pixels may contain secrets even when every text field is clean.
-/// Do not log, persist, forward to an agent, or expose as a generic wire value.
+/// Never log or persist pixels. Only a confirmed visual attachment may leave the host.
 pub struct Snapshot {
+    pub origin: String,
     pub id: FrameId,
     pub viewport: Viewport,
     pub format: FrameFormat,

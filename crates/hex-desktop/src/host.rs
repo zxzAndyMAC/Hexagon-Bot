@@ -118,6 +118,9 @@ fn prepare(home: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
+const INSTANCE_BUSY: &str =
+    "Hexagon is already running in another instance. Quit it before opening this version.";
+
 async fn vacant(run: &Path) -> Result<()> {
     let existing = wire::endpoint(run)?.is_some();
     let lock = run.join("daemon.lock");
@@ -129,7 +132,18 @@ async fn vacant(run: &Path) -> Result<()> {
         }
         // Probe without waiting. The daemon itself arbitrates racing launches.
         let file = File::open(lock).map_err(|_| denied())?;
-        file.try_lock().map_err(|_| external())?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                let code = if existing {
+                    ErrorCode::Conflict
+                } else {
+                    ErrorCode::Unauthorized
+                };
+                return Err(ProtocolError::new(code, INSTANCE_BUSY));
+            }
+            Err(_) => return Err(external()),
+        }
     }
     if existing {
         match timeout(wire::LIMIT, UnixStream::connect(run.join("daemon.sock"))).await {
@@ -191,7 +205,24 @@ impl Host {
         #[cfg(test)]
         let start = Instant::now();
         let run = prepare(&self.home)?;
-        vacant(&run).await?;
+        if let Err(error) = vacant(&run).await {
+            #[cfg(target_os = "macos")]
+            if error.message == INSTANCE_BUSY
+                && let Some(app) = self.app.get().and_then(std::sync::Weak::upgrade)
+            {
+                static SHOWN: std::sync::Once = std::sync::Once::new();
+                SHOWN.call_once(|| {
+                    let message = error.message.clone();
+                    let _ = app.run_on_main_thread(move || {
+                        rfd::MessageDialog::new()
+                            .set_title("Hexagon")
+                            .set_description(message)
+                            .show();
+                    });
+                });
+            }
+            return Err(error);
+        }
         let dir = trusted_binary(&self.binary)?;
         let seal = if crate::trust::EMBEDDED || !cfg!(debug_assertions) {
             Some(crate::trust::bundled(
@@ -679,4 +710,26 @@ pub async fn ping_on(io: &mut UnixStream) -> Result<(Duration, SafeU64)> {
         )),
         _ => Err(crate::invalid()),
     }
+}
+
+#[tokio::test]
+async fn inv_v46_existing_instance_keeps_its_lock() -> std::io::Result<()> {
+    use std::os::unix::{fs::PermissionsExt, net::UnixListener};
+    let tmp = tempfile::tempdir()?;
+    let run = tmp.path();
+    fs::set_permissions(run, fs::Permissions::from_mode(0o700))?;
+    let lock = File::create(run.join("daemon.lock"))?;
+    lock.lock()?;
+    let path = run.join("daemon.sock");
+    let _listener = UnixListener::bind(&path)?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    assert!(
+        matches!(vacant(run).await, Err(e) if e.code == ErrorCode::Conflict
+        && e.message.contains("another instance"))
+    );
+    assert!(matches!(
+        File::open(run.join("daemon.lock"))?.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    Ok(())
 }

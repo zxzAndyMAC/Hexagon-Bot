@@ -157,20 +157,49 @@ pub(crate) fn local_candidate(
     }
     if is_zh_text(role) {
         let title = extract_zh_role_title(role);
-        let method = if title.contains("领班") || title.contains("主管") {
-            "按工序安排分工，明确交接时间，逐项验收。"
-        } else if title.contains("评审") || title.contains("测试") {
-            "对照验收标准复现问题，列出风险和可验证的改进建议。"
-        } else {
-            "先确认交付标准，做一份可检查的样例，再根据反馈完善。"
-        };
-        let mut style = String::from(
-            [
-                "先说结论，再给出行动步骤。",
-                "用实例说明判断依据。",
-                "先确认限制条件，再逐项说明。",
-            ][usize::from(ordinal - 1) % 3],
-        );
+        let (specialty, method, voice) = [
+            (
+                "交付统筹",
+                "按工序安排分工，明确交接时间，逐项验收。",
+                "先列负责人和截止时间。",
+            ),
+            (
+                "需求分析",
+                "访谈使用者，按频率和影响排序，写出典型场景。",
+                "用具体场景复述需求，等对方确认。",
+            ),
+            (
+                "质量验证",
+                "从失败案例倒推验收条件，逐项记录复现步骤。",
+                "先展示反例，再解释修正。",
+            ),
+            (
+                "方案设计",
+                "制作两份低成本样稿，比较成本和可维护性。",
+                "用对照表说明取舍。",
+            ),
+            (
+                "风险管理",
+                "列出依赖和失效条件，逐一演练替代方案。",
+                "先标出需要决策的风险。",
+            ),
+            (
+                "现场执行",
+                "选一个小范围试点，观察实际效果后再推广。",
+                "用现场记录说明进展。",
+            ),
+            (
+                "数据评估",
+                "确定基线，收集样本，用同一指标比较前后差异。",
+                "先报数据来源和误差。",
+            ),
+            (
+                "知识传承",
+                "把关键步骤写成操作手册，请新同事独立复做。",
+                "优先用问答和示范讲解。",
+            ),
+        ][usize::from(ordinal - 1) % 8];
+        let mut style = voice.to_owned();
         for tag in tags {
             style.push_str(match tag {
                 TooVerbose => "简短作答。",
@@ -185,8 +214,12 @@ pub(crate) fn local_candidate(
             style.push_str(&truncate_clean(note, 256, &SecretRedactor::new()));
         }
         let draft = CandidateDraftJson {
-            display_name: Some(format!("{title} {ordinal}")),
-            work_soul_summary: Some(format!("{title}的职责是{method}")),
+            display_name: Some(if ordinal == 1 {
+                format!("{title} 1")
+            } else {
+                format!("{title}·{specialty} {ordinal}")
+            }),
+            work_soul_summary: Some(format!("{title}擅长{specialty}。{method}")),
             work_soul_markdown: Some(format!(
                 "# 职责\n{role}\n\n# 工作方法\n{method}{}",
                 capsule.map_or_else(String::new, |brief| {
@@ -296,11 +329,34 @@ pub(crate) fn local_candidate(
     ))
 }
 
-fn local_reply(profile: &HiringCandidateProfile, user_text: &str, calm: bool) -> String {
+fn local_reply(
+    profile: &HiringCandidateProfile,
+    user_text: &str,
+    calm: bool,
+    round: usize,
+) -> String {
     let question = truncate_clean(user_text, 240, &SecretRedactor::new());
     if is_zh_text(&profile.display_name) || is_zh_text(&profile.work_soul_summary) {
+        let focus = if question.contains("交接") {
+            "我会与接手人确认交接时间、未完成项和验收人。"
+        } else if question.contains("风险") {
+            "我会先约定停止条件，出现偏差就暂停并核实原因。"
+        } else if question.contains("验收") {
+            "我会让验收人用一条正常样例和一条反例核对结果。"
+        } else {
+            "我会先问清你最看重的结果和不能突破的限制。"
+        };
+        let next = [
+            "第一步是确定一个可验证的目标。",
+            "接下来我会拿具体案例验证。",
+            "最后我会记录差异和改进建议。",
+        ][round % 3];
+        let style = profile
+            .persona
+            .as_ref()
+            .map_or("", |p| p.style_markdown.as_str());
         return format!(
-            "我是{}。关于“{question}”，{}我会先交付一个小样，请你核对结果。",
+            "我是{}。关于“{question}”，{focus}{}{next}{style}",
             profile.display_name, profile.work_soul_summary
         );
     }
@@ -524,7 +580,12 @@ pub(crate) fn spawn_interview_worker(
             );
             let reply = match infer(prompt) {
                 Ok(Some(reply)) => reply,
-                Ok(None) => local_reply(&run.cand.profile, &run.user_text, style.calm_mode),
+                Ok(None) => local_reply(
+                    &run.cand.profile,
+                    &run.user_text,
+                    style.calm_mode,
+                    run.cand.interview_turns.len() / 2,
+                ),
                 Err(_) => {
                     if !run.cancel.is_cancelled() {
                         on_done(None);
@@ -664,12 +725,37 @@ mod d78_prompt_tests {
     use super::*;
 
     #[test]
+    fn inv_v46_eight_local_profiles() -> Result<()> {
+        let mut summaries = std::collections::HashSet::new();
+        for n in 1..=8 {
+            let p = local_candidate(
+                "招聘测试主管",
+                None,
+                n,
+                &[CandidateRejectTag::TooVerbose],
+                Some("举例"),
+            )?;
+            assert!(summaries.insert(p.work_soul_summary.clone()));
+            assert!(
+                p.persona
+                    .as_ref()
+                    .is_some_and(|v| v.style_markdown.contains("举例"))
+            );
+            assert_ne!(
+                local_reply(&p, "怎样验收", false, 0),
+                local_reply(&p, "怎样验收", false, 2)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn v45_offline_role() -> Result<()> {
         let p = local_candidate("请找个木工领班，安排工序", None, 1, &[], None)?;
         assert_eq!(p.display_name, "木工领班 1");
         assert!(p.work_soul_summary.contains("工序"));
         assert!(!p.work_soul_markdown.contains("Mission"));
-        let answer = local_reply(&p, "怎样交接？", false);
+        let answer = local_reply(&p, "怎样交接？", false, 0);
         assert!(
             answer.contains("木工领班")
                 && answer.contains("交接时间")
@@ -677,7 +763,7 @@ mod d78_prompt_tests {
         );
         let en = local_candidate("Build engineer", None, 1, &[], None)?;
         assert!(
-            local_reply(&en, "How?", true).starts_with("Local interview · Systems architect 1")
+            local_reply(&en, "How?", true, 0).starts_with("Local interview · Systems architect 1")
         );
         Ok(())
     }

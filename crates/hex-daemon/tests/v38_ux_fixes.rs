@@ -1124,6 +1124,8 @@ fn inv_v38_d09_direct_llm_buckets_isolation_revocation_and_redlines() -> Test {
                 | "l2-shell-glob-q"
                 | "l2-shell-glob-br"
                 | "l2-shell-colon-link"
+                | "l2-shell-py-c"
+                | "l2-shell-node-e"
         ) {
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {

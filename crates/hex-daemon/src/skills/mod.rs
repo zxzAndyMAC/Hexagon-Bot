@@ -423,11 +423,7 @@ pub(crate) fn parse(data: &str, scope: SkillScope) -> Result<(Summary, String)> 
         }
     }
     let name = fields.remove("name").ok_or(Error::Invalid)?;
-    if !name
-        .bytes()
-        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-".contains(&b))
-        || body.trim().is_empty()
-    {
+    if !hex_core::privacy_shield::is_safe_workspace_skill_dir_name(name) || body.trim().is_empty() {
         return Err(Error::Invalid);
     }
     let desc = fields.remove("description").ok_or(Error::Invalid)?;

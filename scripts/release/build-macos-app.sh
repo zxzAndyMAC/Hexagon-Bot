@@ -33,7 +33,7 @@ Build and package macOS arm64 Hexagon.app with inside-out codesigning and determ
 
 Options:
   --output-dir <dir>           Output directory (default: /Volumes/HexagonBuildCache/releases/<ver>-<shortsha>)
-  --version <ver>              Release version (default: [workspace.package].version in Cargo.toml)
+  --version <ver>              Release version (default: 4.6.0)
   --bundle-id <id>             CFBundleIdentifier (default: identifier in crates/hex-desktop/tauri.conf.json)
   --min-macos-version <ver>    LSMinimumSystemVersion (default: 13.0)
   --tcc-source-plist <path>    Single-source TCC Info.plist (default: crates/hex-desktop/Info.plist)
@@ -210,19 +210,19 @@ if [[ -z "$ICON_PATH" && -f "$REPO_ROOT/crates/hex-desktop/icons/icon.icns" ]]; 
   ICON_PATH="$REPO_ROOT/crates/hex-desktop/icons/icon.icns"
 fi
 
-# Extract version and bundle ID from repo metadata if not explicitly overridden.
-if [[ -z "$VERSION" ]]; then
-  VERSION="$(python3 - "$REPO_ROOT/Cargo.toml" <<'PY'
-import sys, tomllib
-from pathlib import Path
-data = tomllib.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-v = data.get("workspace", {}).get("package", {}).get("version", "").strip()
-if not v:
-    raise SystemExit("Unable to read [workspace.package].version from Cargo.toml")
-print(v)
+# Release versions sort before the build count, independent of workspace crate versions.
+VERSION="${VERSION:-4.6.0}"
+GIT_COUNT="$(git -C "$REPO_ROOT" rev-list --count HEAD)"
+BUILD_VERSION="$(python3 - "$VERSION" "$GIT_COUNT" <<'PY'
+import re, sys
+if not re.fullmatch(r"[1-9][0-9]*\.[0-9]{1,2}\.[0-9]{1,2}", sys.argv[1]):
+    raise SystemExit("Expected a numeric major.minor.patch release version")
+major, minor, patch = map(int, sys.argv[1].split("."))
+if (major, minor, patch) < (4, 6, 0):
+    raise SystemExit("Release version predates 4.6.0")
+print(f"{major}{minor:02d}{patch:02d}.{int(sys.argv[2])}")
 PY
 )"
-fi
 
 if [[ -z "$BUNDLE_ID" ]]; then
   if [[ -f "$REPO_ROOT/crates/hex-desktop/tauri.conf.json" ]]; then
@@ -440,11 +440,11 @@ fi
 # Generate base Contents/Info.plist, merge single-source TCC keys verbatim, lint,
 # and verify strictly BEFORE inside-out codesign so all 4 TCC keys are signed.
 INFO_PLIST="$STAGED_APP/Contents/Info.plist"
-python3 - "$INFO_PLIST" "$VERSION" "$BUNDLE_ID" "$MIN_MACOS_VERSION" "${ICON_PATH:+icon.icns}" <<'PY'
+python3 - "$INFO_PLIST" "$VERSION" "$BUNDLE_ID" "$MIN_MACOS_VERSION" "${ICON_PATH:+icon.icns}" "$BUILD_VERSION" <<'PY'
 import plistlib, sys
 from pathlib import Path
 
-plist_path, version, bundle_id, min_macos, icon_file = sys.argv[1:6]
+plist_path, version, bundle_id, min_macos, icon_file, build_version = sys.argv[1:7]
 info = {
     "CFBundleDevelopmentRegion": "English",
     "CFBundleDisplayName": "Hexagon",
@@ -454,7 +454,7 @@ info = {
     "CFBundleName": "Hexagon",
     "CFBundlePackageType": "APPL",
     "CFBundleShortVersionString": version,
-    "CFBundleVersion": version,
+    "CFBundleVersion": build_version,
     "CSResourcesFileMapped": True,
     "LSArchitecturePriority": ["arm64"],
     "LSMinimumSystemVersion": min_macos,

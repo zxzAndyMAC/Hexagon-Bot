@@ -610,8 +610,13 @@ impl<H: NativeHost> Run<'_, H> {
             return Ok(None);
         }
         let host = self.host();
-        let Ok((classified, hook)) = host.classify(request) else {
-            return Ok(None);
+        let (classified, hook) = match host.classify(request) {
+            Ok(v) => v,
+            Err(Denied) if request["toolCall"]["kind"] == "execute" => {
+                *reason = Some(command_rejection(&request["toolCall"]["rawInput"]));
+                return Ok(None);
+            }
+            Err(_) => return Ok(None),
         };
         let risk = floor.max(classified);
         // A native Codex approval can lift its OS sandbox. Only the ADE host may execute L1 mutations.
@@ -663,5 +668,105 @@ impl<H: NativeHost> Run<'_, H> {
                 .insert(format!("claude:{}:{id}", self.turn));
         }
         Ok(Some(risk))
+    }
+}
+
+#[derive(Default)]
+pub(in crate::live::native) struct CodexRetry {
+    attempts: u8,
+    pub(in crate::live::native) deadline: Option<tokio::time::Instant>,
+    pub(in crate::live::native) last: Option<AgentError>,
+}
+
+impl CodexRetry {
+    pub(in crate::live::native) fn observe(
+        &mut self,
+        frame: &Value,
+        method: &str,
+        thread: &str,
+        turn: &str,
+    ) {
+        let p = &frame["params"];
+        if frame.get("id").is_none()
+            && p["threadId"] == thread
+            && p["turnId"] == turn
+            && matches!(
+                method,
+                "item/started" | "item/agentMessage/delta" | "item/completed"
+            )
+        {
+            *self = Self::default();
+        }
+    }
+
+    pub(in crate::live::native) fn record(&mut self, reason: AgentError, retry: bool) {
+        self.last = Some(reason);
+        let now = tokio::time::Instant::now();
+        let delay = if retry && reason == Unavailable && self.attempts < 3 {
+            15
+        } else {
+            2
+        };
+        self.attempts = self.attempts.saturating_add(1);
+        let limit = now + Duration::from_secs(delay);
+        self.deadline = Some(self.deadline.map_or(limit, |t| t.min(limit)));
+    }
+}
+
+// Diagnostics only, after the host has denied the parsed command. Never echo a shell word.
+fn command_rejection(input: &Value) -> AcpRejectionReason {
+    let protected = [
+        "command",
+        "cmd",
+        "CommandLine",
+        "commandLine",
+        "command_line",
+        "cwd",
+        "Cwd",
+    ]
+    .into_iter()
+    .filter_map(|key| input[key].as_str())
+    .any(|text| {
+        text.split(|c: char| c.is_whitespace() || "/\\='\"<>;|&".contains(c))
+            .any(|part| {
+                hex_core::is_builtin_high_risk_segment(part)
+                    || part
+                        .get(..4)
+                        .is_some_and(|s| s.eq_ignore_ascii_case(".env"))
+            })
+    });
+    if protected {
+        AcpRejectionReason::ProtectedPathDenied {
+            rel_path: "[redacted]".into(),
+        }
+    } else {
+        AcpRejectionReason::CommandPolicyDenied
+    }
+}
+
+#[test]
+fn inv_v46_command_diagnostics_hide_operands() {
+    let input = json!({"CommandLine":"sed -i '' 's/x/y/w out' file"});
+    assert_eq!(
+        command_rejection(&input),
+        AcpRejectionReason::CommandPolicyDenied
+    );
+    let blocked = json!({"CommandLine":"cat '/workspace/.env.private'"});
+    let message = command_rejection(&blocked).message();
+    assert!(message.starts_with("ProtectedPathDenied") && !message.contains("private"));
+}
+
+#[test]
+fn inv_v46_retry_resets_only_for_matching_progress() {
+    let mut state = CodexRetry::default();
+    let frame = json!({"params":{"threadId":"t","turnId":"active"}});
+    for method in ["item/started", "item/agentMessage/delta", "item/completed"] {
+        state.record(Unavailable, true);
+        state.observe(&frame, method, "t", "stale");
+        state.observe(&frame, method, "another", "active");
+        state.observe(&frame, "thread/status/changed", "t", "active");
+        assert!(state.deadline.is_some() && state.attempts == 1);
+        state.observe(&frame, method, "t", "active");
+        assert!(state.deadline.is_none() && state.attempts == 0);
     }
 }
