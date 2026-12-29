@@ -55,16 +55,26 @@ pub(super) struct ParseCtx<'a> {
 pub(super) fn inspect(v: &Value, red: &Red, ctx: Option<&ParseCtx<'_>>) -> Result<()> {
     let serialized = v.to_string();
     require(serialized.len() <= MAX_PAYLOAD && red.inspect_workspace_source(&serialized).is_ok())?;
-    fn visit(v: &Value, red: &Red, ctx: Option<&ParseCtx<'_>>, parent: &str) -> Result<()> {
+    fn visit(
+        v: &Value,
+        frame: &Value,
+        red: &Red,
+        ctx: Option<&ParseCtx<'_>>,
+        parent: &str,
+    ) -> Result<()> {
         let check = |s: &str| require(red.inspect_workspace_source(s).is_ok());
         let obj = match v {
             Value::String(s) => return check(s),
-            Value::Array(a) => return a.iter().try_for_each(|x| visit(x, red, ctx, parent)),
+            Value::Array(a) => return a.iter().try_for_each(|x| visit(x, frame, red, ctx, parent)),
             Value::Object(o) => o,
             _ => return Ok(()),
         };
         for (key, x) in obj {
             check(key)?;
+            if frame["item"].is_object() && has(FROM, key) {
+                require(key == "source" && NativeBinding::command_source(frame, v))?;
+                continue;
+            }
             let signals = [PATHS, FROM, TO, COMMAND, "cwd Cwd"];
             if signals.iter().any(|list| has(list, key)) {
                 require(match parent {
@@ -87,11 +97,17 @@ pub(super) fn inspect(v: &Value, red: &Red, ctx: Option<&ParseCtx<'_>>) -> Resul
                 "network" => {
                     require(x.is_object() && (x["enabled"].is_null() || x["enabled"] == false))?
                 }
-                "additionalPermissions" => {
-                    for path in NativeBinding::permission_reads(x).ok_or(Error::Denied)? {
-                        ctx.ok_or(Error::Denied)?.path(path, false)?;
-                    }
+                "additionalPermissions" if std::ptr::eq(v, &frame["request"]["params"]) => {
+                    ctx.ok_or(Error::Denied)?.permission_paths(x)?;
+                    continue;
                 }
+                "permissions"
+                    if frame["method"] == "item/permissions/requestApproval"
+                        && std::ptr::eq(v, &frame["params"]) =>
+                {
+                    continue;
+                }
+                "additionalPermissions" | "fileSystem" => return Err(Error::Denied),
                 "ArtifactMetadata" => {
                     require(parent == "rawInput" || parent == "input" || parent == "args")?
                 }
@@ -108,40 +124,23 @@ pub(super) fn inspect(v: &Value, red: &Red, ctx: Option<&ParseCtx<'_>>) -> Resul
                 }
                 _ => {}
             }
-            visit(x, red, ctx, key)?;
+            visit(x, frame, red, ctx, key)?;
         }
         Ok(())
     }
-    visit(v, red, ctx, "")
+    visit(v, v, red, ctx, "")
 }
 
 fn has(list: &str, name: &str) -> bool {
     list.split_ascii_whitespace().any(|s| s == name)
 }
 
-impl Operation {
-    pub(super) fn risk(&self) -> Risk {
-        match self {
-            Self::Read(_) => Risk::ReadOnlyProbe,
-            Self::DirectWrite(_, _, true) => Risk::DestructiveMutation,
-            Self::DirectWrite(..) => Risk::WorkspaceWrite,
-            Self::DirectCommand(_, _, _, r, _) => *r,
-            Self::UnknownMutating(..) => Risk::ExternalSideEffect,
-        }
-    }
-
-    pub(super) fn is_push_or_hook(&self) -> bool {
-        matches!(self, Self::DirectCommand(_, _, _, _, true))
-    }
-}
-
 impl ParseCtx<'_> {
-    fn path(&self, value: &Value, write: bool) -> Result<String> {
+    pub(super) fn path(&self, value: &Value, write: bool) -> Result<String> {
         let raw = value.as_str().ok_or(Error::Invalid)?;
-        Ok(
-            bound_path(raw, self.root, self.linked_roots, write, !write, self.skill)?
-                .unwrap_or_else(|| ".".into()),
-        )
+        require(!raw.split('/').any(|s| s == ".."))?;
+        let path = bound_path(raw, self.root, self.linked_roots, write, !write, self.skill)?;
+        Ok(path.unwrap_or_else(|| ".".into()))
     }
 
     fn target(&self, v: &Value, write: bool) -> Result<String> {
@@ -167,14 +166,15 @@ impl ParseCtx<'_> {
         }
         inspect(r, self.red, Some(self))?;
         if r["method"] == "item/permissions/requestApproval" {
-            let p = &r["params"];
-            let reads = NativeBinding::permission_reads(&p["permissions"]).ok_or(Error::Denied)?;
-            require(!reads.is_empty() && direct)?;
-            for path in reads {
-                require(path.as_str().is_some_and(|s| Path::new(s).is_absolute()))?;
-                self.path(path, false)?;
-            }
-            return Ok(Operation::Read(vec![]));
+            require(
+                direct
+                    && ["item", "toolCall", "tool_name"]
+                        .iter()
+                        .all(|k| r.get(*k).is_none()),
+            )?;
+            let paths = self.permission_paths(&r["params"]["permissions"])?;
+            require(!paths.is_empty())?;
+            return Ok(Operation::Read(paths));
         }
         if let Some(item) = r.get("item") {
             require(direct && r.get("toolCall").is_none() && r.get("tool_name").is_none())?;
@@ -287,7 +287,7 @@ impl ParseCtx<'_> {
         require(paths.len() <= 64)?;
         if read {
             require(!paths.is_empty() || matches!(kind, "Grep" | "Glob" | "search"))?;
-            let skill = |p: &String| core::privacy_shield::is_safe_workspace_skill_path(p, false);
+            let skill = |p: &String| tools::skill_operand(p);
             require(paths.len() == 1 || !paths.iter().any(skill))?;
             paths.retain(|p| p != ".");
             return Ok(Operation::Read(paths));

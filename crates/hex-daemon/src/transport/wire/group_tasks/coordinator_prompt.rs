@@ -2,6 +2,8 @@
 use super::*;
 use serde_json::{Value, json};
 
+pub(in crate::transport::wire) const RESTART_GUIDANCE: &str = "Daemon restart interrupted assignments. You may redispatch interrupted waiting tasks. Review the board first. A policy denial requires separate authorization.";
+
 pub(super) fn clean(text: &str, limit: usize) -> String {
     let safe = hex_core::SecretRedactor::new().redact_for_diagnostic(text);
     hex_core::strip_host_home_prefixes(&safe)
@@ -71,6 +73,14 @@ pub(in crate::transport::wire) fn render(
     };
     if let Some(wave) = CoordinatorWaveState::find(db, &s.session_id)? {
         if bot == &lead {
+            if !wave.interrupted.is_empty() {
+                let tasks: Vec<_> = wave
+                    .interrupted
+                    .iter()
+                    .map(|(task, bot)| json!({"task_id":task, "bot_id":bot, "interrupted":true}))
+                    .collect();
+                text.push_str(&format!("\n{RESTART_GUIDANCE}\n{}", json!(tasks)));
+            }
             text.push_str(&format!(
                 "\nBatch results: {}",
                 json!(

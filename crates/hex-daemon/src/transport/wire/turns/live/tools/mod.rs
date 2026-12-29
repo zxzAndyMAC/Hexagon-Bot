@@ -19,6 +19,39 @@ pub mod schema;
 pub mod shell_lex;
 pub mod shell_risk;
 
+/// Skill access is a single static reader. The host binds the entire path to its pinned root.
+pub(crate) fn workspace_skill_reader(cmd: &str) -> bool {
+    let Some(segs) = shell_lex::lex_static_bucket_tokens(cmd) else {
+        return false;
+    };
+    let [s] = segs.as_slice() else { return false };
+    let [path] = s.args.as_slice() else {
+        return false;
+    };
+    !cmd.contains(['<', '>'])
+        && s.env_assigns.is_empty()
+        && matches!(
+            shell_risk::std_bin(&s.command),
+            "cat" | "head" | "tail" | "wc" | "nl"
+        )
+        && skill_operand(path)
+}
+
+pub(in crate::transport::wire::turns::live) fn skill_operand(path: &str) -> bool {
+    let rel = path.find("/.hexagon/").map_or(path, |i| &path[i + 1..]);
+    hex_core::privacy_shield::is_safe_workspace_skill_path(rel, false)
+}
+
+// Called only after physical validation. An absolute sink inside a writable linked root
+// has the same risk as a relative workspace sink. Keep every other escalation.
+pub(crate) fn bound_command_risk(cmd: &str, links: &[hex_agent::live::LinkedNativeRoot]) -> Risk {
+    if shell_risk::is_destructive(cmd, links) {
+        Risk::DestructiveMutation
+    } else {
+        Risk::CommandExec
+    }
+}
+
 use super::*;
 use crate::{spool::REDACTED_OMITTED_SUMMARY, transport::wire::w3_work::files};
 use approval_broker::{
@@ -508,13 +541,72 @@ fn is_dangerous_bucket_env(assign: &str) -> bool {
     .any(|p| n.starts_with(p))
 }
 
+fn attached_read_option(bin: &str, arg: &str) -> bool {
+    let Some((flag, value)) = arg.split_at_checked(2) else {
+        return false;
+    };
+    if value.is_empty() {
+        return false;
+    }
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    match (bin, flag) {
+        ("head" | "tail", "-n" | "-c") => digits(value.trim_start_matches(['+', '-'])),
+        ("uniq", "-f" | "-s" | "-w") | ("shasum", "-a") | ("diff", "-U") => digits(value),
+        ("sort", "-k") => value.split([',', '.']).all(digits),
+        ("cut", "-f" | "-c" | "-b") => value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b",-".contains(&b)),
+        ("cut", "-d") | ("sort", "-t") => value.chars().count() == 1,
+        ("nl", "-b") | ("rg" | "grep", "-e") => true,
+        _ => false,
+    }
+}
+
+// An unrecognized option in a reader may supply an output sink or run another program.
+// It must not fall back to a scoped shell grant when the read proof fails.
+pub(super) fn unsafe_inspection_options(seg: &shell_lex::StaticBucketCommand) -> bool {
+    let bin = seg.command.rsplit('/').next().unwrap_or_default();
+    if !matches!(
+        bin,
+        "sort"
+            | "uniq"
+            | "diff"
+            | "shasum"
+            | "sha256sum"
+            | "tree"
+            | "rg"
+            | "grep"
+            | "file"
+            | "find"
+            | "printf"
+    ) {
+        return false;
+    }
+    let mut command = seg.clone();
+    command.redirects.clear();
+    command.env_assigns.clear();
+    // Labelled formats go through the existing direct-command literal checks.
+    if bin == "printf"
+        && let Some(fmt) = command.args.first_mut()
+        && let Some((label, value)) = fmt.split_once('=')
+        && !label.is_empty()
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        *fmt = value.to_owned();
+    }
+    shell_risk::inspection_paths(&command).is_none()
+}
+
 fn is_allowed_bucket_commands(cmds: &[shell_lex::StaticBucketCommand]) -> bool {
     const DENIED_HEADS: &str = ". source nc ncat netcat ssh scp sftp socat telnet ftp rsync curl wget http httpie dig nslookup host ping \
 sh bash zsh dash ksh fish csh tcsh eval exec env xargs nohup sudo su doas osascript command builtin time nice timeout gtimeout chroot stdbuf caffeinate awk gawk nawk mawk";
     let any_out_redir = cmds.iter().any(|c| c.has_output_redir);
     !cmds.is_empty()
         && cmds.iter().all(|c| {
-            if c.env_assigns.iter().any(|e| is_dangerous_bucket_env(e))
+            if unsafe_inspection_options(c)
+                || c.env_assigns.iter().any(|e| is_dangerous_bucket_env(e))
                 || c.command.is_empty()
                 || c.command.contains(['/', '\\'])
             {
@@ -653,7 +745,7 @@ pub(super) fn check_shell_candidate(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn is_safe_workspace_shell_for_bucket(
     root: &files::Root,
-    links: &[hex_agent::live::LinkedNativeRoot],
+    native_check: Option<&dyn Fn() -> bool>,
     secret: &[u8],
     core_mode: CoreMode,
     cmd: &str,
@@ -669,10 +761,7 @@ pub(crate) fn is_safe_workspace_shell_for_bucket(
         true,
         false,
     );
-    if links.iter().any(|link| {
-        cwd.is_some_and(|dir| std::path::Path::new(dir).starts_with(&link.root))
-            || cmd.contains(link.root.to_string_lossy().as_ref())
-    }) || risk != Risk::CommandExec
+    if risk != Risk::CommandExec
         || is_push_or_hook
         || guardian_denied
         || cmd.contains('\0')
@@ -687,6 +776,22 @@ pub(crate) fn is_safe_workspace_shell_for_bucket(
             .is_err()
     {
         return false;
+    }
+    let unwrapped = shell_lex::unwrap_single_login_shell(cmd);
+    let Some((hdr, docs)) = unwrapped
+        .as_str()
+        .and_then(shell_lex::strip_quoted_heredocs)
+    else {
+        return false;
+    };
+    if shell_risk::has_sensitive_shell(&hdr) {
+        return false;
+    }
+    // Native multiroot approval and commit share the same pinned cwd and operand checks.
+    if let Some(check) = native_check {
+        return shell_lex::lex_static_bucket_tokens(&hdr)
+            .is_some_and(|cmds| is_allowed_bucket_commands(&cmds))
+            && check();
     }
     let (Ok(sh), Ok(canon)) = (root.shield(), root.path().canonicalize()) else {
         return false;
@@ -715,16 +820,6 @@ pub(crate) fn is_safe_workspace_shell_for_bucket(
         }
         None => canon.clone(),
     };
-    let unwrapped = shell_lex::unwrap_single_login_shell(cmd);
-    let Some((hdr, docs)) = unwrapped
-        .as_str()
-        .and_then(shell_lex::strip_quoted_heredocs)
-    else {
-        return false;
-    };
-    if shell_risk::has_sensitive_shell(&hdr) {
-        return false;
-    }
     let scan_buf;
     let scan = if docs.is_empty() {
         hdr.as_str()
@@ -1649,7 +1744,7 @@ pub(super) fn dispatch_coding_tool(
             let bucket = (!review
                 && is_safe_workspace_shell_for_bucket(
                     ctx.root,
-                    &[],
+                    None,
                     ctx.secret,
                     core_mode,
                     &parsed.command,

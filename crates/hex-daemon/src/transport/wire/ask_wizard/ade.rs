@@ -103,9 +103,10 @@ impl Binding {
         store: &Store,
         revoked: &Arc<AtomicBool>,
         arguments: Value,
+        notify: Option<Notify>,
     ) -> std::result::Result<String, (i32, String)> {
         global_ask_dispatcher().dispatch_ask_question(&AskQuestionRequest {
-            binding: Some(self.clone()),
+            binding: Some((self.clone(), notify)),
             store: store.clone(),
             revoked: revoked.clone(),
             session_id: self.session.clone(),
@@ -117,7 +118,7 @@ impl Binding {
 }
 
 pub(super) fn dispatch(req: &AskQuestionRequest) -> Result<String> {
-    let binding = req.binding.as_ref().ok_or(Error::Denied)?;
+    let (binding, notify) = req.binding.as_ref().ok_or(Error::Denied)?;
     let stale = || req.revoked.load(Ordering::Acquire) || !binding.current(&req.store);
     require(!stale())?;
     valid(turns::live::tools::schema::valid_question(&req.arguments))?;
@@ -145,8 +146,12 @@ pub(super) fn dispatch(req: &AskQuestionRequest) -> Result<String> {
     } else {
         None
     };
-    let mut result = run(req, Some(binding.turn.clone()), stale, || {})
-        .map_err(|_| (-32003, "Question unavailable".to_owned()));
+    let mut result = run(req, Some(binding.turn.clone()), stale, || {
+        if let Some(notify) = notify {
+            notify()
+        }
+    })
+    .map_err(|_| (-32003, "Question unavailable".to_owned()));
     hooks::run_ade_post_tool(&req.store, hook.as_ref(), &mut result);
     result.map_err(|_| Error::Denied)
 }

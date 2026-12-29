@@ -12,10 +12,11 @@ use std::{
     },
     time::Duration,
 };
+pub(crate) type Notify = Arc<dyn Fn() + Send + Sync>;
 /// Request payload dispatched when an agent calls the in-turn `ask_question` tool via ADE MCP.
 #[derive(Clone)]
 pub struct AskQuestionRequest {
-    pub(crate) binding: Option<ade::Binding>,
+    pub(crate) binding: Option<(ade::Binding, Option<Notify>)>,
     pub store: Store,
     pub revoked: Arc<AtomicBool>,
     pub session_id: SessionId,
@@ -206,7 +207,7 @@ pub(in crate::transport::wire) fn run(
     let (wizard, created) = store.db.write({
         let binding = req.binding.clone();
         move |db| {
-            if let Some(bound) = binding {
+            if let Some((bound, _)) = binding {
                 bound.check(db)?;
             }
             Wizard::open(db, sid, scope, bot, turn, args)

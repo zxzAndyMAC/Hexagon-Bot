@@ -34,6 +34,7 @@ impl GroupNoticeKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FyiNotice {
     pub bot_id: String,
+    pub bot_display_name: String,
     pub title: String,
     pub detail: String,
     pub kind: GroupNoticeKind,
@@ -42,6 +43,8 @@ pub struct FyiNotice {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CoalescedFyiItem {
     pub bot_id: String,
+    pub bot_display_name: String,
+    pub display_title: String,
     pub normalized_title: String,
     pub detail: String,
     pub occurrences: u32,
@@ -111,6 +114,12 @@ impl FyiCoalescer {
         } else {
             self.items.push(CoalescedFyiItem {
                 bot_id: notice.bot_id,
+                bot_display_name: notice.bot_display_name,
+                display_title: notice
+                    .title
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" "),
                 normalized_title: title,
                 detail: notice.detail,
                 occurrences: 1,
@@ -169,7 +178,7 @@ fn render_summary(items: &[CoalescedFyiItem]) -> String {
         if !out.is_empty() {
             out.push('\n');
         }
-        let (b, t, d) = (&i.bot_id, &i.normalized_title, &i.detail);
+        let (b, t, d) = (&i.bot_display_name, &i.display_title, &i.detail);
         let sep = if d.is_empty() { "" } else { ": " };
         let c = (i.occurrences > 1).then(|| format!(" (x{})", i.occurrences));
         out.push_str(&format!("[{b}] {t}{}{sep}{d}", c.as_deref().unwrap_or("")));

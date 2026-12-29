@@ -351,15 +351,17 @@ pub(super) fn retire_draft(
             [sid.as_str()],
         )?;
     }
-    if let Some((rev,cleared)) = db.query_row(
-        "UPDATE session_drafts SET updated_at_ms=?1,revision=revision+1,writer_window_id='' WHERE session_id=?2
-         RETURNING revision,text='' AND coalesce(stashed_text,'')='' AND attachments_json='[]' AND queued_messages_json='[]'",
-        params![now_ms as i64, sid.as_str()], |r|Ok((r.get::<_,i64>(0)?,r.get::<_,bool>(1)?))).optional()? {
+    if let Some((rev,cleared,writer_window_id)) = db.query_row(
+        "UPDATE session_drafts SET updated_at_ms=?1,revision=revision+1,
+         writer_window_id=CASE WHEN ?3 AND (text<>'' OR coalesce(stashed_text,'')<>'' OR attachments_json<>'[]')
+         THEN writer_window_id ELSE '' END WHERE session_id=?2
+         RETURNING revision,text='' AND coalesce(stashed_text,'')='' AND attachments_json='[]' AND queued_messages_json='[]',writer_window_id",
+        params![now_ms as i64, sid.as_str(),retire_queued_item_id.is_some()], |r|Ok((r.get::<_,i64>(0)?,r.get::<_,bool>(1)?,r.get::<_,String>(2)?))).optional()? {
         let revision = safe(rev as u64)?;
         let updated_at_ms = safe(now_ms)?;
         streams::emit(db, &StreamTopic::SessionTimeline{session_id:sid.clone()}, |seq|
             StreamPayload::SessionDelta{delta:StreamDeltaEvent::SessionDraftUpdated{
-                session_id:sid.clone(),seq,revision,writer_window_id:String::new(),updated_at_ms,cleared
+                session_id:sid.clone(),seq,revision,writer_window_id,updated_at_ms,cleared
             }})?;
     }
     Ok(())

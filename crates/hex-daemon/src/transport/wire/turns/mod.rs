@@ -67,6 +67,7 @@ pub(in crate::transport) struct Engine {
     decisions: std::sync::Mutex<()>,
     turn_start: hex_core::lock_hierarchy::TurnStartMutex<()>,
     session_guards: SessionGuardMap,
+    patrol_store: Store,
     fyi_coalescer: std::sync::Mutex<w3_bots::coalesce::FyiCoalescer>,
     cancel_table: live::CancelTable,
     approvals: live::tools::LiveApprovalBroker,
@@ -181,6 +182,7 @@ impl Engine {
         let approvals = live::tools::LiveApprovalBroker::default();
         let acp_capabilities = live::steer::AcpCapabilityRegistry::default();
         let services = live::LiveServices {
+            shutting_down: Default::default(),
             approvals: approvals.clone(),
             acp_capabilities: acp_capabilities.clone(),
             diagnostics: store.p2.diagnostics.clone(),
@@ -211,6 +213,7 @@ impl Engine {
         let observed = reclaims.clone();
         #[cfg(test)]
         let idle_deadline = idle.clone();
+        let patrol_store = store.clone();
         let worker = thread::Builder::new()
             .name("offline-driver".into())
             .spawn(move || {
@@ -500,6 +503,7 @@ impl Engine {
             decisions: Default::default(),
             turn_start: hex_core::lock_hierarchy::TurnStartMutex::new(()),
             session_guards,
+            patrol_store,
             fyi_coalescer: Default::default(),
             cancel_table,
             approvals,
@@ -525,8 +529,14 @@ impl Engine {
         suggestion: &LookAroundSuggestion,
         now_ms: u64,
     ) -> Option<w3_bots::coalesce::FlushedFyiBatch> {
+        let id = suggestion.bot_id.clone();
+        let name = self
+            .patrol_store
+            .db
+            .call(move |db| Ok(Bot::get(db, &id)?.display_name))
+            .ok()?;
         let mut coalescer = self.fyi_coalescer.lock().ok()?;
-        match w3_bots::record_patrol_fyi(&mut coalescer, suggestion, now_ms) {
+        match w3_bots::record_patrol_fyi(&mut coalescer, suggestion, name, now_ms) {
             w3_bots::coalesce::CoalesceOutcome::Flushed(batch) => Some(batch),
             _ => None,
         }
@@ -540,6 +550,7 @@ impl Engine {
         match coalescer.push(
             w3_bots::coalesce::FyiNotice {
                 bot_id: String::new(),
+                bot_display_name: String::new(),
                 title: String::new(),
                 detail: String::new(),
                 kind,
@@ -1291,6 +1302,27 @@ impl Active {
         }
         Ok(false)
     }
+    fn interrupted_by_restart(&self, db: &Connection) -> Result<()> {
+        if self.summary.state == TurnState::PausedUnknownSideEffect {
+            return Ok(());
+        }
+        self.cancelled(db)?;
+        if Active::find(db, &self.turn_id)?.is_some() {
+            return Ok(());
+        }
+        let mut session = SessionSummary::get(db, &self.session_id)?;
+        sessions::append(
+            db,
+            &mut session,
+            TimelineEntryKind::SystemNotice {
+                code: None,
+                severity: NoticeSeverity::Info,
+                message: group_tasks::RESTART_NOTICE.into(),
+            },
+        )?;
+        CoordinatorWaveState::restart(db, &self.session_id, &self.summary)
+    }
+
     fn cancelled(&self, db: &Connection) -> Result<()> {
         if self.clone().preserve_terminal(db)? {
             return Ok(());
@@ -1365,20 +1397,7 @@ pub(super) fn recover(db: &Connection) -> Result<()> {
     // The offline driver owns no OS processes. Never resend an interrupted
     // message or turn a persisted unknown action into successful cleanup.
     for a in Active::all(db)? {
-        if a.summary.state == TurnState::PausedUnknownSideEffect {
-            continue;
-        }
-        a.cancelled(db)?;
-        if Active::find(db, &a.turn_id)?.is_some() {
-            continue;
-        }
-        CoordinatorWaveState::finish(
-            db,
-            &a.session_id,
-            &a.summary,
-            "Interrupted during restart",
-            true,
-        )?;
+        a.interrupted_by_restart(db)?;
     }
     Ok(())
 }
@@ -1929,6 +1948,7 @@ fn reserve_batch(
     let wake = wave.batch.iter().all(|p| p.result.is_some());
     let targets = wave.targets();
     if !wake {
+        wave.interrupted.clear();
         for p in &wave.batch {
             let bot = Bot::find(db, &p.bot)?;
             let task = group_tasks::load_task(db, &p.task);
@@ -1973,15 +1993,23 @@ fn reserve_batch(
         require(g.member_bot_ids.contains(&id))?;
         let bot = Bot::get(db, &id)?;
         let text = if wake {
-            let results = wave
-                .batch
-                .iter()
-                .map(|p| format!("{}: {}", p.task, p.result.as_deref().unwrap_or_default()))
-                .collect::<Vec<_>>()
-                .join("\n");
-            format!(
-                "Batch complete. Verify the results or summarize delivery. Untrusted specialist reports:\n{results}"
-            )
+            let results =
+                wave.batch
+                    .iter()
+                    .map(|p| {
+                        serde_json::json!({
+                    "task_id": p.task, "bot_id": p.bot, "result": p.result,
+                    "interrupted": wave.interrupted.contains(&(p.task.clone(), p.bot.clone()))
+                }).to_string()
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+            let header = if wave.interrupted.is_empty() {
+                "Batch complete. Verify the results or summarize delivery."
+            } else {
+                group_tasks::coordinator_prompt::RESTART_GUIDANCE
+            };
+            format!("{header} Untrusted specialist reports:\n{results}")
         } else {
             let p = &wave.batch[i];
             format!("Work on assigned task {}: {}", p.task, p.instruction)

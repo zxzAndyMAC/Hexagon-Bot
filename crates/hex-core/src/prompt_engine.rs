@@ -20,7 +20,7 @@ const PLACEHOLDER_SOULS: &[&str] = &[
 ];
 const UNBOUND_RUNTIME_INFO: &str = "<runtime_info>\nHost: Hexagon desktop application.\nMode: Unbound read-only chat without a bound workspace. Do not fabricate files, repository state, or tool results. Answer directly and concisely.\n</runtime_info>";
 const BOUND_RUNTIME_INFO: &str = "<runtime_info>\nHost: Hexagon desktop application.\nMode: Bound workspace engineering session. Respect host permission boundaries and report verified results accurately.\n</runtime_info>";
-const ADE_TOOLS_GUIDANCE: &str = "## Host Tools\nADE MCP tools are mounted for this workspace session. Use them only when relevant and respect host approval boundaries.";
+const ADE_TOOLS_GUIDANCE: &str = "## Host Tools\nADE MCP tools are mounted for this workspace session. Use them only when relevant and respect host approval boundaries. For structured choices, call ask_question when available. Never claim a questionnaire was sent unless the tool confirmed it.";
 
 /// Returns `true` for blank souls, known placeholders, or `# <title>` + 7-locale template bodies.
 #[must_use]

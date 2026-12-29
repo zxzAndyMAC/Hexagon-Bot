@@ -209,6 +209,54 @@ fn same_root(actual: &Value, expected: &Path) -> bool {
 }
 
 impl NativeBinding {
+    /// Normalize only system aliases. Resolving the suffix here could hide a workspace symlink.
+    pub fn workspace_path(path: &Path) -> std::borrow::Cow<'_, Path> {
+        #[cfg(target_os = "macos")]
+        if (path.starts_with("/tmp") || path.starts_with("/var"))
+            && let Ok(tail) = path.strip_prefix("/")
+        {
+            return Path::new("/private").join(tail).into();
+        }
+        path.into()
+    }
+
+    pub const COMMAND_KEYS: &'static str = "command cmd CommandLine commandLine command_line";
+    pub fn status_probe(cmd: &str) -> bool {
+        let args: Vec<_> = cmd.split_ascii_whitespace().collect();
+        matches!(
+            args.as_slice(),
+            ["git" | "/usr/bin/git", "status" | "diff"]
+                | ["git" | "/usr/bin/git", "status", "--short" | "-s"]
+                | ["git" | "/usr/bin/git", "diff", "--stat"]
+                | ["git" | "/usr/bin/git", "-C", _, "status" | "diff"]
+                | ["git" | "/usr/bin/git", "-C", _, "status", "--short" | "-s"]
+        ) && cmd
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b" ./_-".contains(&b))
+    }
+
+    pub const PATH_KEYS: &'static str = "file_path path file Path FilePath filePath directory Directory TargetFile AbsolutePath targetFile target_file absolutePath absolute_path DirectoryPath SearchPath SearchDirectory";
+    /// Only the cached top-level Codex item carries a source enum. ACP uses source as a path.
+    pub fn command_source(frame: &Value, item: &Value) -> bool {
+        std::ptr::eq(&frame["item"], item)
+            && frame["request"]["method"] == "item/commandExecution/requestApproval"
+            && item["id"].is_string()
+            && item["id"] == frame["request"]["params"]["itemId"]
+            && item["type"] == "commandExecution"
+            && matches!(
+                item["source"].as_str(),
+                Some("agent" | "userShell" | "unifiedExecStartup" | "unifiedExecInteraction")
+            )
+    }
+
+    pub fn permission_path(read: &Value) -> &Value {
+        if read.is_string() {
+            read
+        } else {
+            &read["path"]["path"]
+        }
+    }
+
     /// The only extensible permission here is a bounded set of explicit read paths.
     pub fn permission_reads(v: &Value) -> Option<&[Value]> {
         let empty = |x: &Value| x.is_null() || x.as_array().is_some_and(Vec::is_empty);
@@ -224,10 +272,25 @@ impl NativeBinding {
             || !(net["enabled"].is_null() || net["enabled"] == false)
             || !keys(fs, &["read", "write", "entries", "globScanMaxDepth"])
             || !empty(&fs["write"])
-            || !empty(&fs["entries"])
             || !fs["globScanMaxDepth"].is_null()
         {
             return None;
+        }
+        if !empty(&fs["entries"]) {
+            let entries = fs["entries"].as_array()?;
+            return (empty(&fs["read"])
+                && entries.len() <= 64
+                && entries.iter().all(|entry| {
+                    let path = &entry["path"];
+                    keys(entry, &["access", "path"])
+                        && entry["access"] == "read"
+                        && keys(path, &["type", "path"])
+                        && path["type"] == "path"
+                        && path["path"]
+                            .as_str()
+                            .is_some_and(|s| Path::new(s).is_absolute())
+                }))
+            .then_some(entries.as_slice());
         }
         if fs["read"].is_null() {
             return Some(&[]);
@@ -251,7 +314,10 @@ impl NativeBinding {
                 || actions.as_array().is_some_and(|a| {
                     !a.is_empty()
                         && a.iter().all(|x| {
-                            matches!(x["type"].as_str(), Some("read" | "listFiles" | "search"))
+                            matches!(
+                                x["type"].as_str(),
+                                Some("read" | "listFiles" | "search" | "unknown")
+                            )
                         })
                 })
         })
@@ -490,10 +556,17 @@ impl<H: NativeHost> Run<'_, H> {
     }
 
     fn path_reason(&self, value: &Value) -> Option<AcpRejectionReason> {
+        self.path_reason_in(value, value)
+    }
+
+    fn path_reason_in(&self, frame: &Value, value: &Value) -> Option<AcpRejectionReason> {
         use AcpRejectionReason::*;
         match value {
-            Value::Array(xs) => xs.iter().find_map(|x| self.path_reason(x)),
+            Value::Array(xs) => xs.iter().find_map(|x| self.path_reason_in(frame, x)),
             Value::Object(obj) => obj.iter().find_map(|(key, x)| {
+                if key == "source" && NativeBinding::command_source(frame, value) {
+                    return None;
+                }
                 let target = NativeBinding::PATH_KEYS
                     .split_ascii_whitespace()
                     .chain([
@@ -522,7 +595,7 @@ impl<H: NativeHost> Run<'_, H> {
                         });
                     }
                 }
-                self.path_reason(x)
+                self.path_reason_in(frame, x)
             }),
             _ => None,
         }

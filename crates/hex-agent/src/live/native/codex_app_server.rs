@@ -312,12 +312,13 @@ impl<H: NativeHost> Run<'_, H> {
                     } else {
                         item["type"].as_str() == Some("fileChange")
                     };
-                    let floor = if !is_cmd {
-                        Risk::WorkspaceWrite
-                    } else if no_escalation && NativeBinding::readonly_actions(p, &item) {
-                        Risk::ReadOnlyProbe
-                    } else {
-                        Risk::CommandExec
+                    // A valid hint only sets a floor. The host proves every read or raises the risk.
+                    let floor = match (is_cmd, no_escalation) {
+                        (false, _) => Risk::WorkspaceWrite,
+                        (true, true) if NativeBinding::readonly_actions(p, &item) => {
+                            Risk::ReadOnlyProbe
+                        }
+                        _ => Risk::CommandExec,
                     };
                     if p["threadId"] == self.id
                         && p["turnId"] == active

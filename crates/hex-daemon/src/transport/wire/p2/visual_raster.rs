@@ -85,21 +85,30 @@ impl<'a> Raster<'a> {
         }
     }
 
+    fn dot(&mut self, center: Point, radius: f64) {
+        let (cx, cy) = (center.0.round() as i32, center.1.round() as i32);
+        let r = radius.ceil() as i32;
+        for y in -r..=r {
+            for x in -r..=r {
+                if f64::from(x * x + y * y) <= radius * radius {
+                    self.paint(cx + x, cy + y, ORANGE, 1.0);
+                }
+            }
+        }
+    }
+
     // Walk the major axis only. A diagonal never scans its whole bounding box.
     fn line(&mut self, a: Point, b: Point) {
         let (dx, dy) = (b.0 - a.0, b.1 - a.1);
         let length = dx.hypot(dy).max(1.0);
         let steps = dx.abs().max(dy.abs()).ceil().max(1.0) as i32;
+        let horizontal = dx.abs() >= dy.abs();
         for i in 0..=steps {
             let t = f64::from(i) / f64::from(steps);
             let x = (a.0 + t * dx).round() as i32;
             let y = (a.1 + t * dy).round() as i32;
             for j in -3..=3 {
-                let (u, v) = if dx.abs() >= dy.abs() {
-                    (x, y + j)
-                } else {
-                    (x + j, y)
-                };
+                let (u, v) = if horizontal { (x, y + j) } else { (x + j, y) };
                 let dist = if a == b {
                     f64::from(j).abs()
                 } else {
@@ -130,12 +139,9 @@ impl<'a> Raster<'a> {
                 for i in 0..5 {
                     if bits & (16 >> i) != 0 {
                         for k in 0..4 {
-                            self.paint(
-                                x + offset + i * 2 + k % 2,
-                                y + 2 + j as i32 * 2 + k / 2,
-                                [255; 3],
-                                1.0,
-                            );
+                            let col = x + offset + i * 2 + k % 2;
+                            let row = y + 2 + j as i32 * 2 + k / 2;
+                            self.paint(col, row, [255; 3], 1.0);
                         }
                     }
                 }
@@ -154,17 +160,22 @@ pub(super) fn compose(
     let png = crate::assets::Sips::edit_png(shot.host_png(), |bmp, w, h| {
         let mut raster = Raster::open(bmp, w, h)?;
         size = [w, h];
-        let point = |&(x, y): &(u16, u16)| {
-            (
-                f64::from(x) * f64::from(w - 1) / 1000.0,
-                f64::from(y) * f64::from(h - 1) / 1000.0,
-            )
-        };
+        let pixel = |p: u16, size: u32| f64::from(p) * f64::from(size - 1) / 1000.0;
+        let point = |&(x, y): &(u16, u16)| (pixel(x, w), pixel(y, h));
         for stroke in strokes {
             let points = &stroke.points;
             valid(!points.is_empty() && points.iter().all(|&(x, y)| x <= 1000 && y <= 1000))?;
             let a = point(&points[0]);
             let b = point(&points[points.len() - 1]);
+            let (mut min, mut max) = (a, a);
+            for (x, y) in points.iter().map(point) {
+                min = (min.0.min(x), min.1.min(y));
+                max = (max.0.max(x), max.1.max(y));
+            }
+            if (max.0 - min.0).hypot(max.1 - min.1) < 2.0 {
+                raster.dot(((max.0 + min.0) / 2.0, (max.1 + min.1) / 2.0), 6.0);
+                continue;
+            }
             match stroke.kind {
                 h::BrushKind::Rectangle => raster.rect(a, b),
                 h::BrushKind::Arrow => {
@@ -174,7 +185,6 @@ pub(super) fn compose(
                         raster.line(b, (b.0 + 14.0 * t.cos(), b.1 + 14.0 * t.sin()));
                     }
                 }
-                _ if points.len() == 1 => raster.line((a.0 - 2.0, a.1), (a.0 + 2.0, a.1)),
                 _ => {
                     for pair in points.windows(2) {
                         raster.line(point(&pair[0]), point(&pair[1]));
@@ -197,10 +207,8 @@ pub(super) fn compose(
                     && y < f64::from(h),
             )?;
             let start = (x.max(0.0), y.max(0.0));
-            raster.rect(
-                start,
-                (right.min(f64::from(w - 1)), bottom.min(f64::from(h - 1))),
-            );
+            let end = (right.min(f64::from(w - 1)), bottom.min(f64::from(h - 1)));
+            raster.rect(start, end);
             labels.push((start.0 as usize, start.1 as usize));
         }
         for (i, (x, y)) in labels.into_iter().enumerate() {
@@ -209,4 +217,23 @@ pub(super) fn compose(
         Ok(())
     })?;
     Ok((Arc::new(shot.annotated_png(png).map_err(map)?), size))
+}
+
+#[test]
+fn inv_d57_visual_01_clipped_and_short_strokes() {
+    let mut data = vec![0; 32 * 32 * 4];
+    let mut r = Raster {
+        data: &mut data,
+        stride: 128,
+        step: 4,
+        w: 32,
+        h: 32,
+        bottom_up: true,
+    };
+    for (x, y) in [(0, 0), (31, 31), (15, 15)] {
+        r.dot((x as f64, y as f64), 6.0);
+        assert_eq!(r.pixel(x, y), &[22, 115, 249, 255]);
+    }
+    assert_eq!(&r.pixel(15, 21)[..3], &ORANGE);
+    assert_eq!(&r.pixel(15, 22)[..3], &[0; 3]);
 }

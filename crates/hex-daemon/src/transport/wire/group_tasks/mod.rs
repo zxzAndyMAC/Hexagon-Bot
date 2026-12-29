@@ -926,6 +926,8 @@ pub(super) fn answer(db: &Connection, c: C, caller: Option<&w3_work::files::Root
     })
 }
 
+pub(super) const RESTART_NOTICE: &str = "Interrupted during daemon restart.";
+
 // Only the daemon writes these rows. A job and the state that consumes it commit together.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct PendingDelegation {
@@ -948,6 +950,9 @@ pub(super) struct CoordinatorWaveState {
     pub round: u8,
     pub delegated: u8,
     pub batch: Vec<PendingDelegation>,
+    // The batch is cleared before the waking lead's prompt is rendered.
+    #[serde(default)]
+    pub interrupted: Vec<(GroupTaskId, BotId)>,
     pub job: Option<String>,
     pub halted: bool,
 }
@@ -966,6 +971,7 @@ impl CoordinatorWaveState {
             round: 0,
             delegated: 0,
             batch: vec![],
+            interrupted: vec![],
             job: None,
             halted: false,
         }
@@ -1021,6 +1027,19 @@ impl CoordinatorWaveState {
         result: &str,
         failed: bool,
     ) -> Result<()> {
+        Self::settle(db, sid, t, result, failed, false)
+    }
+    pub(super) fn restart(db: &Connection, sid: &SessionId, t: &TurnSummary) -> Result<()> {
+        Self::settle(db, sid, t, RESTART_NOTICE, true, true)
+    }
+    fn settle(
+        db: &Connection,
+        sid: &SessionId,
+        t: &TurnSummary,
+        result: &str,
+        failed: bool,
+        interrupted: bool,
+    ) -> Result<()> {
         let Some(mut w) = Self::find(db, sid)? else {
             return Ok(());
         };
@@ -1042,25 +1061,36 @@ impl CoordinatorWaveState {
             return Ok(());
         };
         let mut body = coordinator_prompt::clean(result, 720);
-        if failed || body.is_empty() {
-            body = if failed {
-                "Specialist turn failed."
+        if failed {
+            body = if body.is_empty() {
+                "Specialist turn failed.".into()
             } else {
-                "Specialist turn completed."
-            }
-            .into();
+                format!("Specialist turn failed. Cause: {body}")
+            };
+        } else if body.is_empty() {
+            body = "Specialist turn completed.".into();
         }
-        if let Ok(task) = load_task(db, &p.task)
-            && task.session_id.as_ref() == Some(sid)
-            && task.group_id == w.group
-            && task.linked_turn_id.as_ref() == Some(&t.turn_id)
-            && let Some(bot) = Bot::find(db, &p.bot)?
-            && core_tasks::check_comment_quota(task.comment_count as usize).is_ok()
-        {
-            if core_tasks::validate_comment_body(&body, &hex_core::SecretRedactor::new()).is_err() {
-                body = "Result withheld by privacy policy.".into();
+        if core_tasks::validate_comment_body(&body, &hex_core::SecretRedactor::new()).is_err() {
+            body = "Result withheld by privacy policy.".into();
+        }
+        if let Some(task) = p.assignment(db, sid, &w.group)? {
+            if failed && task.status == GroupTaskStatus::InProgress {
+                wait_for_reassignment(db, &task)?;
             }
-            mutations::comment(db, &p.task, body.clone(), &bot)?;
+            if interrupted
+                && matches!(
+                    task.status,
+                    GroupTaskStatus::InProgress | GroupTaskStatus::Waiting
+                )
+            {
+                w.interrupted.push((p.task.clone(), p.bot.clone()));
+            }
+            if (!failed || task.status == GroupTaskStatus::InProgress)
+                && let Some(bot) = Bot::find(db, &p.bot)?
+                && core_tasks::check_comment_quota(task.comment_count as usize).is_ok()
+            {
+                mutations::comment(db, &p.task, body.clone(), &bot)?;
+            }
         }
         p.result = Some(body);
         if w.batch.iter().all(|p| p.result.is_some()) {
@@ -1071,25 +1101,81 @@ impl CoordinatorWaveState {
         }
     }
     pub(super) fn cancel(db: &Connection, sid: &SessionId) -> Result<()> {
+        if let Some(w) = Self::find(db, sid)? {
+            let active = turns::active(db, sid)?;
+            for p in w.batch.iter().filter(|p| p.result.is_none()) {
+                if let Some(task) = p.assignment(db, sid, &w.group)?
+                    && task.status == GroupTaskStatus::InProgress
+                    && let Some(t) = active.iter().find(|t| {
+                        Some(&t.turn_id) == p.turn.as_ref() && t.bot_id == p.bot
+                    })
+                    && t.state != TurnState::PausedUnknownSideEffect
+                    && !db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM live_grants WHERE turn=? AND phase='draining')",
+                        [t.turn_id.as_str()], |r| r.get::<_, bool>(0),
+                    )?
+                {
+                    wait_for_reassignment(db, &task)?;
+                }
+            }
+        }
         turns::outbox::cancel_session_jobs(db, sid.as_str(), now()?.get())
             .map_err(|_| Error::Stopped)?;
         Self::remove(db, sid)
     }
 }
 
+impl PendingDelegation {
+    fn assignment(
+        &self,
+        db: &Connection,
+        sid: &SessionId,
+        group: &GroupId,
+    ) -> Result<Option<GroupTask>> {
+        let task = match load_task(db, &self.task) {
+            Ok(task) => task,
+            Err(Error::Rpc(ErrorCode::NotFound)) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        Ok((task.session_id.as_ref() == Some(sid)
+            && &task.group_id == group
+            && task.owner_bot_id.as_ref() == Some(&self.bot)
+            && self.turn.is_some()
+            && task.linked_turn_id == self.turn)
+            .then_some(task))
+    }
+}
+
+fn wait_for_reassignment(db: &Connection, task: &GroupTask) -> Result<()> {
+    set_assignment(db, task, None, None)
+}
+
 pub(super) fn link(db: &Connection, id: &GroupTaskId, turn: &TurnId, lead: &BotId) -> Result<()> {
     let task = load_task(db, id)?;
+    set_assignment(db, &task, Some(turn), Some(&Bot::get(db, lead)?))
+}
+
+fn set_assignment(
+    db: &Connection,
+    task: &GroupTask,
+    turn: Option<&TurnId>,
+    author: Option<&Bot>,
+) -> Result<()> {
     mutations::apply(
         db,
         C::UpdateGroupTask {
-            task_id: id.clone(),
+            task_id: task.task_id.clone(),
             expected_rev: task.rev,
             title: None,
             done_means: None,
-            status: Some(GroupTaskStatus::InProgress),
+            status: if turn.is_some() {
+                Some(GroupTaskStatus::InProgress)
+            } else {
+                Some(GroupTaskStatus::Waiting)
+            },
             priority: None,
             owner_bot_id: None,
-            linked_turn_id: Some(OptionalStringPatch::Set {
+            linked_turn_id: turn.map(|turn| OptionalStringPatch::Set {
                 value: turn.to_string(),
             }),
             linked_rel_paths: None,
@@ -1097,7 +1183,7 @@ pub(super) fn link(db: &Connection, id: &GroupTaskId, turn: &TurnId, lead: &BotI
             host_approval_receipt_id: None,
         },
         &hex_core::PrivacyShield::absent(),
-        Some(&Bot::get(db, lead)?),
+        author,
     )?;
     Ok(())
 }
@@ -1118,6 +1204,7 @@ mod coordination_limits {
             round: 0,
             delegated: 0,
             batch: vec![],
+            interrupted: vec![],
             job: None,
             halted: false,
         };

@@ -86,6 +86,23 @@ pub(super) fn query(k: &Kernel, s: &Session, q: Q) -> Result<R> {
     }
 }
 
+fn executable_error(err: crate::pty::ExecVerifyError) -> Error {
+    use crate::pty::ExecVerifyError::*;
+    Error::Public(
+        ErrorCode::ValidationFailed,
+        match err {
+            Missing => "Executable file does not exist at the specified path.",
+            NonCanonicalOrSymlink => {
+                "Use a canonical absolute executable path without symbolic links."
+            }
+            Permissions => {
+                "Check executable file permissions and ensure it is not group or world writable."
+            }
+            DigestMismatch => "Executable SHA-256 digest does not match.",
+        },
+    )
+}
+
 pub(super) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
     k.gate.application(s)?;
     match c {
@@ -95,11 +112,7 @@ pub(super) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
                 .map_err(|_| invalid("Enter a valid CLI display name."))?;
             let (_, sha) =
                 verify_executable_sha256(&manifest.bin_path, manifest.bin_sha256.as_ref())
-                    .map_err(|_| {
-                        invalid(
-                            "Check the absolute executable path, permissions and SHA-256 digest.",
-                        )
-                    })?;
+                    .map_err(executable_error)?;
             manifest.bin_sha256 = Some(sha.to_hex().into());
             validate_protocol_manifest(&manifest, sha)?;
             manifest.updated_at_ms = now()?;
@@ -180,7 +193,8 @@ fn switch_to_cli(
             ErrorCode::ValidationFailed,
             "Save the CLI manifest to pin its executable first.",
         ))?;
-        let (_, sha) = verify_executable_sha256(&m.bin_path, Some(expected))?;
+        let (_, sha) =
+            verify_executable_sha256(&m.bin_path, Some(expected)).map_err(executable_error)?;
         (
             build_tier0_cli_spec(&m, sha, nid.as_deref(), &root)?,
             None,

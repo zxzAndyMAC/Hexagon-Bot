@@ -151,7 +151,7 @@ fn patrol_observes_missing_project_rules_and_dispatch_only_posts_a_notice() -> T
     let NeedsYouDetail::LookAroundSuggestion { suggestion } = entry.detail else {
         return Err("suggestion".into());
     };
-    assert!(suggestion.evidence_summary.contains("rules"));
+    assert_eq!(suggestion.evidence_summary, "所选项目尚未保存规则。");
     let dispatch = |target_session_id| C::DispatchLookAroundSuggestion {
         suggestion_id: suggestion.suggestion_id.clone(),
         target_session_id,
@@ -171,7 +171,7 @@ fn patrol_observes_missing_project_rules_and_dispatch_only_posts_a_notice() -> T
     let snapshot = p.load(&session_id)?;
     assert_eq!(snapshot.summary.workspace, workspace);
     assert!(
-        matches!(&snapshot.entries[..],[TimelineEntry{kind:TimelineEntryKind::SystemNotice{message,..},..}] if message.contains("rules"))
+        matches!(&snapshot.entries[..],[TimelineEntry{kind:TimelineEntryKind::SystemNotice{message,..},..}] if message == "检查项目规则 — 所选项目尚未保存规则。")
     );
     assert_eq!(p.call(dispatch(None))?, Err(ErrorCode::Conflict));
     assert!(inbox(&mut p)?.is_empty());

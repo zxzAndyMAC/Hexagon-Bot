@@ -1952,8 +1952,17 @@ EOF\n\
 test \"$(tail -n 1 pelican-smoke.html)\" = '</html>' && rg -q '<svg ' pelican-smoke.html";
     let loop9b_zsh = format!("/bin/zsh -lc '{}'", loop9b_inner.replace('\'', "'\\''"));
 
-    let positives: [(&str, &str); 11] = [
+    let positives: [(&str, &str); 13] = [
         ("p01_loop9b_zsh", loop9b_zsh.as_str()),
+        // Under D57 a literal rg pattern is a read. Its redirected counterpart still needs L1 approval.
+        (
+            "p02_write",
+            "rg -q '</html>' pelican-smoke.html > verify-2.txt",
+        ),
+        (
+            "p03_write",
+            "rg -q 'http://www.w3.org/2000/svg' pelican-smoke.html > verify-3.txt",
+        ),
         ("p02_rg_close_tag", "rg -q '</html>' pelican-smoke.html"),
         (
             "p03_rg_xmlns",
@@ -2150,7 +2159,8 @@ test \"$(tail -n 1 pelican-smoke.html)\" = '</html>' && rg -q '<svg ' pelican-sm
     let turn = send_msg(&mut c, &sid, "run d73 compound verify suite")?;
 
     let mut seen = Vec::new();
-    for &(id, _) in &positives {
+    let read = |id: &str| matches!(id, "p02_rg_close_tag" | "p03_rg_xmlns");
+    for &(id, _) in positives.iter().filter(|(id, _)| !read(id)) {
         let (aid, entry, tool_name, target, req_receipt) = wait_approval(&mut c, &sid, &seen)?;
         assert_eq!(tool_name, "native_command", "case {id}");
         assert!(req_receipt, "case {id} must require host receipt");
@@ -2182,17 +2192,32 @@ test \"$(tail -n 1 pelican-smoke.html)\" = '</html>' && rg -q '<svg ' pelican-sm
 
     let snap = wait_snapshot_settled(&mut c, &sid)?;
     let runs = approved_shell_runs(&home, &sid, &turn, &seen)?;
-    assert_eq!(runs.len(), positives.len());
+    assert_eq!(runs.len(), 11);
+    let mut runs = runs.into_iter();
     let mut expected = String::new();
     let log = fs::read_to_string(home.join("native-exits.jsonl"))?;
     assert_eq!(log.lines().count(), positives.len());
-    for (index, (((id, cmd), run), row)) in
-        positives.into_iter().zip(runs).zip(log.lines()).enumerate()
-    {
+    for (index, ((id, cmd), row)) in positives.into_iter().zip(log.lines()).enumerate() {
         let (key, command, exit_code, output): (String, String, i32, String) =
             serde_json::from_str(row)?;
         assert_eq!(key, format!("cmd-{index}"));
         assert_eq!(command, cmd, "case {id}");
+        if read(id) {
+            assert!(
+                exit_code == 0
+                    || (exit_code == 127
+                        && (output.trim().ends_with(": rg: command not found")
+                            || output.trim().ends_with(": command not found: rg")
+                            || output.trim().ends_with(": rg: not found"))),
+                "{id} {output}"
+            );
+            expected.push_str(&format!(
+                "{id}={},",
+                if exit_code == 0 { "ok" } else { "err" }
+            ));
+            continue;
+        }
+        let run = runs.next().ok_or("missing approval")?;
         let outcome = match (run.status, exit_code) {
             (ToolExecutionStatus::Committed, 0) => "ok",
             (ToolExecutionStatus::Failed, 127) => {
@@ -2254,8 +2279,7 @@ test \"$(tail -n 1 pelican-smoke.html)\" = '</html>' && rg -q '<svg ' pelican-sm
         .filter(|e| matches!(e.detail, NeedsYouDetail::ToolApproval { .. }))
         .count();
     assert_eq!(
-        approval_count,
-        positives.len(),
+        approval_count, 11,
         "all 6 negative groups must fail closed with 0 popups"
     );
     d.stop()
