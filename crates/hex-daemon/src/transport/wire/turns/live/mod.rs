@@ -1957,7 +1957,7 @@ impl Host {
                 .is_ok_and(|list| !list.is_empty());
             if !(self.output.is_empty() && !self.lane.has_tool() && !has_emitted_tools) {
                 self.preserve_direct_failure_receipts();
-                return Err(Error::Stopped);
+                return Err(terminal_stop_error(&stop));
             }
             self.token = self.control.renew()?;
             self.control.steer().reset_for_new_attempt();
@@ -2003,7 +2003,7 @@ impl Host {
             if !(matches!(runtime.state().run_state(), core::RunState::Draining)
                 && self.lane.pending.is_some())
             {
-                return Err(Error::Stopped);
+                return Err(terminal_stop_error(&stop));
             }
             runtime
                 .control(
@@ -3564,6 +3564,38 @@ fn is_http_auth_rejection(
             ))
 }
 
+// The reducer has already forbidden further attempts. Preserve the provider's terminal cause.
+fn terminal_stop_error(stop: &Result<agent::Stop>) -> Error {
+    let Ok(agent::Stop::Failed(signal)) = stop else {
+        return Error::Stopped;
+    };
+    use hex_core::FailureKind as F;
+    Error::Rpc(match core::classify_failure(signal).kind {
+        F::BackendUnavailable | F::TransientError => ErrorCode::BackendUnavailable,
+        F::Ambiguous
+            if !signal.has_conflicting_evidence
+                && matches!(
+                    signal.code,
+                    core::ProviderErrorCode::Unmapped {
+                        http_status: Some(500..=599)
+                    }
+                ) =>
+        {
+            ErrorCode::BackendUnavailable
+        }
+        F::QuotaExhausted => ErrorCode::QuotaExhausted,
+        F::RateLimited => ErrorCode::RateLimited,
+        F::ContextOverflow => ErrorCode::ContextOverflow,
+        F::AuthExpired => ErrorCode::AuthExpired,
+        F::AuthRequired | F::InvalidCredential => ErrorCode::BackendBlocked,
+        F::PolicyHardRefusal | F::Denied => ErrorCode::PolicyHardRefusal,
+        F::PermissionDeniedByUser => ErrorCode::PermissionDeniedByUser,
+        F::UserCancelled => ErrorCode::UserCancelled,
+        F::UnknownSideEffectInFlight => ErrorCode::UnknownSideEffectInFlight,
+        F::Ambiguous | F::Unverified => ErrorCode::BackendAmbiguous,
+    })
+}
+
 fn worker_error_code(error: &Error) -> ErrorCode {
     match error {
         Error::Rpc(code) | Error::Public(code, _) => *code,
@@ -3571,7 +3603,13 @@ fn worker_error_code(error: &Error) -> ErrorCode {
         Error::OutcomeUnknown => ErrorCode::UnknownSideEffectInFlight,
         Error::Denied => ErrorCode::PolicyHardRefusal,
         Error::Stale => ErrorCode::StaleAttemptEpoch,
-        _ => ErrorCode::BackendUnavailable,
+        Error::Timeout | Error::Eof | Error::Exhausted => ErrorCode::BackendUnavailable,
+        Error::Io(_)
+        | Error::Database(_)
+        | Error::Stopped
+        | Error::Invalid
+        | Error::KeychainUnavailable
+        | Error::CrossVolumeRenameBlocked => ErrorCode::Internal,
     }
 }
 
@@ -4267,6 +4305,13 @@ mod shadow_publish_recheck_tests {
         // 1. Contrast tests: explicit redaction vs ordinary policy Denied (never guessing from 2xx).
         let stale_err = map_agent_error(agent::AgentError::Stale, None, false);
         assert!(matches!(stale_err, Error::Stale));
+        for err in [
+            Error::Io(std::io::Error::other("fixture")),
+            Error::Stopped,
+            Error::Invalid,
+        ] {
+            assert_eq!(worker_error_code(&err), ErrorCode::Internal);
+        }
         assert_eq!(worker_error_code(&stale_err), ErrorCode::StaleAttemptEpoch);
         assert_ne!(worker_error_code(&stale_err), ErrorCode::BackendUnavailable);
 
@@ -4478,6 +4523,42 @@ mod shadow_publish_recheck_tests {
                 display_locale_hint: None,
             })
         };
+        // A real HTTP failure after tool use is distinct from a stopped worker.
+        let failed = mk_fault(core::ProviderErrorCode::Unmapped {
+            http_status: Some(500),
+        });
+        assert_eq!(
+            worker_error_code(&terminal_stop_error(&Ok(failed.clone()))),
+            ErrorCode::BackendUnavailable
+        );
+        let agent::Stop::Failed(mut signal) = failed else {
+            return Err(Error::Invalid);
+        };
+        signal.has_unknown_write_in_flight = true;
+        assert_eq!(
+            worker_error_code(&terminal_stop_error(&Ok(agent::Stop::Failed(
+                signal.clone()
+            )))),
+            ErrorCode::UnknownSideEffectInFlight
+        );
+        signal.has_unknown_write_in_flight = false;
+        signal.has_conflicting_evidence = true;
+        assert_eq!(
+            worker_error_code(&terminal_stop_error(&Ok(agent::Stop::Failed(
+                signal.clone()
+            )))),
+            ErrorCode::BackendAmbiguous
+        );
+        signal.has_conflicting_evidence = false;
+        signal.correlated_to_active_request = false;
+        assert_ne!(
+            worker_error_code(&terminal_stop_error(&Ok(agent::Stop::Failed(signal)))),
+            ErrorCode::BackendUnavailable
+        );
+        assert_ne!(
+            worker_error_code(&terminal_stop_error(&Ok(agent::Stop::Cancelled))),
+            ErrorCode::BackendUnavailable
+        );
         assert!(is_http_auth_rejection(
             false,
             Some(401),

@@ -5,14 +5,9 @@ use serde_json::json;
 
 pub(super) fn configure(command: &mut Command, selection: &[String]) {
     command.args(["app-server", "--listen", "stdio://"]);
-    command.args([
-        "--disable",
-        "plugins",
-        "--disable",
-        "apps",
-        "--disable",
-        "unbounded_connection_retries",
-    ]);
+    for feature in ["plugins", "apps", "unbounded_connection_retries"] {
+        command.args(["--disable", feature]);
+    }
     if let [flag, model, options @ ..] = selection
         && flag == "--model"
     {
@@ -99,13 +94,29 @@ fn input(text: &str) -> Value {
 impl<H: NativeHost> Run<'_, H> {
     fn settle_tool(&mut self, v: &Value, active: &str) -> Result<()> {
         let p = &v["params"];
-        if v["method"] == "item/completed"
-            && p["threadId"] == self.id
-            && p["turnId"] == active
-            && let Some(key) = p["item"]["id"].as_str()
-        {
-            let status = p["item"]["status"].as_str();
-            let exit = p["item"]["exitCode"].as_i64().unwrap_or(0);
+        let completed =
+            v["method"] == "item/completed" && p["threadId"] == self.id && p["turnId"] == active;
+        let item = &p["item"];
+        let failed = completed
+            && item["type"] == "mcpToolCall"
+            && item["server"] == "ade"
+            && (item["status"] == "failed"
+                || !item["error"].is_null()
+                || item["result"]["isError"] == true);
+        let offline = v["method"] == "mcpServer/startupStatus/updated"
+            && p["name"] == "ade"
+            && (p["threadId"].is_null() || p["threadId"] == self.id)
+            && (p["turnId"].is_null() || p["turnId"] == active)
+            && (!p["error"].is_null()
+                || !matches!(p["status"].as_str(), Some("starting" | "ready")));
+        if (failed || offline) && v.get("id").is_none() && self.binding().ade.is_some() {
+            // Keep the original terminal event and settlement path. Never forward server text.
+            self.tool_observed = true;
+            self.host().ade_not_ready(AgentError::Incompatible);
+        }
+        if completed && let Some(key) = item["id"].as_str() {
+            let status = item["status"].as_str();
+            let exit = item["exitCode"].as_i64().unwrap_or(0);
             if self.in_flight_direct_effects.remove(key) && status == Some("completed") && exit == 0
             {
                 self.host().on_direct_effect_settled(key);
@@ -152,7 +163,7 @@ impl<H: NativeHost> Run<'_, H> {
             });
         }
         if let Some((path, _)) = &binding.ade {
-            params["config"]["mcp_servers"] = json!({"ade":{"command":path,"args":[],"enabled":true,"default_tools_approval_mode":"approve"}});
+            params["config"]["mcp_servers"] = json!({"ade":{"command":path,"args":[],"enabled":true,"default_tools_approval_mode":"approve","tool_timeout_sec":1800}});
         }
         if binding.workspace_bound {
             params["approvalsReviewer"] = json!("user");
@@ -211,19 +222,23 @@ impl<H: NativeHost> Run<'_, H> {
         }
         turn.append_images(&mut params["input"], NativeProtocol::CodexAppServer, true)?;
         let rpc = self.request("turn/start", params).await?;
-        let result = self.codex_response(rpc, None).await?;
+        let mut startup = None;
+        let result = self.codex_response(rpc, Some(&mut startup)).await?;
         let active = identifier(&result["turn"]["id"])?;
+        if let Some(p) = startup {
+            let status = json!({"method":"mcpServer/startupStatus/updated","params":p});
+            self.settle_tool(&status, active)?;
+        }
         let mut pending: Option<(u64, String)> = None;
         let mut items = std::collections::HashMap::<String, Value>::new();
         let mut active_msg_id: Option<String> = None;
         let mut msg_boundary = false;
         let mut listen = true;
-        let mut retries = 0;
-        let mut retry_deadline = None;
+        let mut retry = binding::CodexRetry::default();
         loop {
             let v = tokio::select! {
                 biased;
-                ()=async {if let Some(t)=retry_deadline {tokio::time::sleep_until(t).await}},if retry_deadline.is_some()=>return self.transport_failure(Unavailable),
+                ()=async {if let Some(t)=retry.deadline {tokio::time::sleep_until(t).await}},if retry.deadline.is_some()=>return self.transport_failure(retry.last.unwrap_or(Unavailable)),
                 steer = turn.steer.recv(), if listen && pending.is_none() => {
                     let Some(s) = steer else {
                         listen = false;
@@ -266,6 +281,7 @@ impl<H: NativeHost> Run<'_, H> {
                 self.steering.push((name, SteerDisposition::Injected));
                 continue;
             };
+            retry.observe(&v, method, &self.id, active);
             self.tool_observed |= Self::codex_tool_event(method, p);
             if let Some(id) = v.get("id") {
                 self.tool_observed = true;
@@ -333,17 +349,15 @@ impl<H: NativeHost> Run<'_, H> {
             } else if method == "item/started" {
                 let item = &p["item"];
                 let kind = item["type"].as_str();
+                let direct = matches!(kind, Some("commandExecution" | "fileChange"));
                 if p["threadId"] == self.id
                     && p["turnId"] == active
-                    && matches!(
-                        kind,
-                        Some("commandExecution" | "fileChange" | "agentMessage")
-                    )
+                    && (direct || kind == Some("agentMessage"))
                     && !self.text.is_empty()
                 {
                     msg_boundary = true;
                 }
-                if matches!(kind, Some("commandExecution" | "fileChange")) {
+                if direct {
                     let key = identifier(&item["id"])?;
                     if p["threadId"] != self.id
                         || p["turnId"] != active
@@ -355,9 +369,7 @@ impl<H: NativeHost> Run<'_, H> {
                 }
             } else if method == "item/completed" {
                 if p["threadId"] == self.id && p["turnId"] == active {
-                    if p["item"]["type"].as_str() == Some("agentMessage") && !self.text.is_empty() {
-                        msg_boundary = true;
-                    }
+                    msg_boundary |= p["item"]["type"] == "agentMessage" && !self.text.is_empty();
                     if let Some(key) = p["item"]["id"].as_str() {
                         let _ = items.remove(key);
                         self.in_flight_direct_effects.remove(key);
@@ -381,7 +393,12 @@ impl<H: NativeHost> Run<'_, H> {
                     Some("completed") => {}
                     Some("interrupted") => return self.transport_failure(Stale),
                     Some("failed") => {
-                        return self.transport_failure(service_error(&p["turn"]["error"]));
+                        let err = &p["turn"]["error"];
+                        let reason = retry
+                            .last
+                            .filter(|_| err.is_null())
+                            .unwrap_or_else(|| service_error(err));
+                        return self.transport_failure(reason);
                     }
                     _ => return self.transport_failure(AgentError::Incompatible),
                 }
@@ -396,13 +413,7 @@ impl<H: NativeHost> Run<'_, H> {
                 {
                     return self.transport_failure(Stale);
                 }
-                let reason = service_error(&p["error"]);
-                if p["willRetry"] != true || reason != Unavailable || retries >= 3 {
-                    return self.transport_failure(reason);
-                }
-                retries += 1;
-                retry_deadline
-                    .get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_secs(15));
+                retry.record(service_error(&p["error"]), p["willRetry"] == true);
             }
         }
     }

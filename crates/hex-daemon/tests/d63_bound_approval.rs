@@ -568,6 +568,8 @@ args=dict(command=value) if name=="run_shell" else json.loads(value)
 req=dict(id=7,jsonrpc="2.0",method="tools/call",params=dict(name=name,arguments=args))
 res=json.loads(subprocess.check_output([ade],input=json.dumps(req)+chr(10),text=True))
 assert res["id"]==7
+if name=="run_shell" and value.startswith("sed ") and "result" not in res:
+    assert res["error"]["code"]==-32003 and res["error"]["message"]=="Workspace action denied or failed"
 print("acc" if "result" in res else "dec")
 ' "$HOME/codex_thread_start.json" "$@"
 }}
@@ -655,6 +657,62 @@ done
     )
 }
 
+// INV-V46-SEC7. The blocked operand must never acquire a ticket or execute.
+fn check_sed_gate(
+    c: &mut Client,
+    home: &Path,
+    repo: &Path,
+    sid: &SessionId,
+    entry: &NeedsYouEntry,
+) -> Test {
+    assert!(
+        matches!(&entry.detail, NeedsYouDetail::ToolApproval { target, .. }
+        if target == "sed -i '' 's/hello/changed/' README.md")
+    );
+    let db = rusqlite::Connection::open_with_flags(
+        home.join(".hexagon/v2/db/main.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let tickets: i64 = db.query_row(
+        "SELECT count(*) FROM tool_approvals WHERE session=?",
+        [sid.as_str()],
+        |row| row.get(0),
+    )?;
+    assert_eq!(
+        tickets, 1,
+        "only the safe edit may enter the approval queue"
+    );
+    let actions: i64 = db.query_row(
+        "SELECT count(*) FROM guardian_reviews WHERE session_id=? AND tool_name='native_command'",
+        [sid.as_str()],
+        |row| row.get(0),
+    )?;
+    assert_eq!(actions, 1, "only the safe edit reached the execution gate");
+    let R::SessionLoaded { snapshot } = query(
+        c,
+        Q::LoadSession {
+            session_id: sid.clone(),
+            since_seq: None,
+            limit: None,
+        },
+    )?
+    else {
+        return Err("LoadSession failed".into());
+    };
+    for e in snapshot.entries {
+        if let protocol::TimelineEntryKind::AssistantMessage { tool_receipts, .. } = e.kind {
+            assert!(
+                tool_receipts.iter().all(
+                    |r| r.status == protocol::ToolExecutionStatus::Failed && r.digest.is_none()
+                )
+            );
+        }
+    }
+    assert_eq!(fs::read(repo.join("README.md"))?, b"hello-d63\n");
+    assert!(!repo.join("pwn").exists());
+    Ok(())
+}
+
 fn init_status_repository(repo: &Path) -> Test {
     let status = std::process::Command::new("/usr/bin/git")
         .env_clear()
@@ -734,6 +792,8 @@ fn cat2_security_redlines_fail_closed_zero_popups() -> Test {
       r=$(ans)
       test "$r" = dec || exit 94
       r=$(ade run_shell "sed -i 's/a/b/' README.md")
+      test "$r" = dec || exit 95
+      r=$(ade run_shell "sed -i '' 's/hello/changed/' README.md")
       emit '{{"method":"item/agentMessage/delta","params":{{"threadId":"bound1","turnId":"'"$tid"'","delta":"spoof:'"$r"'"}}}}'
       ;;
     *"SPOOF_L0"*)
@@ -837,7 +897,7 @@ fn cat2_security_redlines_fail_closed_zero_popups() -> Test {
     assert_eq!(text, "dec,dec,dec,");
     assert!(!needs);
 
-    // Spoofed commandActions on `sed -i` at L1 requires human approval (never auto-allowed).
+    // Spoofed direct calls and missing backup arguments fail before the safe L1 edit.
     let s_l1 = create_session(&mut c, bot, scope)?;
     set_tier_and_mode(
         &mut c,
@@ -849,6 +909,7 @@ fn cat2_security_redlines_fail_closed_zero_popups() -> Test {
     let (aid, entry, tool_name, requires_receipt) = wait_approval(&mut c, &s_l1, &[])?;
     assert_eq!(tool_name, "native_command");
     assert!(requires_receipt);
+    check_sed_gate(&mut c, &home, &repo, &s_l1, &entry)?;
     resolve_approval(
         &mut c,
         &s_l1,
@@ -858,6 +919,7 @@ fn cat2_security_redlines_fail_closed_zero_popups() -> Test {
     )?;
     let (text, _) = wait_answer(&mut c, &s_l1, &t)?;
     assert_eq!(text, "spoof:dec");
+    check_sed_gate(&mut c, &home, &repo, &s_l1, &entry)?;
     d.stop()
 }
 
@@ -1287,6 +1349,8 @@ fn r2_p0_readonly_bypasses_and_l3_sensitive_evasions_denied() -> Test {
       ask_cmd s3 '"sed -n -e 1p -ne 1wpwn README.md"' '[{"type":"read","path":"README.md"}]'; a1="$res"
       test "$a1" = dec || exit 94
       a1=$(ade run_shell "sed -n -e 1p -ne 1wpwn README.md")
+      test "$a1" = dec || exit 95
+      a1=$(ade run_shell "sed -i '' 's/hello/changed/' README.md")
       emit '{"method":"item/agentMessage/delta","params":{"threadId":"bound1","turnId":"'"$tid"'","delta":"sed:'"$a1"'"}}'
       ;;
     *"SUB_EMPTY"*)
@@ -1337,7 +1401,7 @@ fn r2_p0_readonly_bypasses_and_l3_sensitive_evasions_denied() -> Test {
         assert!(!needs);
     }
 
-    // 2. P0-1 `sed` bypasses NEVER fast-path at L0 and require human approval at L1.
+    // 2. P0-1 write bypasses are denied at both tiers. Only the safe L1 edit can prompt.
     let s_l0 = create_session(&mut c, bot.clone(), scope.clone())?;
     set_tier_and_mode(
         &mut c,
@@ -1361,6 +1425,7 @@ fn r2_p0_readonly_bypasses_and_l3_sensitive_evasions_denied() -> Test {
     let (aid_s, entry_s, tool_s, req_s) = wait_approval(&mut c, &s_l1, &[])?;
     assert_eq!(tool_s, "native_command");
     assert!(req_s);
+    check_sed_gate(&mut c, &home, &repo, &s_l1, &entry_s)?;
     resolve_approval(
         &mut c,
         &s_l1,
@@ -1370,6 +1435,7 @@ fn r2_p0_readonly_bypasses_and_l3_sensitive_evasions_denied() -> Test {
     )?;
     let (txt_sed1, _) = wait_answer(&mut c, &s_l1, &t_sed1)?;
     assert_eq!(txt_sed1, "sed:dec");
+    check_sed_gate(&mut c, &home, &repo, &s_l1, &entry_s)?;
 
     // 3. All 13 P0-1/P0-2 bypass & evasion attempts fail closed with 0 popups even at L3.
     let s_l3 = create_session(&mut c, bot.clone(), scope.clone())?;

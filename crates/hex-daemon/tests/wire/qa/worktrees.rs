@@ -315,7 +315,8 @@ fn qa_scm_is_not_a_directory_grant() -> Test {
     fs::remove_dir(&main)?;
     fs::rename(&moved, &main)?;
     git(&path, &["switch", "-q", "-c", "manual"])?;
-    assert_eq!(d.client()?.call(switch(&id))?, Err(ErrorCode::Unauthorized));
+    // INV-V46-GIT-01. An authorized checkout with branch drift is a conflict.
+    assert_eq!(d.client()?.call(switch(&id))?, Err(ErrorCode::Conflict));
     assert_eq!(branch(&path)?, "manual");
     git(&path, &["switch", "-q", "qa-review"])?;
     // Delegated hook review may inspect the hook inventory, never

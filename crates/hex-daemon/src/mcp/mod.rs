@@ -1549,6 +1549,15 @@ pub fn run_ade_mcp_stdio_bridge() -> Result<()> {
     if !valid(&sock) || !valid(&token) {
         return Err(Error::Invalid);
     }
+    // read_until and write_all already retry Interrupted with their progress intact.
+    fn flush(writer: &mut impl Write) -> std::io::Result<()> {
+        loop {
+            match writer.flush() {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                result => return result,
+            }
+        }
+    }
     let stream = UnixStream::connect(&sock).map_err(|_| Error::Denied)?;
     if !getpeereid(&stream).is_ok_and(|(uid, _)| uid == geteuid()) {
         return Err(Error::Denied);
@@ -1581,7 +1590,7 @@ pub fn run_ade_mcp_stdio_bridge() -> Result<()> {
             .write_all(outbound.as_bytes())
             .map_err(|_| Error::Eof)?;
         sock_writer.write_all(b"\n").map_err(|_| Error::Eof)?;
-        sock_writer.flush().map_err(|_| Error::Eof)?;
+        flush(&mut sock_writer).map_err(|_| Error::Eof)?;
 
         if serde_json::from_str::<Value>(&outbound).is_ok_and(|v| v.get("id").is_none()) {
             continue;
@@ -1593,13 +1602,14 @@ pub fn run_ade_mcp_stdio_bridge() -> Result<()> {
             .read_until(b'\n', &mut resp_buf)
             .map_err(|_| Error::Eof)?;
         if rn == 0 {
-            break;
+            // The host may already have committed the request. Never reconnect and replay.
+            return Err(Error::Eof);
         }
         if resp_buf.len() > limit || !resp_buf.ends_with(b"\n") {
             return Err(Error::Invalid);
         }
         stdout.write_all(&resp_buf)?;
-        stdout.flush()?;
+        flush(&mut stdout)?;
     }
     Ok(())
 }
@@ -1850,12 +1860,16 @@ pub(super) fn ade_accept_loop(
             let _ = stream.shutdown(Shutdown::Both);
             continue;
         }
-        let timeout = Some(Duration::from_secs(5));
-        let _ = (
-            stream.set_nonblocking(false),
-            stream.set_read_timeout(timeout),
-            stream.set_write_timeout(timeout),
-        );
+        if stream.set_nonblocking(false).is_err()
+            || stream
+                .set_read_timeout(Some(Duration::from_millis(250)))
+                .is_err()
+            || stream
+                .set_write_timeout(Some(Duration::from_secs(5)))
+                .is_err()
+        {
+            continue;
+        }
         let (Ok(sh), Ok(rs)) = (stream.try_clone(), stream.try_clone()) else {
             continue;
         };
@@ -2397,20 +2411,38 @@ impl ade_server::AdeMcpServer {
         mut reader: R,
         mut writer: W,
     ) -> Result<()> {
-        use std::io::{BufRead, Read};
+        use std::io::ErrorKind::{Interrupted, TimedOut, WouldBlock};
+        let limit = ade_server::MAX_ADE_MCP_LINE_BYTES;
+        let mut buf = Vec::new();
+        let mut started: Option<Instant> = None;
         while !self.is_revoked() {
-            let mut buf = Vec::new();
-            let n = reader
-                .by_ref()
-                .take((ade_server::MAX_ADE_MCP_LINE_BYTES + 2) as u64)
-                .read_until(b'\n', &mut buf)?;
-            if n == 0 {
+            // A successful read (even the newline) or EINTR must not extend a partial frame.
+            let chunk = reader.fill_buf();
+            if self.is_revoked() {
                 break;
             }
-            let line = match (
-                buf.len() <= ade_server::MAX_ADE_MCP_LINE_BYTES,
-                String::from_utf8(buf),
-            ) {
+            if started.is_some_and(|t| t.elapsed() >= Duration::from_secs(5)) {
+                return Err(Error::Timeout);
+            }
+            let chunk = match chunk {
+                Ok([]) => break,
+                Ok(bytes) => bytes,
+                Err(e) if matches!(e.kind(), WouldBlock | TimedOut | Interrupted) => continue,
+                Err(e) => return Err(e.into()),
+            };
+            started.get_or_insert_with(Instant::now);
+            let remaining = (limit + 2).saturating_sub(buf.len());
+            let chunk = &chunk[..chunk.len().min(remaining)];
+            let n = chunk
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(chunk.len(), |i| i + 1);
+            buf.extend_from_slice(&chunk[..n]);
+            reader.consume(n);
+            if buf.len() <= limit && !buf.ends_with(b"\n") {
+                continue;
+            }
+            let line = match (buf.len() <= limit, std::str::from_utf8(&buf)) {
                 (true, Ok(s)) => s,
                 _ => {
                     writeln!(
@@ -2429,6 +2461,8 @@ impl ade_server::AdeMcpServer {
                 writeln!(writer, "{reply}")?;
                 writer.flush()?;
             }
+            buf.clear();
+            started = None;
         }
         Ok(())
     }
@@ -2682,6 +2716,120 @@ for line in sys.stdin:
         assert!(keys.ids.lock().map_err(|_| Error::Stopped)?.is_empty());
         Ok(())
     }
+}
+
+#[test]
+fn inv_d57_frame_boundaries_and_interrupts() -> Result<()> {
+    use std::io::{BufReader, ErrorKind, Read};
+    struct Fragmented<'a> {
+        data: &'a [u8],
+        step: usize,
+    }
+    impl Read for Fragmented<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.step += 1;
+            match self.step {
+                1 => Err(ErrorKind::WouldBlock.into()),
+                2 => self.data.read(&mut buf[..1]),
+                3 => Err(ErrorKind::Interrupted.into()),
+                4 => Err(ErrorKind::TimedOut.into()),
+                _ => self.data.read(buf),
+            }
+        }
+    }
+    let temp = tempfile::tempdir()?;
+    let server = ade_server::AdeMcpServer::new_session_control(
+        Store::open(temp.path())?,
+        Uuid::now_v7().to_string().into(),
+        None,
+    )?;
+    let mut bytes = br#"{"jsonrpc":"2.0","id":8,"method":"tools/list"}"#.to_vec();
+    bytes.resize(ade_server::MAX_ADE_MCP_LINE_BYTES - 1, b' ');
+    bytes.push(b'\n');
+    for expected in [-32001, -32600] {
+        let mut out = Vec::new();
+        let reader = BufReader::new(Fragmented {
+            data: &bytes,
+            step: 0,
+        });
+        server.serve_stdio(reader, &mut out)?;
+        let reply: Value = serde_json::from_slice(&out).map_err(|_| Error::Invalid)?;
+        assert_eq!(reply["error"]["code"], expected);
+        bytes.insert(0, b' ');
+    }
+    Ok(())
+}
+
+#[test]
+fn inv_d57_02_uds_half_frames_and_idle_revocation() -> Result<()> {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::unix::net::UnixStream;
+    let temp = tempfile::tempdir()?;
+    let server = Arc::new(ade_server::AdeMcpServer::new_session_control(
+        Store::open(temp.path())?,
+        Uuid::now_v7().to_string().into(),
+        None,
+    )?);
+    let mut listener = server.bind_uds(temp.path())?;
+    let mut idle = UnixStream::connect(listener.socket_path())?;
+    idle.set_read_timeout(Some(Duration::from_secs(2)))?;
+    let frame = serde_json::json!({"jsonrpc":"2.0","method":"tools/list","id":42,
+        "params":{"_meta":{"auth_token":listener.auth_token()}}});
+    let line = format!("{frame}\n");
+    idle.write_all(&line.as_bytes()[..2])?;
+    thread::sleep(Duration::from_millis(350));
+    idle.write_all(&line.as_bytes()[2..])?;
+    idle.write_all(line.as_bytes())?;
+    let mut reader = BufReader::new(idle);
+    for _ in 0..2 {
+        let mut reply = String::new();
+        reader.read_line(&mut reply)?;
+        assert!(serde_json::from_str::<Value>(&reply).is_ok_and(|v| v["id"] == 42));
+    }
+    let mut silent = UnixStream::connect(listener.socket_path())?;
+    let mut drip = UnixStream::connect(listener.socket_path())?;
+    silent.set_read_timeout(Some(Duration::from_millis(5500)))?;
+    drip.set_read_timeout(Some(Duration::from_millis(100)))?;
+    let start = Instant::now();
+    silent.write_all(b"{")?;
+    drip.write_all(b"{")?;
+    let slow = thread::spawn(move || silent.read(&mut [0]).map(|n| (n, start.elapsed())));
+    loop {
+        match drip.read(&mut [0]) {
+            Ok(n) => {
+                assert_eq!(n, 0);
+                break;
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                assert!(start.elapsed() < Duration::from_millis(5500));
+                let _ = drip.write_all(b" ");
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let elapsed = start.elapsed();
+    let (n, silent_elapsed) = slow.join().map_err(|_| Error::Stopped)??;
+    assert_eq!(n, 0);
+    for duration in [silent_elapsed, elapsed] {
+        assert!((Duration::from_secs(5)..=Duration::from_millis(5500)).contains(&duration));
+    }
+    reader.get_mut().set_nonblocking(true)?;
+    assert_eq!(
+        reader.read(&mut [0]).err().map(|e| e.kind()),
+        Some(std::io::ErrorKind::WouldBlock)
+    );
+    reader.get_mut().set_nonblocking(false)?;
+    let start = Instant::now();
+    listener.revoke();
+    assert_eq!(reader.read(&mut [0])?, 0);
+    listener.shutdown()?;
+    assert!(start.elapsed() <= Duration::from_millis(500));
+    Ok(())
 }
 
 #[test]

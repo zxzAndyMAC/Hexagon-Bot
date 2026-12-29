@@ -534,7 +534,11 @@ impl NativeHost for NativeRun {
             self.policy.allow_shell,
             Some(&self.binding),
         )
-        .map_err(|_| Denied)?;
+        .map_err(|error| match error {
+            Error::Public(ErrorCode::PolicyHardRefusal, "CommandPolicyDenied") => Denied,
+            _ if request["toolCall"]["kind"] == "execute" => agent::AgentError::InvalidFrame,
+            _ => Denied,
+        })?;
         Ok((op.risk(), op.is_push_or_hook()))
     }
 

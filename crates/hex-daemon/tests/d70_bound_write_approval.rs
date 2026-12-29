@@ -919,7 +919,7 @@ fn check_seed_and_codex_isolation(http: bool) -> Test {
     assert!(path.starts_with(home.join(".local/bin")));
     assert_eq!(
         *config,
-        serde_json::json!({"mcp_servers":{"ade":{"command":path,"args":[],"enabled":true,"default_tools_approval_mode":"approve"}}})
+        serde_json::json!({"mcp_servers":{"ade":{"command":path,"args":[],"enabled":true,"default_tools_approval_mode":"approve","tool_timeout_sec":1800}}})
     );
     d.stop()
 }

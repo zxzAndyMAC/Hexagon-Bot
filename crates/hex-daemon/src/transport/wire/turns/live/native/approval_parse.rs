@@ -211,9 +211,24 @@ pub(super) fn recheck_read_paths(ps: &[String], root: &Root) -> Result<()> {
     ps.iter()
         .try_for_each(|p| require(validate_read_path(p, root, false)?.as_ref() == Some(p)))
 }
-pub(super) fn recheck_direct_paths(ps: &[String], root: &Root) -> Result<()> {
-    ps.iter()
-        .try_for_each(|p| validate_path(p, root, false).map(|_| ()))
+fn recheck_direct_paths(
+    paths: &[String],
+    root: &Root,
+    base: &Path,
+    links: &[agent::live::LinkedNativeRoot],
+    write: bool,
+) -> Result<()> {
+    for path in paths {
+        require(!path.is_empty())?;
+        let target = base.join(path);
+        let raw = target.to_str().ok_or(Error::Denied)?;
+        if links.iter().any(|l| target.starts_with(&l.root)) {
+            bound_path(raw, root, links, write, !write, false)?;
+        } else {
+            validate_path(raw, root, !write)?;
+        }
+    }
+    Ok(())
 }
 fn valid_acp_tool_name(name: &str) -> bool {
     (1..=128).contains(&name.len())
@@ -246,9 +261,8 @@ fn acp_meta(v: &Value, red: &Red) -> bool {
                     && obj_all(r, |k, t| match k {
                         "decision" | "mode" => true,
                         "trigger" => {
-                            t.as_object().is_some_and(|m| m.len() == 2)
-                                && text(&t["type"], 128)
-                                && text(&t["detail"], 4096)
+                            text(&t["type"], 128)
+                                && obj_all(t, |k, v| k == "type" || k == "detail" && text(v, 4096))
                         }
                         _ => false,
                     }))
@@ -331,23 +345,6 @@ fn literal_arguments(scan: &str) -> Vec<String> {
                     }
                 }
             }
-            [
-                (Command, cmd),
-                (Arg, flag),
-                (Arg, backup),
-                (Arg, expr),
-                (Arg, file),
-            ] if cmd == "sed"
-                && flag == "-i"
-                && backup.is_empty()
-                && !file.starts_with('-')
-                && expr
-                    .strip_prefix("s/")
-                    .and_then(|e| e.strip_suffix("//g"))
-                    .is_some_and(word) =>
-            {
-                literals.push(expr.clone());
-            }
             [(Command, cmd), (Arg, flag), (Arg, pattern), (Arg, file)]
                 if matches!(cmd.as_str(), "rg" | "grep")
                     && flag == "-q"
@@ -365,58 +362,192 @@ fn literal_arguments(scan: &str) -> Vec<String> {
     literals
 }
 
+// Accept a single static in-place sed invocation. Never exempt matching text in other positions.
+fn sed_file(args: &[String]) -> Result<&str> {
+    let mut it = args.iter().map(String::as_str).peekable();
+    let _ = it.next_if_eq(&"-E");
+    require(it.next() == Some("-i") && it.next() == Some(""))?;
+    let explicit = it.peek() == Some(&"-e");
+    loop {
+        if explicit {
+            require(it.next() == Some("-e"))?;
+        }
+        let expr = it.next().ok_or(Error::Denied)?;
+        require(!expr.chars().any(char::is_control) && !expr.contains(['\\', ';', '$', '\x60']))?;
+        let sub = if let Some(rest) = expr.strip_prefix('/') {
+            let (address, sub) = rest.split_once('/').ok_or(Error::Denied)?;
+            require(!address.is_empty())?;
+            sub
+        } else {
+            expr
+        };
+        let mut parts = sub.split('/');
+        require(
+            parts.next() == Some("s")
+                && parts.next().is_some_and(|s| !s.is_empty())
+                && parts.next().is_some()
+                && matches!(parts.next(), Some("" | "g"))
+                && parts.next().is_none(),
+        )?;
+        if !explicit || it.peek() != Some(&"-e") {
+            break;
+        }
+    }
+    let file = it.next().ok_or(Error::Denied)?;
+    require(
+        !file.is_empty() && !file.starts_with('-') && !file.contains('\'') && it.next().is_none(),
+    )?;
+    Ok(file)
+}
+
+// Re-quote static words so the shared extractor sees exactly one command at a time.
+fn inspection_paths(seg: &shell_lex::StaticBucketCommand) -> Option<Vec<String>> {
+    if !seg.env_assigns.is_empty() || !seg.redirects.is_empty() {
+        return None;
+    }
+    // tree accepts an attached output filename as well as a separate -o argument.
+    if seg.command.rsplit('/').next() == Some("tree")
+        && seg
+            .args
+            .iter()
+            .any(|a| a.starts_with('-') && !a.starts_with("--") && a.contains('o'))
+    {
+        return None;
+    }
+    let mut line = String::new();
+    for word in std::iter::once(&seg.command).chain(&seg.args) {
+        if word.contains('\'') {
+            return None;
+        }
+        line.push_str(" '");
+        line.push_str(word);
+        line.push('\'');
+    }
+    shell_risk::extract_readonly_inspection_paths(&line)
+}
+
 pub(super) fn recheck_direct_command_inner(
     cmd: &str,
     cwd: Option<&str>,
     root: &Root,
     links: &[agent::live::LinkedNativeRoot],
 ) -> Result<bool> {
-    let base = if let Some(c) = cwd {
-        check_cwd_path(c, root)?;
-        root.path().join(c)
-    } else {
-        root.path().to_owned()
-    };
+    use shell_lex::ShellTokenKind::{Arg, Command};
     let (hdr, docs) = unwrap_heredoc(cmd)?;
+    let segments = if links.is_empty() || !docs.is_empty() {
+        vec![]
+    } else {
+        shell_lex::lex_static_bucket_tokens(&hdr).unwrap_or_default()
+    };
+    let mut reads = segments.iter().map(|s| inspection_paths(s).is_some());
+    let write = segments.is_empty() || hdr.contains(['<', '>']) || !reads.clone().all(|r| r);
+    let (mut base, mut canon, mut sh) = check_cwd_path(cwd.unwrap_or("."), root, links, write)?;
     let (mut py, mut scan_buf) = (false, String::new());
     if !docs.is_empty() {
         let ds: Vec<&str> = docs.iter().map(|(d, _)| d.as_str()).collect();
         let p: shell_lex::HeredocPlan =
             shell_lex::validate_heredoc_write_sinks(&hdr, &ds).ok_or(Error::Denied)?;
-        recheck_direct_paths(&p.write_targets, root)?;
-        for rp in &p.read_paths {
-            validate_path(rp, root, true)?;
-        }
+        recheck_direct_paths(&p.write_targets, root, &base, links, true)?;
+        recheck_direct_paths(&p.read_paths, root, &base, links, false)?;
         (scan_buf, py) = (p.scan_header, p.has_inline_verifier);
     }
-    let scan = if docs.is_empty() { &hdr } else { &scan_buf };
+    let mut scan = if docs.is_empty() {
+        hdr.as_str()
+    } else {
+        &scan_buf
+    };
     let sens = shell_risk::has_sensitive_shell;
-    let cands = shell_risk::expand_command_candidates(scan).ok_or(Error::Denied)?;
-    let (canon, sh) = root_healthy(root)?;
     require(!sens(&hdr) && (!docs.is_empty() || !sens(cmd)))?;
+    // Only a leading static cd followed by && gives the next command a known directory.
+    if let Some(first) = segments.first().filter(|s| s.command == "cd") {
+        let [dir] = first.args.as_slice() else {
+            return Err(Error::Denied);
+        };
+        require(
+            !dir.is_empty()
+                && !dir.starts_with(['-', '~'])
+                && first.env_assigns.is_empty()
+                && first.redirects.is_empty(),
+        )?;
+        let dir = base.join(dir);
+        (base, canon, sh) = check_cwd_path(dir.to_str().ok_or(Error::Denied)?, root, links, true)?;
+        if segments.len() == 1 {
+            return Ok(false);
+        }
+        let (head, tail) = scan.split_once("&&").ok_or(Error::Denied)?;
+        require(shell_lex::lex_static_bucket_tokens(head).as_deref() == Some(&segments[..1]))?;
+        require(!tail.contains([';', '\n']) && !tail.contains("||"))?;
+        scan = tail;
+        let _ = reads.next();
+    }
+    let sed_scan;
+    if docs.is_empty() {
+        let commands = shell_lex::split_shell_commands(scan).ok_or(Error::Denied)?;
+        for (_, words) in &commands {
+            let Some((_, program)) = words.iter().find(|(kind, _)| *kind == Command) else {
+                continue;
+            };
+            let bin = program.rsplit('/').next().ok_or(Error::Denied)?;
+            let args: Vec<_> = words
+                .iter()
+                .filter(|(k, _)| *k == Arg)
+                .map(|(_, s)| s.as_str())
+                .collect();
+            match bin {
+                "python" | "python3" => require(!args.iter().any(|a| a.starts_with("-c")))?,
+                "node" | "perl" => require(
+                    !args
+                        .iter()
+                        .any(|a| a.starts_with("-e") || a.starts_with("--eval")),
+                )?,
+                "sed" if !shell_risk::is_safe_ro_sed_args(&args) => {
+                    let tokens = shell_lex::lex_static_bucket_tokens(scan).ok_or(Error::Denied)?;
+                    let [seg] = tokens.as_slice() else {
+                        return Err(Error::Denied);
+                    };
+                    require(
+                        seg.command == "sed"
+                            && seg.redirects.is_empty()
+                            && seg.env_assigns.is_empty()
+                            && !scan.contains(['<', '>']),
+                    )?;
+                    sed_scan = format!("sed '{}'", sed_file(&seg.args)?);
+                    scan = &sed_scan;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    let cands = shell_risk::expand_command_candidates(scan).ok_or(Error::Denied)?;
     let mut literals = None;
+    let mut readonly = false;
     for (kind, candidate) in cands {
-        if links
+        if kind == Command {
+            require(links.is_empty() || candidate != "cd")?;
+            readonly = reads.next().unwrap_or(false);
+        }
+        require(!env_path(&candidate))?;
+        if let Some(link) = links
             .iter()
-            .any(|l| Path::new(&candidate).starts_with(&l.root))
+            .find(|l| Path::new(&candidate).starts_with(&l.root))
         {
-            let read = kind == shell_lex::ShellTokenKind::Arg
-                && matches!(
-                    scan.split_ascii_whitespace().next(),
-                    Some("cat" | "head" | "tail" | "wc" | "ls")
-                )
-                && !scan.contains([';', '|', '&', '>', '<', '\n']);
-            bound_path(&candidate, root, links, !read, true, false)?;
+            require(!link.read_only || (kind == Arg && readonly))?;
+            check_link_path(Path::new(&candidate), link, kind == Arg)?;
             continue;
         }
-        if tools::check_shell_candidate(kind, &candidate, &base, &canon, &sh) {
+        let primary = (canon != root.path() && Path::new(&candidate).starts_with(root.path()))
+            .then(|| root_healthy(root))
+            .transpose()?;
+        let (canon, sh) = primary.as_ref().map_or((&canon, &sh), |(c, s)| (c, s));
+        if tools::check_shell_candidate(kind, &candidate, &base, canon, sh) {
             // The checked spelling must remain authoritative even for links inside the root.
             let path: std::path::PathBuf = base.join(&candidate).components().collect();
-            if let Ok(rel) = path.strip_prefix(&canon)
+            if let Ok(rel) = path.strip_prefix(canon)
                 && !rel.as_os_str().is_empty()
             {
                 let path = super::super::validate_safe_rel_path(
-                    &canon,
+                    canon,
                     rel.to_str().ok_or(Error::Denied)?,
                 )?;
                 require(
@@ -810,17 +941,14 @@ impl ParseCtx<'_> {
                 let cwd = str_any(inp, "cwd Cwd");
                 require(obj_all(inp, |k, v| match k {
                     "command" | "cmd" | "CommandLine" | "commandLine" | "command_line" => v == cmd,
-                    "RunPersistent"
-                    | "RequestedTerminalID"
+                    "RequestedTerminalID"
                     | "SandboxAllocationID"
-                    | "BypassSandbox"
                     | "cwd"
                     | "Cwd"
                     | "WaitMsBeforeAsync"
                     | "NotificationTimeoutSeconds"
                     | "timeout_ms"
                     | "SafeToAutoRun"
-                    | "IsDaemon"
                     | "Blocking"
                     | "toolSummary"
                     | "description"
@@ -829,14 +957,14 @@ impl ParseCtx<'_> {
                     {
                         true
                     }
-                    "RunPersistent" => v.is_boolean(),
-                    "RequestedTerminalID" | "SandboxAllocationID" => v
+                    "SandboxAllocationID" => v == "",
+                    "RequestedTerminalID" => v
                         .as_str()
                         .is_some_and(|s| s.len() <= 128 && s.bytes().all(|b| b.is_ascii_graphic())),
-                    "BypassSandbox" => v == false,
+                    "RunPersistent" | "BypassSandbox" | "IsDaemon" => v == false,
                     "cwd" | "Cwd" => v.is_string() && v.as_str() == cwd,
                     "WaitMsBeforeAsync" | "NotificationTimeoutSeconds" | "timeout_ms" => v.is_u64(),
-                    "SafeToAutoRun" | "IsDaemon" | "Blocking" => v.is_boolean(),
+                    "SafeToAutoRun" | "Blocking" => v.is_boolean(),
                     "toolSummary" | "description" | "Description" => v.is_string(),
                     _ => false,
                 }))?;
@@ -844,6 +972,7 @@ impl ParseCtx<'_> {
                     return Ok(read);
                 }
                 self.parse_cmd(cmd, cwd)
+                    .map_err(|_| Error::Public(ErrorCode::PolicyHardRefusal, "CommandPolicyDenied"))
             }
             _ => Err(Error::Denied),
         }
@@ -851,15 +980,19 @@ impl ParseCtx<'_> {
     fn parse_codex(&self, kind: &str, item: &Value, p: &Value) -> Result<Operation> {
         if kind == "commandExecution" {
             require(codex_hdr_ok(p))?;
-            let (pcwd, icwd) = (p["cwd"].as_str(), item["cwd"].as_str());
-            for c in [pcwd, icwd].into_iter().flatten() {
-                check_cwd_path(c, self.root)?;
+            let (pcwd, icwd) = (&p["cwd"], &item["cwd"]);
+            require([pcwd, icwd].iter().all(|v| v.is_null() || v.is_string()))?;
+            let (pcwd, icwd) = (pcwd.as_str(), icwd.as_str());
+            let cwd = pcwd.or(icwd);
+            let resolve = |c| check_cwd_path(c, self.root, self.linked_roots, false).map(|v| v.0);
+            let base = resolve(cwd.unwrap_or("."))?;
+            if let Some(other) = icwd.filter(|_| pcwd.is_some() && pcwd != icwd) {
+                require(resolve(other)? == base)?;
             }
             let pc = p["command"].as_str().filter(|s| !s.is_empty());
             let ic = item["command"].as_str().filter(|s| !s.is_empty());
             require(!(p["approvalId"].is_null() && pc.is_some() && ic.is_some() && pc != ic))?;
             let cmd = pc.or(ic).ok_or(Error::Denied)?;
-            let cwd = pcwd.or(icwd);
             if let Some(read) = self.git_status(cmd, cwd)? {
                 require(pc.is_none() || ic.is_none() || pc == ic)?;
                 return Ok(read);
@@ -877,9 +1010,9 @@ impl ParseCtx<'_> {
                 )?;
                 require(pc.is_none() || ic.is_none() || pc == ic)?;
             } else {
-                recheck_direct_command(cmd, cwd, self.root)?;
+                recheck_direct_command_inner(cmd, cwd, self.root, self.linked_roots)?;
             }
-            if let Some(paths) = self.codex_ro(cmd, pc, ic, p, item)? {
+            if let Some(paths) = self.codex_ro(cmd, pc, ic, p, item, &base)? {
                 return Ok(Operation::Read(paths));
             }
             require(!skill)?;
@@ -934,6 +1067,7 @@ impl ParseCtx<'_> {
         ic: Option<&str>,
         p: &Value,
         i: &Value,
+        base: &Path,
     ) -> Result<Option<Vec<String>>> {
         let ok_h = codex_hdr_ok(p)
             && c.len() <= MAX_CMD
@@ -950,16 +1084,37 @@ impl ParseCtx<'_> {
             return Ok(None);
         }
         let inner = shell_lex::unwrap_single_login_shell(c);
-        let Some(operands) = inner
+        let Some(segments) = inner
             .as_str()
-            .and_then(shell_risk::extract_readonly_inspection_paths)
+            .filter(|s| !s.contains(['<', '>']))
+            .and_then(shell_lex::lex_static_bucket_tokens)
         else {
             return Ok(None);
         };
+        let read = |raw: &str| {
+            require(!raw.is_empty() && !raw.starts_with('~') && !raw.contains(['$', '`']))?;
+            let target = base.join(raw);
+            bound_path(
+                target.to_str().ok_or(Error::Denied)?,
+                self.root,
+                self.linked_roots,
+                false,
+                true,
+                false,
+            )
+        };
         let mut paths = Vec::new();
-        for operand in operands {
-            self.red.inspect(&operand).map_err(|_| Error::Denied)?;
-            paths.extend(validate_read_path(&operand, self.root, true)?);
+        if base != self.root.path() {
+            paths.extend(read(".")?);
+        }
+        for seg in segments {
+            let Some(operands) = inspection_paths(&seg) else {
+                return Ok(None);
+            };
+            for operand in operands {
+                self.red.inspect(&operand).map_err(|_| Error::Denied)?;
+                paths.extend(read(&operand)?);
+            }
         }
         let skill = inner
             .as_str()
@@ -974,7 +1129,7 @@ impl ParseCtx<'_> {
             }
             declared = true;
             if !action["path"].is_null() && action["path"] != "" {
-                let path = validate_read_path(req_str(action, "path")?, self.root, true)?;
+                let path = read(req_str(action, "path")?)?;
                 if skill {
                     require(path.as_ref() == paths.first())?;
                 } else if let Some(path) = path {
@@ -1009,29 +1164,19 @@ impl ParseCtx<'_> {
             ] => *path,
             _ => return Ok(None),
         };
-        let base = cwd.unwrap_or(".");
-        check_cwd_path(base, self.root)?;
-        let dir = self.root.path().join(base).join(path);
-        if self.linked_roots.iter().any(|r| r.root == dir) {
-            bound_path(
-                dir.to_str().ok_or(Error::Denied)?,
-                self.root,
-                self.linked_roots,
-                false,
-                true,
-                false,
-            )?;
-            crate::scm::audit_wt_git_config(&dir)?;
-            return Ok(Some(Operation::Read(vec![
-                dir.to_string_lossy().into_owned(),
-            ])));
-        }
-        check_cwd_path(dir.to_str().ok_or(Error::Denied)?, self.root)?;
+        let (base, _, _) = check_cwd_path(cwd.unwrap_or("."), self.root, self.linked_roots, false)?;
+        let dir = base.join(path);
+        let (dir, owner, _) = check_cwd_path(
+            dir.to_str().ok_or(Error::Denied)?,
+            self.root,
+            self.linked_roots,
+            false,
+        )?;
         // Resolve the same nearest repository as Git without walking above the workspace.
         let dir = dir.canonicalize()?;
         let mut repo = dir.as_path();
         loop {
-            require(repo.starts_with(self.root.path()))?;
+            require(repo.starts_with(&owner))?;
             match repo.join(".git").symlink_metadata() {
                 Ok(_) => break,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -1041,7 +1186,12 @@ impl ParseCtx<'_> {
             }
         }
         crate::scm::audit_wt_git_config(repo)?;
-        Ok(Some(Operation::Read(vec![])))
+        let paths = if owner == self.root.path() {
+            vec![]
+        } else {
+            vec![dir.to_str().ok_or(Error::Denied)?.to_owned()]
+        };
+        Ok(Some(Operation::Read(paths)))
     }
 
     fn parse_cmd(&self, cmd: &str, cwd: Option<&str>) -> Result<Operation> {
@@ -1125,9 +1275,26 @@ fn parse_acp_read(
                 "Type" => v.is_null() || v.is_string(),
                 "FullPath" | "MatchPerLine" | "IsRegex" | "FixedStrings" | "CaseInsensitive"
                 | "AllowMultiline" => v.is_null() || v.is_boolean(),
-                "query" | "pattern" | "Query" | "Pattern" => v.is_string(),
-                "limit" | "offset" | "startLine" | "endLine" | "StartLine" | "EndLine"
-                | "ByteOffset" | "ByteCount" | "Limit" | "Offset" => v.is_u64(),
+                "Pattern" => v.is_null() || v.is_string(),
+                "StartLine" | "EndLine" | "ByteOffset" | "ContentOffset" => {
+                    v.is_null() || v.is_u64()
+                }
+                "ImageOptions" | "DocumentOptions" | "SpreadsheetOptions" | "VideoOptions"
+                | "AudioOptions" => {
+                    v.is_null()
+                        || obj_all(v, |key, value| match key {
+                            "StartPage" | "EndPage" | "MaxWidth" | "MaxHeight" | "SheetIndex"
+                            | "StartTimeMs" | "EndTimeMs" => {
+                                value.as_u64().is_some_and(|n| n <= u32::MAX as u64)
+                            }
+                            "Detail" => matches!(value.as_str(), Some("auto" | "low" | "high")),
+                            _ => false,
+                        })
+                }
+                "query" | "pattern" | "Query" => v.is_string(),
+                "limit" | "offset" | "startLine" | "endLine" | "ByteCount" | "Limit" | "Offset" => {
+                    v.is_u64()
+                }
                 "case_sensitive" | "recursive" | "CaseSensitive" | "Recursive" => v.is_boolean(),
                 _ => false,
             }
@@ -1247,9 +1414,24 @@ impl ParseCtx<'_> {
         Ok(Operation::Write(path, text, sha))
     }
 }
-fn check_cwd_path(c: &str, root: &Root) -> Result<()> {
-    let p = validate_path(c, root, true)?.map(|x| root.path().join(x));
-    require(p.as_deref().unwrap_or(root.path()).is_dir())
+fn check_cwd_path(
+    c: &str,
+    root: &Root,
+    links: &[agent::live::LinkedNativeRoot],
+    write: bool,
+) -> Result<(PathBuf, PathBuf, Shield)> {
+    let path = Path::new(c);
+    if let Some(link) = links.iter().find(|l| path.starts_with(&l.root)) {
+        root_healthy(root)?;
+        require(!write || !link.read_only)?;
+        let shield = check_link_path(path, link, true)?;
+        require(path.is_dir())?;
+        return Ok((path.to_owned(), link.root.clone(), shield));
+    }
+    let (canon, sh) = root_healthy(root)?;
+    let base = validate_path(c, root, true)?.map_or_else(|| canon.clone(), |p| canon.join(p));
+    require(base.is_dir())?;
+    Ok((base, canon, sh))
 }
 fn root_healthy(root: &Root) -> Result<(PathBuf, Shield)> {
     let sh = root.shield()?;
@@ -1260,38 +1442,34 @@ fn root_healthy(root: &Root) -> Result<(PathBuf, Shield)> {
 fn check_contained(joined: &Path, canon: &Path, sh: &Shield) -> Result<()> {
     require(tools::path_contained(joined, canon, sh, true))
 }
-pub(super) fn bound_path(
-    raw: &str,
-    root: &Root,
-    links: &[agent::live::LinkedNativeRoot],
-    write: bool,
-    dot: bool,
-    skill: bool,
-) -> Result<Option<String>> {
+fn env_path(path: &str) -> bool {
+    path.split(['/', '\\', '=']).any(|part| {
+        part.get(..4)
+            .is_some_and(|p| p.eq_ignore_ascii_case(".env"))
+    })
+}
+
+fn check_link_path(path: &Path, link: &agent::live::LinkedNativeRoot, dot: bool) -> Result<Shield> {
     use std::{
         fs::File,
         os::unix::fs::{MetadataExt, OpenOptionsExt},
     };
-    let path = Path::new(raw);
-    if let Some(link) = links.iter().find(|l| path.starts_with(&l.root)) {
-        require(!write || !link.read_only)?;
-        let fd = File::options()
-            .read(true)
-            .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
-            .open(&link.root)?;
-        let m = fd.metadata()?;
-        require((m.dev(), m.ino()) == link.identity && link.root.canonicalize()? == link.root)?;
-        let shield = crate::p2::shield(&fd)?;
-        let rel = path
-            .strip_prefix(&link.root)
-            .map_err(|_| Error::Denied)?
-            .to_str()
-            .ok_or(Error::Denied)?;
-        if rel.is_empty() {
-            require(dot && !write)?;
-            return Ok(Some(raw.into()));
-        }
-        require(!tools::is_protected_workspace_metadata_path(rel))?;
+    let fd = File::options()
+        .read(true)
+        .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
+        .open(&link.root)?;
+    let m = fd.metadata()?;
+    require((m.dev(), m.ino()) == link.identity && link.root.canonicalize()? == link.root)?;
+    let shield = crate::p2::shield(&fd)?;
+    let rel = path
+        .strip_prefix(&link.root)
+        .map_err(|_| Error::Denied)?
+        .to_str()
+        .ok_or(Error::Denied)?;
+    if rel.is_empty() {
+        require(dot)?;
+    } else {
+        require(!env_path(rel) && !tools::is_protected_workspace_metadata_path(rel))?;
         let target = super::super::validate_safe_rel_path(&link.root, rel)?;
         check_contained(&target, &link.root, &shield)?;
         require(
@@ -1301,14 +1479,27 @@ pub(super) fn bound_path(
         )?;
         tools::check_ancestors_and_file(&shield, rel, target.is_dir())
             .map_err(|_| Error::Denied)?;
+    }
+    Ok(shield)
+}
+pub(super) fn bound_path(
+    raw: &str,
+    root: &Root,
+    links: &[agent::live::LinkedNativeRoot],
+    write: bool,
+    dot: bool,
+    skill: bool,
+) -> Result<Option<String>> {
+    use std::os::unix::fs::MetadataExt;
+    let path = Path::new(raw);
+    if let Some(link) = links.iter().find(|l| path.starts_with(&l.root)) {
+        require(!write || !link.read_only)?;
+        check_link_path(path, link, dot && !write)?;
         return Ok(Some(raw.to_owned()));
     }
     if write {
-        let rel = path
-            .strip_prefix(root.path())
-            .unwrap_or(path)
-            .to_str()
-            .ok_or(Error::Denied)?;
+        let mapped = workspace_alias(raw, root)?;
+        let rel = skill_relative(&mapped, root)?;
         if skill && core::privacy_shield::is_safe_workspace_skill_path(rel, false) {
             root.check_skill_target(rel)?;
             return Ok(Some(rel.into()));
@@ -1329,12 +1520,20 @@ pub(super) fn bound_path(
     }
 }
 
+fn skill_relative<'a>(raw: &'a str, root: &Root) -> Result<&'a str> {
+    let rel = if Path::new(raw).is_absolute() {
+        raw.strip_prefix(root.path().to_str().ok_or(Error::Denied)?)
+            .and_then(|r| r.strip_prefix('/'))
+            .unwrap_or(raw)
+    } else {
+        raw
+    };
+    Ok(rel.strip_prefix("./").unwrap_or(rel))
+}
+
 fn validate_read_path(raw: &str, root: &Root, dot: bool) -> Result<Option<String>> {
-    let rel = Path::new(raw)
-        .strip_prefix(root.path())
-        .ok()
-        .and_then(Path::to_str)
-        .unwrap_or(raw);
+    let mapped = workspace_alias(raw, root)?;
+    let rel = skill_relative(&mapped, root)?;
     if core::privacy_shield::is_safe_workspace_skill_path(rel, false) {
         let (_, shield) = root_healthy(root)?;
         root.read_skill(rel, &shield).map_err(|_| Error::Denied)?;
@@ -1428,10 +1627,11 @@ mod d84_tests {
         let cmd = parse(
             "execute",
             "run_command",
-            json!({"commandLine":"ls","RunPersistent":false,"BypassSandbox":false,"RequestedTerminalID":"term","SandboxAllocationID":"id"}),
+            json!({"commandLine":"ls","RunPersistent":false,"BypassSandbox":false,"RequestedTerminalID":"term","SandboxAllocationID":""}),
         );
         assert!(op(&cmd).is_ok());
         for (key, v) in [
+            ("SandboxAllocationID", json!("id")),
             ("BypassSandbox", json!(true)),
             ("CommandLine", json!("rm x")),
             ("RunPersistent", json!(1)),
@@ -1494,6 +1694,216 @@ mod d84_tests {
             dir.clone(),
         )?;
         Ok((tmp, root))
+    }
+
+    #[test]
+    fn inv_v46_agy_command_and_read_fields() -> Result<()> {
+        let (_tmp, root) = fixture()?;
+        let run = |args: Value| {
+            let request = json!({"toolCall":{"kind":"execute","name":"run_command","rawInput":args,
+                "_meta":{"antigravity":{"autoReview":{"mode":"auto","decision":"allow","trigger":{"type":"command"}}}}}});
+            Operation::parse(&request, &root, &Red::new(), true, true)
+        };
+        for cmd in [
+            "sed -i '' '/白石/s/白石/红石/' 路书.txt",
+            "sed -E -i '' -e 's/白石//g' -e 's/红+/青/' 路书.txt",
+        ] {
+            assert!(matches!(
+                run(json!({"CommandLine":cmd,"SandboxAllocationID":"","IsDaemon":false})),
+                Ok(Operation::DirectCommand(..))
+            ));
+        }
+        for key in [
+            "RunPersistent",
+            "IsDaemon",
+            "BypassSandbox",
+            "ArtifactMetadata",
+        ] {
+            assert!(run(json!({"CommandLine":"pwd",(key):true})).is_err());
+        }
+        assert!(run(json!({"CommandLine":"pwd","SandboxAllocationID":"x"})).is_err());
+        for cmd in [
+            "sed -i '' 's/x/y/e' file",
+            "sed -i '' 's/x/y/w out' file",
+            "sed -i '' 's/x//g' .env",
+            "sed -i '' 's/x//g' .envlocal",
+            "sed -i '' 's/x//g' /outside",
+            "python3 -c 'print(1)'",
+            "sed -i '' 's/x/y/W out' file",
+            "sed -i '' '/x/r file' file",
+            "sed -i '' 's/x/y/;e' file",
+            "sed -i '' 's/x/$(pwd)/' file",
+            "node -e 'x'",
+            "perl -e 'x'",
+        ] {
+            assert!(run(json!({"CommandLine":cmd})).is_err(), "{cmd}");
+        }
+        let read = |input: Value| parse_acp_read(&input, &[], &root, true, &[]);
+        read(
+            json!({"Path":"路书.txt","ContentOffset":0,"Pattern":null,"StartLine":null,
+            "EndLine":null,"ByteOffset":null,"ImageOptions":{},"VideoOptions":null}),
+        )?;
+        for input in [
+            json!({"Path":"a","ArtifactMetadata":null}),
+            json!({"Path":"a","ImageOptions":{"path":"x"}}),
+        ] {
+            assert!(read(input).is_err());
+        }
+        let path = ".hexagon/skills/山泉便签/SKILL.md";
+        for raw in [
+            format!("./{path}"),
+            root.path()
+                .join(path)
+                .to_string_lossy()
+                .replacen("/private/tmp/", "/tmp/", 1),
+        ] {
+            assert_eq!(
+                bound_path(&raw, &root, &[], true, false, true)?.as_deref(),
+                Some(path)
+            );
+        }
+        assert!(bound_path(&format!("././{path}"), &root, &[], true, false, true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn inv_d57_03_codex_binds_each_inspection_and_cwd() -> Result<()> {
+        use std::os::unix::fs::{MetadataExt, symlink};
+        let (_main, root) = fixture()?;
+        let (_rw, rw) = fixture()?;
+        let (_ro, ro) = fixture()?;
+        let (_other, other) = fixture()?;
+        let link = |dir: &Root, read_only: bool| -> Result<_> {
+            let meta = dir.path().metadata()?;
+            Ok(agent::live::LinkedNativeRoot {
+                root: dir.path().to_owned(),
+                identity: (meta.dev(), meta.ino()),
+                alias: if read_only { "ro" } else { "rw" }.into(),
+                read_only,
+            })
+        };
+        let links = [link(&rw, false)?, link(&ro, true)?];
+        let red = Red::new();
+        let ctx = ParseCtx {
+            root: &root,
+            linked_roots: &links,
+            red: &red,
+            skill: false,
+            shell: true,
+        };
+        let parse = |cmd: &str, cwd: &Path, declared: &Path| {
+            let item = json!({"command":cmd,"cwd":cwd,
+                "commandActions":[{"type":"listFiles","path":declared}]});
+            ctx.parse_codex("commandExecution", &item, &item)
+        };
+        let dot = Path::new(".");
+        for dir in [root.path(), rw.path(), ro.path()] {
+            std::fs::create_dir(dir.join("src"))?;
+            symlink(other.path(), dir.join("escape"))?;
+            for cmd in [
+                "ls",
+                "/bin/ls -la",
+                "find",
+                "rg --files",
+                "tree",
+                "/usr/bin/stat",
+            ] {
+                for (base, target) in [(root.path(), dir), (dir, dot)] {
+                    let cmd = format!("{cmd} {}", target.display());
+                    assert!(
+                        matches!(parse(&cmd, base, target), Ok(Operation::Read(_))),
+                        "{cmd}"
+                    );
+                }
+            }
+            for cmd in ["ls | head", "ls . && find src | head", "tree src; stat src"] {
+                assert!(
+                    matches!(parse(cmd, dir, dot), Ok(Operation::Read(_))),
+                    "{cmd}"
+                );
+            }
+            std::fs::write(dir.join("data"), "value")?;
+            std::fs::hard_link(dir.join("data"), dir.join("hardlink"))?;
+            for path in [
+                ".env",
+                ".git/config",
+                ".hexagon/hooks.json",
+                "escape/file",
+                "../file",
+            ] {
+                assert!(parse(&format!("cat {path}"), dir, dot).is_err());
+                assert!(parse(&format!("echo x > {path}"), dir, dot).is_err());
+                assert!(parse("ls", dir, Path::new(path)).is_err());
+                assert!(parse("pwd", &dir.join(path), dot).is_err());
+            }
+            assert!(parse("cat hardlink", dir, dot).is_err());
+            assert!(parse("pwd", &dir.join("escape"), dot).is_err());
+            assert_eq!(parse("echo ok > out", dir, dot).is_ok(), dir != ro.path());
+        }
+        let rw_dir = rw.path().display();
+        let ro_dir = ro.path().display();
+        let read = format!("ls {ro_dir} | head && /bin/ls {rw_dir}");
+        assert!(matches!(
+            parse(&read, root.path(), dot)?,
+            Operation::Read(_)
+        ));
+        let Operation::Read(paths) = parse("ls src", ro.path(), Path::new("src"))? else {
+            return Err(Error::Invalid);
+        };
+        assert!(paths.iter().any(|p| Path::new(p) == ro.path().join("src")));
+        for cmd in [
+            format!("cd {rw_dir}"),
+            format!("cd {rw_dir} && echo ok > out"),
+            format!("echo ok > {rw_dir}/out"),
+            format!("ls {ro_dir} && echo ok > {rw_dir}/out"),
+        ] {
+            assert!(matches!(
+                parse(&cmd, root.path(), dot)?,
+                Operation::DirectCommand(..)
+            ));
+        }
+        for cmd in [
+            format!("cd {ro_dir} && touch x"),
+            format!("ls {ro_dir} && touch {ro_dir}/new"),
+            format!("ls {rw_dir} | tee {ro_dir}/new"),
+            format!("find {ro_dir} -delete"),
+            format!("ls > {rw_dir}"),
+            format!("tree -o{ro_dir}/out ."),
+            format!("ls {}", other.path().display()),
+            format!("cd {rw_dir} && echo x > escape/out"),
+        ] {
+            assert!(parse(&cmd, root.path(), dot).is_err(), "{cmd}");
+        }
+        assert!(parse("ls", other.path(), dot).is_err());
+        assert!(parse("ls", root.path(), other.path()).is_err());
+        assert!(parse("ls", root.path(), Path::new("$UNKNOWN")).is_err());
+        assert!(parse("tree -oout .", ro.path(), dot).is_err());
+        std::fs::write(ro.path().join(".hexignore"), "hidden.txt\n")?;
+        assert!(parse("cat hidden.txt", ro.path(), dot).is_err());
+        assert!(parse("ls", ro.path(), Path::new("hidden.txt")).is_err());
+        assert!(matches!(
+            parse("cat hidden.txt", rw.path(), dot)?,
+            Operation::Read(_)
+        ));
+        let item = json!({"command":"touch file","cwd":ro.path()});
+        assert!(
+            ctx.parse_codex("commandExecution", &item, &json!({"cwd":rw.path()}))
+                .is_err()
+        );
+        TestRunner::new(ProptestConfig {
+            cases: 128,
+            rng_seed: RngSeed::Fixed(0x451d57),
+            failure_persistence: None,
+            ..Default::default()
+        })
+        .run(&("[a-z]{1,12}", 0..4usize), |(leaf, i)| {
+            let op = ["ls >", "ls >>", "ls | tee", "stat . && rm"][i];
+            let cmd = format!("{op} {ro_dir}/{leaf}");
+            prop_assert!(parse(&cmd, root.path(), dot).is_err());
+            Ok(())
+        })
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+        Ok(())
     }
 
     #[test]
@@ -1693,7 +2103,7 @@ mod d84_tests {
         ] {
             assert!(parse(request, true).is_err());
         }
-        assert!(recheck_direct_paths(&[path.into()], &root).is_err());
+        assert!(recheck_direct_paths(&[path.into()], &root, root.path(), &[], true).is_err());
         assert!(
             recheck_direct_command(&format!("cat >{path} <<'EOF'\na\nEOF"), None, &root).is_err()
         );

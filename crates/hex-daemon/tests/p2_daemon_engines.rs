@@ -760,6 +760,12 @@ fn doctor_only_offers_typed_fixes() -> Test {
     };
     let mut redactor = SecretRedactor::new();
     redactor.register_canary("sign in");
+    // INV-V46-DOC-01. The engine detail carries an i18n key. Redact that exact key too.
+    assert_eq!(
+        doctor::report(None, &obs, &redactor)[2].detail_redacted,
+        "doctor.detail.engines"
+    );
+    redactor.register_canary("doctor.detail.engines");
     let checks = doctor::report(None, &obs, &redactor);
     assert_eq!(checks.len(), 6);
     assert!(checks[0].suggested_fix_id.is_none());

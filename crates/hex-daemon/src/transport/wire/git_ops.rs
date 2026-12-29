@@ -30,7 +30,7 @@ fn load_ctx(
     require_idle: Option<bool>,
 ) -> Result<GitCtx> {
     let gen_c = k
-        .owner(s, sid.clone(), Some(sc.clone()))?
+        .owner(s, None, Some(sc.clone()))?
         .generation
         .ok_or(Error::Denied)?;
     let repo_path = k.directory(&sc)?;
@@ -51,8 +51,9 @@ fn load_ctx(
     let sc_c = sc.clone();
     let worktree_id = k.store.db.call(move |db| {
         if let Some(ref sid) = sid {
-            workspace::check_session(db, sid.as_str(), &sc_c)?;
-            if SessionSummary::get(db, sid)?.archived {
+            // The selected checkout owns the capability. The view must still name this scope.
+            let view = SessionSummary::get(db, sid)?;
+            if view.archived || view.workspace.scope_id() != Some(&sc_c) {
                 return Err(Error::Denied);
             }
         }

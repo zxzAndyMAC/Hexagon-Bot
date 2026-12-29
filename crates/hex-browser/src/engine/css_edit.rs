@@ -35,11 +35,12 @@ impl StyleLedger {
     }
 
     pub(super) fn patch(&self, ep: u64, f: &Filter) -> Result<Option<CssDiffPatch>> {
-        let entries: Vec<_> = self
+        let mut entries: Vec<_> = self
             .rules
             .iter()
             .flat_map(|r| r.edits.values().cloned())
             .collect();
+        entries.sort_by(|a, b| (a.ref_index, &a.property).cmp(&(b.ref_index, &b.property)));
         if entries.is_empty() {
             return Ok(None);
         }
@@ -103,10 +104,12 @@ impl BrowserSession {
         }
         drop(ledger);
         // Core owns the property and function allowlists, control and secret checks.
-        let patch = CssDiffPatch::new(expected_epoch, entries, &f.0).ok_or(Error::Denied)?;
+        CssDiffPatch::new(expected_epoch, entries, &f.0).ok_or(Error::Denied)?;
         self.enable_css(expected_epoch)?;
         self.apply_styles(expected_epoch, staged)?;
-        Ok(patch)
+        self.visual(expected_epoch)?
+            .patch(expected_epoch, &self.link.shared.filter)?
+            .ok_or(Error::Protocol)
     }
 
     pub fn revert_css_edits(
@@ -252,4 +255,35 @@ fn plan(old: &[Rule], staged: &mut [Rule]) -> Result<(Vec<Value>, Vec<ExpectedBl
         return Err(Error::InvalidInput);
     }
     Ok((edits, expected))
+}
+
+#[test]
+fn inv_v46_br_cumulative_two_colors() -> Result<()> {
+    let f = Filter(SecretRedactor::new());
+    let mut ledger = StyleLedger::default();
+    for index in [2, 1] {
+        let style = json!({"styleSheetId":"s","cssText":"color:red;","cssProperties":[],
+            "range":{"startLine":0,"startColumn":0,"endLine":0,"endColumn":10}});
+        let mut rule = Rule::read(&style, &Value::Null, &f).ok_or(Error::Protocol)?;
+        rule.edits.insert(
+            "color".into(),
+            CssDiffEntry {
+                ref_index: index,
+                selector: format!(".a{index}"),
+                source_hint: None,
+                property: "color".into(),
+                before: "red".into(),
+                after: "blue".into(),
+            },
+        );
+        ledger.rules.push(rule);
+    }
+    let patch = ledger.patch(1, &f)?.ok_or(Error::Protocol)?;
+    assert_eq!(patch.entries().len(), 2);
+    assert_eq!(patch.entries()[0].ref_index, 1);
+    ledger.rules[0].edits.clear();
+    let left = ledger.patch(1, &f)?.ok_or(Error::Protocol)?;
+    assert_eq!(left.entries().len(), 1);
+    assert_eq!(left.entries()[0].ref_index, 1);
+    Ok(())
 }

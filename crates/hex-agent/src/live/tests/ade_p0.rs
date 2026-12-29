@@ -1735,7 +1735,28 @@ async fn v43_codex_failures_are_scoped_to_the_active_turn() -> Check {
             Stale,
         ),
     ] {
-        let prog = codex_cmd_script("on-request", "readOnly", &format!("emit '{frame}'"));
+        let mut body = format!("emit '{frame}'");
+        if frame.starts_with(r#"{"method":"error","#) {
+            // INV-V46-CODEX-02. The helper appends an authoritative success after the body.
+            let success = codex_cmd_script("on-request", "readOnly", &body);
+            let (inst, host) = fixture(CodexAppServer, MODES[0], Response::Auto, &success)?;
+            assert_eq!(exchange(inst, &host, None, 1).await.err(), None, "{frame}");
+            let failed = r#"{"method":"turn/completed","params":{"threadId":"bound1","turn":{"id":"t","status":"failed"}}}"#;
+            let prog = codex_cmd_script(
+                "on-request",
+                "readOnly",
+                &format!("{body}\nemit '{failed}'"),
+            );
+            let (inst, host) = fixture(CodexAppServer, MODES[0], Response::Auto, &prog)?;
+            assert_eq!(
+                exchange(inst, &host, None, 1).await.err(),
+                Some(error),
+                "{frame}"
+            );
+            // No terminal event. The original error must survive the grace period.
+            body.push_str("\nrecv unused");
+        }
+        let prog = codex_cmd_script("on-request", "readOnly", &body);
         let (inst, host) = fixture(CodexAppServer, MODES[0], Response::Auto, &prog)?;
         assert_eq!(
             exchange(inst, &host, None, 1).await.err(),

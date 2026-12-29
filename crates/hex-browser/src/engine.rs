@@ -453,10 +453,12 @@ impl BrowserSession {
         let entry = &history["entries"][index];
         let id = entry["id"].as_i64().ok_or(Error::InvalidInput)?;
         let entry_url = field(&entry["url"])?;
-        if self.dev.is_some() {
-            self.validate_dev_url(DevHop::Navigation, entry_url)?;
-        } else {
-            self.browser_destination(entry_url)?;
+        if entry_url != "about:blank" {
+            if self.dev.is_some() {
+                self.validate_dev_url(DevHop::Navigation, entry_url)?;
+            } else {
+                self.browser_destination(entry_url)?;
+            }
         }
         self.write(
             "Page.navigateToHistoryEntry",
@@ -517,7 +519,20 @@ impl BrowserSession {
         Ok(Document {
             frame: field(&frame["id"])?.to_owned(),
             loader: field(&frame["loaderId"])?.to_owned(),
-            origin: self.link.shared.filter.origin(field(&frame["url"])?),
+            origin: if raw == "about:blank" {
+                raw.to_owned()
+            } else {
+                let origin = url::Url::parse(raw)
+                    .map_err(|_| Error::Denied)?
+                    .origin()
+                    .ascii_serialization();
+                let safe = self.link.shared.filter.origin(&origin);
+                if safe.is_empty() {
+                    "null".to_owned()
+                } else {
+                    safe
+                }
+            },
             route: if self.dev.is_some() {
                 self.link.shared.filter.diagnostic_url(
                     field(&frame["url"])?
@@ -716,8 +731,10 @@ impl BrowserSession {
             sequence: self.sequence,
         };
         self.viewport = viewport;
+        let origin = before.document.origin.clone();
         self.current = Some((id, before));
         Ok(Snapshot {
+            origin,
             id,
             viewport,
             format,

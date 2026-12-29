@@ -37,6 +37,7 @@ pub enum AcpRejectionReason {
     ProtectedPathDenied { rel_path: String },
     PolicyDenied { reason: &'static str },
     SchemaRejected { tool_name: String },
+    CommandPolicyDenied,
 }
 impl AcpRejectionReason {
     pub fn message(&self) -> String {
@@ -47,6 +48,9 @@ impl AcpRejectionReason {
             }
             Self::ProtectedPathDenied { rel_path } => format!("ProtectedPathDenied: {rel_path}"),
             Self::PolicyDenied { reason } => format!("PolicyDenied: {reason}"),
+            Self::CommandPolicyDenied => {
+                "CommandPolicyDenied: use edit_file or replace_file_content.".into()
+            }
             Self::SchemaRejected { tool_name } => format!("SchemaRejected: {tool_name}"),
         }
     }

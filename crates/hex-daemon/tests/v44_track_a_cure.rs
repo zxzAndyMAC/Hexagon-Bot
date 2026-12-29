@@ -22,7 +22,7 @@ fn id() -> String {
 fn digest(value: &impl serde::Serialize) -> Test<[u8; 32]> {
     Ok(*hex_core::sha256(&serde_json::to_vec(value)?).as_bytes())
 }
-const DRIVER: &str = r#"import json,sys,subprocess,pathlib,os
+const DRIVER: &str = r#"import json,sys,subprocess,pathlib,os,time,select
 home=pathlib.Path.home()
 mode=(home/'mode').read_text()
 def emit(**d): print(json.dumps(dict(jsonrpc='2.0',**d)))
@@ -49,8 +49,16 @@ for row in sys.stdin:
     acp=True; ade=p['mcpServers'][0]['command']
     out=dict(sessionId='agy',modes=dict(currentModeId='default'))
  if m in ('thread/start','thread/resume'):
+    if mode=='pre-switch':
+        acp=False
+        assert m=='thread/start' and p['sandbox']=='read-only'
+        emit(id=v['id'],result=dict(thread=dict(id='lead'),approvalsReviewer='user',sandbox=dict(type='readOnly',networkAccess=False)))
+        emit(method='mcpServer/startupStatus/updated',params=dict(name='ade',threadId='lead',status='ready'))
+        continue
     acp=False; server=p['config']['mcp_servers']['ade']; ade=server['command']
     assert server['default_tools_approval_mode']=='approve' and server['enabled'] and p['approvalsReviewer']=='user' and p['sandbox']=='read-only'
+    assert server['tool_timeout_sec']==1800
+    if mode=='team-long' and not (home/mode).exists():assert m=='thread/start'
     if m=='thread/start':assert 'mcp__ade__apply_patch' in p['developerInstructions']
     else:assert 'developerInstructions' not in p
     out=dict(thread=dict(id='lead'),approvalsReviewer='auto_review' if mode=='reviewer' else 'user',sandbox=dict(type='readOnly',networkAccess=False))
@@ -61,9 +69,28 @@ for row in sys.stdin:
     text='done'
     if not acp:
         assert p['approvalsReviewer']=='user' and p['sandboxPolicy']==dict(type='readOnly',networkAccess=False)
+        if mode=='ade-race':
+            emit(method='mcpServer/startupStatus/updated',params=dict(name='ade',threadId='lead',status='failed',error='private-marker'))
         emit(id=v['id'],result=dict(turn=dict(id='active')))
         ctx=dict(threadId='lead',turnId='active')
         if mode in ('reviewer','timeout'): (home/'unexpected').touch()
+        if mode in ('ade-failed','ade-status','other-server'):
+            server='other' if mode=='other-server' else 'ade'
+            if mode=='ade-failed': pathlib.Path('before-failure').write_text('committed')
+            if mode!='ade-status':
+                item=dict(id='rpc',type='mcpToolCall',server=server,tool='group_create_task',status='failed',error=dict(message='private-marker'))
+                emit(method='item/completed',params=dict(ctx,item=item))
+            if mode!='ade-failed':
+                emit(method='mcpServer/startupStatus/updated',params=dict(name=server,threadId='lead',status='failed',error='private-marker'))
+            emit(method='mcpServer/startupStatus/updated',params=dict(name='ade',threadId='stale',status='failed'))
+            emit(method='mcpServer/startupStatus/updated',params=dict(name='ade',threadId='lead',status='ready'))
+            emit(method='item/completed',params=dict(ctx,turnId='old',item=dict(id='old',type='mcpToolCall',server='ade',status='failed')))
+        if mode=='progress':
+            for i in range(4):
+                emit(method='error',params=dict(ctx,willRetry=True,error=dict(codexErrorInfo=None)))
+                emit(method='item/agentMessage/delta',params=dict(ctx,delta='progress '))
+            time.sleep(15.2)
+            emit(method='error',params=dict(ctx,willRetry=False,error=dict(codexErrorInfo=None)))
         if mode=='quota':
             emit(method='error',params=dict(ctx,willRetry=True,error=dict(codexErrorInfo='rateLimitExceeded')))
             continue
@@ -119,14 +146,24 @@ for row in sys.stdin:
         assert '--sandbox' not in sys.argv
         emit(method='session/update',params=dict(sessionId='agy',update=dict(sessionUpdate='tool_call_update',toolCallId='write_to_file',status='completed')))
         if mode=='auto':
+            permit('run_command',dict(CommandLine="python3 -c 'print(1)'"),'execute','no','policy')
+            permit('run_command',dict(CommandLine='pwd',unexpected=True),'execute','no','schema')
             for idx,x in enumerate(['.git/config','.env','.hexagon/hooks.json']):
                 permit('write_to_file',dict(targetFile=x,codeContent='bad'),'edit','no','deny'+str(idx))
+            for idx,prefix in enumerate(['./','']):
+                name='.hexagon/skills/山泉便签/SKILL.md'
+                permit('write_to_file',dict(targetFile=prefix+name,codeContent='safe'),'edit','yes','cn'+str(idx))
+                pathlib.Path(name).parent.mkdir(parents=True,exist_ok=True)
+                pathlib.Path(name).write_text('safe')
+                emit(method='session/update',params=dict(sessionId='agy',update=dict(sessionUpdate='tool_call_update',toolCallId='cn'+str(idx),status='completed')))
             skill='.hexagon/skills/auto/SKILL.md'
             permit('write_to_file',dict(targetFile=skill,codeContent='safe'),'edit','yes','skill')
             pathlib.Path(skill).parent.mkdir(parents=True,exist_ok=True)
             pathlib.Path(skill).write_text('safe')
             emit(method='session/update',params=dict(sessionId='agy',update=dict(sessionUpdate='tool_call_update',toolCallId='skill',status='completed')))
         if mode=='controlled':
+            permit('run_command',dict(CommandLine="sed -i '' '/白石/s/白石/红石/' 路书.txt"),'execute',key='sed')
+            emit(method='session/update',params=dict(sessionId='agy',update=dict(sessionUpdate='tool_call_update',toolCallId='sed',status='completed')))
             permit('run_command',dict(CommandLine='echo test > checked',Cwd=None,WaitMsBeforeAsync=None),'execute')
             emit(method='session/update',params=dict(sessionId='agy',update=dict(sessionUpdate='tool_call_update',toolCallId='run_command',status='completed',rawOutput=dict(exit_code=1,output='ghp_1234567890abcdefghijklmnop\nno permission'))))
     if mode.startswith('team') and not (home/mode).exists():
@@ -145,8 +182,41 @@ for row in sys.stdin:
                 if i==1:assert r['error']['code']==-32601
                 elif i:assert r['result']['action']=='decline'
                 else:assert r['result']==dict(action='accept',content={})
-        task=json.loads(call('group_create_task',dict(title='Review',delegate=False)))
-        call('group_delegate_bot',dict(task_id=task['task_id'],target_bot_id=(home/'owners').read_text().splitlines()[0],instruction='Review'))
+        owner=(home/'owners').read_text().splitlines()[0]
+        if mode=='team-long':
+            # INV-D57-01/04. A single native bridge must span both idle periods.
+            assert pathlib.Path(ade).name=='session-mcp'
+            assert pathlib.Path(ade).read_text().endswith(' --ade-mcp-stdio\n')
+            with subprocess.Popen([ade],stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True) as bridge:
+                def rpc(i,name=None,**args):
+                    req=dict(jsonrpc='2.0',id=i,method='tools/list' if not name else 'tools/call')
+                    if name:req['params']=dict(name=name,arguments=args)
+                    print(json.dumps(req),file=bridge.stdin,flush=True)
+                    assert select.select([bridge.stdout],[],[],3)[0]
+                    reply=json.loads(bridge.stdout.readline())
+                    assert reply['id']==i and 'error' not in reply
+                    result=reply['result']
+                    if not name:return {t['name'] for t in result['tools']}
+                    assert not result['isError']
+                    if name=='apply_patch':return
+                    return json.loads(result['content'][0]['text'])
+                assert {'group_list_members','group_create_task','group_list_tasks'} <= rpc(1)
+                time.sleep(6)
+                assert len(rpc(2,'group_list_members'))==5
+                task=rpc(3,'group_create_task',title='Review',delegate=True,owner_bot_id=owner,instruction='Review')
+                assert task['delegated']
+                (home/'wave').write_text(task['task_id'])
+                (home/'wave').rename(home/'delegated')
+                time.sleep(6)
+                assert any(t['task_id']==task['task_id'] and t['owner_bot_id']==owner for t in rpc(4,'group_list_tasks'))
+                files=[dict(op='create',rel_path='qa45/'+s+'游便签.md',content=s) for s in '春秋']
+                rpc(5,'apply_patch',files=files)
+                bridge.stdin.close()
+                assert bridge.wait(timeout=2)==0
+            (home/'listed').touch()
+        else:
+            task=json.loads(call('group_create_task',dict(title='Review',delegate=False)))
+            call('group_delegate_bot',dict(task_id=task['task_id'],target_bot_id=owner,instruction='Review'))
     if acp:
         with (home/'prompts').open('a') as f:print(mode,file=f)
         emit(method='session/update',params=dict(sessionId='agy',update=dict(sessionUpdate='agent_message_chunk',content=dict(type='text',text='backup'))))
@@ -157,6 +227,46 @@ for row in sys.stdin:
         continue
  emit(id=v['id'],result=out)
 "#;
+#[test]
+fn inv_d57_bridge_fails_on_missing_reply() -> Test {
+    use nix::poll::{PollFd, PollFlags, poll};
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::fd::AsFd;
+    use std::os::unix::net::UnixListener;
+    use std::process::{Command, Stdio};
+
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("socket");
+    let listener = UnixListener::bind(&path)?;
+    let mut bridge = Command::new(env!("CARGO_BIN_EXE_hex-daemon"))
+        .arg("--ade-mcp-stdio")
+        .env_clear()
+        .env("HEX_ADE_MCP_SOCKET", &path)
+        .env("HEX_ADE_MCP_TOKEN", "fixture")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let request = serde_json::json!({
+        "jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"group_create_task"}
+    });
+    writeln!(bridge.stdin.take().ok_or("stdin")?, "{request}")?;
+    let mut fds = [PollFd::new(listener.as_fd(), PollFlags::POLLIN)];
+    if poll(&mut fds, 2000_u16)? == 0 {
+        let _ = bridge.kill();
+        bridge.wait()?;
+        return Err("bridge did not connect".into());
+    }
+    let (stream, _) = listener.accept()?;
+    drop(listener);
+    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+    let mut frame = String::new();
+    BufReader::new(stream).read_line(&mut frame)?;
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&frame)?["id"], 1);
+    let output = bridge.wait_with_output()?;
+    assert!(!output.status.success() && output.stdout.is_empty());
+    Ok(())
+}
+
 #[test]
 fn v44_real_ade_approvals_shadow_failover_and_five_member_teams() -> Test {
     let temp = tempfile::tempdir_in("/private/tmp")?;
@@ -302,7 +412,7 @@ exec /usr/bin/python3 -IBu "$HOME/mock.py" "$@" 2>>"$HOME/fixture-error"
         for (src, dst) in [("old", "link"), ("absent", "broken"), ("real", "alias")] {
             std::os::unix::fs::symlink(src, repo.join(dst))?;
         }
-        let cases = "patch crash retry reviewer timeout quota team-codex team-agy controlled auto";
+        let cases = "patch crash retry reviewer timeout quota progress ade-failed ade-status ade-race other-server team-codex team-long team-agy controlled auto";
         for mode in cases.split_whitespace() {
             let acp = matches!(mode, "controlled" | "auto" | "team-agy");
             let target = if mode.starts_with("team") {
@@ -337,6 +447,24 @@ exec /usr/bin/python3 -IBu "$HOME/mock.py" "$@" 2>>"$HOME/fixture-error"
             } else {
                 (SessionPermissionMode::ControlledApproval, None)
             };
+            if mode == "team-long" {
+                fs::create_dir(repo.join("qa45"))?;
+                let _ = call! {SetSessionPermissionMode {session_id:sid.clone(),mode:SessionPermissionMode::ReadOnlyPlan,host_approval_receipt_id:None}};
+                fs::write(home.join("mode"), "pre-switch")?;
+                let _ = call! {SendMessage {retire_queued_item_id:None,session_id:sid.clone(),text:"pre-switch".into(),
+                attachments:vec![],mentions:vec![],override_backend_id:None,override_model_id:None,
+                reply_to:None,attachment_tokens:vec![],reply_target:None,diff_annotations:vec![]}};
+                let before = Instant::now();
+                loop {
+                    let snap = get!(Q::LoadSession{session_id:sid.clone(),since_seq:None,limit:None} => SessionLoaded.snapshot);
+                    if !snap.summary.is_running {
+                        assert!(serde_json::to_string(&snap.entries)?.contains("\"done\""));
+                        break;
+                    }
+                    assert!(before.elapsed() < Duration::from_secs(20));
+                    thread::sleep(Duration::from_millis(25));
+                }
+            }
             let _ = call! {SetSessionPermissionMode {session_id:sid.clone(),mode:permission,host_approval_receipt_id:grant}};
             fs::write(home.join("mode"), mode)?;
             fs::write(home.join("prompts"), "")?;
@@ -360,15 +488,48 @@ exec /usr/bin/python3 -IBu "$HOME/mock.py" "$@" 2>>"$HOME/fixture-error"
                     ("printf hello", ApprovedSession),
                     ("rm -r approved", Rejected),
                 ],
-                "controlled" => vec![("controlled", ApprovedOnce), ("echo test", ApprovedOnce)],
-                "auto" => vec![(".hexagon/skills/auto/SKILL.md", ApprovedOnce)],
+                "team-long" => vec![("qa45/春游便签.md", ApprovedOnce)],
+                "controlled" => vec![
+                    ("controlled", ApprovedOnce),
+                    ("白石", ApprovedOnce),
+                    ("echo test", ApprovedOnce),
+                ],
+                "auto" => vec![
+                    (".hexagon/skills/山泉便签/SKILL.md", ApprovedSession),
+                    (".hexagon/skills/山泉便签/SKILL.md", ApprovedOnce),
+                    (".hexagon/skills/auto/SKILL.md", ApprovedOnce),
+                ],
                 _ => vec![],
             }
             .into_iter();
             let start = Instant::now();
+            let mut wave_seen = false;
             let entries = loop {
                 let errors = fs::read_to_string(home.join("fixture-error")).unwrap_or_default();
                 assert!(errors.is_empty(), "{mode} {errors}");
+                if mode == "team-long"
+                    && !wave_seen
+                    && let Ok(task) = fs::read_to_string(home.join("delegated"))
+                    && !task.is_empty()
+                {
+                    let db = rusqlite::Connection::open_with_flags(
+                        home.join(".hexagon/v2/db/main.sqlite"),
+                        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                    )?;
+                    let body: String = db.query_row(
+                        "SELECT body FROM wire_records WHERE kind='CoordinatorWaveState' AND id=?",
+                        [sid.as_str()],
+                        |r| r.get(0),
+                    )?;
+                    let wave: serde_json::Value = serde_json::from_str(&body)?;
+                    assert_eq!(wave["lead_turn"], turn.as_str());
+                    assert_eq!(wave["batch"][0]["task"], task);
+                    assert_eq!(
+                        wave["batch"][0]["bot"],
+                        fs::read_to_string(home.join("owners"))?
+                    );
+                    wave_seen = true;
+                }
                 let snapshot = get!(Q::LoadSession{session_id:sid.clone(),since_seq:None,limit:None} => SessionLoaded.snapshot);
                 // A delegation can briefly leave no active turn before the specialist or join starts.
                 let joined = !mode.starts_with("team")
@@ -377,7 +538,7 @@ exec /usr/bin/python3 -IBu "$HOME/mock.py" "$@" 2>>"$HOME/fixture-error"
                         .iter()
                         .filter(|e| matches!(e.kind, TimelineEntryKind::AssistantMessage { .. }))
                         .count()
-                        >= 3;
+                        >= if mode == "team-long" { 4 } else { 3 };
                 if !snapshot.summary.is_running && joined {
                     break snapshot.entries;
                 }
@@ -424,7 +585,11 @@ exec /usr/bin/python3 -IBu "$HOME/mock.py" "$@" 2>>"$HOME/fixture-error"
                                 && r.phase == ActiveRunPhase::WaitingApproval)
                         );
                         assert!(matches!(c.ping(invalid(None))?, ServerFrame::Error { .. }));
-                        assert!(!repo.join(want).exists());
+                        if want == ".hexagon/skills/山泉便签/SKILL.md" && res == ApprovedOnce {
+                            assert_eq!(fs::read_to_string(repo.join(want))?, "safe");
+                        } else {
+                            assert!(!repo.join(want).exists());
+                        }
                     }
                     let kind = "ResolveToolApproval";
                     let rev = e.rev.get().to_string();
@@ -449,6 +614,9 @@ exec /usr/bin/python3 -IBu "$HOME/mock.py" "$@" 2>>"$HOME/fixture-error"
             if mode == "auto" {
                 assert!(
                     log.contains("ProtectedPathDenied")
+                        && log.contains("CommandPolicyDenied")
+                        && log.contains("SchemaRejected")
+                        && !log.contains("Review workspace metadata")
                         && !log.contains("Requested action was rejected."),
                     "{log}"
                 );
@@ -498,6 +666,22 @@ exec /usr/bin/python3 -IBu "$HOME/mock.py" "$@" 2>>"$HOME/fixture-error"
                 assert!(prompts.is_empty(), "{mode} {log}");
             }
             match mode{
+                "progress"=>assert!(log.contains("progress") && log.contains("done") && !log.contains("backend_unavailable"),"{log}"),
+                "ade-failed"|"ade-status"|"ade-race"|"other-server"=>{
+                    let db = rusqlite::Connection::open_with_flags(
+                        home.join(".hexagon/v2/db/main.sqlite"),
+                        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                    )?;
+                    let count: i64 = db.query_row(
+                        "SELECT count(*) FROM app_audit_events WHERE session_id=? AND title='Workspace bridge unavailable' AND detail='Startup failed'",
+                        [sid.as_str()], |r| r.get(0),
+                    )?;
+                    assert_eq!(count, i64::from(mode != "other-server"));
+                    assert!(log.contains("\"done\"") && !log.contains("private-marker"), "{log}");
+                    if mode=="ade-failed" {
+                        assert_eq!(fs::read_to_string(repo.join("before-failure"))?, "committed");
+                    }
+                }
                 "patch"=>{
                     assert!(!repo.join("batch0").exists()&&!repo.join("denied").exists()&&!repo.join("shell").exists()&&!repo.join("real/file").exists()&&!repo.join("absent").exists());
                     for name in ["once","grant","reuse"]{assert_eq!(fs::read_to_string(repo.join(name))?,"data");}
@@ -521,6 +705,14 @@ exec /usr/bin/python3 -IBu "$HOME/mock.py" "$@" 2>>"$HOME/fixture-error"
                 _=>{
                     let tasks=get!(Q::ListGroupTasks{session_id:Some(sid),group_id:None,include_closed:true,limit:None,offset:None} => GroupTaskList.tasks);
                     assert!(!tasks.is_empty()&&prompts.contains(mode),"{log}");
+                    if mode=="team-long" {
+                        for season in ["春","秋"] {
+                            assert_eq!(fs::read_to_string(repo.join(format!("qa45/{season}游便签.md")))?, season);
+                        }
+                        assert!(wave_seen && home.join("listed").exists());
+                        let task = fs::read_to_string(home.join("delegated"))?;
+                        assert!(tasks.iter().any(|t| t.task_id.as_str() == task && t.linked_turn_id.is_some()));
+                    }
                 }
             }
         }

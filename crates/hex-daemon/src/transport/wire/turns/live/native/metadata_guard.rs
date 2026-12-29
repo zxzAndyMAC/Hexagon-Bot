@@ -105,35 +105,43 @@ impl Snapshot {
 
     pub(super) fn reconcile(self, run: &NativeRun, root: &Root) -> Result<()> {
         let after = Self::capture(root);
-        let incomplete = !matches!(
-            (self.status, after.status),
-            (SnapshotStatus::Complete, SnapshotStatus::Complete)
-        );
-        let mut paths: BTreeSet<_> = self
-            .files
-            .keys()
-            .chain(after.files.keys())
-            .filter(|p| self.files.get(*p) != after.files.get(*p))
-            .chain(
-                self.dirs
-                    .keys()
-                    .chain(after.dirs.keys())
-                    .filter(|p| self.dirs.get(*p) != after.dirs.get(*p)),
-            )
+        use SnapshotStatus::Complete;
+        let incomplete = !matches!((self.status, after.status), (Complete, Complete));
+        fn changed<'a, T: Eq>(
+            a: &'a BTreeMap<String, T>,
+            b: &'a BTreeMap<String, T>,
+        ) -> impl Iterator<Item = &'a String> {
+            a.keys().chain(b.keys()).filter(|p| a.get(*p) != b.get(*p))
+        }
+        let mut paths: BTreeSet<_> = changed(&self.files, &after.files)
+            .chain(changed(&self.dirs, &after.dirs))
             .cloned()
             .collect();
         if paths.is_empty() && !incomplete {
             return Ok(());
         }
-        let scope = root.scope.clone();
-        let sid = root.session.clone();
+        let (scope, sid) = (root.scope.clone(), root.session.clone());
         let turn = run.lane.active.turn_id.clone();
         let started = run.lane.active.summary.started_at_ms.get() as i64;
         let store = &run.rt.store;
         let _boundary = store.mcp.boundary.write().map_err(|_| Error::Stopped)?;
-        let generation = root.generation.clone();
+        let (generation, binding_generation) = (root.generation.clone(), run.binding.generation);
         let ids = store.db.write(move |db| {
             let id = scope.as_str();
+            if !incomplete && workspace::generation(db, &scope).ok().as_ref() == Some(&generation) {
+                for receipt in tools::approval_broker::settled_receipts_for_turn(db, &sid, &turn)? {
+                    let Some(exact) = approved_skill_targets(&receipt, binding_generation) else { continue };
+                    for path in exact.split(", ") {
+                        if !after.files.contains_key(path) { continue; }
+                        paths.remove(path);
+                        for dir in Path::new(path).ancestors().skip(1).filter_map(Path::to_str) {
+                            if !self.dirs.contains_key(dir) && after.dirs.contains_key(dir) {
+                                paths.remove(dir);
+                            }
+                        }
+                    }
+                }
+            }
             // An approval attests only the exact inode and digest, never a path alone.
             for (table, path) in [
                 ("hook_workspace_approvals", registry::CONFIG),

@@ -472,7 +472,7 @@ fn interrupted_approval_does_not_finalize_a_partial_summary() -> Test {
         matches!(events.first(),Some(StreamDeltaEvent::ReasoningDelta{delta,..}) if delta=="partial")
     );
     assert!(
-        matches!(events.last(),Some(StreamDeltaEvent::TurnFailed{turn_id,..}) if *turn_id==turn)
+        matches!(events.last(),Some(StreamDeltaEvent::TurnFailed{turn_id,error,..}) if *turn_id==turn && error.code==ErrorCode::QuotaExhausted)
     );
     // Failure appends one warning. Every pre-existing entry, including the
     // approval without a public summary, must remain byte-for-byte identical.
@@ -487,8 +487,8 @@ fn interrupted_approval_does_not_finalize_a_partial_summary() -> Test {
     assert_eq!(
         notice.kind,
         TimelineEntryKind::SystemNotice {
-            code: Some(ErrorCode::BackendUnavailable),
-            message: "The engine is temporarily unavailable. Try again or switch engines.".into(),
+            code: Some(ErrorCode::QuotaExhausted),
+            message: "This engine has no remaining quota.".into(),
             severity: NoticeSeverity::Warning,
         }
     );

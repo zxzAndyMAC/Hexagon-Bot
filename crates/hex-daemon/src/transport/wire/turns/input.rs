@@ -159,14 +159,25 @@ impl CheckedRoot {
 }
 
 pub(in crate::transport::wire) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
-    command_with_attempt(k, s, c, None)
+    // Queue retirement and epoch carry-over must never consume a visual draft.
+    handle_input(k, s, c, None, false)
 }
 
 pub(in crate::transport::wire) fn command_with_attempt(
     k: &Kernel,
     s: &Session,
+    c: C,
+    attempt: Option<context::routing::Attempted>,
+) -> Result<A> {
+    handle_input(k, s, c, attempt, true)
+}
+
+fn handle_input(
+    k: &Kernel,
+    s: &Session,
     mut c: C,
     attempt: Option<context::routing::Attempted>,
+    user_send: bool,
 ) -> Result<A> {
     k.gate.application(s)?;
     let C::SendMessage {
@@ -176,6 +187,7 @@ pub(in crate::transport::wire) fn command_with_attempt(
         text,
         mentions,
         reply_target,
+        retire_queued_item_id,
         diff_annotations,
         ..
     } = &mut c
@@ -213,6 +225,11 @@ pub(in crate::transport::wire) fn command_with_attempt(
             *mentions = resolved;
         }
     }
+    let delivery = if user_send && retire_queued_item_id.is_none() {
+        k.visual_delivery(s, session_id)?
+    } else {
+        None
+    };
     let admission = if start::demo_command(text) {
         None
     } else {
@@ -220,7 +237,7 @@ pub(in crate::transport::wire) fn command_with_attempt(
         let providers = k.providers.clone();
         let reply = reply_target.clone();
         let mentions = mentions.clone();
-        let has_tokens = !attachment_tokens.is_empty();
+        let has_tokens = delivery.is_some() || !attachment_tokens.is_empty();
         k.store.db.call(move |db| {
             let session = SessionSummary::get(db, &id)?;
             workspace::check(db, &session)?;
@@ -234,7 +251,7 @@ pub(in crate::transport::wire) fn command_with_attempt(
             )
         })?
     };
-    let result = submit(k, s, c, admission.clone(), attempt);
+    let result = submit(k, s, c, admission.clone(), attempt, delivery);
     // Failed dispatch rolls back the transfer to Active along with the user message.
     if result.is_err()
         && let Some(id) = admission
@@ -250,6 +267,7 @@ fn submit(
     mut c: C,
     admission: Option<String>,
     attempt: Option<context::routing::Attempted>,
+    delivery: Option<browser::VisualDelivery>,
 ) -> Result<A> {
     let C::SendMessage {
         session_id,
@@ -266,7 +284,7 @@ fn submit(
         diff_annotations_l3,
         ..Default::default()
     };
-    let mut has_image = false;
+    let mut has_image = delivery.is_some();
     let owner = k.media_owner(s)?;
     for token in attachment_tokens.iter() {
         has_image |= k
@@ -362,6 +380,21 @@ fn submit(
             Ok(())
         })?;
     }
+    // Recheck after routing. Never hold a browser lock while submitting to the writer.
+    if let Some(ticket) = &delivery {
+        require(
+            k.visual_delivery(s, session_id)?
+                .is_some_and(|v| Arc::ptr_eq(&v, ticket)),
+        )?;
+    }
+    let mut pending = delivery
+        .as_ref()
+        .map(|d| d.try_lock().map_err(|_| Error::Stale))
+        .transpose()?;
+    if let Some(slot) = &pending {
+        let (shot, context) = slot.as_ref().ok_or(Error::Stale)?;
+        resources.attach_visual(shot.host_bytes(), context)?;
+    }
     resources.redeem(
         k,
         s,
@@ -382,7 +415,7 @@ fn submit(
         w3_bots::coalesce::GroupNoticeKind::UserMessage,
         now()?.get(),
     );
-    k.turns.submit(
+    let result = k.turns.submit(
         c,
         Some(Box::new(InputData {
             admission,
@@ -393,7 +426,13 @@ fn submit(
             redeemed_attachments: Vec::new(),
             digest: None,
         })),
-    )
+    );
+    if result.is_ok()
+        && let Some(slot) = &mut pending
+    {
+        **slot = None;
+    }
+    result
 }
 
 #[derive(Deserialize)]
@@ -490,6 +529,24 @@ impl Resources {
         Ok(())
     }
 
+    fn attach_visual(&mut self, png: &[u8], context: &str) -> Result<()> {
+        valid(
+            png.len() <= 5 * 1024 * 1024 && context.len() <= MAX_CUMULATIVE_TEXT_ATTACHMENTS_BYTES,
+        )?;
+        core::SecretRedactor::new()
+            .inspect_workspace_source(context)
+            .map_err(|_| Error::Rpc(ErrorCode::SecretRedactionBlocked))?;
+        self.images += 1;
+        self.item_names.push("visual.png".into());
+        self.items.push(Attachment::Image {
+            mime: "image/png".into(),
+            bytes: png.to_vec(),
+        });
+        self.item_names.push("visual.json".into());
+        self.items.push(Attachment::Text(context.to_owned()));
+        Ok(())
+    }
+
     pub(super) fn redeem(
         &mut self,
         k: &Kernel,
@@ -499,7 +556,7 @@ impl Resources {
         tokens: Vec<AttachmentToken>,
     ) -> Result<()> {
         valid(
-            tokens.len() + refs.len() <= 20
+            tokens.len() + refs.len() + self.items.len() <= 20
                 && tokens
                     .iter()
                     .collect::<std::collections::HashSet<_>>()
@@ -514,12 +571,35 @@ impl Resources {
         let owner = k.media_owner(s)?;
         let mut total = 0;
         let mut text = 0;
+        let supplied = self.items.len();
+        for item in &self.items {
+            match item {
+                Attachment::Image { bytes, .. } => total += bytes.len() as u64,
+                Attachment::Text(doc) => {
+                    total += doc.len() as u64;
+                    text += doc.len();
+                }
+                _ => {}
+            }
+        }
         for token in tokens {
             let (asset, bytes) = k
                 .assets
                 .consume_for_delivery(owner, id, &token)
                 .map_err(drafts::attachment_error)?;
-            self.push_staged_asset(&asset, bytes, &ws_shield, (&mut total, &mut text))?;
+            let visual_duplicate = matches!(
+                &asset,
+                MessageAttachment::StagedAsset {
+                    asset_kind: AttachmentKind::Image,
+                    ..
+                }
+            ) && self.items[..supplied].iter().any(|item| {
+                matches!(item,
+                Attachment::Image { bytes: old, .. } if old == &bytes)
+            });
+            if !visual_duplicate {
+                self.push_staged_asset(&asset, bytes, &ws_shield, (&mut total, &mut text))?;
+            }
             refs.push(asset);
         }
         Ok(())

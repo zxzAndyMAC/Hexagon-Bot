@@ -414,6 +414,14 @@ fn v44_doctor_summaries_describe_the_result_in_plain_language() {
     let mut distinct = std::collections::HashSet::new();
     for (applied, cached) in [(false, false), (true, false), (true, true)] {
         let summary = doctor_fix_summary(applied, cached);
+        assert_eq!(
+            summary,
+            match (applied, cached) {
+                (false, _) => "doctor.fix.manualStep",
+                (true, true) => "doctor.fix.enginesUpdated",
+                _ => "doctor.fix.scanNotSaved",
+            }
+        );
         assert!(distinct.insert(summary) && !summary.is_empty());
         for word in ["cli", "acp", "probe", "cache", "allowlist"] {
             assert!(!summary.to_ascii_lowercase().contains(word));
@@ -423,10 +431,10 @@ fn v44_doctor_summaries_describe_the_result_in_plain_language() {
 
 fn doctor_fix_summary(applied: bool, ready: bool) -> &'static str {
     if !applied {
-        "Please complete this step manually."
+        "doctor.fix.manualStep"
     } else if ready {
-        "Updated the list of available engines."
+        "doctor.fix.enginesUpdated"
     } else {
-        "The scan finished without saving any results."
+        "doctor.fix.scanNotSaved"
     }
 }
