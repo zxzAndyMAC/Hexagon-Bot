@@ -3123,7 +3123,13 @@
       "unlockPasswords": "Desbloqueie as senhas salvas.",
       "freeSpace": "Libere espaço em disco antes de compilar.",
       "checkConnection": "Verifique sua conexão de rede.",
-      "ok": "Nenhum problema encontrado."
+      "ok": "Nenhum problema encontrado.",
+      "restart": "O aplicativo precisa ser reiniciado.",
+      "signIn": "Entre para sincronizar as alterações.",
+      "engines": "Verifique a ferramenta de código instalada e faça login.",
+      "unlock": "Desbloqueie as senhas salvas.",
+      "diskSpace": "Libere espaço em disco antes de compilar.",
+      "connection": "Verifique sua conexão de rede."
     },
     "fix": {
       "enginesUpdated": "A lista de motores disponíveis foi atualizada.",

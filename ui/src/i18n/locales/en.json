@@ -3123,7 +3123,13 @@
       "unlockPasswords": "Unlock saved passwords.",
       "freeSpace": "Free up space before building.",
       "checkConnection": "Check your connection.",
-      "ok": "No issues found."
+      "ok": "No issues found.",
+      "restart": "The app needs to restart.",
+      "signIn": "Sign in to sync changes.",
+      "engines": "Check the installed coding tool and sign in.",
+      "unlock": "Unlock saved passwords.",
+      "diskSpace": "Free up space before building.",
+      "connection": "Check your connection."
     },
     "fix": {
       "enginesUpdated": "Updated the list of available engines.",

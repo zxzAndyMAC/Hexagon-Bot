@@ -764,28 +764,82 @@ describe('INV-V46-UI-06..09: Unified avatars, zero-jargon localization, P0-3 pat
   })
 
   it('INV-V46-UI-07: localizes Doctor, Recommended options, 4 native rejections, skips empty MarkdownBody bubble, and resolves P0-3 leaf-name workspace links', async () => {
-    // 1. DoctorModal dual-maps new i18n keys AND legacy English strings
+    // 1. DoctorModal dual-maps ALL 9 exact B6 i18n keys AND ALL 9 legacy English strings
+    const b6DetailChecks = [
+      { check_id: 'c-1', domain: 'runtime_and_sandbox' as const, key: 'doctor.detail.restart', legacy: 'The app needs to restart.' },
+      { check_id: 'c-2', domain: 'git_ssh_auth' as const, key: 'doctor.detail.signIn', legacy: 'Sign in to sync changes.' },
+      { check_id: 'c-3', domain: 'cli_acp_engines' as const, key: 'doctor.detail.engines', legacy: 'Check the installed coding tool and sign in.' },
+      { check_id: 'c-4', domain: 'keychain_and_secrets' as const, key: 'doctor.detail.unlock', legacy: 'Unlock saved passwords.' },
+      { check_id: 'c-5', domain: 'disk_and_build_cache' as const, key: 'doctor.detail.diskSpace', legacy: 'Free up space before building.' },
+      { check_id: 'c-6', domain: 'network_connectivity' as const, key: 'doctor.detail.connection', legacy: 'Check your connection.' },
+    ]
+    const b6FixPairs = [
+      { key: 'doctor.fix.manualStep', legacy: 'Please complete this step manually.' },
+      { key: 'doctor.fix.enginesUpdated', legacy: 'Updated the list of available engines.' },
+      { key: 'doctor.fix.scanNotSaved', legacy: 'The scan finished without saving any results.' },
+    ]
+
+    // 1a. Verify all 6 B6 detail keys + 3 B6 fix keys render localized Chinese copy
+    const docClient = createMockClient({
+      query: async (req): Promise<QueryResponse> => {
+        if (req.op === 'run_doctor_checks') {
+          return {
+            op: 'doctor_report',
+            report: useAppStore.getState().doctorReport ?? { generated_at_ms: Date.now(), checks: [] },
+          }
+        }
+        return { op: 'session_draft', draft: null }
+      },
+    })
+    await useAppStore.getState().setClient(docClient)
     useAppStore.setState({
       doctorModalOpen: true,
-      doctorLastFixSummary: 'Updated the list of available engines.',
+      doctorLastFixSummary: b6FixPairs[0].key,
       doctorReport: {
         generated_at_ms: Date.now(),
-        checks: [
-          {
-            check_id: 'chk-1',
-            domain: 'runtime_and_sandbox',
-            severity: 'ok',
-            plain_cause_i18n_key: 'doctor.ready',
-            impact_i18n_key: 'doctor.noImpact',
-            detail_redacted: 'doctor.detail.ok',
-          },
-        ],
+        checks: b6DetailChecks.map((c) => ({
+          check_id: c.check_id,
+          domain: c.domain,
+          severity: 'warning',
+          plain_cause_i18n_key: 'doctor.ready',
+          impact_i18n_key: 'doctor.noImpact',
+          detail_redacted: c.key,
+        })),
       },
     })
     await mountNode(<DoctorModal />)
     await flushMicrotasks()
-    expect(document.querySelector('[data-doctor-last-fix]')?.textContent).toBe(i18n.t('doctor.fix.enginesUpdated'))
-    expect(document.querySelector('[data-doctor-last-fix]')?.textContent).not.toContain('Updated the list')
+    const keyDetailTexts = [...document.querySelectorAll('[data-doctor-detail]')].map((n) => n.textContent)
+    expect(keyDetailTexts).toEqual(b6DetailChecks.map((c) => i18n.t(c.key)))
+    for (const pair of b6FixPairs) {
+      await act(async () => {
+        useAppStore.setState({ doctorLastFixSummary: pair.key })
+      })
+      expect(document.querySelector('[data-doctor-last-fix]')?.textContent).toBe(i18n.t(pair.key))
+      await act(async () => {
+        useAppStore.setState({ doctorLastFixSummary: pair.legacy })
+      })
+      expect(document.querySelector('[data-doctor-last-fix]')?.textContent).toBe(i18n.t(pair.key))
+    }
+
+    // 1b. Verify all 6 legacy English detail strings map identically to localized Chinese copy
+    await act(async () => {
+      useAppStore.setState({
+        doctorReport: {
+          generated_at_ms: Date.now(),
+          checks: b6DetailChecks.map((c) => ({
+            check_id: `${c.check_id}-legacy`,
+            domain: c.domain,
+            severity: 'warning',
+            plain_cause_i18n_key: 'doctor.ready',
+            impact_i18n_key: 'doctor.noImpact',
+            detail_redacted: c.legacy,
+          })),
+        },
+      })
+    })
+    const legacyDetailTexts = [...document.querySelectorAll('[data-doctor-detail]')].map((n) => n.textContent)
+    expect(legacyDetailTexts).toEqual(b6DetailChecks.map((c) => i18n.t(c.key)))
 
     // 2. Shared parseOptionRecommendedLabel strips (Recommended), dash & comma variants
     expect(parseOptionRecommendedLabel('直接执行 (Recommended)')).toEqual({ cleanLabel: '直接执行', isRecommended: true })
@@ -1091,6 +1145,12 @@ describe('INV-V46-UI-06..09: Unified avatars, zero-jargon localization, P0-3 pat
     const FORBIDDEN_RE = /\b(?:ACP|proxy|relay|token\s+extract|ProtectedPathDenied|SchemaRejected|CommandPolicyDenied|Unauthorized)\b|代理|中继|中转/i
     const CJK_RE = /[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff]/
     const v46Keys = [
+      'doctor.detail.restart',
+      'doctor.detail.signIn',
+      'doctor.detail.engines',
+      'doctor.detail.unlock',
+      'doctor.detail.diskSpace',
+      'doctor.detail.connection',
       'doctor.detail.ok',
       'doctor.fix.enginesUpdated',
       'doctor.fix.manualStep',

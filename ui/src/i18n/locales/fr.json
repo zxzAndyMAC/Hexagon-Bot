@@ -3123,7 +3123,13 @@
       "unlockPasswords": "Déverrouillez les mots de passe enregistrés.",
       "freeSpace": "Libérez de l’espace avant de compiler.",
       "checkConnection": "Vérifiez votre connexion réseau.",
-      "ok": "Aucun problème détecté."
+      "ok": "Aucun problème détecté.",
+      "restart": "L’application doit redémarrer.",
+      "signIn": "Connectez-vous pour synchroniser les modifications.",
+      "engines": "Vérifiez l’outil de développement installé et connectez-vous.",
+      "unlock": "Déverrouillez les mots de passe enregistrés.",
+      "diskSpace": "Libérez de l’espace avant de compiler.",
+      "connection": "Vérifiez votre connexion réseau."
     },
     "fix": {
       "enginesUpdated": "La liste des moteurs disponibles a été mise à jour.",

@@ -3123,7 +3123,13 @@
       "unlockPasswords": "請先解鎖已儲存的系統憑證。",
       "freeSpace": "建置前請先釋放部分磁碟空間。",
       "checkConnection": "請檢查目前的網路連線。",
-      "ok": "未發現異常。"
+      "ok": "未發現異常。",
+      "restart": "需要重新啟動應用程式。",
+      "signIn": "登入後即可同步變更。",
+      "engines": "請檢查已安裝的程式開發工具並完成登入。",
+      "unlock": "請先解鎖已儲存的系統憑證。",
+      "diskSpace": "建置前請先釋放部分磁碟空間。",
+      "connection": "請檢查目前的網路連線。"
     },
     "fix": {
       "enginesUpdated": "已更新可用引擎清單。",

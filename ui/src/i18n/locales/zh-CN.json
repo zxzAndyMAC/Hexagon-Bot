@@ -3123,7 +3123,13 @@
       "unlockPasswords": "请先解锁系统钥匙串中保存的凭据。",
       "freeSpace": "构建前请先释放部分磁盘空间。",
       "checkConnection": "请检查当前网络连接。",
-      "ok": "未发现异常。"
+      "ok": "未发现异常。",
+      "restart": "需要重新启动应用。",
+      "signIn": "登录后即可同步变更。",
+      "engines": "请检查已安装的编程工具并完成登录。",
+      "unlock": "请先解锁系统钥匙串中保存的凭据。",
+      "diskSpace": "构建前请先释放部分磁盘空间。",
+      "connection": "请检查当前网络连接。"
     },
     "fix": {
       "enginesUpdated": "已更新可用引擎列表。",
