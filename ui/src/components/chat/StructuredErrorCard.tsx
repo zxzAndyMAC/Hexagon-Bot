@@ -15,6 +15,7 @@ export interface StructuredErrorCardProps {
   resolved?: boolean
   canRetryTurn?: boolean
   canResendDraft?: boolean
+  hideSwitchBackend?: boolean
   retrying?: boolean
   continuing?: boolean
   onAction: (kind: StructuredErrorActionKind, turnId?: string) => void
@@ -26,7 +27,7 @@ export interface StructuredErrorCardProps {
 
 export function StructuredErrorCard({
   model, slotName = 'structured-error-card', botLabel = null, resolved = false, canRetryTurn = false, canResendDraft = false,
-  retrying = false, continuing = false, onAction, onRetryTurn, onResendDraft, onContinueTruncatedTurn, className,
+  hideSwitchBackend = false, retrying = false, continuing = false, onAction, onRetryTurn, onResendDraft, onContinueTruncatedTurn, className,
 }: StructuredErrorCardProps) {
   const { t } = useTranslation()
   const [detailsOpen, setDetailsOpen] = useState(false)
@@ -52,16 +53,28 @@ export function StructuredErrorCard({
   }
 
   const effectivePrimary =
-    resolved && model.primaryAction?.kind === 'inspect_unknown_side_effect' ? null : model.primaryAction
+    resolved && model.primaryAction?.kind === 'inspect_unknown_side_effect'
+      ? null
+      : hideSwitchBackend && model.primaryAction?.kind === 'switch_backend'
+        ? null
+        : model.primaryAction
   const primaryIsRetry = effectivePrimary?.kind === 'retry_last_turn'
   const primaryIsContinueTruncated = effectivePrimary?.kind === 'continue_truncated_turn'
+  const canPerformPrimaryRetry =
+    (canRetryTurn && Boolean(onRetryTurn)) || (canResendDraft && Boolean(onResendDraft))
   const showPrimary =
     effectivePrimary != null &&
-    (!primaryIsRetry || canRetryTurn || canResendDraft) &&
+    (!primaryIsRetry || canPerformPrimaryRetry) &&
     (!primaryIsContinueTruncated || Boolean(onContinueTruncatedTurn))
   const showExtraTurnRetry = canRetryTurn && !primaryIsRetry && !primaryIsContinueTruncated && Boolean(onRetryTurn)
   const showExtraDraftRetry = !canRetryTurn && canResendDraft && !primaryIsRetry && !primaryIsContinueTruncated && Boolean(onResendDraft)
-  const showActions = showPrimary || model.secondaryAction != null || showExtraTurnRetry || showExtraDraftRetry
+  const isRetryVisible = (primaryIsRetry && showPrimary) || showExtraTurnRetry || showExtraDraftRetry
+  const effectiveSecondary =
+    hideSwitchBackend && model.secondaryAction?.kind === 'switch_backend'
+      ? null
+      : model.secondaryAction
+  const showActions = showPrimary || effectiveSecondary != null || showExtraTurnRetry || showExtraDraftRetry
+  const displayReason = !isRetryVisible && model.noRetryReason ? model.noRetryReason : model.reason
 
   return (
     <div
@@ -101,8 +114,8 @@ export function StructuredErrorCard({
               </span>
             )}
           </div>
-          {model.reason && (
-            <p className="mt-1 mb-0 text-[12px] leading-relaxed text-ink-2" data-structured-error-reason>{model.reason}</p>
+          {displayReason && (
+            <p className="mt-1 mb-0 text-[12px] leading-relaxed text-ink-2" data-structured-error-reason>{displayReason}</p>
           )}
         </div>
       </div>
@@ -134,14 +147,14 @@ export function StructuredErrorCard({
               {effectivePrimary.label}
             </Button>
           )}
-          {model.secondaryAction && (
+          {effectiveSecondary && (
             <Button
               size="xs"
               variant="default"
-              data-error-secondary-action={model.secondaryAction.kind}
-              onClick={() => onAction(model.secondaryAction!.kind)}
+              data-error-secondary-action={effectiveSecondary.kind}
+              onClick={() => onAction(effectiveSecondary.kind)}
             >
-              {model.secondaryAction.label}
+              {effectiveSecondary.label}
             </Button>
           )}
           {showExtraTurnRetry && (

@@ -1144,6 +1144,7 @@
     "noReadyHiringEngineTitle": "Aucun moteur prêt disponible pour le recrutement",
     "noReadyHiringEngineDesc": "Connectez-vous à un moteur CLI local dans Moteurs et usage ou configurez un fournisseur de modèles HTTP dans les Paramètres.",
     "staleAttemptHint": "Cliquez sur Réessayer pour relancer sur l’état actuel, ou changez vers un autre moteur prêt.",
+    "staleAttemptNoRetryHint": "Ce tour a été lancé sur un état antérieur de la session et ne peut plus être relancé directement. Poursuivez à partir de l’état le plus récent ou envoyez un nouveau message.",
     "actionRejectedTitle": "L’action demandée a été annulée.",
     "actionRejectedHint": "Approuvez l’action ou ajustez les permissions de la session si vous souhaitez continuer, puis réessayez.",
     "invalidFrameHint": "Veuillez réessayer. Si cela se reproduit dans l’overlay navigateur, effacez les anciennes annotations puis renvoyez.",

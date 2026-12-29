@@ -1144,6 +1144,7 @@
     "noReadyHiringEngineTitle": "目前沒有可用於招募的就緒引擎",
     "noReadyHiringEngineDesc": "請前往「引擎與用量」登入已安裝的本機 CLI 引擎，或在設定中配置 HTTP 模型服務商。",
     "staleAttemptHint": "點擊重試即可依最新狀態重新發起，或切換至其他就緒引擎。",
+    "staleAttemptNoRetryHint": "此回合基於舊工作階段狀態發起，目前無法直接重試。請以最新對話狀態為準，或傳送新訊息繼續。",
     "actionRejectedTitle": "該操作已被取消或未獲放行。",
     "actionRejectedHint": "如需繼續執行，請在審批卡選擇允許或調整本工作階段權限後重試。",
     "invalidFrameHint": "請直接重試；若在瀏覽器標註中反覆出現，請清除舊標註後再傳送。",

@@ -1144,6 +1144,7 @@
     "noReadyHiringEngineTitle": "No ready engine available for hiring",
     "noReadyHiringEngineDesc": "Sign in to a local CLI engine in Engines & Usage or configure an HTTP model provider in Settings.",
     "staleAttemptHint": "Click Retry to run again on the latest session state, or switch to another ready engine.",
+    "staleAttemptNoRetryHint": "This turn ran on an older session state and can no longer be retried directly. Continue from the latest conversation state or send a new message.",
     "actionRejectedTitle": "The requested tool action was cancelled.",
     "actionRejectedHint": "Approve the action or adjust session permission mode if you want the assistant to proceed, then retry.",
     "invalidFrameHint": "Please retry the action. If this repeats in the browser overlay, clear old annotations and try again.",

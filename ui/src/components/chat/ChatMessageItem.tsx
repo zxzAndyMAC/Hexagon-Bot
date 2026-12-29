@@ -129,6 +129,7 @@ const EMPTY_FINGERPRINTS: ReadonlySet<string> = new Set<string>()
 function SystemNoticeMessageItem({
   entry,
   sessionId,
+  isGroupChat,
   spacingClass,
   spacingKind,
   highlightRing,
@@ -139,6 +140,7 @@ function SystemNoticeMessageItem({
 }: {
   entry: TimelineEntry & { kind: Extract<TimelineEntry['kind'], { kind: 'system_notice' }> }
   sessionId: SessionId | null
+  isGroupChat: boolean
   spacingClass: string
   spacingKind: 'cross' | 'same' | 'first'
   highlightRing: string
@@ -155,6 +157,13 @@ function SystemNoticeMessageItem({
     const snap = s.snapshots[sessionId]?.summary
     if (snap) return Boolean(snap.archived)
     return Boolean(s.sessions.find((item) => item.session_id === sessionId)?.archived)
+  })
+  const sessionIsGroup = useAppStore((s) => {
+    if (!sessionId) return false
+    const target =
+      s.snapshots[sessionId]?.summary.target ??
+      s.sessions.find((item) => item.session_id === sessionId)?.target
+    return target?.kind === 'group_chat'
   })
   const rawSessionError = useAppStore((s) => (sessionId ? s.sessionErrors[sessionId] : undefined))
   const hasUnresolvedRecovery = useAppStore((s) =>
@@ -183,6 +192,8 @@ function SystemNoticeMessageItem({
       return null
     }
     const { botLabel, cleanMessage } = extractBotPrefixFromNotice(k.message)
+    const effectiveIsGroupChat = isGroupChat || sessionIsGroup
+    const isGroupSpecialistNotice = effectiveIsGroupChat && Boolean(botLabel)
     const lastUserIdx = findLastUserIndexInActiveEpoch(snapshotEntries)
     const trailing = lastUserIdx >= 0 && snapshotEntries ? snapshotEntries.slice(lastUserIdx + 1) : []
     const model = parseStructuredChatError({
@@ -194,6 +205,7 @@ function SystemNoticeMessageItem({
           ? { kind: 'inspect_unknown_side_effect', session_id: sessionId, turn_id: '' }
           : undefined,
       backends,
+      hideSwitchBackend: effectiveIsGroupChat,
     })
     const isRetryableCategory =
       model.category === 'backend_blocked' ||
@@ -212,10 +224,13 @@ function SystemNoticeMessageItem({
       hasModifiedWorkspaceFailure(k.message) ||
       hasModifiedWorkspaceFailure(cleanMessage) ||
       trailing.some((e) => e.kind.kind === 'system_notice' && hasModifiedWorkspaceFailure(e.kind.message))
+    const suppressGroupRetry =
+      isGroupSpecialistNotice || (effectiveIsGroupChat && model.rawCode === 'stale_attempt_epoch')
     const canRetryNoticeTurn =
       isRetryableCategory &&
       !isForbiddenCode &&
       !isModifiedWorkspaceNotice &&
+      !suppressGroupRetry &&
       Boolean(sessionId) &&
       !liveTurnActive &&
       !sessionArchived &&
@@ -226,7 +241,8 @@ function SystemNoticeMessageItem({
       else if (kind === 'open_providers_settings') openSettingsOnTab('providers')
       else if (kind === 'open_engines_usage') setActiveView('usage')
       else if (kind === 'bind_workspace') requestWorkspacePopoverOpen()
-      else if (kind === 'switch_backend') document.querySelector<HTMLButtonElement>('[data-backend-capsule]')?.click()
+      else if (kind === 'switch_backend' && !effectiveIsGroupChat)
+        document.querySelector<HTMLButtonElement>('[data-backend-capsule]')?.click()
       else if (kind === 'inspect_unknown_side_effect' && sessionId) requestInspectUnknownSideEffect(sessionId, turnId)
       else if (kind === 'retry_last_turn' && canRetryNoticeTurn && sessionId) void retryLastTurn(sessionId)
       else if (kind === 'continue_truncated_turn' && onContinueTruncatedTurn && !liveTurnActive && !sessionArchived)
@@ -240,6 +256,7 @@ function SystemNoticeMessageItem({
           botLabel={botLabel}
           resolved={isResolvedUnknown}
           canRetryTurn={canRetryNoticeTurn}
+          hideSwitchBackend={effectiveIsGroupChat}
           retrying={isRetrying}
           continuing={continuingTruncated}
           onAction={handleNoticeAction}
@@ -567,6 +584,7 @@ export const ChatMessageItem = memo(function ChatMessageItem({
       <SystemNoticeMessageItem
         entry={entry as TimelineEntry & { kind: Extract<TimelineEntry['kind'], { kind: 'system_notice' }> }}
         sessionId={sessionId}
+        isGroupChat={isGroupChat}
         spacingClass={spacingClass}
         spacingKind={spacingKind}
         highlightRing={highlightRing}

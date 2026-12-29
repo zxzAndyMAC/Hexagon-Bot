@@ -1144,6 +1144,7 @@
     "noReadyHiringEngineTitle": "Nenhum motor pronto disponível para contratação",
     "noReadyHiringEngineDesc": "Entre em um motor CLI local em Motores e uso ou configure um provedor de modelos HTTP nas Configurações.",
     "staleAttemptHint": "Clique em Tentar novamente para executar no estado atual, ou troque para outro motor pronto.",
+    "staleAttemptNoRetryHint": "Este turno foi executado em um estado anterior da sessão e não pode mais ser repetido diretamente. Continue a partir do estado mais recente ou envie uma nova mensagem.",
     "actionRejectedTitle": "A ação solicitada foi cancelada.",
     "actionRejectedHint": "Aprove a ação ou ajuste o modo de permissão da sessão se quiser continuar e tente novamente.",
     "invalidFrameHint": "Tente novamente. Se isso se repetir nas anotações do navegador, limpe as anotações antigas e envie outra vez.",

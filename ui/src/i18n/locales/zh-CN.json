@@ -1144,6 +1144,7 @@
     "noReadyHiringEngineTitle": "暂无可用的就绪引擎用于招聘",
     "noReadyHiringEngineDesc": "请前往「引擎与用量」登录已安装的本机 CLI 引擎，或在设置中配置 HTTP 模型服务商。",
     "staleAttemptHint": "点击重试即可按最新状态重新发起，或切换到其他就绪引擎。",
+    "staleAttemptNoRetryHint": "该回合基于旧会话状态发起，当前无法直接重试。请以最新会话状态为准，或发送新消息继续。",
     "actionRejectedTitle": "该操作已被取消或未获放行。",
     "actionRejectedHint": "如需继续执行，请在审批卡选择允许或调整本会话权限档位后重试。",
     "invalidFrameHint": "请直接重试；若在浏览器批注中反复出现，请清空旧批注后再发送。",

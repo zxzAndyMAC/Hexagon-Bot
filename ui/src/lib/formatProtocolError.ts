@@ -39,6 +39,7 @@ export interface StructuredErrorModel {
   category: StructuredErrorCategory
   title: string
   reason: string
+  noRetryReason?: string
   primaryAction: StructuredErrorAction | null
   secondaryAction: StructuredErrorAction | null
   rawCode: string | null
@@ -64,8 +65,9 @@ const PROTECTED_PATH_DENIED_RE =
 const COMMAND_POLICY_DENIED_RE =
   /(?:command[_\s-]?policy[_\s-]?denied\s*[:：]?\s*)(.*)/i
 const NATIVE_PERMISSION_DENIED_RE = /\bnative[_\s-]?permission[_\s-]?denied\b/i
+const NATIVE_PERMISSION_DENIED_PREFIX_RE = /^\s*native[_\s-]?permission[_\s-]?denied\s*[:：]\s*/i
 const POLICY_DENIED_RE =
-  /(?:policy[_\s-]?denied\s*[:：]\s*|blocked\s+by\s+(?:workspace\s+|host\s+)?policy\s*[:：]?\s*)(.*)/i
+  /(?:\bpolicy[_\s-]?denied(?:\s*[:：]\s*|\s*$)|blocked\s+by\s+(?:workspace\s+|host\s+)?policy\s*[:：]?\s*)(.*)/i
 const SCHEMA_REJECTED_RE =
   /(?:schema[_\s-]?rejected\s*[:：]\s*|tool\s+schema\s+rejected(?:\s+for)?\s*[:：]?\s*)([^\s,;()]+)?/i
 const WORKSPACE_MODIFIED_FAILURE_RE = /Turn failed after modifying workspace files \((\d+)\):\s*(.+)/i
@@ -396,15 +398,19 @@ export function matchSystemRejectionMessage(
 ): { title: string; reason: string; rawCode: string } | null {
   const trimmed = rawText.trim()
   if (!trimmed) return null
-  if (READ_ONLY_PLAN_DENIED_RE.test(trimmed)) {
+  const normalized = stripJsonRpcErrorCode(trimmed) || trimmed
+  const unprefixed = normalized.replace(NATIVE_PERMISSION_DENIED_PREFIX_RE, '').trim()
+  const matchTarget = unprefixed || normalized
+
+  if (READ_ONLY_PLAN_DENIED_RE.test(matchTarget)) {
     return {
       title: i18n.t('errors.readOnlyPlanDeniedTitle'),
       reason: i18n.t('errors.readOnlyPlanDeniedHint'),
       rawCode: 'policy_hard_refusal',
     }
   }
-  if (/protected[_\s-]?path[_\s-]?denied|protected\s+path\b/i.test(trimmed)) {
-    const m = PROTECTED_PATH_DENIED_RE.exec(trimmed)
+  if (/protected[_\s-]?path[_\s-]?denied|protected\s+path\b/i.test(matchTarget)) {
+    const m = PROTECTED_PATH_DENIED_RE.exec(matchTarget)
     const relPath = m?.[1]?.replace(/[.。]+$/, '') ?? ''
     return {
       title: relPath
@@ -414,14 +420,14 @@ export function matchSystemRejectionMessage(
       rawCode: 'policy_hard_refusal',
     }
   }
-  if (COMMAND_POLICY_DENIED_RE.test(trimmed)) {
+  if (COMMAND_POLICY_DENIED_RE.test(matchTarget)) {
     return {
       title: i18n.t('errors.commandPolicyDeniedTitle'),
       reason: i18n.t('errors.commandPolicyDeniedHint'),
       rawCode: 'policy_hard_refusal',
     }
   }
-  const schemaMatch = SCHEMA_REJECTED_RE.exec(trimmed)
+  const schemaMatch = SCHEMA_REJECTED_RE.exec(matchTarget)
   if (schemaMatch) {
     const tool = schemaMatch[1]?.replace(/[.。]+$/, '') ?? ''
     return {
@@ -432,19 +438,19 @@ export function matchSystemRejectionMessage(
       rawCode: 'validation_failed',
     }
   }
-  if (NATIVE_PERMISSION_DENIED_RE.test(trimmed)) {
-    return {
-      title: i18n.t('errors.nativePermissionDeniedTitle'),
-      reason: i18n.t('errors.nativePermissionDeniedHint'),
-      rawCode: 'policy_hard_refusal',
-    }
-  }
-  const policyMatch = POLICY_DENIED_RE.exec(trimmed)
+  const policyMatch = POLICY_DENIED_RE.exec(matchTarget)
   if (policyMatch) {
-    const detail = policyMatch[1]?.trim() ?? ''
+    const detail = stripJsonRpcErrorCode(policyMatch[1] ?? '').trim()
     return {
       title: i18n.t('errors.policyDeniedTitle'),
       reason: detail || i18n.t('errors.policyDeniedHint'),
+      rawCode: 'policy_hard_refusal',
+    }
+  }
+  if (NATIVE_PERMISSION_DENIED_RE.test(normalized)) {
+    return {
+      title: i18n.t('errors.nativePermissionDeniedTitle'),
+      reason: i18n.t('errors.nativePermissionDeniedHint'),
       rawCode: 'policy_hard_refusal',
     }
   }
@@ -518,11 +524,14 @@ export function parseStructuredChatError(input: {
   backends?: AgentBackendStatus[]
   model?: string | null
   committedToolCount?: number | null
+  canRetry?: boolean
+  hideSwitchBackend?: boolean
 }): StructuredErrorModel {
   const code = input.code ? String(input.code) : null
   const message = (input.message ?? '').trim()
   const details = (input.details ?? '').trim()
-  const combined = `${message} ${details}`.trim()
+  const combined =
+    message && details && message !== details ? `${message}\n${details}` : message || details
   const action = input.recovery_action ?? null
   const rawDetails = [details, message && message !== details ? message : null]
     .filter(Boolean)
@@ -668,10 +677,12 @@ export function parseStructuredChatError(input: {
         kind: 'retry_last_turn',
         label: i18n.t('common.retry'),
       },
-      secondaryAction: {
-        kind: 'switch_backend',
-        label: i18n.t('chat.structuredErrors.actionSwitchEngine'),
-      },
+      secondaryAction: input.hideSwitchBackend
+        ? null
+        : {
+            kind: 'switch_backend',
+            label: i18n.t('chat.structuredErrors.actionSwitchEngine'),
+          },
       rawCode: code ?? 'backend_unavailable',
       rawDetails,
     }
@@ -697,10 +708,12 @@ export function parseStructuredChatError(input: {
       category: 'generic',
       title: i18n.t('chat.structuredErrors.visionUnsupportedTitle'),
       reason: i18n.t('chat.structuredErrors.visionUnsupportedDesc'),
-      primaryAction: {
-        kind: 'switch_backend',
-        label: i18n.t('chat.structuredErrors.actionSwitchEngine'),
-      },
+      primaryAction: input.hideSwitchBackend
+        ? null
+        : {
+            kind: 'switch_backend',
+            label: i18n.t('chat.structuredErrors.actionSwitchEngine'),
+          },
       secondaryAction: null,
       rawCode: code,
       rawDetails,
@@ -708,18 +721,26 @@ export function parseStructuredChatError(input: {
   }
 
   if (code === 'stale_attempt_epoch' || STALE_ATTEMPT_EPOCH_RE.test(combined)) {
+    const allowRetry = input.canRetry ?? true
+    const hideSwitchBackend = Boolean(input.hideSwitchBackend)
+    const noRetryReason = i18n.t('errors.staleAttemptNoRetryHint')
     return {
       category: 'backend_transient',
       title: i18n.t('errors.staleAttempt'),
-      reason: i18n.t('errors.staleAttemptHint'),
-      primaryAction: {
-        kind: 'retry_last_turn',
-        label: i18n.t('common.retry'),
-      },
-      secondaryAction: {
-        kind: 'switch_backend',
-        label: i18n.t('chat.structuredErrors.actionSwitchEngine'),
-      },
+      reason: allowRetry ? i18n.t('errors.staleAttemptHint') : noRetryReason,
+      noRetryReason,
+      primaryAction: allowRetry
+        ? {
+            kind: 'retry_last_turn',
+            label: i18n.t('common.retry'),
+          }
+        : null,
+      secondaryAction: hideSwitchBackend
+        ? null
+        : {
+            kind: 'switch_backend',
+            label: i18n.t('chat.structuredErrors.actionSwitchEngine'),
+          },
       rawCode: code ?? 'stale_attempt_epoch',
       rawDetails,
     }
