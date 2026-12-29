@@ -2395,7 +2395,15 @@
     "submittingBannerDesc": "Isso normalmente leva de 10 a 30 segundos. Os campos ficam bloqueados até o candidato ficar pronto.",
     "continueHiringBtn": "Continuar contratando",
     "suggestCustomTitle": "Especialista personalizado",
-    "suggestCustomSummary": "Configure um especialista dedicado conforme a descrição da função."
+    "suggestCustomSummary": "Configure um especialista dedicado conforme a descrição da função.",
+    "conflictTitle": "Já existe uma entrevista em andamento",
+    "conflictDesc": "Apenas uma entrevista de contratação pode ficar ativa por vez. Escolha retomar o rascunho atual ou descartá-lo para iniciar esta nova função.",
+    "conflictExistingLabel": "Rascunho atual inacabado",
+    "conflictExistingMeta": "Candidato: {{candidate}} · Trocas: {{swaps}}",
+    "conflictNewLabel": "Nova solicitação de contratação",
+    "conflictContinueBtn": "Continuar entrevista original",
+    "conflictReplaceBtn": "Descartar rascunho e iniciar nova",
+    "conflictCancelBtn": "Cancelar"
   },
   "speech": {
     "diag": {

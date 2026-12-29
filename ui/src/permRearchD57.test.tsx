@@ -7,15 +7,19 @@
 //   and ChatMessageItem; 4 exact daemon English strings localized in NeedsYouView & AskQuestionWizardCard.
 // - INV-V46-SEC4-04..05: openBrowserSession conflict self-heal via get_browser_frame_summary probe;
 //   non-destructive localized file:// guidance preserving ready browser session & rendered frame.
+// - INV-V46-SEC5-01..03,05: Passive-hiring & manual-start conflict gate (zero old Q&A flash,
+//   Cancel/Continue/Replace paths, cold-start hydration race, conflict refresh, 7-locale parity).
 import { act, type ReactNode } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type {
+  AgentBackendStatus,
   AskWizardView,
   BrowserFrameSummary,
   CanonicalSessionSnapshot,
   CommandRequest,
   CommandResponse,
+  HiringSessionView,
   NeedsYouEntry,
   QueryRequest,
   QueryResponse,
@@ -45,6 +49,7 @@ import { ChatMessageItem } from '@/components/chat/ChatMessageItem'
 import { NeedsYouView } from '@/components/views/NeedsYouView'
 import { AskQuestionWizardCard, QuestionBubbleCard } from '@/components/chat/AskQuestionWizardCard'
 import { BrowserCuaSidecar } from '@/components/views/BrowserCuaSidecar'
+import { HiringDrawer } from '@/components/hiring/HiringDrawer'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import enLocale from '@/i18n/locales/en.json'
 import esLocale from '@/i18n/locales/es.json'
@@ -274,6 +279,13 @@ afterEach(async () => {
       browserLastOpenError: null,
       browserAnnotateMode: false,
       sidecarOpen: false,
+      hiringSession: null,
+      hiringEntryContext: null,
+      hiringDraftBannerDismissed: false,
+      hiringError: null,
+      hiringLastOfferedBot: null,
+      dismissedHiringSuggestionsBySession: {},
+      activeView: 'chat',
     })
   })
 })
@@ -1160,6 +1172,432 @@ describe('INV-V46-SEC4-04..05: Browser conflict self-heal & non-destructive file
       expect(useAppStore.getState().browserFrame).toEqual(nav2Frame)
     } finally {
       URL.createObjectURL = origCreateUrl
+    }
+  })
+})
+
+function makeHiringSession(overrides: Partial<HiringSessionView> = {}): HiringSessionView {
+  return {
+    hiring_id: 'hs-sec5-old',
+    state: 'interviewing',
+    role_intent: 'Rust audio reviewer',
+    workspace_scope_id: null,
+    target_group_id: null,
+    prestudy_status: { kind: 'skipped_by_user' },
+    prestudy_summary: null,
+    swap_count: 2,
+    max_swaps: 8,
+    current_candidate: {
+      candidate_id: 'cand-old-1',
+      ordinal: 1,
+      display_name: '林深',
+      color_token: 'var(--accent)',
+      work_soul_summary: 'Rust reviewer summary',
+      work_soul_markdown: '# Rust reviewer',
+      recommended_model_id: 'gpt-5',
+      recommended_skills: [],
+      recommended_mcp_servers: [],
+      persona: { enabled: true, calm_mode: false, style_markdown: '', persona_rev: 1 },
+    },
+    interview_turns: [
+      {
+        turn_id: 'u-old-1',
+        role: 'user',
+        text: 'OLD_QA_SENSITIVE_USER_QUESTION_DO_NOT_FLASH',
+        interrupted: false,
+        created_at_ms: 1_700_000_001_000,
+      },
+      {
+        turn_id: 'c-old-1',
+        role: 'candidate',
+        text: 'OLD_QA_SENSITIVE_CANDIDATE_ANSWER_DO_NOT_FLASH',
+        interrupted: false,
+        created_at_ms: 1_700_000_002_000,
+      },
+    ],
+    peer_reviews: [],
+    created_at_ms: 1_700_000_000_000,
+    updated_at_ms: 1_700_000_002_000,
+    expires_at_ms: 1_700_086_400_000,
+    ...overrides,
+  }
+}
+
+describe('INV-V46-SEC5-01..03,05: Passive-hiring & manual-start conflict gate (zero stale draft hijacking)', () => {
+  it('INV-V46-SEC5-01: passive suggestion click passes roleTitle/sourceSessionId/source, resets banner flag, and renders HiringConflictGate with zero old Q&A body flash (including cold-start async hydration)', async () => {
+    const sid = 'sess-sec5-chat'
+    const existingDraft = makeHiringSession()
+    const userMsg: TimelineEntry = {
+      session_id: sid,
+      seq: 1,
+      timestamp_ms: 1_700_000_001_000,
+      kind: {
+        kind: 'user_message',
+        text: '帮我招一个前端专家来做设计系统验收',
+        mentions: [],
+        attachments: [],
+        reply_to: null,
+      },
+    }
+
+    let resolveHydrate!: (res: QueryResponse) => void
+    let cancelCalls = 0
+    const mockClient = createMockClient({
+      query: async (req): Promise<QueryResponse> => {
+        if (req.op === 'get_active_hiring_session') {
+          return new Promise<QueryResponse>((resolve) => {
+            resolveHydrate = resolve
+          })
+        }
+        if (req.op === 'get_speech_config') {
+          return {
+            op: 'speech_config',
+            config: {
+              tts_enabled: false,
+              auto_speak_hiring: false,
+              tts_engine: 'apple_speech_synthesizer',
+              doubao_tts_resource_id: 'seed_tts30',
+              doubao_speaker_id: '',
+              doubao_asr_resource_id: '',
+              stt_provider_key_states: [],
+            } as unknown as Extract<QueryResponse, { op: 'speech_config' }>['config'],
+          }
+        }
+        return { op: 'session_draft', draft: null }
+      },
+      command: async (req): Promise<CommandResponse> => {
+        if (req.op === 'cancel_hiring_session') {
+          cancelCalls += 1
+          return { op: 'hiring_session_closed', hiring_id: req.hiring_id, reason: req.reason }
+        }
+        throw new ProtocolErrorException({
+          code: 'unsupported',
+          message: `Unsupported ${req.op}`,
+          retryable: false,
+          recovery_action: { kind: 'none' },
+        })
+      },
+    })
+
+    // 1. Click passive suggestion button in ChatView while hiringDraftBannerDismissed === true
+    await act(async () => {
+      await useAppStore.getState().setClient(mockClient)
+      useAppStore.setState({
+        activeView: 'chat',
+        activeSessionId: sid,
+        sessions: [makeSummary(sid)],
+        snapshots: { [sid]: makeSnapshot(sid, { entries: [userMsg], head_seq: 1 }) },
+        hiringSession: existingDraft,
+        hiringDraftBannerDismissed: true,
+      })
+    })
+    const chatEl = await mountNode(<ChatView />)
+    await flushMicrotasks()
+
+    const startSuggestionBtn = chatEl.querySelector<HTMLButtonElement>('[data-hiring-suggestion-start]')
+    expect(startSuggestionBtn).not.toBeNull()
+    await act(async () => {
+      startSuggestionBtn!.click()
+    })
+
+    const ctxAfterClick = useAppStore.getState().hiringEntryContext
+    expect(ctxAfterClick?.source).toBe('passive_suggestion')
+    expect(ctxAfterClick?.sourceSessionId).toBe(sid)
+    expect(ctxAfterClick?.roleTitle).toBeTruthy()
+    expect(ctxAfterClick?.roleIntent).toContain('前端专家')
+    expect(useAppStore.getState().hiringDraftBannerDismissed).toBe(false)
+    expect(useAppStore.getState().activeView).toBe('hiring')
+
+    // 2. Mount HiringDrawer with existing unfinished draft -> ConflictGate renders immediately with ZERO old Q&A body
+    const drawerEl = await mountNode(<HiringDrawer />)
+    expect(drawerEl.querySelector('[data-slot="hiring-conflict-gate"]')).not.toBeNull()
+    expect(drawerEl.querySelector('[data-hiring-interview-input]')).toBeNull()
+    expect(drawerEl.textContent).toContain('林深')
+    expect(drawerEl.textContent).toContain('Rust audio reviewer')
+    expect(drawerEl.textContent).not.toContain('OLD_QA_SENSITIVE_USER_QUESTION_DO_NOT_FLASH')
+    expect(drawerEl.textContent).not.toContain('OLD_QA_SENSITIVE_CANDIDATE_ANSWER_DO_NOT_FLASH')
+    const cancelBtn = drawerEl.querySelector<HTMLButtonElement>('[data-hiring-conflict-cancel]')!
+    expect(document.activeElement).toBe(cancelBtn)
+
+    // Cancel keeps old draft completely intact & returns to chat
+    await act(async () => {
+      cancelBtn.click()
+    })
+    expect(cancelCalls).toBe(0)
+    expect(useAppStore.getState().hiringSession?.hiring_id).toBe(existingDraft.hiring_id)
+    expect(useAppStore.getState().activeView).toBe('chat')
+
+    // 3. Cold-start async hydration race: hiringSession is initially null when HiringDrawer mounts;
+    //    entry context is synchronously captured before clearHiringEntryContext(), old Q&A never flashes.
+    await act(async () => {
+      root?.unmount()
+      root = null
+      useAppStore.setState({ hiringSession: null, hiringDraftBannerDismissed: true })
+      useAppStore.getState().openHiringWithContext({
+        roleIntent: 'Frontend design-system specialist',
+        roleTitle: 'Frontend specialist',
+        sourceSessionId: sid,
+        source: 'passive_suggestion',
+      })
+    })
+    const coldEl = await mountNode(<HiringDrawer />)
+    // clearHiringEntryContext ran in mount effect, yet HiringDrawer holds in hydrating state without flashing old Q&A
+    expect(useAppStore.getState().hiringEntryContext).toBeNull()
+    expect(coldEl.querySelector('[data-slot="hiring-conflict-hydrating"]')).not.toBeNull()
+    expect(coldEl.querySelector('[data-hiring-interview-input]')).toBeNull()
+
+    await act(async () => {
+      resolveHydrate({ op: 'active_hiring_session', session: existingDraft })
+    })
+    await flushMicrotasks()
+    expect(coldEl.querySelector('[data-slot="hiring-conflict-gate"]')).not.toBeNull()
+    expect(coldEl.querySelector('[data-hiring-interview-input]')).toBeNull()
+    expect(coldEl.textContent).not.toContain('OLD_QA_SENSITIVE_CANDIDATE_ANSWER_DO_NOT_FLASH')
+  })
+
+  it('INV-V46-SEC5-02: Continue resumes old draft cleanly and Replace executes single-flight cancel -> verify cleared -> start (with fail-closed cancel error handling)', async () => {
+    const existingDraft = makeHiringSession({ hiring_id: 'hs-sec5-existing' })
+    const replacementSession = makeHiringSession({
+      hiring_id: 'hs-sec5-new',
+      role_intent: 'QA automation lead',
+      swap_count: 0,
+      current_candidate: {
+        ...existingDraft.current_candidate!,
+        candidate_id: 'cand-new-1',
+        display_name: '周砚',
+      },
+      interview_turns: [],
+    })
+    let activeOnDaemon: HiringSessionView | null = existingDraft
+    let failNextCancel = false
+    const rpcOrder: string[] = []
+
+    const mockClient = createMockClient({
+      query: async (req): Promise<QueryResponse> => {
+        if (req.op === 'get_active_hiring_session') {
+          rpcOrder.push('get_active')
+          return { op: 'active_hiring_session', session: activeOnDaemon }
+        }
+        if (req.op === 'get_speech_config') {
+          return {
+            op: 'speech_config',
+            config: {
+              tts_enabled: false,
+              auto_speak_hiring: false,
+              tts_engine: 'apple_speech_synthesizer',
+              doubao_tts_resource_id: 'seed_tts30',
+              doubao_speaker_id: '',
+              doubao_asr_resource_id: '',
+              stt_provider_key_states: [],
+            } as unknown as Extract<QueryResponse, { op: 'speech_config' }>['config'],
+          }
+        }
+        return { op: 'session_draft', draft: null }
+      },
+      command: async (req): Promise<CommandResponse> => {
+        if (req.op === 'cancel_hiring_session') {
+          rpcOrder.push(`cancel:${req.reason}`)
+          if (failNextCancel) {
+            throw new ProtocolErrorException({
+              code: 'internal',
+              message: 'Cancel failed',
+              retryable: false,
+              recovery_action: { kind: 'none' },
+            })
+          }
+          activeOnDaemon = null
+          return { op: 'hiring_session_closed', hiring_id: req.hiring_id, reason: req.reason }
+        }
+        if (req.op === 'start_hiring_session') {
+          rpcOrder.push(`start:${req.role_intent}`)
+          activeOnDaemon = replacementSession
+          return { op: 'hiring_session_updated', session: replacementSession }
+        }
+        throw new ProtocolErrorException({
+          code: 'unsupported',
+          message: `Unsupported ${req.op}`,
+          retryable: false,
+          recovery_action: { kind: 'none' },
+        })
+      },
+    })
+
+    // 1. Continue resumes original interview cleanly
+    await act(async () => {
+      await useAppStore.getState().setClient(mockClient)
+      useAppStore.setState({ hiringSession: existingDraft })
+      useAppStore.getState().openHiringWithContext({
+        roleIntent: 'QA automation lead',
+        roleTitle: 'QA automation lead',
+        source: 'passive_suggestion',
+      })
+    })
+    const elContinue = await mountNode(<HiringDrawer />)
+    await flushMicrotasks()
+    expect(elContinue.querySelector('[data-slot="hiring-conflict-gate"]')).not.toBeNull()
+    await act(async () => {
+      elContinue.querySelector<HTMLButtonElement>('[data-hiring-conflict-continue]')!.click()
+    })
+    expect(elContinue.querySelector('[data-slot="hiring-conflict-gate"]')).toBeNull()
+    expect(elContinue.querySelector('[data-hiring-interview-input]')).not.toBeNull()
+    expect(useAppStore.getState().hiringSession?.hiring_id).toBe('hs-sec5-existing')
+
+    // 2. Replace with failing cancel is fail-closed: does NOT call start_hiring_session and preserves old draft
+    failNextCancel = true
+    rpcOrder.length = 0
+    await act(async () => {
+      useAppStore.getState().openHiringWithContext({
+        roleIntent: 'QA automation lead',
+        roleTitle: 'QA automation lead',
+        source: 'passive_suggestion',
+      })
+    })
+    await flushMicrotasks()
+    expect(elContinue.querySelector('[data-slot="hiring-conflict-gate"]')).not.toBeNull()
+    await act(async () => {
+      elContinue.querySelector<HTMLButtonElement>('[data-hiring-conflict-replace]')!.click()
+    })
+    await flushMicrotasks()
+    expect(rpcOrder).toEqual(['cancel:user_cancelled'])
+    expect(useAppStore.getState().hiringSession?.hiring_id).toBe('hs-sec5-existing')
+    expect(elContinue.querySelector('[data-slot="hiring-conflict-gate"]')).not.toBeNull()
+
+    // 3. Replace succeeds single-flight: cancel('user_cancelled') -> get_active -> start_hiring_session
+    failNextCancel = false
+    rpcOrder.length = 0
+    await act(async () => {
+      elContinue.querySelector<HTMLButtonElement>('[data-hiring-conflict-replace]')!.click()
+    })
+    await flushMicrotasks()
+    expect(rpcOrder).toEqual(['cancel:user_cancelled', 'get_active', 'start:QA automation lead'])
+    expect(useAppStore.getState().hiringSession?.hiring_id).toBe('hs-sec5-new')
+    expect(elContinue.querySelector('[data-slot="hiring-conflict-gate"]')).toBeNull()
+    expect(elContinue.querySelector('[data-hiring-interview-input]')).not.toBeNull()
+  })
+
+  it('INV-V46-SEC5-03 & INV-V46-SEC5-05: manual HiringDraftStage start routes through ConflictGate, ctx===null stays compatible, startHiringSession conflict refreshes active draft, and 7-locale conflict* keys pass parity & FORBIDDEN_RE', async () => {
+    const existingDraft = makeHiringSession({ hiring_id: 'hs-sec5-manual' })
+    let refreshCount = 0
+    let startCalls = 0
+    const readyBackend = {
+      backend_id: 'codex-cli',
+      display_name: 'Codex',
+      available_models: ['gpt-5'],
+      ui_status: { primary: 'ready' as const, badge: 'ready', detail: null },
+    } as unknown as AgentBackendStatus
+    const mockClient = createMockClient({
+      query: async (req): Promise<QueryResponse> => {
+        if (req.op === 'get_active_hiring_session') {
+          refreshCount += 1
+          return { op: 'active_hiring_session', session: existingDraft }
+        }
+        if (req.op === 'get_speech_config') {
+          return {
+            op: 'speech_config',
+            config: {
+              tts_enabled: false,
+              auto_speak_hiring: false,
+              tts_engine: 'apple_speech_synthesizer',
+              doubao_tts_resource_id: 'seed_tts30',
+              doubao_speaker_id: '',
+              doubao_asr_resource_id: '',
+              stt_provider_key_states: [],
+            } as unknown as Extract<QueryResponse, { op: 'speech_config' }>['config'],
+          }
+        }
+        return { op: 'session_draft', draft: null }
+      },
+      command: async (req): Promise<CommandResponse> => {
+        if (req.op === 'start_hiring_session') {
+          startCalls += 1
+          throw new ProtocolErrorException({
+            code: 'conflict',
+            message: 'An unfinished hiring session is already active.',
+            retryable: false,
+            recovery_action: { kind: 'none' },
+          })
+        }
+        throw new ProtocolErrorException({
+          code: 'unsupported',
+          message: `Unsupported ${req.op}`,
+          retryable: false,
+          recovery_action: { kind: 'none' },
+        })
+      },
+    })
+
+    // 1. ctx === null preserves w35/v46 behavior (resume banner + HiringDraftStage, NOT conflict gate)
+    await act(async () => {
+      await useAppStore.getState().setClient(mockClient)
+      useAppStore.setState({
+        backends: [readyBackend],
+        hiringSession: existingDraft,
+        hiringDraftBannerDismissed: false,
+        hiringEntryContext: null,
+      })
+    })
+    const drawerEl = await mountNode(<HiringDrawer />)
+    await flushMicrotasks()
+    expect(drawerEl.querySelector('[data-slot="hiring-resume-banner"]')).not.toBeNull()
+    expect(drawerEl.querySelector('[data-slot="hiring-conflict-gate"]')).toBeNull()
+
+    // 2. Typing new roleIntent in HiringDraftStage and clicking Start routes through ConflictGate (0 start RPC)
+    const intentInput = drawerEl.querySelector<HTMLTextAreaElement>('[data-hiring-role-intent-input]')!
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set
+      setter?.call(intentInput, 'Security release auditor')
+      intentInput.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await act(async () => {
+      drawerEl.querySelector<HTMLButtonElement>('[data-hiring-start-btn]')!.click()
+    })
+    expect(startCalls).toBe(0)
+    expect(drawerEl.querySelector('[data-slot="hiring-conflict-gate"]')).not.toBeNull()
+    expect(drawerEl.textContent).toContain('Security release auditor')
+
+    // 3. startHiringSession hitting backend `conflict` automatically calls refreshActiveHiringSession()
+    refreshCount = 0
+    await act(async () => {
+      useAppStore.setState({ hiringSession: null })
+      const res = await useAppStore.getState().startHiringSession({ roleIntent: 'Database specialist' })
+      expect(res).toBeNull()
+    })
+    expect(startCalls).toBe(1)
+    expect(refreshCount).toBe(1)
+    expect(useAppStore.getState().hiringSession?.hiring_id).toBe('hs-sec5-manual')
+
+    // 4. 7-locale parity, 0 FORBIDDEN_RE, 0 Latin CJK leaks for all 8 hiring.conflict* keys
+    const allLocales = {
+      en: enLocale,
+      es: esLocale,
+      fr: frLocale,
+      ja: jaLocale,
+      pt: ptLocale,
+      'zh-CN': zhCnLocale,
+      'zh-TW': zhTwLocale,
+    }
+    const latinLocales = new Set(['en', 'es', 'fr', 'pt'])
+    const conflictKeys = [
+      'conflictTitle',
+      'conflictDesc',
+      'conflictExistingLabel',
+      'conflictExistingMeta',
+      'conflictNewLabel',
+      'conflictContinueBtn',
+      'conflictReplaceBtn',
+      'conflictCancelBtn',
+    ] as const
+    for (const [lang, loc] of Object.entries(allLocales)) {
+      for (const k of conflictKeys) {
+        const val = loc.hiring[k]
+        expect(typeof val === 'string' && val.trim().length > 0, `${lang}.hiring.${k} missing`).toBe(true)
+        expect(FORBIDDEN_RE.test(val), `${lang}.hiring.${k} hit FORBIDDEN_RE: ${val}`).toBe(false)
+        if (latinLocales.has(lang)) {
+          expect(CJK_RE.test(val), `${lang}.hiring.${k} leaked CJK: ${val}`).toBe(false)
+        }
+      }
+      expect(loc.hiring.conflictExistingMeta).toContain('{{candidate}}')
+      expect(loc.hiring.conflictExistingMeta).toContain('{{swaps}}')
     }
   })
 })

@@ -2395,7 +2395,15 @@
     "submittingBannerDesc": "通常需要 10–30 秒，候选人就绪前表单已锁定，请稍候。",
     "continueHiringBtn": "继续招聘",
     "suggestCustomTitle": "定制专职角色",
-    "suggestCustomSummary": "按你的岗位描述定制一位专属角色。"
+    "suggestCustomSummary": "按你的岗位描述定制一位专属角色。",
+    "conflictTitle": "当前有一场未完成的面试",
+    "conflictDesc": "同一时间仅保留一场进行中的面试。请选择继续原面试，或放弃旧草稿并开始新岗位面试。",
+    "conflictExistingLabel": "当前未完成草稿",
+    "conflictExistingMeta": "候选人：{{candidate}} · 已换人 {{swaps}} 次",
+    "conflictNewLabel": "本次新岗位意向",
+    "conflictContinueBtn": "继续原面试",
+    "conflictReplaceBtn": "放弃旧草稿，开始新面试",
+    "conflictCancelBtn": "取消"
   },
   "speech": {
     "diag": {

@@ -10,7 +10,7 @@ import type {
 } from '@hexagon/protocol-ts'
 import i18n from '@/i18n'
 import { formatProtocolErrorMessage } from '@/lib/formatProtocolError'
-import { makeStableOfferCommandId, normalizePersonaOverlay } from '@/lib/hiringHelpers'
+import { isHiringDraftUnfinished, makeStableOfferCommandId, normalizePersonaOverlay } from '@/lib/hiringHelpers'
 import { normalizeProtocolError, type StreamSubscriptionHandle } from '@/transport'
 import { abortActiveDictationControl } from './dictationMutex'
 import {
@@ -207,7 +207,13 @@ export function createHiringSlice<T extends W3Slice & W3SliceHost>(
     },
 
     openHiringWithContext: (ctx = null) => {
-      set({ hiringEntryContext: ctx, hiringLastOfferedBot: null, hiringError: null } as Partial<T>)
+      const hasRoleIntent = Boolean(ctx?.roleIntent?.trim())
+      set({
+        hiringEntryContext: ctx,
+        hiringLastOfferedBot: null,
+        hiringError: null,
+        ...(hasRoleIntent ? { hiringDraftBannerDismissed: false } : {}),
+      } as Partial<T>)
       const self = get() as unknown as { setActiveView?: (v: string) => void }
       self.setActiveView?.('hiring')
     },
@@ -252,10 +258,90 @@ export function createHiringSlice<T extends W3Slice & W3SliceHost>(
         set({ hiringSubmitting: false } as Partial<T>)
         return null
       } catch (err) {
+        const pe = normalizeProtocolError(err)
         failOp(client, epoch, err)
+        if (pe.code === 'conflict' && get().client === client && epoch === hiringEpoch) {
+          await get().refreshActiveHiringSession()
+        }
         return null
       } finally {
         if (inFlightOp === 'start') inFlightOp = null
+      }
+    },
+
+    replaceHiringSession: async (args) => {
+      if (inFlightOp === 'replace' || inFlightOp === 'start' || inFlightOp === 'cancel') return null
+      const client = get().client
+      const epoch = hiringEpoch
+      const gen = ++requestGen
+      const existing = get().hiringSession
+      inFlightOp = 'replace'
+      set({ hiringSubmitting: true, hiringError: null } as Partial<T>)
+      try {
+        if (existing) {
+          await abortActiveDictationControl()
+          const cancelRes = await client.command({
+            op: 'cancel_hiring_session',
+            hiring_id: existing.hiring_id,
+            reason: 'user_cancelled',
+          })
+          if (get().client !== client || epoch !== hiringEpoch || gen !== requestGen) return null
+          if (cancelRes.op !== 'hiring_session_closed') {
+            set({ hiringSubmitting: false } as Partial<T>)
+            return null
+          }
+          await detachHiringSub()
+          detachTtsListener()
+          set({
+            ...makeInitialHiringSliceData(),
+            speechConfig: get().speechConfig,
+            speechRouteTestResult: get().speechRouteTestResult,
+            speechDeletingProvider: get().speechDeletingProvider,
+            dismissedHiringSuggestionsBySession: get().dismissedHiringSuggestionsBySession,
+            hiringSubmitting: true,
+          } as Partial<T>)
+          const verifyRes = await client.query({ op: 'get_active_hiring_session' }).catch(() => null)
+          if (get().client !== client || epoch !== hiringEpoch || gen !== requestGen) return null
+          if (
+            verifyRes &&
+            verifyRes.op === 'active_hiring_session' &&
+            verifyRes.session &&
+            isHiringDraftUnfinished(verifyRes.session.state)
+          ) {
+            set({ hiringSession: verifyRes.session, hiringSubmitting: false } as Partial<T>)
+            await ensureHiringSubscription(verifyRes.session.hiring_id, epoch)
+            return null
+          }
+        }
+        const startRes = await client.command({
+          op: 'start_hiring_session',
+          role_intent: args.roleIntent.trim(),
+          workspace_scope_id: args.workspaceScopeId ?? null,
+          target_group_id: args.targetGroupId ?? null,
+          preferred_backend_id: args.preferredBackendId ?? null,
+        })
+        if (get().client !== client || epoch !== hiringEpoch || gen !== requestGen) return null
+        if (startRes.op === 'hiring_session_updated') {
+          set({
+            hiringSession: startRes.session,
+            hiringSubmitting: false,
+            hiringDraftBannerDismissed: true,
+            hiringError: null,
+          } as Partial<T>)
+          await ensureHiringSubscription(startRes.session.hiring_id, epoch)
+          return startRes.session
+        }
+        set({ hiringSubmitting: false } as Partial<T>)
+        return null
+      } catch (err) {
+        const pe = normalizeProtocolError(err)
+        failOp(client, epoch, err)
+        if (pe.code === 'conflict' && get().client === client && epoch === hiringEpoch) {
+          await get().refreshActiveHiringSession()
+        }
+        return null
+      } finally {
+        if (inFlightOp === 'replace') inFlightOp = null
       }
     },
 

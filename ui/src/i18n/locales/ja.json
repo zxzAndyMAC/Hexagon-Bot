@@ -2395,7 +2395,15 @@
     "submittingBannerDesc": "通常 10〜30 秒かかります。準備が完了するまで入力はロックされます。",
     "continueHiringBtn": "続けて採用",
     "suggestCustomTitle": "カスタム専任ロール",
-    "suggestCustomSummary": "依頼内容に合わせて専任ロールをカスタマイズします。"
+    "suggestCustomSummary": "依頼内容に合わせて専任ロールをカスタマイズします。",
+    "conflictTitle": "未完了の面接が進行中です",
+    "conflictDesc": "同時に進行できる採用面接は 1 件のみです。既存の下書きを続けるか、破棄して新しい面接を開始するか選択してください。",
+    "conflictExistingLabel": "現在の未完了下書き",
+    "conflictExistingMeta": "候補者: {{candidate}} ・ 変更回数: {{swaps}}",
+    "conflictNewLabel": "新しい募集リクエスト",
+    "conflictContinueBtn": "元の面接を続ける",
+    "conflictReplaceBtn": "旧下書きを破棄して新規開始",
+    "conflictCancelBtn": "キャンセル"
   },
   "speech": {
     "diag": {

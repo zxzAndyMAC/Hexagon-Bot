@@ -2395,7 +2395,15 @@
     "submittingBannerDesc": "Esto suele tardar entre 10 y 30 segundos. Los campos están bloqueados hasta que el candidato esté listo.",
     "continueHiringBtn": "Seguir contratando",
     "suggestCustomTitle": "Especialista personalizado",
-    "suggestCustomSummary": "Configura un especialista dedicado según tu solicitud de rol."
+    "suggestCustomSummary": "Configura un especialista dedicado según tu solicitud de rol.",
+    "conflictTitle": "Ya hay una entrevista sin finalizar",
+    "conflictDesc": "Solo puede haber una entrevista activa a la vez. Elige si deseas continuar el borrador actual o descartarlo para iniciar este nuevo puesto.",
+    "conflictExistingLabel": "Borrador actual sin finalizar",
+    "conflictExistingMeta": "Candidato: {{candidate}} · Cambios: {{swaps}}",
+    "conflictNewLabel": "Nueva solicitud de contratación",
+    "conflictContinueBtn": "Continuar entrevista original",
+    "conflictReplaceBtn": "Descartar borrador y empezar nueva",
+    "conflictCancelBtn": "Cancelar"
   },
   "speech": {
     "diag": {

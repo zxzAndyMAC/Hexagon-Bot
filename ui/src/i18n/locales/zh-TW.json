@@ -2395,7 +2395,15 @@
     "submittingBannerDesc": "通常需要 10–30 秒，候選人就緒前表單已鎖定，請稍候。",
     "continueHiringBtn": "繼續招聘",
     "suggestCustomTitle": "客製專職角色",
-    "suggestCustomSummary": "依你的職務描述客製一位專屬角色。"
+    "suggestCustomSummary": "依你的職務描述客製一位專屬角色。",
+    "conflictTitle": "目前有一場未完成的面試",
+    "conflictDesc": "同一時間僅保留一場進行中的面試。請選擇繼續原面試，或放棄舊草稿並開始新職位面試。",
+    "conflictExistingLabel": "目前未完成草稿",
+    "conflictExistingMeta": "候選人：{{candidate}} · 已換人 {{swaps}} 次",
+    "conflictNewLabel": "本次新職位意向",
+    "conflictContinueBtn": "繼續原面試",
+    "conflictReplaceBtn": "放棄舊草稿，開始新面試",
+    "conflictCancelBtn": "取消"
   },
   "speech": {
     "diag": {

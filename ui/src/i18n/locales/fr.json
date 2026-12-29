@@ -2395,7 +2395,15 @@
     "submittingBannerDesc": "Cela prend généralement 10 à 30 secondes. Les champs sont verrouillés jusqu’à ce que le candidat soit prêt.",
     "continueHiringBtn": "Continuer le recrutement",
     "suggestCustomTitle": "Spécialiste personnalisé",
-    "suggestCustomSummary": "Créez un spécialiste dédié selon votre besoin de rôle."
+    "suggestCustomSummary": "Créez un spécialiste dédié selon votre besoin de rôle.",
+    "conflictTitle": "Un entretien inachevé est déjà en cours",
+    "conflictDesc": "Un seul entretien de recrutement peut être actif à la fois. Choisissez de reprendre le brouillon actuel ou de le remplacer par ce nouveau poste.",
+    "conflictExistingLabel": "Brouillon inachevé actuel",
+    "conflictExistingMeta": "Candidat : {{candidate}} · Changements : {{swaps}}",
+    "conflictNewLabel": "Nouvelle demande de recrutement",
+    "conflictContinueBtn": "Continuer l’entretien initial",
+    "conflictReplaceBtn": "Abandonner le brouillon et démarrer",
+    "conflictCancelBtn": "Annuler"
   },
   "speech": {
     "diag": {

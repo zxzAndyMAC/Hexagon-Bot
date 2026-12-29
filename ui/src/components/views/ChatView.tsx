@@ -1019,6 +1019,9 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
                       onStartInterview={() =>
                         openHiringWithContext({
                           roleIntent: suggestion.roleIntent,
+                          roleTitle: suggestion.customTitle?.trim() || t(suggestion.roleTitleKey),
+                          sourceSessionId: activeSessionId,
+                          source: 'passive_suggestion',
                           workspaceScopeId: workspace.kind !== 'unbound' ? workspace.scope_id : null,
                           targetGroupId: activeGroup?.group_id ?? null,
                         })
