@@ -3011,9 +3011,10 @@ export const useAppStore = create<AppState>((set, get) => {
           },
         }))
         if (delta.error.code === 'unknown_side_effect_in_flight') {
-          void get().refreshNeedsYou(null)
           void get().refreshRecoveryCheckpoints(false)
         }
+        void get().refreshAskWizards(sessionId, true).catch(() => {})
+        void get().refreshNeedsYou(null).catch(() => {})
         const expectedClient = get().client
         const expectedEpoch = transportSessionEpoch
         void Promise.resolve()

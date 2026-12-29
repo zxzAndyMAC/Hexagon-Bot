@@ -44,6 +44,7 @@ export interface AskQuestionWizardCardProps {
   wizard: AskWizardView
   surface?: 'chat' | 'needs_you'
   onOpenNeedsYou?: (itemId?: string | null) => void
+  onOpenSession?: (sessionId: string) => void
   onOpenFile?: (path: string, line?: number) => void
 }
 
@@ -70,6 +71,7 @@ export function AskQuestionWizardCard({
   wizard,
   surface = 'chat',
   onOpenNeedsYou,
+  onOpenSession,
   onOpenFile,
 }: AskQuestionWizardCardProps) {
   const { t } = useTranslation()
@@ -86,11 +88,8 @@ export function AskQuestionWizardCard({
   const setActiveView = useAppStore((s) => s.setActiveView)
 
   const state: AskWizardState = wizard.state ?? 'pending'
-  const isExpiredOnNeedsYou = state === 'expired_to_needs_you' && surface === 'needs_you'
-  const isReadOnly =
-    state === 'submitted' ||
-    state === 'cancelled' ||
-    (state === 'expired_to_needs_you' && surface === 'chat')
+  const isExpired = state === 'expired_to_needs_you'
+  const isReadOnly = state === 'submitted' || state === 'cancelled'
   const totalQuestions = wizard.questions.length
   const clampedStep = Math.min(Math.max(0, stepIndex), Math.max(0, totalQuestions - 1))
   const currentQuestion = wizard.questions[clampedStep]
@@ -148,7 +147,7 @@ export function AskQuestionWizardCard({
 
   const handleGoToStep = (nextIdx: number) => {
     setAskWizardStep(wizard.wizard_id, nextIdx)
-    if (!isReadOnly && !isExpiredOnNeedsYou && !busy) {
+    if (!isReadOnly && !isExpired && !busy) {
       void saveAskWizardDraft(wizard.wizard_id)
     }
   }
@@ -180,12 +179,25 @@ export function AskQuestionWizardCard({
             {stateMeta.label}
           </Badge>
         </div>
-        <span
-          data-wizard-step-counter
-          className="font-mono text-[11.5px] text-ink-3 tabular-nums"
-        >
-          {t('askWizard.stepCounter', { current: clampedStep + 1, total: totalQuestions })}
-        </span>
+        <div className="flex items-center gap-2">
+          {surface === 'needs_you' && onOpenSession && wizard.session_id && (
+            <Button
+              size="xs"
+              variant="ghost"
+              data-wizard-open-session={wizard.session_id}
+              onClick={() => onOpenSession(wizard.session_id)}
+            >
+              <ExternalLink className="size-3" />
+              {t('projects.openChat')}
+            </Button>
+          )}
+          <span
+            data-wizard-step-counter
+            className="font-mono text-[11.5px] text-ink-3 tabular-nums"
+          >
+            {t('askWizard.stepCounter', { current: clampedStep + 1, total: totalQuestions })}
+          </span>
+        </div>
       </div>
 
       {/* Accessible Stepper */}

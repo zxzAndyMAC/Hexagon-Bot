@@ -127,6 +127,51 @@ export interface ChatMessageItemProps {
 
 const EMPTY_FINGERPRINTS: ReadonlySet<string> = new Set<string>()
 
+function CompletedTurnSubmittedWizardsInner({
+  wizardIds,
+  turnId,
+  onOpenFile,
+}: {
+  wizardIds: readonly string[]
+  turnId: string
+  onOpenFile?: (path: string, line?: number) => void
+}) {
+  const askWizardsById = useAppStore((s) => s.askWizardsById)
+  const submittedWizards = useMemo(
+    () =>
+      wizardIds
+        .map((id) => askWizardsById[id])
+        .filter(
+          (w): w is NonNullable<typeof w> =>
+            Boolean(w && w.turn_id === turnId && w.state === 'submitted'),
+        )
+        .sort((a, b) => a.created_at_ms - b.created_at_ms),
+    [wizardIds, askWizardsById, turnId],
+  )
+  if (submittedWizards.length === 0) return null
+  return (
+    <div data-slot="assistant-turn-submitted-wizards" className="flex w-full flex-col gap-2">
+      {submittedWizards.map((wiz) => (
+        <AskQuestionWizardCard key={wiz.wizard_id} wizard={wiz} surface="chat" onOpenFile={onOpenFile} />
+      ))}
+    </div>
+  )
+}
+
+const CompletedTurnSubmittedWizards = memo(function CompletedTurnSubmittedWizards({
+  sessionId,
+  turnId,
+  onOpenFile,
+}: {
+  sessionId: SessionId
+  turnId: string
+  onOpenFile?: (path: string, line?: number) => void
+}) {
+  const wizardIds = useAppStore((s) => s.askWizardIdsBySession[sessionId] ?? EMPTY_ASK_WIZARD_IDS)
+  if (wizardIds.length === 0) return null
+  return <CompletedTurnSubmittedWizardsInner wizardIds={wizardIds} turnId={turnId} onOpenFile={onOpenFile} />
+})
+
 function SystemNoticeMessageItem({
   entry,
   sessionId,
@@ -850,6 +895,9 @@ export const ChatMessageItem = memo(function ChatMessageItem({
               </MarkdownBody>
             </MessageContextMenu>
           )}
+          {sessionId && k.turn_id && (
+            <CompletedTurnSubmittedWizards sessionId={sessionId} turnId={k.turn_id} onOpenFile={onOpenFile} />
+          )}
         </div>
 
         <MessageActionBar
@@ -940,7 +988,8 @@ export const LiveTurnMessageItem = memo(function LiveTurnMessageItem({
     () =>
       wizardIds
         .map((id) => askWizardsById[id])
-        .filter((w): w is NonNullable<typeof w> => Boolean(w && w.turn_id === liveTurn.turn_id)),
+        .filter((w): w is NonNullable<typeof w> => Boolean(w && w.turn_id === liveTurn.turn_id))
+        .sort((a, b) => a.created_at_ms - b.created_at_ms),
     [wizardIds, askWizardsById, liveTurn.turn_id],
   )
   const pendingBubbles = useMemo(

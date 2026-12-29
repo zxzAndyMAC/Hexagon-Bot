@@ -1,20 +1,30 @@
-// V481-LISTBOTS-UI Regression Suite (INV-V48-SEC1-01..03, INV-V48-SEC1-07, INV-V48-SEC2-03..04)
+// V481-LISTBOTS-UI Regression Suite (INV-V48-SEC1-01..03, INV-V48-SEC1-07, INV-V48-SEC2-03..04, INV-V48-SEC3-06..08)
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import type {
+  ActiveRunEntry,
+  AgentBackendStatus,
+  AskWizardView,
   AssemblyDraft,
   Bot,
   CommandRequest,
   CommandResponse,
   Group,
+  NeedsYouEntry,
   ProtocolError,
   QueryRequest,
   QueryResponse,
   SoulPolishResult,
+  TimelineEntry,
+  UnifiedThreadRow,
 } from '@hexagon/protocol-ts'
 import { BotIdentitySoulTab } from '@/components/bots/BotIdentitySoulTab'
 import { ComposeAssembleBar } from '@/components/bots/ComposeAssembleBar'
+import { AppShell } from '@/components/shell/AppShell'
+import { ChatView } from '@/components/views/ChatView'
+import { NeedsYouView } from '@/components/views/NeedsYouView'
+import { UnifiedThreadsView } from '@/components/views/UnifiedThreadsView'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { formatProtocolErrorMessage } from '@/lib/formatProtocolError'
 import { DemoTransport, ProtocolErrorException } from '@/transport'
@@ -163,7 +173,15 @@ afterEach(async () => {
     overrideBackendBySession: {},
     selectedBotId: null,
     selectedGroupId: null,
+    activeRuns: [],
+    needsYouEntries: [],
+    highlightedNeedsYouId: null,
+    unifiedThreadsOpen: false,
+    unifiedThreads: [],
+    unifiedThreadsLoadedFilterKey: null,
+    unifiedThreadsFilter: { statusFacet: null, workspaceScopeId: null, backendId: null },
   })
+  useAppStore.getState().resetAskCollabState()
   vi.restoreAllMocks()
 })
 
@@ -850,5 +868,635 @@ describe('V481-LISTBOTS-UI: Direct receipt consumption & refresh resilience', ()
       addBtnAtCap.click()
     })
     expect(useAppStore.getState().composeDraft?.bots).toHaveLength(16)
+  })
+})
+
+function makeSec3Wizard(overrides: Partial<AskWizardView> & { wizard_id: string; session_id: string; turn_id: string }): AskWizardView {
+  const now = Date.now()
+  return {
+    bot_id: 'bot-architect',
+    state: 'pending',
+    questions: [
+      {
+        question_id: 'q-1',
+        header: 'Execution Strategy',
+        prompt: 'Choose the rollout path.',
+        multi_select: false,
+        allow_custom_text: true,
+        options: [
+          { option_id: 'opt-a', label: 'Canary rollout', description: 'Gradual traffic shift', recommended: true },
+          { option_id: 'opt-b', label: 'Immediate rollout', description: 'All traffic at once', recommended: false },
+        ],
+      },
+    ],
+    draft_answers: [],
+    created_at_ms: now,
+    expires_at_ms: now + 300_000,
+    updated_at_ms: now,
+    needs_you_item_id: null,
+    ...overrides,
+  }
+}
+
+async function flushUiTicks(rounds = 4) {
+  for (let i = 0; i < rounds; i += 1) {
+    await act(async () => {
+      await Promise.resolve()
+    })
+  }
+}
+
+describe('V481-LISTBOTS-UI §3 (U1–U3): Cross-session NeedsYou wizards, turn_failed retention + in-place expired submit, and Threads UUID/Enter', () => {
+  it('INV-V48-SEC3-06: NeedsYouView surfaces active pending/drafted & expired wizards beyond 100-session cap via activeRuns & entries, bidirectionally deduplicates against visibleEntries, updates AppShell badge, and jumps back to session', async () => {
+    const demo = await setupDemoStore()
+    const bgRunSessionId = 'sess-beyond-100-active-run'
+    const bgEntrySessionId = 'sess-beyond-100-needs-you'
+
+    // Confirm neither background session is in the paginated sessions list (simulating >100-session cap)
+    expect(useAppStore.getState().sessions.some((s) => s.session_id === bgRunSessionId)).toBe(false)
+    expect(useAppStore.getState().sessions.some((s) => s.session_id === bgEntrySessionId)).toBe(false)
+
+    const activePendingWiz = makeSec3Wizard({
+      wizard_id: '01950000-0000-7000-8000-000000000301',
+      session_id: bgRunSessionId,
+      turn_id: 'turn-bg-run',
+      state: 'pending',
+      needs_you_item_id: 'ny-dup-by-item-id',
+      updated_at_ms: 3000,
+    })
+    const activeDraftedWiz = makeSec3Wizard({
+      wizard_id: '01950000-0000-7000-8000-000000000302',
+      session_id: bgEntrySessionId,
+      turn_id: 'turn-bg-entry',
+      state: 'drafted',
+      needs_you_item_id: null,
+      updated_at_ms: 2500,
+    })
+    const expiredWiz = makeSec3Wizard({
+      wizard_id: '01950000-0000-7000-8000-000000000303',
+      session_id: bgEntrySessionId,
+      turn_id: 'turn-bg-expired',
+      state: 'expired_to_needs_you',
+      needs_you_item_id: 'ny-dup-expired',
+      updated_at_ms: 2000,
+    })
+
+    const activeRunEntry: ActiveRunEntry = {
+      session_id: bgRunSessionId,
+      turn_id: 'turn-bg-run',
+      bot_id: 'bot-architect',
+      session_title: 'Background Run >100',
+      phase: 'waiting_approval',
+      started_at_ms: 1000,
+      updated_at_ms: 3000,
+    }
+    const nyDupByItemId: NeedsYouEntry = {
+      item_id: 'ny-dup-by-item-id',
+      title: 'Bot question',
+      summary: 'Duplicate keyed by needs_you_item_id',
+      severity: 'medium',
+      requires_host_approval_receipt: false,
+      rev: 1,
+      created_at_ms: 3000,
+      detail: {
+        kind: 'bot_question',
+        session_id: bgRunSessionId,
+        turn_id: 'turn-bg-run',
+        bot_id: 'bot-architect',
+        question: 'Choose the rollout path.',
+        allow_multiple: false,
+        options: [{ option_id: 'opt-a', label: 'Canary rollout', description: '', recommended: true }],
+      },
+    }
+    const nyDupByWizardId: NeedsYouEntry = {
+      item_id: activeDraftedWiz.wizard_id,
+      title: 'Bot question',
+      summary: 'Duplicate keyed by wizard_id',
+      severity: 'medium',
+      requires_host_approval_receipt: false,
+      rev: 1,
+      created_at_ms: 2500,
+      detail: {
+        kind: 'bot_question',
+        session_id: bgEntrySessionId,
+        turn_id: 'turn-bg-entry',
+        bot_id: 'bot-architect',
+        question: 'Choose the rollout path.',
+        allow_multiple: false,
+        options: [{ option_id: 'opt-a', label: 'Canary rollout', description: '', recommended: true }],
+      },
+    }
+    const nyDupExpired: NeedsYouEntry = {
+      item_id: 'ny-dup-expired',
+      title: 'Bot question',
+      summary: 'Duplicate expired wizard mirror',
+      severity: 'medium',
+      requires_host_approval_receipt: false,
+      rev: 1,
+      created_at_ms: 2000,
+      detail: {
+        kind: 'bot_question',
+        session_id: bgEntrySessionId,
+        turn_id: 'turn-bg-expired',
+        bot_id: 'bot-architect',
+        question: 'Choose the rollout path.',
+        allow_multiple: false,
+        options: [{ option_id: 'opt-a', label: 'Canary rollout', description: '', recommended: true }],
+      },
+    }
+    const nyUnrelated: NeedsYouEntry = {
+      item_id: 'ny-unrelated-standalone',
+      title: 'Review workspace selection',
+      summary: 'This bot has no default workspace.',
+      severity: 'info',
+      requires_host_approval_receipt: false,
+      rev: 1,
+      created_at_ms: 1500,
+      detail: {
+        kind: 'look_around_suggestion',
+        suggestion: {
+          suggestion_id: 'sug-1',
+          bot_id: 'bot-architect',
+          title: 'Review workspace selection',
+          evidence_summary: 'This bot has no default workspace.',
+          status: 'pending',
+          created_at_ms: 1500,
+        },
+      },
+    }
+
+    const queriedWizardSessions: string[] = []
+    const origQuery = demo.query.bind(demo)
+    vi.spyOn(demo, 'query').mockImplementation(async (req: QueryRequest): Promise<QueryResponse> => {
+      if (req.op === 'list_needs_you') {
+        return {
+          op: 'needs_you_list',
+          entries: [nyDupByItemId, nyDupByWizardId, nyDupExpired, nyUnrelated],
+        }
+      }
+      if (req.op === 'list_ask_wizards') {
+        queriedWizardSessions.push(req.session_id)
+        if (req.session_id === bgRunSessionId) {
+          return { op: 'ask_wizard_list', session_id: req.session_id, wizards: [activePendingWiz] }
+        }
+        if (req.session_id === bgEntrySessionId) {
+          return {
+            op: 'ask_wizard_list',
+            session_id: req.session_id,
+            wizards: [activeDraftedWiz, expiredWiz],
+          }
+        }
+        return { op: 'ask_wizard_list', session_id: req.session_id, wizards: [] }
+      }
+      if (req.op === 'list_question_bubbles') {
+        return { op: 'question_bubble_list', parent_session_id: req.parent_session_id, bubbles: [] }
+      }
+      return origQuery(req)
+    })
+
+    const origSelectSession = useAppStore.getState().selectSession
+    const selectSpy = vi.fn<typeof origSelectSession>(async () => {})
+    useAppStore.setState({
+      activeView: 'needs-you',
+      activeRuns: [activeRunEntry],
+      needsYouEntries: [nyDupByItemId, nyDupByWizardId, nyDupExpired, nyUnrelated],
+      selectSession: selectSpy,
+    })
+
+    try {
+      host = document.createElement('div')
+      document.body.appendChild(host)
+      root = createRoot(host)
+      await act(async () => {
+        root!.render(
+          <TooltipProvider delayDuration={0}>
+            <AppShell>
+              <NeedsYouView />
+            </AppShell>
+          </TooltipProvider>,
+        )
+      })
+      await flushUiTicks()
+
+      // Broke past 100-session cap via both activeRuns and needsYouEntries
+      expect(queriedWizardSessions).toContain(bgRunSessionId)
+      expect(queriedWizardSessions).toContain(bgEntrySessionId)
+
+      // Active wizards (pending + drafted) AND expired wizards both render
+      const activeSection = host.querySelector('[data-slot="needs-you-active-wizards"]')
+      expect(activeSection).not.toBeNull()
+      expect(activeSection?.querySelector(`[data-wizard-id="${activePendingWiz.wizard_id}"]`)).not.toBeNull()
+      expect(activeSection?.querySelector(`[data-wizard-id="${activeDraftedWiz.wizard_id}"]`)).not.toBeNull()
+
+      const expiredSection = host.querySelector('[data-slot="needs-you-expired-wizards"]')
+      expect(expiredSection).not.toBeNull()
+      expect(expiredSection?.querySelector(`[data-wizard-id="${expiredWiz.wizard_id}"]`)).not.toBeNull()
+
+      // Bidirectional deduplication: all 3 mirrored NeedsYouEntries are suppressed; unrelated entry remains
+      expect(host.querySelector('[data-needs-you-card="ny-dup-by-item-id"]')).toBeNull()
+      expect(host.querySelector(`[data-needs-you-card="${activeDraftedWiz.wizard_id}"]`)).toBeNull()
+      expect(host.querySelector('[data-needs-you-card="ny-dup-expired"]')).toBeNull()
+      expect(host.querySelector('[data-needs-you-card="ny-unrelated-standalone"]')).not.toBeNull()
+
+      // AppShell NeedsYou badge reflects exact deduplicated count (3 wizards + 1 unrelated entry = 4)
+      const needsYouNavBtn = host.querySelector<HTMLButtonElement>('[data-nav-view="needs-you"]')!
+      expect(needsYouNavBtn.textContent).toContain('4')
+      expect(needsYouNavBtn.querySelector('[data-needs-you-nav-dot]')).not.toBeNull()
+
+      // One-click jump back to originating session switches to chat and selects session
+      const jumpBtn = activeSection!.querySelector<HTMLButtonElement>(
+        `[data-wizard-open-session="${bgRunSessionId}"]`,
+      )!
+      expect(jumpBtn).not.toBeNull()
+      await act(async () => {
+        jumpBtn.click()
+      })
+      expect(selectSpy).toHaveBeenCalledWith(bgRunSessionId)
+      expect(useAppStore.getState().activeView).toBe('chat')
+    } finally {
+      await act(async () => {
+        useAppStore.setState({ selectSession: origSelectSession })
+      })
+    }
+  })
+
+  it('INV-V48-SEC3-07: turn_failed triggers refreshAskWizards & refreshNeedsYou, ChatView retains Step 1 submitted wizard and allows in-place submit of Step 2 expired_to_needs_you, and ChatMessageItem renders completed turn submitted wizard with zero duplication', async () => {
+    const demo = await setupDemoStore()
+    const sid = useAppStore.getState().activeSessionId!
+    const failedTurnId = 'turn-sec3-07-failed'
+    const completedTurnId = 'turn-sec3-07-completed'
+
+    const step1Submitted = makeSec3Wizard({
+      wizard_id: '01950000-0000-7000-8000-000000000311',
+      session_id: sid,
+      turn_id: failedTurnId,
+      state: 'submitted',
+      draft_answers: [{ question_id: 'q-1', selected_option_ids: ['opt-a'], custom_text: 'Confirmed step 1' }],
+      created_at_ms: 1000,
+      updated_at_ms: 1100,
+    })
+    const step2Expired = makeSec3Wizard({
+      wizard_id: '01950000-0000-7000-8000-000000000312',
+      session_id: sid,
+      turn_id: failedTurnId,
+      state: 'expired_to_needs_you',
+      needs_you_item_id: 'ny-step2-expired',
+      draft_answers: [{ question_id: 'q-1', selected_option_ids: [], custom_text: null }],
+      created_at_ms: 2000,
+      updated_at_ms: 2100,
+    })
+    const completedSubmitted = makeSec3Wizard({
+      wizard_id: '01950000-0000-7000-8000-000000000313',
+      session_id: sid,
+      turn_id: completedTurnId,
+      state: 'submitted',
+      draft_answers: [{ question_id: 'q-1', selected_option_ids: ['opt-b'], custom_text: 'Done on completed turn' }],
+      created_at_ms: 500,
+      updated_at_ms: 600,
+    })
+
+    const snap = useAppStore.getState().snapshots[sid]!
+    const completedAssistantEntry: TimelineEntry = {
+      seq: 90,
+      session_id: sid,
+      timestamp_ms: 700,
+      kind: {
+        kind: 'assistant_message',
+        turn_id: completedTurnId,
+        attempt_epoch: 1,
+        bot_id: 'bot-architect',
+        backend_id: 'backend-codex',
+        model_id: 'gpt-5-codex',
+        text: 'Completed turn reply.',
+        tool_receipts: [],
+      },
+    }
+    const trailingUserEntry: TimelineEntry = {
+      seq: 91,
+      session_id: sid,
+      timestamp_ms: 900,
+      kind: {
+        kind: 'user_message',
+        text: 'Run two-step questionnaire.',
+        attachments: [],
+        mentions: [],
+      },
+    }
+
+    const queriedOps: Array<{ op: string; sessionId?: string; includeTerminal?: boolean }> = []
+    const submittedCommands: CommandRequest[] = []
+    const origQuery = demo.query.bind(demo)
+    vi.spyOn(demo, 'query').mockImplementation(async (req: QueryRequest): Promise<QueryResponse> => {
+      if (req.op === 'list_ask_wizards') {
+        queriedOps.push({
+          op: req.op,
+          sessionId: req.session_id,
+          includeTerminal: req.include_terminal,
+        })
+        return {
+          op: 'ask_wizard_list',
+          session_id: req.session_id,
+          wizards: [completedSubmitted, step1Submitted, step2Expired],
+        }
+      }
+      if (req.op === 'list_needs_you') {
+        queriedOps.push({ op: req.op })
+        return { op: 'needs_you_list', entries: [] }
+      }
+      if (req.op === 'load_session') {
+        return {
+          op: 'session_loaded',
+          snapshot: {
+            ...snap,
+            head_seq: 91,
+            entries: [completedAssistantEntry, trailingUserEntry],
+          },
+        }
+      }
+      return origQuery(req)
+    })
+
+    const origCommand = demo.command.bind(demo)
+    vi.spyOn(demo, 'command').mockImplementation(async (req: CommandRequest): Promise<CommandResponse> => {
+      submittedCommands.push(req)
+      if (req.op === 'submit_ask_wizard' && req.wizard_id === step2Expired.wizard_id) {
+        return {
+          op: 'ask_wizard_updated',
+          wizard: {
+            ...step2Expired,
+            state: 'submitted',
+            draft_answers: req.answers,
+            updated_at_ms: Date.now(),
+          },
+        }
+      }
+      return origCommand(req)
+    })
+
+    useAppStore.setState({
+      snapshots: {
+        ...useAppStore.getState().snapshots,
+        [sid]: {
+          ...snap,
+          head_seq: 91,
+          entries: [completedAssistantEntry, trailingUserEntry],
+        },
+      },
+      liveTurns: {
+        [sid]: {
+          session_id: sid,
+          turn_id: failedTurnId,
+          attempt_epoch: 1,
+          bot_id: 'bot-architect',
+          backend_id: 'backend-codex',
+          model_id: 'gpt-5-codex',
+          reasoning: '',
+          reasoning_elapsed_ms: 0,
+          live_tok_per_sec: null,
+          tool_receipts: [],
+          text: 'Waiting for answers...',
+          last_seq: 91,
+          status: 'streaming',
+          error: null,
+        },
+      },
+      liveTurnsBySession: {
+        [sid]: {
+          [failedTurnId]: {
+            session_id: sid,
+            turn_id: failedTurnId,
+            attempt_epoch: 1,
+            bot_id: 'bot-architect',
+            backend_id: 'backend-codex',
+            model_id: 'gpt-5-codex',
+            reasoning: '',
+            reasoning_elapsed_ms: 0,
+            live_tok_per_sec: null,
+            tool_receipts: [],
+            text: 'Waiting for answers...',
+            last_seq: 91,
+            status: 'streaming',
+            error: null,
+          },
+        },
+      },
+      askWizardsById: {
+        [completedSubmitted.wizard_id]: completedSubmitted,
+        [step1Submitted.wizard_id]: step1Submitted,
+        [step2Expired.wizard_id]: step2Expired,
+      },
+      askWizardIdsBySession: {
+        [sid]: [completedSubmitted.wizard_id, step1Submitted.wizard_id, step2Expired.wizard_id],
+      },
+    })
+
+    host = document.createElement('div')
+    document.body.appendChild(host)
+    root = createRoot(host)
+    await act(async () => {
+      root!.render(
+        <TooltipProvider delayDuration={0}>
+          <ChatView />
+        </TooltipProvider>,
+      )
+    })
+    await flushUiTicks()
+
+    // Completed assistant_message renders its submitted wizard once, with zero duplication in sessionLevelWizards
+    expect(host.querySelector('[data-slot="assistant-turn-submitted-wizards"]')).not.toBeNull()
+    expect(host.querySelectorAll(`[data-wizard-id="${completedSubmitted.wizard_id}"]`)).toHaveLength(1)
+    // While liveTurn is active, Step 1 & Step 2 render inside liveTurn with zero duplication
+    expect(host.querySelectorAll(`[data-wizard-id="${step1Submitted.wizard_id}"]`)).toHaveLength(1)
+    expect(host.querySelectorAll(`[data-wizard-id="${step2Expired.wizard_id}"]`)).toHaveLength(1)
+
+    // Fire turn_failed (StaleAttemptEpoch) -> unmounts liveTurn AND triggers refreshAskWizards + refreshNeedsYou
+    queriedOps.length = 0
+    await act(async () => {
+      useAppStore.getState().applyStreamDelta({
+        kind: 'turn_failed',
+        session_id: sid,
+        turn_id: failedTurnId,
+        bot_id: 'bot-architect',
+        attempt_epoch: 1,
+        seq: 92,
+        failure: 'chain_exhausted',
+        per_slot_reasons: [],
+        error: {
+          code: 'stale_attempt_epoch',
+          message: 'attempt epoch superseded',
+          retryable: true,
+          recovery_action: { kind: 'none' },
+        },
+      })
+    })
+    await flushUiTicks()
+
+    expect(useAppStore.getState().liveTurns[sid]).toBeUndefined()
+    expect(
+      queriedOps.some(
+        (q) => q.op === 'list_ask_wizards' && q.sessionId === sid && q.includeTerminal === true,
+      ),
+    ).toBe(true)
+    expect(queriedOps.some((q) => q.op === 'list_needs_you')).toBe(true)
+
+    // Session-level stack retains BOTH Step 1 (submitted, read-only) AND Step 2 (expired_to_needs_you, interactive)
+    const sessionStack = host.querySelector('[data-slot="chat-session-ask-wizards"]')!
+    expect(sessionStack).not.toBeNull()
+    // Completed turn wizard is STILL rendered only inside ChatMessageItem (not duplicated in sessionStack)
+    expect(sessionStack.querySelector(`[data-wizard-id="${completedSubmitted.wizard_id}"]`)).toBeNull()
+    expect(host.querySelectorAll(`[data-wizard-id="${completedSubmitted.wizard_id}"]`)).toHaveLength(1)
+
+    const step1Card = sessionStack.querySelector(`[data-wizard-id="${step1Submitted.wizard_id}"]`)!
+    expect(step1Card).not.toBeNull()
+    expect(step1Card.getAttribute('data-wizard-state')).toBe('submitted')
+    expect(step1Card.querySelector('[data-wizard-submit-btn]')).toBeNull()
+
+    const step2Card = sessionStack.querySelector(`[data-wizard-id="${step2Expired.wizard_id}"]`)!
+    expect(step2Card).not.toBeNull()
+    expect(step2Card.getAttribute('data-wizard-state')).toBe('expired_to_needs_you')
+    const optBtn = step2Card.querySelector<HTMLButtonElement>('[data-wizard-option="opt-b"]')!
+    expect(optBtn.disabled).toBe(false)
+
+    // Select option and submit expired Step 2 in-place on surface='chat'
+    await act(async () => {
+      optBtn.click()
+    })
+    const submitBtn = step2Card.querySelector<HTMLButtonElement>('[data-wizard-submit-btn]')!
+    expect(submitBtn).not.toBeNull()
+    expect(submitBtn.getAttribute('aria-disabled')).toBeNull()
+    await act(async () => {
+      submitBtn.click()
+    })
+    await flushUiTicks()
+
+    expect(
+      submittedCommands.some(
+        (c) => c.op === 'submit_ask_wizard' && c.wizard_id === step2Expired.wizard_id,
+      ),
+    ).toBe(true)
+    expect(useAppStore.getState().askWizardsById[step2Expired.wizard_id]?.state).toBe('submitted')
+  })
+
+  it('INV-V48-SEC3-08: UnifiedThreadsView maps backend display_name with zero raw UUIDs, and opening + pressing Enter (including after mouse hover) immediately jumps to the selected session', async () => {
+    const demo = await setupDemoStore()
+    const knownUuid = '0195a1b2-c3d4-7000-8000-111122223333'
+    const unknownUuid = '0195a1b2-c3d4-7000-8000-999999999999'
+
+    const baseBackend = useAppStore.getState().backends[0]
+    const uuidBackend: AgentBackendStatus = {
+      ...baseBackend,
+      backend_id: knownUuid,
+      display_name: 'Codex Direct Engine',
+    }
+    const threadRows: UnifiedThreadRow[] = [
+      {
+        session_id: 'thr-sec3-1',
+        title: 'First Failed Questionnaire Thread',
+        workspace_scope_id: 'ws-demo-1',
+        workspace_label: 'hexagon',
+        backend_id: knownUuid,
+        status_facet: 'failed',
+        has_needs_you: true,
+        has_verify_alert: false,
+        active_epoch_no: 1,
+        updated_at_ms: 2000,
+      },
+      {
+        session_id: 'thr-sec3-2',
+        title: 'Second Hovered Thread',
+        workspace_scope_id: 'ws-demo-1',
+        workspace_label: 'hexagon',
+        backend_id: unknownUuid,
+        status_facet: 'idle',
+        has_needs_you: false,
+        has_verify_alert: false,
+        active_epoch_no: 2,
+        updated_at_ms: 1000,
+      },
+    ]
+
+    const origQuery = demo.query.bind(demo)
+    vi.spyOn(demo, 'query').mockImplementation(async (req: QueryRequest): Promise<QueryResponse> => {
+      if (req.op === 'list_unified_threads') {
+        return { op: 'unified_thread_list', rows: threadRows, next_cursor: null, has_more: false }
+      }
+      return origQuery(req)
+    })
+
+    const origSelectSession = useAppStore.getState().selectSession
+    const selectSpy = vi.fn<typeof origSelectSession>(async () => {})
+    useAppStore.setState({
+      backends: [uuidBackend, ...useAppStore.getState().backends],
+      selectSession: selectSpy,
+      unifiedThreadsOpen: true,
+    })
+
+    try {
+      host = document.createElement('div')
+      document.body.appendChild(host)
+      root = createRoot(host)
+      await act(async () => {
+        root!.render(
+          <TooltipProvider delayDuration={0}>
+            <UnifiedThreadsView />
+          </TooltipProvider>,
+        )
+      })
+      await flushUiTicks()
+
+      const dialog = document.querySelector<HTMLElement>('[data-slot="unified-threads-view"]')!
+      expect(dialog).not.toBeNull()
+
+      // Known UUID backend renders display_name; ZERO raw UUIDs (known or unknown) appear in UI
+      expect(dialog.textContent).toContain('Codex Direct Engine')
+      expect(dialog.textContent).not.toContain(knownUuid)
+      expect(dialog.textContent).not.toContain(unknownUuid)
+
+      // Opening focuses first thread row -> pressing Enter immediately jumps to thr-sec3-1
+      const row1 = dialog.querySelector<HTMLButtonElement>('[data-unified-thread-row="thr-sec3-1"]')!
+      expect(document.activeElement).toBe(row1)
+      await act(async () => {
+        ;(document.activeElement as HTMLElement).dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }),
+        )
+      })
+      await flushUiTicks()
+      expect(selectSpy).toHaveBeenCalledWith('thr-sec3-1')
+      expect(useAppStore.getState().unifiedThreadsOpen).toBe(false)
+
+      // Re-open, trap focus on a top facet button, hover row 2, then press Enter -> immediately jumps to thr-sec3-2
+      selectSpy.mockClear()
+      await act(async () => {
+        useAppStore.getState().setUnifiedThreadsOpen(true)
+      })
+      await flushUiTicks()
+
+      const reopenedDialog = document.querySelector<HTMLElement>('[data-slot="unified-threads-view"]')!
+      const topFacetBtn = reopenedDialog.querySelector<HTMLButtonElement>('[data-threads-facet="all"]')!
+      await act(async () => {
+        topFacetBtn.focus()
+      })
+      expect(document.activeElement).toBe(topFacetBtn)
+
+      const row2 = reopenedDialog.querySelector<HTMLButtonElement>('[data-unified-thread-row="thr-sec3-2"]')!
+      await act(async () => {
+        row2.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }))
+      })
+      await flushUiTicks()
+      expect(document.activeElement).toBe(row2)
+
+      await act(async () => {
+        ;(document.activeElement as HTMLElement).dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }),
+        )
+      })
+      await flushUiTicks()
+      expect(selectSpy).toHaveBeenCalledWith('thr-sec3-2')
+      expect(useAppStore.getState().unifiedThreadsOpen).toBe(false)
+    } finally {
+      await act(async () => {
+        useAppStore.setState({ selectSession: origSelectSession })
+      })
+    }
   })
 })

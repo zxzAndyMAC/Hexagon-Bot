@@ -189,6 +189,15 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
         : undefined,
     [entries, liveTurn],
   )
+  const completedAssistantTurnIds = useMemo(() => {
+    const ids = new Set<string>()
+    for (const e of entries) {
+      if (e.kind.kind === 'assistant_message' && e.kind.turn_id) {
+        ids.add(e.kind.turn_id)
+      }
+    }
+    return ids
+  }, [entries])
   const sessionLevelWizards = useMemo(() => {
     if (!activeSessionId) return []
     const isCold = entries.length === 0 && !liveTurn
@@ -199,13 +208,27 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
       const w = askWizardsById[id]
       if (!w) continue
       const st = w.state ?? 'pending'
-      if (st !== 'pending' && st !== 'drafted' && st !== 'expired_to_needs_you') continue
+      if (st === 'cancelled') continue
       if (!isCold && visibleLiveTurn && w.turn_id === visibleLiveTurn.turn_id) continue
+      if (st === 'submitted') {
+        if (completedAssistantTurnIds.has(w.turn_id)) continue
+      } else if (st !== 'pending' && st !== 'drafted' && st !== 'expired_to_needs_you') {
+        continue
+      }
       seen.add(id)
       out.push(w)
     }
+    out.sort((a, b) => a.created_at_ms - b.created_at_ms)
     return out
-  }, [activeSessionId, entries.length, liveTurn, sessionAskWizardIds, askWizardsById, visibleLiveTurn])
+  }, [
+    activeSessionId,
+    entries.length,
+    liveTurn,
+    sessionAskWizardIds,
+    askWizardsById,
+    visibleLiveTurn,
+    completedAssistantTurnIds,
+  ])
   const activeSessionSummary = activeSessionId ? sessions.find((s) => s.session_id === activeSessionId) : undefined
   const activeSummary = snapshot?.summary ?? activeSessionSummary
   const workspace = activeSummary?.workspace ?? UNBOUND_WORKSPACE

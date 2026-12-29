@@ -4,7 +4,7 @@
 // with `host_approval_receipt_id: null`, `ConfirmRecovery.new_command_id: null`, and exact note preservation.
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import type { NeedsYouDecision, NeedsYouEntry, ToolApprovalResolution } from '@hexagon/protocol-ts'
+import type { AskWizardView, NeedsYouDecision, NeedsYouEntry, ToolApprovalResolution } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
 import { readableWorkspaceName } from '@/lib/workspaceScope'
 import {
@@ -75,6 +75,7 @@ export function NeedsYouView() {
   const boundWorkspaces = useAppStore((s) => s.boundWorkspaces)
   const sessions = useAppStore((s) => s.sessions)
   const activeSessionId = useAppStore((s) => s.activeSessionId)
+  const activeRuns = useAppStore((s) => s.activeRuns)
   const snapshots = useAppStore((s) => s.snapshots)
   const highlightedNeedsYouId = useAppStore((s) => s.highlightedNeedsYouId)
   const selectSession = useAppStore((s) => s.selectSession)
@@ -93,8 +94,20 @@ export function NeedsYouView() {
     if (activeSessionId) ids.add(activeSessionId)
     for (const s of sessions) ids.add(s.session_id)
     for (const sid of Object.keys(snapshots)) ids.add(sid)
+    for (const run of activeRuns) {
+      if (run.session_id) ids.add(run.session_id)
+    }
+    for (const entry of entries) {
+      const sid =
+        entry.detail.kind === 'bot_question' || entry.detail.kind === 'tool_approval'
+          ? entry.detail.session_id
+          : entry.detail.kind === 'recovery_checkpoint'
+            ? entry.detail.entry.session_id
+            : null
+      if (sid) ids.add(sid)
+    }
     return [...ids]
-  }, [activeSessionId, sessions, snapshots])
+  }, [activeSessionId, sessions, snapshots, activeRuns, entries])
 
   const allKnownSessionIdsKey = allKnownSessionIds.join(',')
 
@@ -117,40 +130,45 @@ export function NeedsYouView() {
     [questionBubblesById],
   )
 
-  const expiredWizards = useMemo(() => {
-    const sorted = Object.values(askWizardsById)
-      .filter((w) => w.state === 'expired_to_needs_you')
+  const { activeWizards, expiredWizards, coveredWizardEntryIds } = useMemo(() => {
+    const actionable = Object.values(askWizardsById)
+      .filter((w) => {
+        const st = w.state ?? 'pending'
+        return st === 'pending' || st === 'drafted' || st === 'expired_to_needs_you'
+      })
       .sort((a, b) => b.updated_at_ms - a.updated_at_ms)
-    const byNeedsYouId = new Set<string>()
-    const deduped = []
-    for (const w of sorted) {
-      const nyId = w.needs_you_item_id?.trim()
-      if (nyId) {
-        if (byNeedsYouId.has(nyId)) continue
-        byNeedsYouId.add(nyId)
+
+    const seenKeys = new Set<string>()
+    const active: AskWizardView[] = []
+    const expired: AskWizardView[] = []
+
+    for (const w of actionable) {
+      const nyId = w.needs_you_item_id?.trim() || null
+      const wizId = w.wizard_id.trim()
+      if ((nyId && seenKeys.has(nyId)) || (wizId && seenKeys.has(wizId))) continue
+      if (nyId) seenKeys.add(nyId)
+      if (wizId) seenKeys.add(wizId)
+      if ((w.state ?? 'pending') === 'expired_to_needs_you') {
+        expired.push(w)
+      } else {
+        active.push(w)
       }
-      deduped.push(w)
     }
-    return deduped
+
+    return {
+      activeWizards: active,
+      expiredWizards: expired,
+      coveredWizardEntryIds: seenKeys,
+    }
   }, [askWizardsById])
 
-  const expiredWizardNeedsYouIds = useMemo(
-    () =>
-      new Set(
-        expiredWizards
-          .map((w) => w.needs_you_item_id?.trim())
-          .filter((id): id is string => Boolean(id)),
-      ),
-    [expiredWizards],
-  )
-
   const visibleEntries = useMemo(
-    () => entries.filter((entry) => !expiredWizardNeedsYouIds.has(entry.item_id)),
-    [entries, expiredWizardNeedsYouIds],
+    () => entries.filter((entry) => !coveredWizardEntryIds.has(entry.item_id.trim())),
+    [entries, coveredWizardEntryIds],
   )
 
-  const handleOpenBubbleParent = (parentSessionId: string) => {
-    void selectSession(parentSessionId)
+  const handleOpenSession = (sessionId: string) => {
+    void selectSession(sessionId)
     setActiveView('chat')
   }
 
@@ -331,9 +349,40 @@ export function NeedsYouView() {
               <QuestionBubbleCard
                 key={bubble.bubble_id}
                 bubble={bubble}
-                onOpenParentSession={handleOpenBubbleParent}
+                onOpenParentSession={handleOpenSession}
               />
             ))}
+          </div>
+        )}
+
+        {activeWizards.length > 0 && (
+          <div className="flex flex-col gap-2.5" data-slot="needs-you-active-wizards">
+            <h2 className="flex items-center gap-2 text-[13px] font-semibold text-ink">
+              <span>{t('askWizard.title')}</span>
+              <Badge variant="neutral" className="font-mono tabular-nums">
+                {activeWizards.length}
+              </Badge>
+            </h2>
+            {activeWizards.map((wiz) => {
+              const isHighlighted = Boolean(
+                highlightedNeedsYouId &&
+                  (highlightedNeedsYouId === wiz.needs_you_item_id || highlightedNeedsYouId === wiz.wizard_id),
+              )
+              return (
+                <div
+                  key={wiz.wizard_id}
+                  data-needs-you-wizard-item={wiz.needs_you_item_id ?? wiz.wizard_id}
+                  data-needs-you-highlighted={isHighlighted ? 'true' : undefined}
+                  className={isHighlighted ? 'rounded-[var(--r-card)] ring-2 ring-[var(--orange)]' : undefined}
+                >
+                  <AskQuestionWizardCard
+                    wizard={wiz}
+                    surface="needs_you"
+                    onOpenSession={handleOpenSession}
+                  />
+                </div>
+              )
+            })}
           </div>
         )}
 
@@ -344,7 +393,8 @@ export function NeedsYouView() {
             </h2>
             {expiredWizards.map((wiz) => {
               const isHighlighted = Boolean(
-                wiz.needs_you_item_id && highlightedNeedsYouId === wiz.needs_you_item_id,
+                highlightedNeedsYouId &&
+                  (highlightedNeedsYouId === wiz.needs_you_item_id || highlightedNeedsYouId === wiz.wizard_id),
               )
               return (
                 <div
@@ -353,14 +403,21 @@ export function NeedsYouView() {
                   data-needs-you-highlighted={isHighlighted ? 'true' : undefined}
                   className={isHighlighted ? 'rounded-[var(--r-card)] ring-2 ring-[var(--orange)]' : undefined}
                 >
-                  <AskQuestionWizardCard wizard={wiz} surface="needs_you" />
+                  <AskQuestionWizardCard
+                    wizard={wiz}
+                    surface="needs_you"
+                    onOpenSession={handleOpenSession}
+                  />
                 </div>
               )
             })}
           </div>
         )}
 
-        {visibleEntries.length === 0 && pendingQuestionBubbles.length === 0 && expiredWizards.length === 0 ? (
+        {visibleEntries.length === 0 &&
+        pendingQuestionBubbles.length === 0 &&
+        activeWizards.length === 0 &&
+        expiredWizards.length === 0 ? (
           <Empty
             icon="circle-check"
             title={t('needsYou.emptyTitle')}
