@@ -8,6 +8,10 @@
 //   non-group notices with suppressed Retry (hasAnswerAfterUser === true or absent onRetryTurn)
 //   likewise switch to errors.staleAttemptNoRetryHint; valid 1:1 retryable stale_attempt_epoch
 //   and INV-V46-SEC3 workspace-modified blind-retry lock remain intact; 7-locale parity.
+// - §3 (INV-V47-SEC3-01..04): Eliminates react-virtuoso@4.18.13 Issue #547 NaN poisoning,
+//   initialTopMostItemIndex visibility:hidden + sub-pixel 600.4px ResizeObserver deadlock,
+//   and remount scroll-anchor bypass across all 5 unmounting main views, short-chat scroll
+//   preservation, UnifiedThreadsView same-session re-select, and sidecarOpen collapse.
 import { act, type ReactNode } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -31,7 +35,15 @@ import {
   matchSystemRejectionMessage,
   parseStructuredChatError,
 } from '@/lib/formatProtocolError'
+import {
+  clearSessionScrollAnchors,
+  getSessionScrollAnchor,
+  recordSessionScrollAnchor,
+  useStickToBottom,
+} from '@/hooks/useStickToBottom'
+import { App } from '@/App'
 import { ChatMessageItem } from '@/components/chat/ChatMessageItem'
+import { ChatMessageList } from '@/components/chat/ChatMessageList'
 import { RichToolReceiptCard } from '@/components/chat/RichToolReceiptCard'
 import { StructuredErrorCard } from '@/components/chat/StructuredErrorCard'
 import { TooltipProvider } from '@/components/ui/tooltip'
@@ -155,11 +167,16 @@ afterEach(async () => {
   host?.remove()
   host = null
   vi.restoreAllMocks()
+  clearSessionScrollAnchors()
   await act(async () => {
     await i18n.changeLanguage('zh-CN')
     const demo = new DemoTransport({ streamDelayMs: 0 })
     await useAppStore.getState().setClient(demo)
     useAppStore.setState({
+      activeView: 'chat',
+      sidecarOpen: false,
+      unifiedThreadsOpen: false,
+      unifiedThreads: [],
       sessionErrors: {},
       sessionDeepOpPending: null,
       toasts: [],
@@ -677,6 +694,684 @@ describe('V471-PREAUDIT-UI §2 RC-4 (INV-V47-SEC2-06): Ghost retry & group speci
         expect(CJK_RE.test(hint), `${lang} leaked CJK: ${hint}`).toBe(false)
       }
       expect(hint).not.toMatch(/Click Retry|点击重试|點擊重試/i)
+    }
+  })
+})
+
+const SAFARI_WKWEBVIEW_UA =
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15'
+
+function makeLongTimelineEntries(sid: SessionId, count: number): TimelineEntry[] {
+  const out: TimelineEntry[] = []
+  for (let i = 1; i <= count; i += 1) {
+    out.push({
+      session_id: sid,
+      seq: i,
+      timestamp_ms: 1_700_000_000_000 + i * 1_000,
+      kind:
+        i % 2 === 1
+          ? {
+              kind: 'user_message',
+              text: `Turn ${i} user prompt for Virtuoso preaudit`,
+              attachments: [],
+              mentions: [],
+              reply_to: null,
+            }
+          : {
+              kind: 'assistant_message',
+              turn_id: `turn-sec3-${i}`,
+              bot_id: 'bot-v471',
+              attempt_epoch: 1,
+              backend_id: 'codex_cli',
+              model_id: 'gpt-5-codex',
+              text: `Turn ${i} assistant response body`,
+              tool_receipts: [],
+            },
+    })
+  }
+  return out
+}
+
+async function flushUi(sim?: RealBrowserLayoutSimController): Promise<void> {
+  await act(async () => {
+    sim?.triggerResizeObservers()
+    await Promise.resolve()
+    await new Promise((resolve) => setTimeout(resolve, 25))
+    sim?.triggerResizeObservers()
+    await Promise.resolve()
+    await new Promise((resolve) => setTimeout(resolve, 25))
+  })
+}
+
+function assertVirtuosoHealthy(container: HTMLElement, contextLabel: string): void {
+  const listEl = container.querySelector<HTMLElement>('[data-slot="chat-message-list"]')
+  expect(listEl, `${contextLabel}: chat-message-list must mount`).not.toBeNull()
+  expect(listEl?.getAttribute('data-virtualized'), `${contextLabel}: must be virtualized`).toBe('true')
+
+  const scroller = container.querySelector<HTMLElement>('[data-virtuoso-scroller]')
+  expect(scroller, `${contextLabel}: [data-virtuoso-scroller] must mount`).not.toBeNull()
+  const scrollerHeightRaw = scroller?.style.height ?? ''
+  expect(scrollerHeightRaw, `${contextLabel}: scroller height must not contain NaN`).not.toContain('NaN')
+  const parsedHeight = Number.parseFloat(scrollerHeightRaw)
+  expect(
+    Number.isFinite(parsedHeight) && parsedHeight > 0,
+    `${contextLabel}: scroller height must be > 0, got "${scrollerHeightRaw}"`,
+  ).toBe(true)
+
+  const itemList = container.querySelector<HTMLElement>('[data-testid="virtuoso-item-list"]')
+  expect(itemList, `${contextLabel}: [data-testid="virtuoso-item-list"] must mount`).not.toBeNull()
+  expect(itemList?.style.visibility, `${contextLabel}: item list must never lock in visibility:hidden`).not.toBe('hidden')
+  expect(itemList?.style.paddingBottom, `${contextLabel}: paddingBottom must not be NaN`).not.toContain('NaN')
+  expect(itemList?.style.paddingTop, `${contextLabel}: paddingTop must not be NaN`).not.toContain('NaN')
+
+  const bubbles = container.querySelectorAll('[data-message-seq], [data-entry-seq], [data-index]')
+  expect(bubbles.length, `${contextLabel}: message bubbles must render immediately`).toBeGreaterThan(0)
+}
+
+interface RealBrowserLayoutSimController {
+  setViewportHeight: (h: number) => void
+  setOverrideScrollHeight: (h: number | null) => void
+  triggerResizeObservers: () => void
+  restore: () => void
+}
+
+/**
+ * Simulates macOS WKWebView layout geometry in HappyDOM so react-virtuoso executes its real-browser
+ * `customScrollParent` measurement, ResizeObserver, sub-pixel scroll clamping, and item virtualization
+ * codepaths with `isTestDom === false`.
+ */
+function installRealBrowserLayoutSim(initialViewportHeight = 600): RealBrowserLayoutSimController {
+  let viewportHeight = initialViewportHeight
+  let overrideScrollHeight: number | null = null
+
+  const uaSpy = vi.spyOn(window.navigator, 'userAgent', 'get').mockReturnValue(SAFARI_WKWEBVIEW_UA)
+  const OriginalResizeObserver = globalThis.ResizeObserver
+  const origOffsetParentDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetParent')
+  const origOffsetHeightDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetHeight')
+  const origClientHeightDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientHeight')
+  const origScrollHeightDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollHeight')
+  const origScrollTopDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollTop')
+  const origGetBoundingClientRect = HTMLElement.prototype.getBoundingClientRect
+  const origScrollTo = HTMLElement.prototype.scrollTo
+  const origGetComputedStyle = window.getComputedStyle
+
+  window.getComputedStyle = ((el: Element, pseudo?: string | null) => {
+    const cs = origGetComputedStyle.call(window, el, pseudo)
+    return new Proxy(cs, {
+      get(target, prop, receiver) {
+        const val = Reflect.get(target, prop, receiver)
+        if ((prop === 'rowGap' || prop === 'columnGap') && (val === '' || val === undefined)) {
+          return 'normal'
+        }
+        return typeof val === 'function' ? val.bind(target) : val
+      },
+    })
+  }) as typeof window.getComputedStyle
+
+  const scrollTopByEl = new WeakMap<HTMLElement, number>()
+  const instances = new Set<{ cb: ResizeObserverCallback; targets: Set<Element> }>()
+
+  const resolveScrollHeight = (el: HTMLElement): number => {
+    if (el.getAttribute('data-slot') === 'chat-scroll-region') {
+      if (overrideScrollHeight !== null) return overrideScrollHeight
+      const virtScroller = el.querySelector<HTMLElement>('[data-virtuoso-scroller]')
+      const parsed = virtScroller ? Number.parseFloat(virtScroller.style.height || '') : Number.NaN
+      return Number.isFinite(parsed) && parsed > 0 ? parsed : 3600
+    }
+    const h = Number.parseFloat(el.style.height || '')
+    if (Number.isFinite(h) && h > 0) return h
+    return 0
+  }
+
+  const clampRegionScrollTop = (el: HTMLElement, next: number): number => {
+    const maxTop = Math.max(0, resolveScrollHeight(el) - viewportHeight)
+    return Math.max(0, Math.min(maxTop, next))
+  }
+
+  const fireRecord = (rec: { cb: ResizeObserverCallback; targets: Set<Element> }) => {
+    const entries: ResizeObserverEntry[] = Array.from(rec.targets).map((target) => {
+      const rect = target.getBoundingClientRect()
+      return {
+        target,
+        contentRect: rect,
+        borderBoxSize: [{ inlineSize: rect.width, blockSize: rect.height }],
+        contentBoxSize: [{ inlineSize: rect.width, blockSize: rect.height }],
+        devicePixelContentBoxSize: [{ inlineSize: rect.width, blockSize: rect.height }],
+      } as ResizeObserverEntry
+    })
+    if (entries.length > 0) {
+      rec.cb(entries, {} as ResizeObserver)
+    }
+  }
+
+  class SimResizeObserver implements ResizeObserver {
+    private readonly record: { cb: ResizeObserverCallback; targets: Set<Element> }
+
+    constructor(cb: ResizeObserverCallback) {
+      this.record = { cb, targets: new Set() }
+      instances.add(this.record)
+    }
+
+    observe(target: Element): void {
+      this.record.targets.add(target)
+    }
+
+    unobserve(target: Element): void {
+      this.record.targets.delete(target)
+    }
+
+    disconnect(): void {
+      this.record.targets.clear()
+      instances.delete(this.record)
+    }
+  }
+
+  Object.defineProperty(globalThis, 'ResizeObserver', {
+    value: SimResizeObserver,
+    configurable: true,
+    writable: true,
+  })
+
+  Object.defineProperty(HTMLElement.prototype, 'offsetParent', {
+    configurable: true,
+    get(this: HTMLElement) {
+      return this.parentElement ?? document.body
+    },
+  })
+
+  Object.defineProperty(HTMLElement.prototype, 'offsetHeight', {
+    configurable: true,
+    get(this: HTMLElement) {
+      if (this.getAttribute('data-slot') === 'chat-scroll-region') return viewportHeight
+      if (this.hasAttribute('data-index')) return 120
+      const h = Number.parseFloat(this.style.height || '')
+      if (Number.isFinite(h) && h > 0) return h
+      return origOffsetHeightDesc?.get ? Number(origOffsetHeightDesc.get.call(this)) : 0
+    },
+  })
+
+  Object.defineProperty(HTMLElement.prototype, 'clientHeight', {
+    configurable: true,
+    get(this: HTMLElement) {
+      if (this.getAttribute('data-slot') === 'chat-scroll-region') return viewportHeight
+      return origClientHeightDesc?.get ? Number(origClientHeightDesc.get.call(this)) : 0
+    },
+  })
+
+  Object.defineProperty(HTMLElement.prototype, 'scrollHeight', {
+    configurable: true,
+    get(this: HTMLElement) {
+      if (this.getAttribute('data-slot') === 'chat-scroll-region') return resolveScrollHeight(this)
+      return origScrollHeightDesc?.get ? Number(origScrollHeightDesc.get.call(this)) : 0
+    },
+  })
+
+  Object.defineProperty(HTMLElement.prototype, 'scrollTop', {
+    configurable: true,
+    get(this: HTMLElement) {
+      if (this.getAttribute('data-slot') === 'chat-scroll-region') {
+        return scrollTopByEl.get(this) ?? 0
+      }
+      return origScrollTopDesc?.get ? Number(origScrollTopDesc.get.call(this)) : 0
+    },
+    set(this: HTMLElement, next: number) {
+      if (this.getAttribute('data-slot') === 'chat-scroll-region') {
+        scrollTopByEl.set(this, clampRegionScrollTop(this, Number(next)))
+        return
+      }
+      origScrollTopDesc?.set?.call(this, next)
+    },
+  })
+
+  HTMLElement.prototype.getBoundingClientRect = function getBoundingClientRect(this: HTMLElement): DOMRect {
+    if (this.getAttribute('data-slot') === 'chat-scroll-region') {
+      return {
+        x: 0,
+        y: 0,
+        top: 0,
+        left: 0,
+        width: 800,
+        height: viewportHeight,
+        right: 800,
+        bottom: viewportHeight,
+        toJSON: () => ({}),
+      } as DOMRect
+    }
+    const region = this.closest<HTMLElement>('[data-slot="chat-scroll-region"]')
+    if (region) {
+      const topOffset = -(scrollTopByEl.get(region) ?? 0)
+      const h = this.hasAttribute('data-index')
+        ? 120
+        : this.hasAttribute('data-virtuoso-scroller') || this.getAttribute('data-viewport-type') === 'window'
+          ? resolveScrollHeight(region)
+          : 120
+      return {
+        x: 0,
+        y: topOffset,
+        top: topOffset,
+        left: 0,
+        width: 800,
+        height: h,
+        right: 800,
+        bottom: topOffset + h,
+        toJSON: () => ({}),
+      } as DOMRect
+    }
+    return origGetBoundingClientRect.call(this)
+  }
+
+  HTMLElement.prototype.scrollTo = function scrollTo(
+    this: HTMLElement,
+    arg?: ScrollToOptions | number,
+    y?: number,
+  ): void {
+    if (this.getAttribute('data-slot') === 'chat-scroll-region') {
+      const prev = scrollTopByEl.get(this) ?? 0
+      const targetTop = typeof arg === 'number' ? (y ?? 0) : (arg?.top ?? prev)
+      const next = clampRegionScrollTop(this, targetTop)
+      scrollTopByEl.set(this, next)
+      // Match WKWebView: clamping back to the exact same sub-pixel scrollTop emits 0 scroll events.
+      if (next !== prev) {
+        this.dispatchEvent(new Event('scroll', { bubbles: true }))
+      }
+      return
+    }
+    if (typeof origScrollTo === 'function') {
+      if (typeof arg === 'number') {
+        origScrollTo.call(this, arg, y ?? 0)
+      } else {
+        ;(origScrollTo as (this: HTMLElement, options?: ScrollToOptions) => void).call(this, arg)
+      }
+    }
+  } as typeof HTMLElement.prototype.scrollTo
+
+  return {
+    setViewportHeight: (h: number) => {
+      viewportHeight = h
+    },
+    setOverrideScrollHeight: (h: number | null) => {
+      overrideScrollHeight = h
+    },
+    triggerResizeObservers: () => {
+      for (const rec of instances) {
+        fireRecord(rec)
+      }
+    },
+    restore: () => {
+      uaSpy.mockRestore()
+      Object.defineProperty(globalThis, 'ResizeObserver', {
+        value: OriginalResizeObserver,
+        configurable: true,
+        writable: true,
+      })
+      if (origOffsetParentDesc) Object.defineProperty(HTMLElement.prototype, 'offsetParent', origOffsetParentDesc)
+      else delete (HTMLElement.prototype as { offsetParent?: unknown }).offsetParent
+      if (origOffsetHeightDesc) Object.defineProperty(HTMLElement.prototype, 'offsetHeight', origOffsetHeightDesc)
+      if (origClientHeightDesc) Object.defineProperty(HTMLElement.prototype, 'clientHeight', origClientHeightDesc)
+      if (origScrollHeightDesc) Object.defineProperty(HTMLElement.prototype, 'scrollHeight', origScrollHeightDesc)
+      if (origScrollTopDesc) Object.defineProperty(HTMLElement.prototype, 'scrollTop', origScrollTopDesc)
+      HTMLElement.prototype.getBoundingClientRect = origGetBoundingClientRect
+      HTMLElement.prototype.scrollTo = origScrollTo
+      window.getComputedStyle = origGetComputedStyle
+    },
+  }
+}
+
+describe('V471-PREAUDIT-UI §3 (INV-V47-SEC3-01..04): Virtuoso NaN/subpixel deadlock & remount anchor cure', () => {
+  it('INV-V47-SEC3-01: real Safari/WKWebView UA 30-message chat survives usage unmount -> Cmd+1 remount with finite scroller height, zero visibility:hidden, zero NaN, and immediate bubbles', async () => {
+    const sim = installRealBrowserLayoutSim(600)
+    const sid = 'sess-sec3-01'
+    const entries = makeLongTimelineEntries(sid, 30)
+
+    try {
+      await act(async () => {
+        await i18n.changeLanguage('zh-CN')
+        useAppStore.setState({
+          activeView: 'chat',
+          activeSessionId: sid,
+          sessions: [makeSummary(sid, { title: 'Long Chat Sec3-01', last_seq: 30 })],
+          snapshots: { [sid]: makeSnapshot(sid, entries, { title: 'Long Chat Sec3-01' }) },
+          sessionErrors: {},
+        })
+      })
+
+      const el = await mountNode(<App autoBootstrap={false} macOverride={true} />)
+      await flushUi(sim)
+      assertVirtuosoHealthy(el, 'initial mount')
+
+      // Switch to usage (completely unmounts ChatView / ChatMessageList / Virtuoso)
+      await act(async () => {
+        useAppStore.getState().setActiveView('usage')
+      })
+      await flushUi(sim)
+      expect(el.querySelector('[data-slot="chat-message-list"]')).toBeNull()
+
+      // Press Cmd+1 to return to chat view (remounts ChatView / Virtuoso from Frame 0)
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: '1', metaKey: true, bubbles: true }))
+      })
+      await flushUi(sim)
+      expect(useAppStore.getState().activeView).toBe('chat')
+      assertVirtuosoHealthy(el, 'post usage -> Cmd+1 remount')
+    } finally {
+      sim.restore()
+    }
+  })
+
+  it('INV-V47-SEC3-02: real browser UA + sub-pixel 600.4px viewport + competing ResizeObserver preserves at-bottom and scrolled-up (topIndex=8) remounts with zero blank screen or anchor corruption', async () => {
+    const sim = installRealBrowserLayoutSim(600.4)
+    const sidBottom = 'sess-sec3-02-bottom'
+    const sidUp = 'sess-sec3-02-up'
+    const entriesBottom = makeLongTimelineEntries(sidBottom, 30)
+    const entriesUp = makeLongTimelineEntries(sidUp, 30)
+
+    function VirtualizedHostHarness({
+      sid,
+      entries,
+      visible,
+    }: {
+      sid: SessionId
+      entries: TimelineEntry[]
+      visible: boolean
+    }) {
+      if (!visible) return <div data-unmounted-placeholder />
+      return <VirtualizedChatPane sid={sid} entries={entries} />
+    }
+
+    function VirtualizedChatPane({ sid, entries }: { sid: SessionId; entries: TimelineEntry[] }) {
+      const { scrollRef, isAtBottom, onScroll, onWheel } = useStickToBottom([entries.length], 48, sid)
+      return (
+        <div
+          ref={scrollRef}
+          data-slot="chat-scroll-region"
+          data-is-at-bottom={String(isAtBottom)}
+          onScroll={onScroll}
+          onWheel={onWheel}
+          style={{ height: '600.4px', overflowY: 'auto' }}
+        >
+          <ChatMessageList
+            entries={entries}
+            sessionId={sid}
+            isGroupChat={false}
+            bots={[]}
+            resolveBotAvatar={() => undefined}
+            backendDisplayName={(id) => id}
+            forcedExpandedCalls={{}}
+            highlightedCallId={null}
+            resolvingToolApprovalId={null}
+            onReply={() => {}}
+            hostIsAtBottom={isAtBottom}
+          />
+        </div>
+      )
+    }
+
+    try {
+      // Case A: At-bottom session under sub-pixel 600.4px viewport + ResizeObserver competing growth
+      sim.setOverrideScrollHeight(3600)
+      const elA = await mountNode(<VirtualizedHostHarness sid={sidBottom} entries={entriesBottom} visible={true} />)
+      await flushUi(sim)
+      assertVirtuosoHealthy(elA, 'Case A initial')
+
+      // Unmount (simulating view switch)
+      await act(async () => {
+        root!.render(
+          <TooltipProvider delayDuration={0}>
+            <VirtualizedHostHarness sid={sidBottom} entries={entriesBottom} visible={false} />
+          </TooltipProvider>,
+        )
+      })
+      expect(elA.querySelector('[data-slot="chat-message-list"]')).toBeNull()
+
+      // Remount at bottom, fire competing ResizeObserver height growth to 3600 under 600.4px sub-pixel
+      // clamping (maxTop = 2999.6 -> Virtuoso Math.ceil(2999.6) = 3000 clamps back to 2999.6 with 0 scroll events)
+      sim.setOverrideScrollHeight(3480)
+      await act(async () => {
+        root!.render(
+          <TooltipProvider delayDuration={0}>
+            <VirtualizedHostHarness sid={sidBottom} entries={entriesBottom} visible={true} />
+          </TooltipProvider>,
+        )
+      })
+      const regionA2 = elA.querySelector<HTMLElement>('[data-slot="chat-scroll-region"]')!
+      await act(async () => {
+        sim.setOverrideScrollHeight(3600)
+        sim.triggerResizeObservers()
+      })
+      await flushUi(sim)
+      assertVirtuosoHealthy(elA, 'Case A remount + sub-pixel ResizeObserver')
+      // Sub-pixel maxTop = 3600 - 600.4 = 2999.6 (clamped without deadlocking Virtuoso)
+      expect(regionA2.scrollTop).toBeCloseTo(2999.6, 1)
+
+      // Case B: Scrolled-up session (topIndex = 8, topSeq = 9) survives unmount/remount + ResizeObserver without snapping to bottom or rangeChanged(0) pollution
+      sim.setOverrideScrollHeight(3600)
+      recordSessionScrollAnchor(sidUp, {
+        scrollTop: 960,
+        isAtBottom: false,
+        topIndex: 8,
+        topSeq: 9,
+      })
+
+      const elB = await mountNode(<VirtualizedHostHarness sid={sidUp} entries={entriesUp} visible={true} />)
+      await flushUi(sim)
+      const regionB1 = elB.querySelector<HTMLElement>('[data-slot="chat-scroll-region"]')!
+      const scrollTopBeforeGrowth = regionB1.scrollTop
+      await act(async () => {
+        // Competing ResizeObserver fires height growth while scrolled up -> MUST NOT steal scroll-to-bottom!
+        sim.setOverrideScrollHeight(3840)
+        sim.triggerResizeObservers()
+      })
+      await flushUi(sim)
+      assertVirtuosoHealthy(elB, 'Case B scrolled-up mount + ResizeObserver')
+      expect(regionB1.getAttribute('data-is-at-bottom')).toBe('false')
+      expect(regionB1.scrollTop).toBe(scrollTopBeforeGrowth)
+      expect(regionB1.scrollTop).toBeLessThan(3840 - 600.4 - 48)
+      expect(getSessionScrollAnchor(sidUp)?.isAtBottom).toBe(false)
+      expect(getSessionScrollAnchor(sidUp)?.topIndex).toBe(8)
+      expect(getSessionScrollAnchor(sidUp)?.topSeq).toBe(9)
+
+      // Unmount -> remount scrolled-up session
+      await act(async () => {
+        root!.render(
+          <TooltipProvider delayDuration={0}>
+            <VirtualizedHostHarness sid={sidUp} entries={entriesUp} visible={false} />
+          </TooltipProvider>,
+        )
+      })
+      expect(getSessionScrollAnchor(sidUp)?.isAtBottom).toBe(false)
+      expect(getSessionScrollAnchor(sidUp)?.topIndex).toBe(8)
+      expect(getSessionScrollAnchor(sidUp)?.topSeq).toBe(9)
+
+      await act(async () => {
+        root!.render(
+          <TooltipProvider delayDuration={0}>
+            <VirtualizedHostHarness sid={sidUp} entries={entriesUp} visible={true} />
+          </TooltipProvider>,
+        )
+      })
+      await flushUi(sim)
+      const regionB2 = elB.querySelector<HTMLElement>('[data-slot="chat-scroll-region"]')!
+      const scrollTopBeforeRemountGrowth = regionB2.scrollTop
+      await act(async () => {
+        sim.setOverrideScrollHeight(3960)
+        sim.triggerResizeObservers()
+      })
+      await flushUi(sim)
+      assertVirtuosoHealthy(elB, 'Case B scrolled-up remount + ResizeObserver')
+      expect(regionB2.getAttribute('data-is-at-bottom')).toBe('false')
+      expect(regionB2.scrollTop).toBe(scrollTopBeforeRemountGrowth)
+      expect(regionB2.scrollTop).toBeLessThan(3960 - 600.4 - 48)
+      expect(getSessionScrollAnchor(sidUp)?.isAtBottom).toBe(false)
+      expect(getSessionScrollAnchor(sidUp)?.topIndex).toBe(8)
+      expect(getSessionScrollAnchor(sidUp)?.topSeq).toBe(9)
+    } finally {
+      sim.restore()
+    }
+  })
+
+  it('INV-V47-SEC3-03: 12-message short chat scrolled up to scrollTop=320 preserves upward scroll position across usage -> Cmd+1 unmount/remount without snapping to bottom', async () => {
+    const sid = 'sess-sec3-03-short'
+    const entries = makeLongTimelineEntries(sid, 12)
+
+    await act(async () => {
+      await i18n.changeLanguage('zh-CN')
+      useAppStore.setState({
+        activeView: 'chat',
+        activeSessionId: sid,
+        sessions: [makeSummary(sid, { title: 'Short Chat Sec3-03', last_seq: 12 })],
+        snapshots: { [sid]: makeSnapshot(sid, entries, { title: 'Short Chat Sec3-03' }) },
+        sessionErrors: {},
+      })
+    })
+
+    const el = await mountNode(<App autoBootstrap={false} macOverride={true} />)
+    await flushUi()
+
+    const listEl1 = el.querySelector<HTMLElement>('[data-slot="chat-message-list"]')
+    expect(listEl1?.getAttribute('data-virtualized')).toBe('false')
+    const scroller1 = el.querySelector<HTMLElement>('[data-slot="chat-scroll-region"]')!
+    Object.defineProperty(scroller1, 'scrollHeight', { configurable: true, get: () => 1800 })
+    Object.defineProperty(scroller1, 'clientHeight', { configurable: true, get: () => 500 })
+
+    // User scrolls up to scrollTop = 320
+    await act(async () => {
+      scroller1.scrollTop = 320
+      scroller1.dispatchEvent(new Event('scroll', { bubbles: true }))
+    })
+    expect(getSessionScrollAnchor(sid)?.scrollTop).toBe(320)
+    expect(getSessionScrollAnchor(sid)?.isAtBottom).toBe(false)
+
+    // Simulate DOM clamping scroller1.scrollTop to 0 right before unmount (detached/clamped element)
+    // Unmount cleanup MUST persist prevScrollTopRef.current (320), NEVER reading el.scrollTop (0).
+    scroller1.scrollTop = 0
+
+    await act(async () => {
+      useAppStore.getState().setActiveView('usage')
+    })
+    await flushUi()
+    expect(el.querySelector('[data-slot="chat-scroll-region"]')).toBeNull()
+    expect(getSessionScrollAnchor(sid)?.scrollTop).toBe(320)
+    expect(getSessionScrollAnchor(sid)?.isAtBottom).toBe(false)
+
+    // Press Cmd+1 to remount ChatView
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: '1', metaKey: true, bubbles: true }))
+    })
+    await flushUi()
+
+    const scroller2 = el.querySelector<HTMLElement>('[data-slot="chat-scroll-region"]')!
+    expect(scroller2).not.toBeNull()
+    expect(el.querySelector('[data-slot="chat-message-list"]')?.getAttribute('data-virtualized')).toBe('false')
+    // Restored upward scrollTop = 320 (did NOT snap to bottom)
+    expect(scroller2.scrollTop).toBe(320)
+    expect(getSessionScrollAnchor(sid)?.scrollTop).toBe(320)
+    expect(getSessionScrollAnchor(sid)?.isAtBottom).toBe(false)
+  })
+
+  it('INV-V47-SEC3-04: cycling all 5 unmounting main views + UnifiedThreadsView same-session re-select + sidecarOpen toggle keeps zero NaN and zero blank screen throughout', async () => {
+    const sim = installRealBrowserLayoutSim(600)
+    const sid = 'sess-sec3-04'
+    const entries = makeLongTimelineEntries(sid, 30)
+
+    try {
+      const liveClient = makeMockClient({
+        query: async (req) => {
+          if (req.op === 'list_unified_threads') {
+            return {
+              op: 'unified_thread_list',
+              rows: [
+                {
+                  session_id: sid,
+                  title: 'Long Chat Sec3-04',
+                  workspace_scope_id: null,
+                  workspace_label: '',
+                  worktree_branch: null,
+                  backend_id: 'codex_cli',
+                  status_facet: 'idle',
+                  has_needs_you: false,
+                  has_verify_alert: false,
+                  active_epoch_no: 1,
+                  updated_at_ms: 1_700_000_030_000,
+                },
+              ],
+              next_cursor: null,
+              has_more: false,
+            }
+          }
+          if (req.op === 'load_session') {
+            return {
+              op: 'session_loaded',
+              snapshot: makeSnapshot(sid, entries, { title: 'Long Chat Sec3-04' }),
+            }
+          }
+          const demo = new DemoTransport({ streamDelayMs: 0 })
+          return demo.query(req)
+        },
+      })
+
+      await act(async () => {
+        await i18n.changeLanguage('zh-CN')
+        await useAppStore.getState().setClient(liveClient)
+        useAppStore.setState({
+          activeView: 'chat',
+          sidecarOpen: false,
+          activeSessionId: sid,
+          sessions: [makeSummary(sid, { title: 'Long Chat Sec3-04', last_seq: 30 })],
+          snapshots: { [sid]: makeSnapshot(sid, entries, { title: 'Long Chat Sec3-04' }) },
+          sessionErrors: {},
+        })
+      })
+
+      const el = await mountNode(<App autoBootstrap={false} macOverride={true} />)
+      await flushUi(sim)
+      assertVirtuosoHealthy(el, 'initial mount')
+
+      // 1. Cycle all 5 unmounting main views -> Cmd+1 return to chat
+      const unmountingViews = ['usage', 'needs-you', 'projects', 'bots', 'hiring'] as const
+      for (const view of unmountingViews) {
+        await act(async () => {
+          useAppStore.getState().setActiveView(view)
+        })
+        await flushUi(sim)
+        expect(el.querySelector('[data-slot="chat-message-list"]'), `${view} must unmount chat`).toBeNull()
+
+        await act(async () => {
+          window.dispatchEvent(new KeyboardEvent('keydown', { key: '1', metaKey: true, bubbles: true }))
+        })
+        await flushUi(sim)
+        expect(useAppStore.getState().activeView).toBe('chat')
+        assertVirtuosoHealthy(el, `after ${view} -> Cmd+1`)
+      }
+
+      // 2. Open UnifiedThreadsView and re-select the SAME sessionId
+      await act(async () => {
+        useAppStore.getState().setUnifiedThreadsOpen(true)
+      })
+      await flushUi(sim)
+      const threadRow = document.querySelector<HTMLButtonElement>('[data-unified-thread-row]')
+      expect(threadRow, 'UnifiedThreadsView must render same-session row').not.toBeNull()
+      await act(async () => {
+        threadRow!.click()
+      })
+      await flushUi(sim)
+      expect(useAppStore.getState().unifiedThreadsOpen).toBe(false)
+      expect(useAppStore.getState().activeSessionId).toBe(sid)
+      assertVirtuosoHealthy(el, 'after UnifiedThreadsView re-select same sessionId')
+
+      // 3. Toggle sidecarOpen (open -> collapse right panel)
+      await act(async () => {
+        useAppStore.setState({ sidecarOpen: true })
+      })
+      await flushUi(sim)
+      assertVirtuosoHealthy(el, 'after sidecarOpen=true')
+
+      await act(async () => {
+        useAppStore.setState({ sidecarOpen: false })
+      })
+      await flushUi(sim)
+      assertVirtuosoHealthy(el, 'after sidecarOpen=false')
+    } finally {
+      sim.restore()
     }
   })
 })

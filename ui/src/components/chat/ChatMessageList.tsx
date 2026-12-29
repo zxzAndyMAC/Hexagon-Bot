@@ -23,6 +23,7 @@ import {
   getSessionScrollAnchor,
   recordSessionScrollAnchor,
   syncScrollBottomOnLayout,
+  type SessionScrollAnchor,
 } from '@/hooks/useStickToBottom'
 import { useAppStore } from '@/store'
 import { selectSessionContextEpochBucket, type ContextEpochPendingTransition } from '@/stores/sessionEpochSlice'
@@ -139,6 +140,21 @@ function findScrollParent(node: HTMLElement | null): HTMLElement | undefined {
   return undefined
 }
 
+function resolveRestoreTargetIdx(
+  savedAnchor: SessionScrollAnchor | null,
+  rows: ReadonlyArray<{ entry: TimelineEntry }>,
+): number | null {
+  if (!savedAnchor || savedAnchor.isAtBottom || rows.length === 0) return null
+  if (savedAnchor.topSeq != null) {
+    const seqIdx = rows.findIndex((r) => r.entry.seq === savedAnchor.topSeq)
+    if (seqIdx >= 0) return seqIdx
+  }
+  if (savedAnchor.topIndex != null) {
+    return Math.max(0, Math.min(rows.length - 1, savedAnchor.topIndex))
+  }
+  return null
+}
+
 export function ChatMessageList({
   entries,
   liveTurn,
@@ -202,18 +218,22 @@ export function ChatMessageList({
   const toggleContextEpochSegmentExpanded = useAppStore((s) => s.toggleContextEpochSegmentExpanded)
   const expandContextEpochForSeq = useAppStore((s) => s.expandContextEpochForSeq)
   const cancelPendingContextEpochTransition = useAppStore((s) => s.cancelPendingContextEpochTransition)
+  const [initialAnchor] = useState<SessionScrollAnchor | null>(() => getSessionScrollAnchor(sessionId))
+  const initialScrolledUp = Boolean(initialAnchor && !initialAnchor.isAtBottom)
   const listRef = useRef<HTMLDivElement | null>(null)
   const virtuosoRef = useRef<VirtuosoHandle | null>(null)
   const scrollParentRef = useRef<HTMLElement | undefined>(undefined)
   const foldAnchorRef = useRef<{ rotationId: string; prevTop: number } | null>(null)
-  const isAtBottomRef = useRef(true)
-  const userScrolledUpRef = useRef(false)
-  const prevScrollTopRef = useRef(0)
+  const isAtBottomRef = useRef(!initialScrolledUp)
+  const userScrolledUpRef = useRef(initialScrolledUp)
+  const prevScrollTopRef = useRef(initialAnchor?.scrollTop ?? 0)
   const programmaticClampTopRef = useRef<number | null>(null)
   const hostIsAtBottomRef = useRef<boolean | undefined>(hostIsAtBottom)
   const prevSessionIdRef = useRef<SessionId | null>(sessionId)
+  const positionedStateRef = useRef<{ sessionId: SessionId | null; virtualized: boolean } | null>(null)
   const restoringSessionRef = useRef<SessionId | null>(null)
   const restoreTargetIdxRef = useRef<number | null>(null)
+  const restoreAlignRef = useRef<'start' | 'end'>('start')
   const restoreTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const restoreRafRef = useRef<number | null>(null)
   const prevHadLiveTurnRef = useRef(false)
@@ -222,7 +242,7 @@ export function ChatMessageList({
     resolved: false,
     el: undefined,
   })
-  const [isAtBottom, setIsAtBottom] = useState(true)
+  const [isAtBottom, setIsAtBottom] = useState(() => !initialScrolledUp)
   const [archivedExpanded, setArchivedExpanded] = useState(false)
   const isTestDom = typeof navigator !== 'undefined' && /HappyDOM|jsdom/i.test(navigator.userAgent)
 
@@ -435,6 +455,7 @@ export function ChatMessageList({
   const clearVirtuosoRestoreGuard = useCallback(() => {
     restoringSessionRef.current = null
     restoreTargetIdxRef.current = null
+    restoreAlignRef.current = 'start'
     if (restoreTimerRef.current !== null) {
       clearTimeout(restoreTimerRef.current)
       restoreTimerRef.current = null
@@ -478,54 +499,101 @@ export function ChatMessageList({
     prevSessionIdRef.current = sessionId
     const prevHadLiveTurn = prevHadLiveTurnRef.current
     prevHadLiveTurnRef.current = hasLiveTurn
-    if (sessionChanged) {
+
+    // Pre-arm restoringSessionRef before Virtuoso mounts on Render 2 so its child mount
+    // layout effect cannot pollute the saved anchor with an initial rangeChanged(0).
+    if (!scrollHost.resolved) {
+      if (isVirtualized && sessionId && visibleRows.length > 0 && highlightedSeq == null) {
+        const savedAnchor = getSessionScrollAnchor(sessionId)
+        const restoreScrolledUp = Boolean(savedAnchor && !savedAnchor.isAtBottom)
+        const targetIdx = restoreScrolledUp
+          ? resolveRestoreTargetIdx(savedAnchor, visibleRows)
+          : visibleRows.length - 1
+        if (targetIdx !== null) {
+          restoringSessionRef.current = sessionId
+          restoreTargetIdxRef.current = targetIdx
+          restoreAlignRef.current = restoreScrolledUp ? 'start' : 'end'
+        }
+      }
+      return
+    }
+
+    const scroller = scrollParentRef.current
+    const needsPositioning =
+      sessionChanged ||
+      positionedStateRef.current === null ||
+      !Object.is(positionedStateRef.current.sessionId, sessionId) ||
+      (isVirtualized && !positionedStateRef.current.virtualized)
+
+    if (needsPositioning) {
       clearVirtuosoRestoreGuard()
       programmaticClampTopRef.current = null
+      positionedStateRef.current = { sessionId, virtualized: isVirtualized }
       const savedAnchor = getSessionScrollAnchor(sessionId)
       const restoreScrolledUp = Boolean(savedAnchor && !savedAnchor.isAtBottom)
       userScrolledUpRef.current = restoreScrolledUp
       isAtBottomRef.current = !restoreScrolledUp
       setIsAtBottom(!restoreScrolledUp)
-      if (isVirtualized && sessionId && restoreScrolledUp && savedAnchor && visibleRows.length > 0) {
-        const seqIdx =
-          savedAnchor.topSeq != null
-            ? visibleRows.findIndex((r) => r.entry.seq === savedAnchor.topSeq)
-            : -1
-        const targetIdx =
-          seqIdx >= 0
-            ? seqIdx
-            : savedAnchor.topIndex != null
-              ? Math.max(0, Math.min(visibleRows.length - 1, savedAnchor.topIndex))
-              : null
-        if (targetIdx !== null) {
-          restoringSessionRef.current = sessionId
-          restoreTargetIdxRef.current = targetIdx
+      if (isVirtualized && visibleRows.length > 0 && highlightedSeq == null) {
+        if (restoreScrolledUp) {
+          const targetIdx = resolveRestoreTargetIdx(savedAnchor, visibleRows)
+          if (targetIdx !== null) {
+            if (sessionId) {
+              restoringSessionRef.current = sessionId
+              restoreTargetIdxRef.current = targetIdx
+              restoreAlignRef.current = 'start'
+            }
+            virtuosoRef.current?.scrollToIndex({
+              index: targetIdx,
+              align: 'start',
+              behavior: 'auto',
+            })
+            if (typeof requestAnimationFrame === 'function') {
+              restoreRafRef.current = requestAnimationFrame(() => {
+                restoreRafRef.current = null
+                if (sessionId && restoringSessionRef.current !== sessionId) return
+                virtuosoRef.current?.scrollToIndex({
+                  index: targetIdx,
+                  align: 'start',
+                  behavior: 'auto',
+                })
+              })
+            }
+            if (sessionId) {
+              restoreTimerRef.current = setTimeout(() => {
+                if (restoringSessionRef.current === sessionId) {
+                  clearVirtuosoRestoreGuard()
+                }
+              }, 500)
+            }
+          }
+        } else {
+          const lastIdx = visibleRows.length - 1
+          if (sessionId) {
+            restoringSessionRef.current = sessionId
+            restoreTargetIdxRef.current = lastIdx
+            restoreAlignRef.current = 'end'
+          }
+          if (scroller) {
+            advanceScrollElementToBottom(scroller, true)
+            prevScrollTopRef.current = scroller.scrollTop
+          }
           virtuosoRef.current?.scrollToIndex({
-            index: targetIdx,
-            align: 'start',
+            index: lastIdx,
+            align: 'end',
             behavior: 'auto',
           })
-          if (typeof requestAnimationFrame === 'function') {
-            restoreRafRef.current = requestAnimationFrame(() => {
-              restoreRafRef.current = null
-              if (restoringSessionRef.current !== sessionId) return
-              virtuosoRef.current?.scrollToIndex({
-                index: targetIdx,
-                align: 'start',
-                behavior: 'auto',
-              })
-            })
+          if (sessionId) {
+            restoreTimerRef.current = setTimeout(() => {
+              if (restoringSessionRef.current === sessionId) {
+                clearVirtuosoRestoreGuard()
+              }
+            }, 500)
           }
-          restoreTimerRef.current = setTimeout(() => {
-            if (restoringSessionRef.current === sessionId) {
-              clearVirtuosoRestoreGuard()
-            }
-          }, 500)
         }
       }
     }
 
-    const scroller = scrollParentRef.current
     const liveTurnCollapsed = prevHadLiveTurn && !hasLiveTurn
     if (isVirtualized && liveTurnCollapsed) {
       // B1 (INV-V38-D10 Rule 3): When ChatView owns scrolling, derive follow strictly from
@@ -600,10 +668,12 @@ export function ChatMessageList({
     sessionId,
     hostProvidesScrollPill,
     hostIsAtBottom,
+    scrollHost.resolved,
     scrollParent,
     isVirtualized,
     entries.length,
     visibleRows,
+    highlightedSeq,
     hasLiveTurn,
     liveTurnText,
     liveTurnReasoning,
@@ -925,38 +995,48 @@ export function ChatMessageList({
   const handleVirtuosoRangeChanged = useCallback(
     (range: { startIndex: number; endIndex: number }) => {
       if (!sessionId) return
-      // INV-V47-TAIL-02: Block initial-frame `rangeChanged(0)` anchor pollution while Virtuoso
-      // restores a saved non-zero session anchor after a session switch.
+      // INV-V47-TAIL-02 & INV-V47-SEC3: Block initial-frame `rangeChanged(0)` anchor pollution
+      // while Virtuoso positions a mounted or switched session to its target anchor.
       let restoringTargetIdx: number | null = null
+      let restoringAlign: 'start' | 'end' = restoreAlignRef.current
       if (restoringSessionRef.current === sessionId) {
         restoringTargetIdx = restoreTargetIdxRef.current
-      } else if (!Object.is(prevSessionIdRef.current, sessionId)) {
+      } else if (
+        !Object.is(prevSessionIdRef.current, sessionId) ||
+        positionedStateRef.current === null ||
+        !Object.is(positionedStateRef.current.sessionId, sessionId) ||
+        (isVirtualized && !positionedStateRef.current.virtualized)
+      ) {
         const pendingSaved = getSessionScrollAnchor(sessionId)
         if (pendingSaved && !pendingSaved.isAtBottom && visibleRows.length > 0) {
-          const seqIdx =
-            pendingSaved.topSeq != null
-              ? visibleRows.findIndex((r) => r.entry.seq === pendingSaved.topSeq)
-              : -1
-          restoringTargetIdx =
-            seqIdx >= 0
-              ? seqIdx
-              : pendingSaved.topIndex != null
-                ? Math.max(0, Math.min(visibleRows.length - 1, pendingSaved.topIndex))
-                : null
-          if (restoringTargetIdx !== null) {
-            restoringSessionRef.current = sessionId
-            restoreTargetIdxRef.current = restoringTargetIdx
-          }
+          restoringTargetIdx = resolveRestoreTargetIdx(pendingSaved, visibleRows)
+          restoringAlign = 'start'
+        } else if (visibleRows.length > 0 && highlightedSeq == null) {
+          restoringTargetIdx = visibleRows.length - 1
+          restoringAlign = 'end'
+        }
+        if (restoringTargetIdx !== null) {
+          restoringSessionRef.current = sessionId
+          restoreTargetIdxRef.current = restoringTargetIdx
+          restoreAlignRef.current = restoringAlign
         }
       }
       if (restoringSessionRef.current === sessionId && restoringTargetIdx !== null) {
-        if (restoringTargetIdx > 0 && range.startIndex === 0) {
-          return
-        }
-        if (Math.abs(range.startIndex - restoringTargetIdx) <= 2) {
-          clearVirtuosoRestoreGuard()
+        if (restoringAlign === 'end') {
+          if (range.endIndex >= restoringTargetIdx - 1) {
+            clearVirtuosoRestoreGuard()
+          } else {
+            return
+          }
         } else {
-          return
+          if (restoringTargetIdx > 0 && range.startIndex === 0) {
+            return
+          }
+          if (Math.abs(range.startIndex - restoringTargetIdx) <= 2) {
+            clearVirtuosoRestoreGuard()
+          } else {
+            return
+          }
         }
       }
       const topRow = visibleRows[range.startIndex]
@@ -966,7 +1046,7 @@ export function ChatMessageList({
         topSeq: topRow.entry.seq,
       })
     },
-    [sessionId, visibleRows, clearVirtuosoRestoreGuard],
+    [sessionId, isVirtualized, visibleRows, highlightedSeq, clearVirtuosoRestoreGuard],
   )
 
   const handleJumpToBottom = () => {
@@ -995,26 +1075,11 @@ export function ChatMessageList({
     }
   }
 
+  // Keep `initialItemCount` strictly for layout-less test DOMs via conditional spread so real
+  // browsers/WKWebView never see `"initialItemCount" in props` (eliminating react-virtuoso@4.18.13
+  // Issue #547 NaN poisoning), and omit `initialTopMostItemIndex` + set `defaultItemHeight={120}`
+  // so Virtuoso never locks into `visibility: "hidden"` / `items: []` or the 4-frame sub-pixel deadlock.
   const initialItemCount = Math.min(visibleRows.length, VIRTUAL_INITIAL_ITEM_CAP)
-  const savedAnchor = getSessionScrollAnchor(sessionId)
-  const initialTopMostItemIndex = (() => {
-    if (isTestDom || highlightedSeq != null || visibleRows.length === 0) return undefined
-    if (savedAnchor && !savedAnchor.isAtBottom) {
-      if (savedAnchor.topSeq != null) {
-        const seqIdx = visibleRows.findIndex((r) => r.entry.seq === savedAnchor.topSeq)
-        if (seqIdx >= 0) return seqIdx
-      }
-      if (savedAnchor.topIndex != null) {
-        return Math.max(0, Math.min(visibleRows.length - 1, savedAnchor.topIndex))
-      }
-    }
-    return visibleRows.length - 1
-  })()
-  // react-virtuoso@4.x treats `initialItemCount` + `initialTopMostItemIndex` together as an
-  // unbounded range `[topMost .. topMost + initialItemCount - 1]`, indexing `data[N] === undefined`
-  // when `2 <= N <= 46`. Keep `initialItemCount` strictly for layout-less test DOMs and anchor real
-  // browsers/WKWebView solely via `initialTopMostItemIndex`.
-  const virtuosoInitialItemCount = isTestDom ? initialItemCount : undefined
 
   return (
     <div
@@ -1052,8 +1117,8 @@ export function ChatMessageList({
             components={VIRTUOSO_COMPONENTS}
             customScrollParent={scrollParent}
             useWindowScroll={false}
-            initialItemCount={virtuosoInitialItemCount}
-            initialTopMostItemIndex={initialTopMostItemIndex}
+            defaultItemHeight={120}
+            {...(isTestDom ? { initialItemCount } : {})}
             computeItemKey={computeItemKey}
             itemContent={renderItem}
             rangeChanged={handleVirtuosoRangeChanged}

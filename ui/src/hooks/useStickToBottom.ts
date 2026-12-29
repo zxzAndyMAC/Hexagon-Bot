@@ -159,14 +159,20 @@ export function useStickToBottom(
   resetKey?: unknown,
   suppressAutoBottom = false,
 ): StickToBottomResult {
+  const [initialAnchor] = useState<SessionScrollAnchor | null>(() =>
+    typeof resetKey === 'string' && resetKey ? getSessionScrollAnchor(resetKey) : null,
+  )
+  const initialScrolledUp = Boolean(initialAnchor && !initialAnchor.isAtBottom)
   const scrollRef = useRef<HTMLDivElement | null>(null)
-  const isAtBottomRef = useRef(true)
-  const userScrolledUpRef = useRef(false)
+  const isAtBottomRef = useRef(!suppressAutoBottom && !initialScrolledUp)
+  const userScrolledUpRef = useRef(suppressAutoBottom || initialScrolledUp)
   const suppressAutoBottomRef = useRef(suppressAutoBottom)
-  const programmaticJumpActiveRef = useRef(false)
-  const prevScrollTopRef = useRef(0)
-  const prevTopSeqRef = useRef<number | null>(null)
-  const prevTopSeqOffsetPxRef = useRef<number | null>(null)
+  const programmaticJumpActiveRef = useRef(suppressAutoBottom)
+  const prevScrollTopRef = useRef(initialAnchor?.scrollTop ?? 0)
+  const prevTopSeqRef = useRef<number | null>(initialAnchor?.topSeq ?? null)
+  const prevTopSeqOffsetPxRef = useRef<number | null>(initialAnchor?.topSeqOffsetPx ?? null)
+  const isVirtualizedRef = useRef(false)
+  const didMountRef = useRef(false)
   const programmaticClampTopRef = useRef<number | null>(null)
   const programmaticRestoreTopRef = useRef<number | null>(null)
   const restoreActiveRef = useRef(false)
@@ -179,10 +185,7 @@ export function useStickToBottom(
   const prevDepSigRef = useRef<string>('')
   const prevResetKeyRef = useRef<unknown>(resetKey)
   const lastObservedScrollHeightRef = useRef<number>(0)
-  const [isAtBottom, setIsAtBottom] = useState(() => {
-    const initialAnchor = typeof resetKey === 'string' && resetKey ? getSessionScrollAnchor(resetKey) : null
-    return !(initialAnchor && !initialAnchor.isAtBottom)
-  })
+  const [isAtBottom, setIsAtBottom] = useState(() => !suppressAutoBottom && !initialScrolledUp)
   const [hasNewContent, setHasNewContent] = useState(false)
   const [syncedResetKey, setSyncedResetKey] = useState<unknown>(resetKey)
   if (!Object.is(syncedResetKey, resetKey)) {
@@ -381,7 +384,9 @@ export function useStickToBottom(
         isAtBottomRef.current = false
         setIsAtBottom(false)
         if (typeof resetKey === 'string' && resetKey) {
-          if (!isVirtualizedScrollContainer(el)) {
+          const virtualized = isVirtualizedScrollContainer(el)
+          isVirtualizedRef.current = virtualized
+          if (!virtualized) {
             const captured = captureNonVirtualizedTopSeq(el)
             prevTopSeqRef.current = captured.topSeq
             prevTopSeqOffsetPxRef.current = captured.topSeqOffsetPx
@@ -391,6 +396,8 @@ export function useStickToBottom(
               ...(captured.topSeq !== null ? captured : {}),
             })
           } else {
+            prevTopSeqRef.current = null
+            prevTopSeqOffsetPxRef.current = null
             recordSessionScrollAnchor(resetKey, { scrollTop: el.scrollTop, isAtBottom: false })
           }
         }
@@ -429,6 +436,7 @@ export function useStickToBottom(
     }
     clearUnclampedForwardHeight(el)
     const virtualized = isVirtualizedScrollContainer(el)
+    isVirtualizedRef.current = virtualized
     const distance = el.scrollHeight - el.scrollTop - el.clientHeight
     if (programmaticJumpActiveRef.current || suppressAutoBottomRef.current) {
       const near = checkNearBottom(el)
@@ -449,6 +457,8 @@ export function useStickToBottom(
           ...(captured.topSeq !== null ? captured : {}),
         })
       } else {
+        prevTopSeqRef.current = null
+        prevTopSeqOffsetPxRef.current = null
         recordSessionScrollAnchor(resetKey, { scrollTop: el.scrollTop, isAtBottom: atBottom })
       }
     }
@@ -528,6 +538,16 @@ export function useStickToBottom(
 
   useEffect(
     () => () => {
+      const unmountKey = prevResetKeyRef.current
+      if (typeof unmountKey === 'string' && unmountKey) {
+        recordSessionScrollAnchor(unmountKey, {
+          scrollTop: prevScrollTopRef.current,
+          isAtBottom: isAtBottomRef.current && !userScrolledUpRef.current,
+          ...(!isVirtualizedRef.current && prevTopSeqRef.current !== null
+            ? { topSeq: prevTopSeqRef.current, topSeqOffsetPx: prevTopSeqOffsetPxRef.current }
+            : {}),
+        })
+      }
       cancelPin()
       cancelClampRaf()
       cancelRestoreStabilize()
@@ -560,7 +580,9 @@ export function useStickToBottom(
     if (!el || typeof ResizeObserver === 'undefined') return
     const contentNode = el.firstElementChild
     if (!contentNode) return
-    prevScrollTopRef.current = el.scrollTop
+    if (isAtBottomRef.current && !userScrolledUpRef.current && !restoreActiveRef.current) {
+      prevScrollTopRef.current = el.scrollTop
+    }
     lastObservedScrollHeightRef.current = el.scrollHeight
     const observer = new ResizeObserver(() => {
       const scroller = scrollRef.current
@@ -571,6 +593,7 @@ export function useStickToBottom(
       const follow =
         (isAtBottomRef.current || pinnedPendingRef.current) &&
         !userScrolledUpRef.current &&
+        !restoreActiveRef.current &&
         !suppressAutoBottomRef.current &&
         !programmaticJumpActiveRef.current
       const outcome = syncScrollBottomOnLayout(scroller, follow)
@@ -589,21 +612,26 @@ export function useStickToBottom(
   const depSig = deps.map((d) => String(d ?? '')).join('|')
 
   useLayoutEffect(() => {
+    const isInitialMount = !didMountRef.current
+    didMountRef.current = true
     const prevKey = prevResetKeyRef.current
     const resetChanged = !Object.is(prevKey, resetKey)
     prevResetKeyRef.current = resetKey
     const changed = prevDepSigRef.current !== '' && prevDepSigRef.current !== depSig
     prevDepSigRef.current = depSig
     const el = scrollRef.current
-    if (resetChanged) {
+    const wasVirtualized = isVirtualizedRef.current
+    const virtualized = isVirtualizedScrollContainer(el)
+    isVirtualizedRef.current = virtualized
+    if (isInitialMount || resetChanged) {
       // INV-V47-TAIL-02: NEVER read post-commit `el.scrollTop` when saving the previous session
       // on a shared `scrollRef` (switching to a shorter session synchronously clamps `el.scrollTop`
       // to `0` before this layout effect runs). Always persist `prevScrollTopRef.current`.
-      if (typeof prevKey === 'string' && prevKey) {
+      if (resetChanged && typeof prevKey === 'string' && prevKey) {
         recordSessionScrollAnchor(prevKey, {
           scrollTop: prevScrollTopRef.current,
           isAtBottom: isAtBottomRef.current && !userScrolledUpRef.current,
-          ...(prevTopSeqRef.current !== null
+          ...(!wasVirtualized && prevTopSeqRef.current !== null
             ? { topSeq: prevTopSeqRef.current, topSeqOffsetPx: prevTopSeqOffsetPxRef.current }
             : {}),
         })
@@ -613,7 +641,6 @@ export function useStickToBottom(
       cancelRestoreStabilize()
       programmaticClampTopRef.current = null
       clearUnclampedForwardHeight(el)
-      const virtualized = isVirtualizedScrollContainer(el)
       if (suppressAutoBottomRef.current) {
         programmaticJumpActiveRef.current = true
         userScrolledUpRef.current = true
@@ -632,10 +659,10 @@ export function useStickToBottom(
         userScrolledUpRef.current = true
         isAtBottomRef.current = false
         prevScrollTopRef.current = savedAnchor.scrollTop
-        prevTopSeqRef.current = savedAnchor.topSeq
-        prevTopSeqOffsetPxRef.current = savedAnchor.topSeqOffsetPx ?? null
+        prevTopSeqRef.current = virtualized ? null : savedAnchor.topSeq
+        prevTopSeqOffsetPxRef.current = virtualized ? null : (savedAnchor.topSeqOffsetPx ?? null)
         if (virtualized) {
-          // Defer virtualized scroll restoration to Virtuoso (never overwrite `el.scrollTop = 0`).
+          // Defer virtualized scroll restoration to ChatMessageList / Virtuoso (0 competing scroll writes).
           if (el) lastObservedScrollHeightRef.current = el.scrollHeight
           return
         }
@@ -649,17 +676,21 @@ export function useStickToBottom(
       isAtBottomRef.current = true
       prevTopSeqRef.current = null
       prevTopSeqOffsetPxRef.current = null
+      if (virtualized) {
+        // Defer virtualized initial/switch positioning to ChatMessageList / Virtuoso (0 competing scroll writes).
+        if (el) {
+          prevScrollTopRef.current = el.scrollTop
+          lastObservedScrollHeightRef.current = el.scrollHeight
+        }
+        return
+      }
       if (el) {
-        if (!virtualized) {
-          if (el.scrollHeight <= el.clientHeight) {
-            el.scrollTop = 0
-          } else {
-            el.scrollTop = el.scrollHeight
-            const maxTop = Math.max(0, el.scrollHeight - el.clientHeight)
-            if (el.scrollTop > maxTop + 1) unclampedForwardHeight.set(el, el.scrollHeight)
-          }
-        } else if (el.scrollHeight > el.clientHeight) {
+        if (el.scrollHeight <= el.clientHeight) {
+          el.scrollTop = 0
+        } else {
           el.scrollTop = el.scrollHeight
+          const maxTop = Math.max(0, el.scrollHeight - el.clientHeight)
+          if (el.scrollTop > maxTop + 1) unclampedForwardHeight.set(el, el.scrollHeight)
         }
         prevScrollTopRef.current = el.scrollTop
         lastObservedScrollHeightRef.current = el.scrollHeight
