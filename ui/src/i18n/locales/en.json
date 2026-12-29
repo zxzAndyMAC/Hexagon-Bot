@@ -407,6 +407,7 @@
     "composeRemoveMember": "Remove {{name}}",
     "composeDefaultMemberName": "Specialist {{n}}",
     "composeDefaultMemberSoul": "# {{name}}\n\nDescribe this specialist's focus, constraints, and collaboration style.",
+    "composeOfflineTemplateRationale": "Offline template · no model connected",
     "renameAction": "Rename",
     "renameLabel": "New display name",
     "botDeletedToast": "Deleted Bot {{name}}",
@@ -1168,7 +1169,18 @@
     "nativePermissionDeniedTitle": "Action blocked by workspace permission rules",
     "nativePermissionDeniedHint": "Review the current permission mode or approve the operation in a permitted folder.",
     "browserFileUrlBlockedTitle": "Local file:// URLs are blocked in the built-in browser",
-    "browserFileUrlBlocked": "For security, local file:// pages cannot open in the built-in browser. Serve the page over http://127.0.0.1:<port> or open it in workspace preview."
+    "browserFileUrlBlocked": "For security, local file:// pages cannot open in the built-in browser. Serve the page over http://127.0.0.1:<port> or open it in workspace preview.",
+    "composeDraftIdMismatch": "This assembly draft has changed or expired. Generate a fresh draft and try again.",
+    "composeDraftIncomplete": "The assembly draft is still generating or incomplete. Wait for it to finish before confirming.",
+    "composeDraftKindGroupMismatch": "The draft mode does not match its group settings. Review the members and group options, then try again.",
+    "composeBotCountOutOfRange": "An assembly draft must include between 1 and 16 members.",
+    "composeSingleBotExpected": "A single-role draft must contain exactly 1 member.",
+    "composeMissingTempBotId": "A draft member is missing its identifier. Re-generate the draft and try again.",
+    "composeDuplicateTempBotId": "Two draft members share the same identifier. Remove the duplicate member or regenerate the draft.",
+    "composeGroupMembersMismatch": "The group member list does not match the members in this draft. Review the member list and try again.",
+    "composeLeadBotNotMember": "The selected lead member must belong to the group. Choose a current group member as lead and try again.",
+    "composeMissingFallbackSlots": "At least one draft member has no model route configured. Select a model route for every member and try again.",
+    "composeInvalidFallbackSlots": "One or more member model routes are invalid or unavailable. Choose a valid model route and try again."
   },
   "attachments": {
     "clickPreviewIde": "Click to preview in IDE",

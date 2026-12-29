@@ -183,6 +183,36 @@ export function localizeSystemNoticeMessage(
   return patrolMapped !== trimmed ? patrolMapped : rawMessage
 }
 
+const COMPOSE_VALIDATION_MESSAGE_KEYS: Readonly<Record<string, string>> = {
+  'draft id mismatch': 'errors.composeDraftIdMismatch',
+  'draft is incomplete': 'errors.composeDraftIncomplete',
+  'draft kind and group do not match': 'errors.composeDraftKindGroupMismatch',
+  'draft must contain 1 to 16 bots': 'errors.composeBotCountOutOfRange',
+  'bot draft must contain exactly one bot': 'errors.composeSingleBotExpected',
+  'missing temporary bot id': 'errors.composeMissingTempBotId',
+  'duplicate temporary bot id': 'errors.composeDuplicateTempBotId',
+  'group members must match draft bots': 'errors.composeGroupMembersMismatch',
+  'lead bot must be a group member': 'errors.composeLeadBotNotMember',
+  'missing fallback slots': 'errors.composeMissingFallbackSlots',
+  'invalid fallback slots': 'errors.composeInvalidFallbackSlots',
+}
+
+/** Returns true when `raw` is a bare wire/Rust enum name (e.g. `ValidationFailed`, `validation_failed`). */
+export function isBareProtocolEnumMessage(raw: string): boolean {
+  return BARE_ENUM_RE.test(raw.trim())
+}
+
+function matchComposeValidationMessage(error: ProtocolError): string | null {
+  if (error.code !== 'validation_failed') return null
+  const normalized = stripJsonRpcErrorCode(error.message ?? '')
+    .trim()
+    .replace(/[.。!！]+$/, '')
+    .replace(/\s+/g, ' ')
+    .toLowerCase()
+  const key = COMPOSE_VALIDATION_MESSAGE_KEYS[normalized]
+  return key ? i18n.t(key) : null
+}
+
 /** Maps backend `ExecVerifyError` diagnostics into clear idiomatic 7-locale messages. */
 export function matchExecVerifyErrorMessage(raw: string): string | null {
   const trimmed = raw.trim()
@@ -1132,6 +1162,11 @@ export function formatProtocolErrorMessage(error: ProtocolError): string {
   const execVerifyToast = matchExecVerifyErrorMessage(raw)
   if (execVerifyToast) {
     return execVerifyToast
+  }
+
+  const composeValidationMsg = matchComposeValidationMessage(error)
+  if (composeValidationMsg) {
+    return composeValidationMsg
   }
 
   switch (error.code) {

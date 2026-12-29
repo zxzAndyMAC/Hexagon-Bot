@@ -1,4 +1,4 @@
-// V481-LISTBOTS-UI Regression Suite (INV-V48-SEC1-01..03 + confirmComposeDraft resilience)
+// V481-LISTBOTS-UI Regression Suite (INV-V48-SEC1-01..03, INV-V48-SEC1-07, INV-V48-SEC2-03..04)
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
@@ -8,18 +8,32 @@ import type {
   CommandRequest,
   CommandResponse,
   Group,
+  ProtocolError,
   QueryRequest,
   QueryResponse,
   SoulPolishResult,
 } from '@hexagon/protocol-ts'
 import { BotIdentitySoulTab } from '@/components/bots/BotIdentitySoulTab'
+import { ComposeAssembleBar } from '@/components/bots/ComposeAssembleBar'
 import { TooltipProvider } from '@/components/ui/tooltip'
+import { formatProtocolErrorMessage } from '@/lib/formatProtocolError'
 import { DemoTransport, ProtocolErrorException } from '@/transport'
 import { useAppStore } from '@/store'
+import enLocale from '@/i18n/locales/en.json'
+import esLocale from '@/i18n/locales/es.json'
+import frLocale from '@/i18n/locales/fr.json'
+import jaLocale from '@/i18n/locales/ja.json'
+import ptLocale from '@/i18n/locales/pt.json'
+import zhCnLocale from '@/i18n/locales/zh-CN.json'
+import zhTwLocale from '@/i18n/locales/zh-TW.json'
 import '@/i18n'
 import i18n from '@/i18n'
 
 ;(globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true
+
+const FORBIDDEN_RE =
+  /\b(?:ACP|proxy|relay|token\s+extract|ProtectedPathDenied|SchemaRejected|CommandPolicyDenied|Unauthorized)\b|代理|中继|中转/i
+const CJK_RE = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/
 
 let root: Root | null = null
 let host: HTMLElement | null = null
@@ -235,7 +249,7 @@ describe('V481-LISTBOTS-UI: Direct receipt consumption & refresh resilience', ()
     const saveBtn = Array.from(host.querySelectorAll<HTMLButtonElement>('button')).find(
       (btn) => btn.textContent?.trim() === i18n.t('bots.saveSoul'),
     )!
-    expect(saveBtn.disabled).toBe(false)
+    expect(saveBtn.getAttribute('aria-disabled')).toBeNull()
 
     await act(async () => {
       saveBtn.click()
@@ -534,5 +548,307 @@ describe('V481-LISTBOTS-UI: Direct receipt consumption & refresh resilience', ()
     expect(new Set(state.groups.map((g) => g.group_id)).size).toBe(state.groups.length)
     expect(state.selectedGroupId).toBe(newGroups[0].group_id)
     expect(state.selectedBotId).toBeNull()
+  })
+
+  it('INV-V48-SEC1-07: bootstrap keeps connected=true when individual list/usage queries fail with invalid_frame, and fails closed when protocol_info fails', async () => {
+    await i18n.changeLanguage('en')
+    const demo = new DemoTransport({ streamDelayMs: 0 })
+    const origQuery = demo.query.bind(demo)
+    const failingOps = new Set<QueryRequest['op']>(['list_bots', 'list_sessions', 'get_usage_report'])
+    const failedHits: string[] = []
+    vi.spyOn(demo, 'query').mockImplementation((req: QueryRequest): Promise<QueryResponse> => {
+      if (failingOps.has(req.op)) {
+        failedHits.push(req.op)
+        return Promise.reject(makeInvalidFrameError())
+      }
+      return origQuery(req)
+    })
+    const origCmd = demo.command.bind(demo)
+    let createSessionCalls = 0
+    vi.spyOn(demo, 'command').mockImplementation((req: CommandRequest): Promise<CommandResponse> => {
+      if (req.op === 'create_session') createSessionCalls += 1
+      return origCmd(req)
+    })
+
+    await useAppStore.getState().setClient(demo)
+    useAppStore.setState({ toasts: [] })
+    await useAppStore.getState().bootstrap()
+
+    const stateAfterPartial = useAppStore.getState()
+    expect(failedHits).toEqual(expect.arrayContaining(['list_bots', 'list_sessions', 'get_usage_report']))
+    expect(stateAfterPartial.connected).toBe(true)
+    expect(stateAfterPartial.bootstrapping).toBe(false)
+    expect(stateAfterPartial.connectionError).toBeNull()
+    expect(stateAfterPartial.bots).toEqual([])
+    expect(stateAfterPartial.sessions).toEqual([])
+    expect(stateAfterPartial.usageReport).toBeNull()
+    // Remaining queries still hydrated cleanly.
+    expect(stateAfterPartial.groups.length).toBeGreaterThan(0)
+    expect(stateAfterPartial.fallbackChains.length).toBeGreaterThan(0)
+    expect(stateAfterPartial.backends.length).toBeGreaterThan(0)
+    // Non-blocking warning toast surfaced; no spurious create_session when list_sessions failed.
+    expect(stateAfterPartial.toasts.some((t) => t.tone === 'err' && t.code === 'invalid_frame')).toBe(true)
+    expect(createSessionCalls).toBe(0)
+
+    // Verify remaining 3 P0 queries (list_groups, list_fallback_chains, list_backends) also degrade gracefully.
+    const demo2 = new DemoTransport({ streamDelayMs: 0 })
+    const origQuery2 = demo2.query.bind(demo2)
+    const failingOps2 = new Set<QueryRequest['op']>(['list_groups', 'list_fallback_chains', 'list_backends'])
+    vi.spyOn(demo2, 'query').mockImplementation((req: QueryRequest): Promise<QueryResponse> => {
+      if (failingOps2.has(req.op)) return Promise.reject(makeInvalidFrameError())
+      return origQuery2(req)
+    })
+    await useAppStore.getState().setClient(demo2)
+    useAppStore.setState({ toasts: [] })
+    await useAppStore.getState().bootstrap()
+    const stateAfterPartial2 = useAppStore.getState()
+    expect(stateAfterPartial2.connected).toBe(true)
+    expect(stateAfterPartial2.bots.length).toBeGreaterThan(0)
+    expect(stateAfterPartial2.sessions.length).toBeGreaterThan(0)
+    expect(stateAfterPartial2.groups).toEqual([])
+    expect(stateAfterPartial2.fallbackChains).toEqual([])
+    expect(stateAfterPartial2.backends).toEqual([])
+    expect(stateAfterPartial2.toasts.some((t) => t.tone === 'err' && t.code === 'invalid_frame')).toBe(true)
+
+    // protocol_info remains the sole connectivity gate: failing it sets connected=false.
+    const demo3 = new DemoTransport({ streamDelayMs: 0 })
+    const origQuery3 = demo3.query.bind(demo3)
+    vi.spyOn(demo3, 'query').mockImplementation((req: QueryRequest): Promise<QueryResponse> => {
+      if (req.op === 'protocol_info') return Promise.reject(makeInvalidFrameError())
+      return origQuery3(req)
+    })
+    await useAppStore.getState().setClient(demo3)
+    await useAppStore.getState().bootstrap()
+    const stateAfterProtoFail = useAppStore.getState()
+    expect(stateAfterProtoFail.connected).toBe(false)
+    expect(stateAfterProtoFail.bootstrapping).toBe(false)
+    expect(stateAfterProtoFail.connectionError?.code).toBe('invalid_frame')
+  })
+
+  it('INV-V48-SEC2-03: ComposeAssembleBar localizes bare ValidationFailed, all 11 compose.rs validation strings, and offline rationale across 7 locales while preserving Conflict/SecretRedaction/ExecVerifyError', async () => {
+    await setupDemoStore()
+    await i18n.changeLanguage('zh-CN')
+
+    const bareValidationErr: ProtocolError = {
+      code: 'validation_failed',
+      message: 'ValidationFailed',
+      details: null,
+      retryable: false,
+      recovery_action: { kind: 'none' },
+    }
+    const offlineDraft: AssemblyDraft = {
+      ...makeComposeDraft('draft-sec2-03'),
+      rationale: 'Offline template · no model connected',
+    }
+    useAppStore.setState({ composeError: bareValidationErr, composeDraft: offlineDraft })
+
+    host = document.createElement('div')
+    document.body.appendChild(host)
+    root = createRoot(host)
+    const renderBar = async () => {
+      await act(async () => {
+        root!.render(
+          <TooltipProvider delayDuration={0}>
+            <ComposeAssembleBar />
+          </TooltipProvider>,
+        )
+      })
+    }
+
+    await renderBar()
+    const errBox = host.querySelector<HTMLElement>('[data-slot="compose-error"]')!
+    expect(errBox).not.toBeNull()
+    expect(errBox.textContent).toContain(zhCnLocale.errors.validationFailed)
+    expect(errBox.textContent).not.toContain('ValidationFailed')
+
+    const rationaleEl = host.querySelector<HTMLElement>('[data-compose-rationale]')!
+    expect(rationaleEl.textContent).toBe(zhCnLocale.bots.composeOfflineTemplateRationale)
+    expect(rationaleEl.textContent).not.toContain('Offline template')
+
+    // All 11 verbatim backend compose.rs validation_failed strings map cleanly to localized non-English zh-CN copy.
+    const verbatimCases: ReadonlyArray<readonly [string, keyof typeof zhCnLocale.errors]> = [
+      ['Draft ID mismatch', 'composeDraftIdMismatch'],
+      ['Draft is incomplete', 'composeDraftIncomplete'],
+      ['Draft kind and group do not match', 'composeDraftKindGroupMismatch'],
+      ['Draft must contain 1 to 16 bots', 'composeBotCountOutOfRange'],
+      ['Bot draft must contain exactly one bot', 'composeSingleBotExpected'],
+      ['Missing temporary bot ID', 'composeMissingTempBotId'],
+      ['Duplicate temporary bot ID', 'composeDuplicateTempBotId'],
+      ['Group members must match draft bots', 'composeGroupMembersMismatch'],
+      ['Lead bot must be a group member', 'composeLeadBotNotMember'],
+      ['Missing fallback slots', 'composeMissingFallbackSlots'],
+      ['Invalid fallback slots', 'composeInvalidFallbackSlots'],
+    ]
+
+    for (const [verbatimMsg, key] of verbatimCases) {
+      const formatted = formatProtocolErrorMessage({
+        code: 'validation_failed',
+        message: verbatimMsg,
+        details: null,
+        retryable: false,
+        recovery_action: { kind: 'none' },
+      })
+      expect(formatted).toBe(zhCnLocale.errors[key])
+      expect(formatted).not.toBe(verbatimMsg)
+      expect(CJK_RE.test(formatted)).toBe(true)
+
+      // Tolerates optional trailing period / surrounding whitespace.
+      const formattedPunct = formatProtocolErrorMessage({
+        code: 'validation_failed',
+        message: `  ${verbatimMsg}.  `,
+        details: null,
+        retryable: false,
+        recovery_action: { kind: 'none' },
+      })
+      expect(formattedPunct).toBe(zhCnLocale.errors[key])
+    }
+
+    // 7-locale parity, 0 FORBIDDEN_RE hits, and 0 Latin CJK leaks across all 12 new keys.
+    const locales = {
+      en: enLocale,
+      es: esLocale,
+      fr: frLocale,
+      ja: jaLocale,
+      pt: ptLocale,
+      'zh-CN': zhCnLocale,
+      'zh-TW': zhTwLocale,
+    } as const
+    const latinLocales = new Set(['en', 'es', 'fr', 'pt'])
+    for (const [lang, loc] of Object.entries(locales)) {
+      const rationaleVal = loc.bots.composeOfflineTemplateRationale
+      expect(rationaleVal.trim().length, `${lang}.bots.composeOfflineTemplateRationale`).toBeGreaterThan(0)
+      expect(FORBIDDEN_RE.test(rationaleVal), `${lang}.bots.composeOfflineTemplateRationale FORBIDDEN_RE`).toBe(false)
+      if (latinLocales.has(lang)) {
+        expect(CJK_RE.test(rationaleVal), `${lang}.bots.composeOfflineTemplateRationale Latin CJK`).toBe(false)
+      }
+      for (const [, errKey] of verbatimCases) {
+        const val = loc.errors[errKey]
+        expect(val.trim().length, `${lang}.errors.${errKey}`).toBeGreaterThan(0)
+        expect(FORBIDDEN_RE.test(val), `${lang}.errors.${errKey} FORBIDDEN_RE`).toBe(false)
+        if (latinLocales.has(lang)) {
+          expect(CJK_RE.test(val), `${lang}.errors.${errKey} Latin CJK`).toBe(false)
+        }
+      }
+    }
+
+    // Preserve existing Conflict, SecretRedactionBlocked, and ExecVerifyError routing untouched.
+    expect(
+      formatProtocolErrorMessage({
+        code: 'conflict',
+        message: 'Conflict',
+        details: null,
+        retryable: false,
+        recovery_action: { kind: 'none' },
+      }),
+    ).toBe(zhCnLocale.errors.conflict)
+    expect(
+      formatProtocolErrorMessage({
+        code: 'secret_redaction_blocked',
+        message: 'SecretRedactionBlocked',
+        details: null,
+        retryable: false,
+        recovery_action: { kind: 'none' },
+      }),
+    ).toBe(zhCnLocale.errors.secretRedactionBlocked)
+    expect(
+      formatProtocolErrorMessage({
+        code: 'validation_failed',
+        message: 'executable file does not exist: /usr/local/bin/missing-cli',
+        details: null,
+        retryable: false,
+        recovery_action: { kind: 'none' },
+      }),
+    ).toBe(zhCnLocale.tier0Manifest.errors.execNotFound)
+  })
+
+  it('INV-V48-SEC2-04: confirmComposeDraft clears stale composeError on retry start and confirm success, and ComposeAssembleBar disables add-member at 16 bots', async () => {
+    const demo = await setupDemoStore()
+    const draft = makeComposeDraft('draft-sec2-04')
+    const staleErr: ProtocolError = {
+      code: 'validation_failed',
+      message: 'Draft is incomplete',
+      details: null,
+      retryable: false,
+      recovery_action: { kind: 'none' },
+    }
+    useAppStore.setState({
+      composeDraft: draft,
+      composeDraftId: draft.draft_id,
+      composeError: staleErr,
+    })
+
+    const deferredConfirm = createDeferred<CommandResponse>()
+    const origCommand = demo.command.bind(demo)
+    vi.spyOn(demo, 'command').mockImplementation(async (req: CommandRequest) => {
+      if (req.op === 'confirm_compose_draft') {
+        const res = await origCommand(req)
+        // Return deferred so we can observe composeError === null BEFORE the RPC resolves.
+        void deferredConfirm.promise
+        return deferredConfirm.promise.then(() => res)
+      }
+      return origCommand(req)
+    })
+
+    const confirmPromise = useAppStore.getState().confirmComposeDraft(false)
+    // Stale composeError must be cleared immediately on retry start (while RPC is still in-flight).
+    expect(useAppStore.getState().composeError).toBeNull()
+
+    deferredConfirm.resolve({ op: 'compose_draft_confirmed', created_bots: [], created_group: null, started_session: null })
+    await confirmPromise
+    expect(useAppStore.getState().composeError).toBeNull()
+    expect(useAppStore.getState().composeDraft).toBeNull()
+
+    // 16-member hard cap disables [data-compose-add-member] in ComposeAssembleBar.
+    const makeFifteenMemberDraft = (): AssemblyDraft => {
+      const base = makeComposeDraft('draft-cap-16')
+      const template = base.bots[0]
+      const bots = Array.from({ length: 15 }, (_, idx) => ({
+        ...template,
+        temp_id: `tmp-bot-${idx + 1}`,
+        display_name: `Specialist ${idx + 1}`,
+      }))
+      return {
+        ...base,
+        bots,
+        group: {
+          ...base.group!,
+          member_temp_ids: bots.map((b) => b.temp_id),
+        },
+      }
+    }
+
+    useAppStore.setState({ composeDraft: makeFifteenMemberDraft(), composeError: null })
+    host = document.createElement('div')
+    document.body.appendChild(host)
+    root = createRoot(host)
+    const renderBar = async () => {
+      await act(async () => {
+        root!.render(
+          <TooltipProvider delayDuration={0}>
+            <ComposeAssembleBar />
+          </TooltipProvider>,
+        )
+      })
+    }
+
+    await renderBar()
+    const addBtnBefore = host.querySelector<HTMLButtonElement>('[data-compose-add-member]')!
+    expect(addBtnBefore).not.toBeNull()
+    expect(addBtnBefore.getAttribute('aria-disabled')).toBeNull()
+
+    await act(async () => {
+      addBtnBefore.click()
+    })
+    await renderBar()
+
+    expect(useAppStore.getState().composeDraft?.bots).toHaveLength(16)
+    const addBtnAtCap = host.querySelector<HTMLButtonElement>('[data-compose-add-member]')!
+    expect(addBtnAtCap.getAttribute('aria-disabled')).toBe('true')
+
+    // Clicking disabled button at 16 members must remain inert and never add a 17th member.
+    await act(async () => {
+      addBtnAtCap.click()
+    })
+    expect(useAppStore.getState().composeDraft?.bots).toHaveLength(16)
   })
 })

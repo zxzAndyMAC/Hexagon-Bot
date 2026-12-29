@@ -3,6 +3,7 @@ import { useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { BotDraft, ComposeDraftKind } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
+import { formatProtocolErrorMessage, isBareProtocolEnumMessage } from '@/lib/formatProtocolError'
 import { stripLeadingEmoji } from '@/lib/grapheme'
 import { bindingFor } from '@/keymap'
 import { sanitizeSlotsForWire } from '@/lib/fallbackSlotHelpers'
@@ -18,6 +19,9 @@ import { ShortcutKbd } from '@/components/ui/kbd'
 import { InlineError } from '@/components/ui/inline-error'
 import { RouteTargetCascader } from '@/components/ui/RouteTargetCascader'
 import { VoiceDictationControl } from '@/components/voice/VoiceDictationControl'
+
+const MAX_COMPOSE_DRAFT_BOTS = 16
+const OFFLINE_TEMPLATE_RATIONALE_RE = /^offline\s+template\s*[·•-]\s*no\s+model\s+connected\.?$/i
 
 export function ComposeAssembleBar() {
   const { t } = useTranslation()
@@ -71,7 +75,7 @@ export function ComposeAssembleBar() {
   }
 
   const handleAddDraftMember = () => {
-    if (!composeDraft) return
+    if (!composeDraft || composeDraft.bots.length >= MAX_COMPOSE_DRAFT_BOTS) return
     const nextOrdinal = composeDraft.bots.length + 1
     let seq = nextOrdinal
     const existingIds = new Set(composeDraft.bots.map((b) => b.temp_id))
@@ -257,11 +261,17 @@ export function ComposeAssembleBar() {
         </Button>
       </form>
 
-      {composeError && (
-        <div className="mt-2.5" data-slot="compose-error">
-          <InlineError title={composeError.message} code={composeError.code} details={composeError.details} />
-        </div>
-      )}
+      {composeError && (() => {
+        const title = formatProtocolErrorMessage(composeError)
+        const rawDetails = composeError.details?.trim() || null
+        const details =
+          rawDetails && rawDetails !== title && !isBareProtocolEnumMessage(rawDetails) ? rawDetails : null
+        return (
+          <div className="mt-2.5" data-slot="compose-error">
+            <InlineError title={title} code={composeError.code} details={details} />
+          </div>
+        )
+      })()}
 
       {composeCancelled && !composeDraft && !composeLoading && !composeError && (
         <div
@@ -288,7 +298,9 @@ export function ComposeAssembleBar() {
               </Badge>
             </div>
             <span className="text-[12px] text-ink-2" data-compose-rationale>
-              {composeDraft.rationale}
+              {OFFLINE_TEMPLATE_RATIONALE_RE.test(composeDraft.rationale.trim())
+                ? t('bots.composeOfflineTemplateRationale')
+                : composeDraft.rationale}
             </span>
           </div>
 
@@ -375,6 +387,7 @@ export function ComposeAssembleBar() {
                   size="xs"
                   variant="default"
                   data-compose-add-member
+                  disabled={composeDraft.bots.length >= MAX_COMPOSE_DRAFT_BOTS}
                   onClick={handleAddDraftMember}
                 >
                   <Icon name="plus" size={12} />

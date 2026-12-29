@@ -407,6 +407,7 @@
     "composeRemoveMember": "Quitar a {{name}}",
     "composeDefaultMemberName": "Especialista {{n}}",
     "composeDefaultMemberSoul": "# {{name}}\n\nDescribe el enfoque, los límites y el estilo de colaboración de este especialista.",
+    "composeOfflineTemplateRationale": "Plantilla sin conexión · sin modelo conectado",
     "renameAction": "Renombrar",
     "renameLabel": "Nuevo nombre visible",
     "botDeletedToast": "Bot {{name}} eliminado",
@@ -1168,7 +1169,18 @@
     "nativePermissionDeniedTitle": "Acción bloqueada por las reglas de permisos del espacio de trabajo",
     "nativePermissionDeniedHint": "Revisa el modo de permisos actual o autoriza la operación en una carpeta permitida.",
     "browserFileUrlBlockedTitle": "Las URL locales file:// están bloqueadas en el navegador integrado",
-    "browserFileUrlBlocked": "Por seguridad, el navegador integrado no abre rutas locales file://. Sirve la página en http://127.0.0.1:<port> o ábrela en la vista previa del espacio de trabajo."
+    "browserFileUrlBlocked": "Por seguridad, el navegador integrado no abre rutas locales file://. Sirve la página en http://127.0.0.1:<port> o ábrela en la vista previa del espacio de trabajo.",
+    "composeDraftIdMismatch": "Este borrador de ensamblaje cambió o caducó. Genera un nuevo borrador e inténtalo de nuevo.",
+    "composeDraftIncomplete": "El borrador aún se está generando o está incompleto. Espera a que termine antes de confirmar.",
+    "composeDraftKindGroupMismatch": "El modo del borrador no coincide con la configuración del grupo. Revisa los miembros y opciones del grupo e inténtalo de nuevo.",
+    "composeBotCountOutOfRange": "Un borrador de ensamblaje debe incluir entre 1 y 16 miembros.",
+    "composeSingleBotExpected": "Un borrador individual debe contener exactamente 1 miembro.",
+    "composeMissingTempBotId": "A un miembro del borrador le falta su identificador. Vuelve a generar el borrador e inténtalo de nuevo.",
+    "composeDuplicateTempBotId": "Dos miembros del borrador comparten el mismo identificador. Elimina el duplicado o vuelve a generar el borrador.",
+    "composeGroupMembersMismatch": "La lista de miembros del grupo no coincide con los miembros de este borrador. Revisa la lista e inténtalo de nuevo.",
+    "composeLeadBotNotMember": "El miembro líder seleccionado debe pertenecer al grupo. Elige un miembro actual del grupo e inténtalo de nuevo.",
+    "composeMissingFallbackSlots": "Al menos un miembro del borrador no tiene una ruta de modelo configurada. Selecciona una ruta para cada miembro e inténtalo de nuevo.",
+    "composeInvalidFallbackSlots": "Una o más rutas de modelo de los miembros no son válidas o no están disponibles. Elige una ruta válida e inténtalo de nuevo."
   },
   "attachments": {
     "clickPreviewIde": "Haz clic para previsualizar en IDE",

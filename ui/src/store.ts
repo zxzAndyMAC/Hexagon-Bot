@@ -328,39 +328,24 @@ function isOverrideValidForSession(
   return false
 }
 
-function mergeBotsById(base: Bot[], incoming: Bot[]): Bot[] {
-  if (incoming.length === 0) return base
-  const byId = new Map<BotId, Bot>()
-  for (const bot of incoming) byId.set(bot.bot_id, bot)
-  const merged: Bot[] = []
-  const seen = new Set<BotId>()
-  for (const bot of base) {
-    if (seen.has(bot.bot_id)) continue
-    seen.add(bot.bot_id)
-    merged.push(byId.get(bot.bot_id) ?? bot)
+function upsertById<T>(
+  items: T[],
+  incoming: readonly T[],
+  getId: (item: T) => string,
+  prependNew = false,
+): T[] {
+  if (incoming.length === 0) return items
+  const byId = new Map(incoming.map((item) => [getId(item), item] as const))
+  const seen = new Set<string>()
+  const merged: T[] = []
+  for (const item of items) {
+    const id = getId(item)
+    if (seen.has(id)) continue
+    seen.add(id)
+    merged.push(byId.get(id) ?? item)
   }
-  for (const bot of byId.values()) {
-    if (!seen.has(bot.bot_id)) {
-      seen.add(bot.bot_id)
-      merged.push(bot)
-    }
-  }
-  return merged
-}
-
-function mergeGroupById(base: Group[], incoming: Group | null | undefined): Group[] {
-  if (!incoming) return base
-  const exists = base.some((g) => g.group_id === incoming.group_id)
-  return exists ? base.map((g) => (g.group_id === incoming.group_id ? incoming : g)) : [...base, incoming]
-}
-
-function mergeSessionById(
-  base: SessionSummary[],
-  incoming: SessionSummary | null | undefined,
-): SessionSummary[] {
-  if (!incoming) return base
-  const exists = base.some((s) => s.session_id === incoming.session_id)
-  return exists ? base.map((s) => (s.session_id === incoming.session_id ? incoming : s)) : [incoming, ...base]
+  const added = [...byId.entries()].filter(([id]) => !seen.has(id)).map(([, item]) => item)
+  return prependNew ? [...added, ...merged] : [...merged, ...added]
 }
 
 /**
@@ -1423,6 +1408,12 @@ export const useAppStore = create<AppState>((set, get) => {
           if (sub) subRegistry.global.push(sub)
         }
 
+        let firstHydrateErr: ProtocolError | null = null
+        const catchBootstrapQuery = (err: unknown): null => {
+          if (!firstHydrateErr) firstHydrateErr = normalizeProtocolError(err)
+          return null
+        }
+
         const [
           boundWsRes,
           sessRes,
@@ -1440,17 +1431,19 @@ export const useAppStore = create<AppState>((set, get) => {
           recoveryRes,
         ] = await Promise.all([
           client.query({ op: 'list_bound_workspaces' }).catch(() => null),
-          client.query({ op: 'list_sessions', search: null, limit: 100 }),
-          client.query({ op: 'list_bots' }),
-          client.query({ op: 'list_groups' }),
-          client.query({ op: 'list_fallback_chains' }),
-          client.query({ op: 'list_backends', kind_filter: null }),
+          client.query({ op: 'list_sessions', search: null, limit: 100 }).catch(catchBootstrapQuery),
+          client.query({ op: 'list_bots' }).catch(catchBootstrapQuery),
+          client.query({ op: 'list_groups' }).catch(catchBootstrapQuery),
+          client.query({ op: 'list_fallback_chains' }).catch(catchBootstrapQuery),
+          client.query({ op: 'list_backends', kind_filter: null }).catch(catchBootstrapQuery),
           client.query({ op: 'query_memories', scope: null, search: null, include_tombstoned: false }).catch(() => null),
-          client.query({
-            op: 'get_usage_report',
-            window: get().usageWindow,
-            dimension: get().usageDimension,
-          }),
+          client
+            .query({
+              op: 'get_usage_report',
+              window: get().usageWindow,
+              dimension: get().usageDimension,
+            })
+            .catch(catchBootstrapQuery),
           client.query({ op: 'cua_global_snapshot' }).catch(() => null),
           client.query({ op: 'debug_log_status' }).catch(() => null),
           client.query({ op: 'list_mcp_servers', workspace_scope_id: null }).catch(() => null),
@@ -1462,13 +1455,13 @@ export const useAppStore = create<AppState>((set, get) => {
         const boundWorkspacesLoaded = Boolean(boundWsRes && boundWsRes.op === 'bound_workspaces')
         const boundWorkspaces =
           boundWsRes && boundWsRes.op === 'bound_workspaces' ? dedupeBoundWorkspaces(boundWsRes.workspaces) : []
-        const sessions = sessRes.op === 'session_list' ? sessRes.sessions : []
-        const bots = botsRes.op === 'bot_list' ? botsRes.bots : []
-        const groups = groupsRes.op === 'group_list' ? groupsRes.groups : []
-        const fallbackChains = chainsRes.op === 'fallback_chain_list' ? chainsRes.chains : []
-        const backends = backendsRes.op === 'backend_list' ? backendsRes.backends : []
+        const sessions = sessRes && sessRes.op === 'session_list' ? sessRes.sessions : []
+        const bots = botsRes && botsRes.op === 'bot_list' ? botsRes.bots : []
+        const groups = groupsRes && groupsRes.op === 'group_list' ? groupsRes.groups : []
+        const fallbackChains = chainsRes && chainsRes.op === 'fallback_chain_list' ? chainsRes.chains : []
+        const backends = backendsRes && backendsRes.op === 'backend_list' ? backendsRes.backends : []
         const memories = memRes && memRes.op === 'memory_list' ? memRes.entries : []
-        const usageReport = usageRes.op === 'usage_report' ? usageRes.report : null
+        const usageReport = usageRes && usageRes.op === 'usage_report' ? usageRes.report : null
         const debugLogStatus = debugRes && debugRes.op === 'debug_log_status' ? debugRes.status : null
         const mcpServers = mcpRes && mcpRes.op === 'mcp_server_list' ? mcpRes.servers : []
         const skillManifests = skillsRes && skillsRes.op === 'skill_catalog' ? skillsRes.manifests : []
@@ -1514,6 +1507,10 @@ export const useAppStore = create<AppState>((set, get) => {
           selectedGroupId: null,
         })
 
+        if (firstHydrateErr && get().client === client) {
+          pushErrorToast(firstHydrateErr)
+        }
+
         void get().refreshW3Core()
         void get().refreshActiveRuns()
         get().cacheBackendModelUsageReport(usageReport, get().usageDimension)
@@ -1522,7 +1519,7 @@ export const useAppStore = create<AppState>((set, get) => {
         const initialSessionId = sessions[0]?.session_id
         if (initialSessionId) {
           await get().selectSession(initialSessionId)
-        } else {
+        } else if (sessRes?.op === 'session_list') {
           const preferredBot = pickPreferredDefaultBot(bots, fallbackChains, backends)
           const defaultTarget: SessionTarget = preferredBot
             ? { kind: 'direct_bot', bot_id: preferredBot.bot_id }
@@ -3184,6 +3181,7 @@ export const useAppStore = create<AppState>((set, get) => {
   confirmComposeDraft: async (startSession = true) => {
     const { client, composeDraft } = get()
     if (!composeDraft) return
+    set({ composeError: null })
     try {
       const res = await client.command({
         op: 'confirm_compose_draft',
@@ -3201,6 +3199,8 @@ export const useAppStore = create<AppState>((set, get) => {
           subRegistry.draftSubDraftId = null
         }
         if (get().client !== client) return
+        const createdGroups = res.created_group ? [res.created_group] : []
+        const startedSessions = res.started_session ? [res.started_session] : []
         set((s) => ({
           composeDraft: null,
           composeDraftId: null,
@@ -3208,9 +3208,9 @@ export const useAppStore = create<AppState>((set, get) => {
           composeCancelling: false,
           composeCancelled: false,
           composeError: null,
-          bots: mergeBotsById(s.bots, res.created_bots),
-          groups: mergeGroupById(s.groups, res.created_group),
-          sessions: mergeSessionById(s.sessions, res.started_session),
+          bots: upsertById(s.bots, res.created_bots, (b) => b.bot_id),
+          groups: upsertById(s.groups, createdGroups, (g) => g.group_id),
+          sessions: upsertById(s.sessions, startedSessions, (x) => x.session_id, true),
         }))
         const [botsRes, groupsRes, chainsRes, sessRes] = await Promise.all([
           client.query({ op: 'list_bots' }).catch(() => null),
@@ -3220,20 +3220,15 @@ export const useAppStore = create<AppState>((set, get) => {
         ])
         if (get().client !== client) return
         set((s) => ({
-          bots:
-            botsRes && botsRes.op === 'bot_list'
-              ? mergeBotsById(botsRes.bots, res.created_bots)
-              : mergeBotsById(s.bots, res.created_bots),
-          groups:
-            groupsRes && groupsRes.op === 'group_list'
-              ? mergeGroupById(groupsRes.groups, res.created_group)
-              : mergeGroupById(s.groups, res.created_group),
-          fallbackChains:
-            chainsRes && chainsRes.op === 'fallback_chain_list' ? chainsRes.chains : s.fallbackChains,
-          sessions:
-            sessRes && sessRes.op === 'session_list'
-              ? mergeSessionById(sessRes.sessions, res.started_session)
-              : mergeSessionById(s.sessions, res.started_session),
+          bots: upsertById(botsRes?.op === 'bot_list' ? botsRes.bots : s.bots, res.created_bots, (b) => b.bot_id),
+          groups: upsertById(groupsRes?.op === 'group_list' ? groupsRes.groups : s.groups, createdGroups, (g) => g.group_id),
+          fallbackChains: chainsRes?.op === 'fallback_chain_list' ? chainsRes.chains : s.fallbackChains,
+          sessions: upsertById(
+            sessRes?.op === 'session_list' ? sessRes.sessions : s.sessions,
+            startedSessions,
+            (x) => x.session_id,
+            true,
+          ),
         }))
         if (res.started_session) {
           set({ activeView: 'chat' })
@@ -3275,52 +3270,30 @@ export const useAppStore = create<AppState>((set, get) => {
               markdown,
             })
       if (get().client !== client) return false
-      if (res.op === 'bot_saved') {
-        set((s) => {
-          const nextBots = mergeBotsById(s.bots, [res.bot])
-          return {
-            bots: nextBots,
-            soulPolishPreview: null,
-            overrideBackendBySession: pruneInvalidOverrides(
-              s.overrideBackendBySession,
-              s.sessions,
-              s.snapshots,
-              nextBots,
-              s.groups,
-              s.fallbackChains,
-            ),
-          }
-        })
-        return true
-      }
-      if (res.op === 'bot_soul_updated') {
-        set((s) => {
-          const nextBots = s.bots.map((b) =>
-            b.bot_id === res.bot_id
-              ? { ...b, soul: res.soul, updated_at_ms: res.soul.updated_at_ms }
-              : b,
-          )
-          return {
-            bots: nextBots,
-            soulPolishPreview: null,
-            overrideBackendBySession: pruneInvalidOverrides(
-              s.overrideBackendBySession,
-              s.sessions,
-              s.snapshots,
-              nextBots,
-              s.groups,
-              s.fallbackChains,
-            ),
-          }
-        })
-        return true
-      }
-      return false
+      if (res.op !== 'bot_saved' && res.op !== 'bot_soul_updated') return false
+      set((s) => {
+        const nextBots =
+          res.op === 'bot_saved'
+            ? upsertById(s.bots, [res.bot], (b) => b.bot_id)
+            : s.bots.map((b) =>
+                b.bot_id === res.bot_id ? { ...b, soul: res.soul, updated_at_ms: res.soul.updated_at_ms } : b,
+              )
+        return {
+          bots: nextBots,
+          soulPolishPreview: null,
+          overrideBackendBySession: pruneInvalidOverrides(
+            s.overrideBackendBySession,
+            s.sessions,
+            s.snapshots,
+            nextBots,
+            s.groups,
+            s.fallbackChains,
+          ),
+        }
+      })
+      return true
     } catch (err) {
-      if (get().client === client) {
-        const error = normalizeProtocolError(err)
-        pushErrorToast(error)
-      }
+      if (get().client === client) pushErrorToast(normalizeProtocolError(err))
       return false
     }
   },

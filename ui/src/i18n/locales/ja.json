@@ -407,6 +407,7 @@
     "composeRemoveMember": "{{name}} を削除",
     "composeDefaultMemberName": "スペシャリスト {{n}}",
     "composeDefaultMemberSoul": "# {{name}}\n\nこのメンバーの担当範囲・制約・協働方針を記述してください。",
+    "composeOfflineTemplateRationale": "オフラインテンプレート · モデル未接続",
     "renameAction": "名前を変更",
     "renameLabel": "新しい表示名",
     "botDeletedToast": "Bot「{{name}}」を削除しました",
@@ -1168,7 +1169,18 @@
     "nativePermissionDeniedTitle": "この操作はワークスペースの権限ルールによりブロックされました",
     "nativePermissionDeniedHint": "現在の権限モードを確認するか、許可されたフォルダ内で再度実行してください。",
     "browserFileUrlBlockedTitle": "内蔵ブラウザではセキュリティ上 file:// URL を開けません",
-    "browserFileUrlBlocked": "セキュリティ保護のため、内蔵ブラウザではローカルの file:// ページを開けません。http://127.0.0.1:<port> でローカル配信するか、ワークスペースプレビューで開いてください。"
+    "browserFileUrlBlocked": "セキュリティ保護のため、内蔵ブラウザではローカルの file:// ページを開けません。http://127.0.0.1:<port> でローカル配信するか、ワークスペースプレビューで開いてください。",
+    "composeDraftIdMismatch": "この構成ドラフトは変更されたか期限切れです。新しく生成してやり直してください。",
+    "composeDraftIncomplete": "構成ドラフトが生成中または未完了です。完了してから確定してください。",
+    "composeDraftKindGroupMismatch": "ドラフト種別とグループ設定が一致しません。メンバーとグループ設定を確認してやり直してください。",
+    "composeBotCountOutOfRange": "構成ドラフトのメンバー数は 1〜16 名の範囲で指定してください。",
+    "composeSingleBotExpected": "単一メンバーのドラフトにはメンバーを 1 名だけ含めてください。",
+    "composeMissingTempBotId": "ドラフトメンバーの識別子が不足しています。ドラフトを再生成してやり直してください。",
+    "composeDuplicateTempBotId": "ドラフト内に同じ識別子のメンバーが重複しています。重複を削除するかドラフトを再生成してください。",
+    "composeGroupMembersMismatch": "グループメンバー一覧とドラフト内のメンバーが一致しません。メンバー構成を確認してやり直してください。",
+    "composeLeadBotNotMember": "指定されたリーダーはグループメンバーに含まれている必要があります。現在のメンバーから選んでやり直してください。",
+    "composeMissingFallbackSlots": "モデルルートが未設定のメンバーがいます。すべてのメンバーにモデルルートを設定してやり直してください。",
+    "composeInvalidFallbackSlots": "無効または利用できないモデルルートが含まれています。有効なモデルルートを選び直してやり直してください。"
   },
   "attachments": {
     "clickPreviewIde": "クリックして IDE でプレビュー",

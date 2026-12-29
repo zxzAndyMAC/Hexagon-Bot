@@ -407,6 +407,7 @@
     "composeRemoveMember": "Remover {{name}}",
     "composeDefaultMemberName": "Especialista {{n}}",
     "composeDefaultMemberSoul": "# {{name}}\n\nDescreva o foco, as restrições e o estilo de colaboração deste especialista.",
+    "composeOfflineTemplateRationale": "Modelo offline · nenhum modelo conectado",
     "renameAction": "Renomear",
     "renameLabel": "Novo nome de exibição",
     "botDeletedToast": "Bot {{name}} excluído",
@@ -1168,7 +1169,18 @@
     "nativePermissionDeniedTitle": "Ação bloqueada pelas regras de permissão do espaço de trabalho",
     "nativePermissionDeniedHint": "Verifique o modo de permissão atual ou aprove a operação em uma pasta permitida.",
     "browserFileUrlBlockedTitle": "URLs locais file:// são bloqueadas no navegador integrado",
-    "browserFileUrlBlocked": "Por segurança, o navegador integrado não abre caminhos locais file://. Sirva a página em http://127.0.0.1:<port> ou abra na visualização do espaço de trabalho."
+    "browserFileUrlBlocked": "Por segurança, o navegador integrado não abre caminhos locais file://. Sirva a página em http://127.0.0.1:<port> ou abra na visualização do espaço de trabalho.",
+    "composeDraftIdMismatch": "Este rascunho de montagem mudou ou expirou. Gere um novo rascunho e tente novamente.",
+    "composeDraftIncomplete": "O rascunho ainda está sendo gerado ou está incompleto. Aguarde a conclusão antes de confirmar.",
+    "composeDraftKindGroupMismatch": "O modo do rascunho não corresponde às configurações do grupo. Revise os membros e opções do grupo e tente novamente.",
+    "composeBotCountOutOfRange": "Um rascunho de montagem deve conter entre 1 e 16 membros.",
+    "composeSingleBotExpected": "Um rascunho individual deve conter exatamente 1 membro.",
+    "composeMissingTempBotId": "Falta o identificador de um membro do rascunho. Gere o rascunho novamente e tente de novo.",
+    "composeDuplicateTempBotId": "Dois membros do rascunho compartilham o mesmo identificador. Remova o duplicado ou gere o rascunho novamente.",
+    "composeGroupMembersMismatch": "A lista de membros do grupo não corresponde aos membros deste rascunho. Revise a lista e tente novamente.",
+    "composeLeadBotNotMember": "O membro líder selecionado deve pertencer ao grupo. Escolha um membro atual do grupo como líder e tente novamente.",
+    "composeMissingFallbackSlots": "Pelo menos um membro do rascunho não tem rota de modelo configurada. Selecione uma rota para cada membro e tente novamente.",
+    "composeInvalidFallbackSlots": "Uma ou mais rotas de modelo dos membros são inválidas ou indisponíveis. Escolha uma rota válida e tente novamente."
   },
   "attachments": {
     "clickPreviewIde": "Clique para visualizar no IDE",

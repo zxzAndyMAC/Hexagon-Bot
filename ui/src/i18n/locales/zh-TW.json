@@ -407,6 +407,7 @@
     "composeRemoveMember": "移除 {{name}}",
     "composeDefaultMemberName": "協作成員 {{n}}",
     "composeDefaultMemberSoul": "# {{name}}\n\n描述此成員的職責、邊界與協作方式。",
+    "composeOfflineTemplateRationale": "離線範本 · 未連線模型",
     "renameAction": "重新命名",
     "renameLabel": "輸入新名稱",
     "botDeletedToast": "已刪除 Bot「{{name}}」",
@@ -1168,7 +1169,18 @@
     "nativePermissionDeniedTitle": "此操作已被工作區權限策略攔截",
     "nativePermissionDeniedHint": "請檢查目前的權限模式，或在已授權的工作區目錄中操作。",
     "browserFileUrlBlockedTitle": "內建瀏覽器出於安全原因禁止開啟本機 file:// 連結",
-    "browserFileUrlBlocked": "為保障安全，內建瀏覽器不支援直接開啟 file:// 本機路徑。請透過 http://127.0.0.1:<port> 啟動本機服務，或使用工作區預覽檢視。"
+    "browserFileUrlBlocked": "為保障安全，內建瀏覽器不支援直接開啟 file:// 本機路徑。請透過 http://127.0.0.1:<port> 啟動本機服務，或使用工作區預覽檢視。",
+    "composeDraftIdMismatch": "目前的組裝草稿已變更或失效，請重新產生草稿後再試。",
+    "composeDraftIncomplete": "組裝草稿尚未產生完成，請等待完成後再確認。",
+    "composeDraftKindGroupMismatch": "草稿類型與群組設定不一致，請檢查成員與群組選項後再試。",
+    "composeBotCountOutOfRange": "組裝草稿必須包含 1 到 16 名成員。",
+    "composeSingleBotExpected": "單一角色草稿只能包含 1 名成員。",
+    "composeMissingTempBotId": "草稿中有成員缺少暫時識別碼，請重新產生草稿後再試。",
+    "composeDuplicateTempBotId": "草稿中存在重複的成員識別碼，請移除重複成員或重新產生草稿。",
+    "composeGroupMembersMismatch": "群組成員清單與草稿成員不一致，請核對成員清單後再試。",
+    "composeLeadBotNotMember": "指定的主控成員必須屬於目前群組，請重新選擇群內成員後再試。",
+    "composeMissingFallbackSlots": "至少有一名成員尚未設定模型路由，請為所有成員選擇模型後再試。",
+    "composeInvalidFallbackSlots": "存在無效或無法使用的成員模型路由，請重新選擇有效的模型路由後再試。"
   },
   "attachments": {
     "clickPreviewIde": "點擊在右側 IDE 預覽",
