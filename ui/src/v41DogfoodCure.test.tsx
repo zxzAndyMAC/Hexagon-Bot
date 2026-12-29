@@ -527,7 +527,7 @@ describe('V41-P1-7 (INV-V41-09): RepoMap clean parsing + LSP auto-jump, L0 fallb
     })
     await flushMicrotasks()
 
-    expect(onNavigate).toHaveBeenCalledWith('src/pond.mjs', 10)
+    expect(onNavigate).toHaveBeenCalledWith('src/pond.mjs', 10, 1)
     expect(statusChecks).toBeGreaterThan(beforeStatusChecks)
   })
 

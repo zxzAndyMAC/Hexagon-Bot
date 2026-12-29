@@ -5,7 +5,7 @@
 // - 4 whitelisted channels: resize (16ms throttle + [120,4000] clamp), export_request (intent only),
 //   link_click (strict https:// + 5s cooldown + AlertDialog default Cancel), theme_sync (zero reload).
 // - Tripwire: `load >= 2` immediately destroys iframe, revokes staged token or Blob URL, and falls back to source.
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { ExternalLink, ShieldAlert } from 'lucide-react'
 import { useAppStore } from '@/store'
@@ -33,6 +33,16 @@ import {
 
 const VALID_EXPORT_KINDS = new Set<ArtifactExportKind>(['html', 'svg', 'png', 'md', 'csv', 'json'])
 const ARTIFACT_PREVIEW_URL_PREFIX = 'hex-artifact://localhost/'
+const MAX_TRACKED_REVOKED_TOKENS = 64
+
+function zeroIframeBeforeTeardown(iframe: HTMLIFrameElement | null): void {
+  if (!iframe) return
+  try {
+    iframe.src = 'about:blank'
+  } catch {
+    // ignore detached frame
+  }
+}
 
 function isValidArtifactPreviewToken(token: unknown): token is string {
   return typeof token === 'string' && token.length > 0 && !/[\s/?#\\]/.test(token)
@@ -62,7 +72,7 @@ const DEFAULT_INLINE_HEIGHT_BOUNDS: SandboxHeightBounds = {
 
 function buildInlineAutoResizeSnippet(channelToken: string): string {
   const tokenJson = JSON.stringify(channelToken)
-  return `<script>(function(){var T=${tokenJson};function report(){try{var b=document.body,d=document.documentElement;var h=Math.ceil(Math.max(b?b.scrollHeight:0,d?d.scrollHeight:0));if(h>0){window.parent.postMessage({channel:T,type:'resize',height:h},'*');}}catch(_){}}window.addEventListener('load',report);if(typeof ResizeObserver!=='undefined'){try{var ro=new ResizeObserver(report);if(document.body)ro.observe(document.body);}catch(_){}}setTimeout(report,60);})();</script>`
+  return `<script>(function(){var T=${tokenJson};var ro=null;function report(){if(document.hidden)return;try{var b=document.body,d=document.documentElement;var h=Math.ceil(Math.max(b?b.scrollHeight:0,d?d.scrollHeight:0));if(h>0){window.parent.postMessage({channel:T,type:'resize',height:h},'*');}}catch(_){}}function teardown(){if(ro){try{ro.disconnect();}catch(_){}ro=null;}}window.addEventListener('load',report);window.addEventListener('pagehide',teardown);window.addEventListener('unload',teardown);if(typeof ResizeObserver!=='undefined'){try{ro=new ResizeObserver(report);if(document.body)ro.observe(document.body);}catch(_){}}setTimeout(report,60);})();</script>`
 }
 
 function injectInlineResizeReporter(htmlDoc: string, channelToken: string): string {
@@ -119,6 +129,7 @@ export function ArtifactSandboxFrame({
   const initialHeight = isInline ? inlineInitial : 420
 
   const iframeRef = useRef<HTMLIFrameElement | null>(null)
+  const lastIframeElRef = useRef<HTMLIFrameElement | null>(null)
   const mountedRef = useRef(true)
   const loadCountsBySrcRef = useRef(new Map<string, number>())
   const lastHeightUpdateRef = useRef(0)
@@ -173,10 +184,20 @@ export function ArtifactSandboxFrame({
     fallbackSecurityMsgRef.current = t('artifacts.fallbackSecurityIntercept')
   }, [t])
 
+  // Run before DOM detachment so WKWebView synchronously zeroes the live iframe before token/Blob revocation.
+  useLayoutEffect(() => {
+    return () => {
+      zeroIframeBeforeTeardown(iframeRef.current ?? lastIframeElRef.current)
+      lastIframeElRef.current = null
+    }
+  }, [])
+
   useEffect(() => {
     mountedRef.current = true
+    const revokedTokens = revokedTokensRef.current
     return () => {
       mountedRef.current = false
+      revokedTokens.clear()
     }
   }, [])
 
@@ -185,6 +206,10 @@ export function ArtifactSandboxFrame({
     token: string | null,
   ) => {
     if (!token || !revokeFn || revokedTokensRef.current.has(token)) return
+    if (revokedTokensRef.current.size >= MAX_TRACKED_REVOKED_TOKENS) {
+      const oldest = revokedTokensRef.current.values().next().value
+      if (oldest !== undefined) revokedTokensRef.current.delete(oldest)
+    }
     revokedTokensRef.current.add(token)
     void revokeFn(token).catch(() => {})
   }
@@ -289,6 +314,7 @@ export function ArtifactSandboxFrame({
           setSandboxSession((cur) => (cur?.frameSrc === srcToClear ? null : cur))
         }
         if (stagedTokenForCleanup) {
+          zeroIframeBeforeTeardown(iframeRef.current ?? lastIframeElRef.current)
           revokeStagedTokenOnce(revokePreview, stagedTokenForCleanup)
           stagedTokenForCleanup = null
         }
@@ -332,6 +358,7 @@ export function ArtifactSandboxFrame({
       if (mountedRef.current) {
         setSandboxSession((cur) => (cur?.frameSrc === url ? null : cur))
       }
+      zeroIframeBeforeTeardown(iframeRef.current ?? lastIframeElRef.current)
       URL.revokeObjectURL(url)
     }
   }, [content, revision, client, isInline, initialHeight, retryNonce])
@@ -465,6 +492,7 @@ export function ArtifactSandboxFrame({
       activeSessionRef.current = null
       loadCountsBySrcRef.current.delete(expectedSrc)
       setDestroyedSrc(expectedSrc)
+      zeroIframeBeforeTeardown(iframeRef.current ?? lastIframeElRef.current)
       if (currentStagedToken) {
         revokeStagedTokenOnce(client.revokeArtifactPreview?.bind(client), currentStagedToken)
       } else {
@@ -560,7 +588,10 @@ export function ArtifactSandboxFrame({
         {activeFrameSrc && (
           <iframe
             key={activeFrameSrc}
-            ref={iframeRef}
+            ref={(el) => {
+              iframeRef.current = el
+              if (el) lastIframeElRef.current = el
+            }}
             data-slot="artifact-sandbox-iframe"
             title={title}
             sandbox={ARTIFACT_IFRAME_SANDBOX}

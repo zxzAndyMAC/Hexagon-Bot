@@ -20,6 +20,7 @@ import type {
 import { useAppStore } from '@/store'
 import { readExplicitStoredIdeTreeCollapsed } from '@/stores/ideWorkspaceSlice'
 import { selectGitSearchBucket } from '@/stores/gitSearchSlice'
+import { deriveWorkspaceTurnActivityState } from '@/stores/workspaceWorkbenchSlice'
 import { bindingFor, formatBinding, isComposingEvent, isIdeWorkbenchSearchFocus, isMac, matches } from '@/keymap'
 import { formatBytes } from '@/lib/formatBytes'
 import { formatProtocolErrorMessage } from '@/lib/formatProtocolError'
@@ -141,6 +142,7 @@ export default function IdeEditorPane() {
   const turnDiffBySession = useAppStore((s) => s.turnDiffBySession)
   const liveTurns = useAppStore((s) => s.liveTurns)
   const activeRuns = useAppStore((s) => s.activeRuns)
+  const needsYouEntries = useAppStore((s) => s.needsYouEntries)
   const sidecarOpen = useAppStore((s) => s.sidecarOpen)
   const activeWorkbenchTabKind = useAppStore(
     (s) => (s.workbenchTabs.find((tb) => tb.id === s.activeWorkbenchTabId) ?? s.workbenchTabs[0] ?? null)?.kind ?? null,
@@ -155,6 +157,7 @@ export default function IdeEditorPane() {
   const loadWorkspaceFiles = useAppStore((s) => s.loadWorkspaceFiles)
   const pickAndBindWorkspace = useAppStore((s) => s.pickAndBindWorkspace)
   const openWorkspaceFile = useAppStore((s) => s.openWorkspaceFile)
+  const openFileAtLocation = useAppStore((s) => s.openFileAtLocation)
   const updateIdeDraft = useAppStore((s) => s.updateIdeDraft)
   const saveWorkspaceFile = useAppStore((s) => s.saveWorkspaceFile)
   const reloadWorkspaceFilePreservingCandidate = useAppStore((s) => s.reloadWorkspaceFilePreservingCandidate)
@@ -592,27 +595,20 @@ export default function IdeEditorPane() {
   const diagWarningCount =
     diagnosticsSnapshot?.warning_count ??
     (diagnosticsSnapshot?.diagnostics?.filter((d) => d.severity === 'warning').length ?? 0)
-  // B5 + R3-N1: Check ALL sessions bound to `scopeId` (including live activeRuns) plus daemon worktree guards.
-  const isActiveTurnRunning = useMemo(() => {
-    if (!scopeId) return false
-    const hasSessionTurn = sessions.some((s) => {
-      const ws = snapshots[s.session_id]?.summary.workspace ?? s.workspace
-      if (ws.kind === 'unbound' || ws.scope_id !== scopeId) return false
-      return (
-        Boolean(liveTurns[s.session_id]) ||
-        activeRuns.some((r) => r.session_id === s.session_id) ||
-        Boolean(snapshots[s.session_id]?.summary.is_running) ||
-        Boolean(s.is_running)
-      )
-    })
-    if (hasSessionTurn) return true
-    const scopeWorktrees = worktreesByScope[scopeId] ?? []
-    return scopeWorktrees.some(
-      (w) =>
-        w.lifecycle.kind === 'active' &&
-        ((w.active_turn_count ?? 0) > 0 || Boolean(w.destructive_git_blocked)),
-    )
-  }, [scopeId, sessions, snapshots, liveTurns, activeRuns, worktreesByScope])
+  // B5 + R3-N1 + D8.2: Distinguish active AI streaming output vs approval-wait-only pause.
+  const { isActiveTurnRunning, isAiStreamingOutput } = useMemo(
+    () =>
+      deriveWorkspaceTurnActivityState({
+        scopeId,
+        sessions,
+        snapshots,
+        liveTurns,
+        activeRuns,
+        needsYouEntries,
+        worktreesByScope,
+      }),
+    [scopeId, sessions, snapshots, liveTurns, activeRuns, needsYouEntries, worktreesByScope],
+  )
   const hasUnsavedIdeDrafts = useMemo(
     () =>
       visibleOpenTabs.some(
@@ -1004,6 +1000,10 @@ export default function IdeEditorPane() {
 
   const handleSave = async () => {
     if (!canSave || !activeSessionId || !scopeId || !effectiveActivePath) return
+    if (isAiStreamingOutput) {
+      pushToast({ tone: 'err', text: t('ide.aiStreamingBusySaveHint'), code: 'conflict' })
+      return
+    }
     await saveWorkspaceFile(activeSessionId, scopeId, effectiveActivePath)
   }
 
@@ -1062,6 +1062,10 @@ export default function IdeEditorPane() {
 
   const startInlineCreate = (kind: WorkspaceEntryKind, parentDir: string) => {
     if (!scopeId) return
+    if (isAiStreamingOutput) {
+      pushToast({ tone: 'err', text: t('ide.aiStreamingBusyActionHint'), code: 'conflict' })
+      return
+    }
     if (ideTreeCollapsed) setIdeTreeCollapsed(false)
     if (ideSidebarTab !== 'files') setIdeSidebarTab('files')
     if (parentDir) {
@@ -1079,6 +1083,10 @@ export default function IdeEditorPane() {
   }
 
   const startInlineRename = (relPath: string, name: string) => {
+    if (isAiStreamingOutput) {
+      pushToast({ tone: 'err', text: t('ide.aiStreamingBusyActionHint'), code: 'conflict' })
+      return
+    }
     const slash = relPath.lastIndexOf('/')
     const parentDir = slash === -1 ? '' : relPath.slice(0, slash)
     setInlineEdit({
@@ -1106,6 +1114,11 @@ export default function IdeEditorPane() {
 
   const commitInlineEdit = async () => {
     if (!inlineEdit || !activeSessionId || !scopeId) return
+    if (isAiStreamingOutput) {
+      setInlineEdit(null)
+      pushToast({ tone: 'err', text: t('ide.aiStreamingBusyActionHint'), code: 'conflict' })
+      return
+    }
     const check = validateInlineEntryName(
       inlineEdit.value,
       getSiblingNames(inlineEdit.parentDir),
@@ -1547,6 +1560,7 @@ export default function IdeEditorPane() {
               variant={canSave ? 'primary' : 'default'}
               disabled={!canSave}
               loading={ideSavingPath === effectiveActivePath}
+              title={isAiStreamingOutput ? t('ide.aiStreamingBusySaveHint') : undefined}
               data-ide-save-btn
               onClick={() => void handleSave()}
             >
@@ -1556,6 +1570,17 @@ export default function IdeEditorPane() {
           )}
         </div>
       </div>
+
+      {/* D8.2 AI Streaming Busy Banner (hidden during approval-wait-only pauses) */}
+      {isAiStreamingOutput && (
+        <div
+          role="status"
+          data-ide-ai-busy-banner
+          className="flex items-center gap-2 border-b border-line border-l-2 border-l-[var(--orange)] bg-inset px-3 py-1.5 text-[12px] text-ink"
+        >
+          <span className="min-w-0 flex-1">{t('ide.aiStreamingBusyBanner')}</span>
+        </div>
+      )}
 
       {/* Workspace Re-Authorization Banner */}
       {isWorkspaceUnauthorized && effectiveActivePath && (
@@ -1733,7 +1758,8 @@ export default function IdeEditorPane() {
                   <IconButton
                     size="sm"
                     data-ide-tree-new-file
-                    disabled={!scopeId}
+                    disabled={!scopeId || isAiStreamingOutput}
+                    disabledReason={isAiStreamingOutput ? t('ide.aiStreamingBusyActionHint') : undefined}
                     label={t('ide.newFile')}
                     onClick={() => startInlineCreate('file', '')}
                     className="size-6"
@@ -1743,7 +1769,8 @@ export default function IdeEditorPane() {
                   <IconButton
                     size="sm"
                     data-ide-tree-new-folder
-                    disabled={!scopeId}
+                    disabled={!scopeId || isAiStreamingOutput}
+                    disabledReason={isAiStreamingOutput ? t('ide.aiStreamingBusyActionHint') : undefined}
                     label={t('ide.newFolder')}
                     onClick={() => startInlineCreate('directory', '')}
                     className="size-6"
@@ -2045,11 +2072,12 @@ export default function IdeEditorPane() {
                               void refreshLspHostStatus()
                               if (locs.length === 1) {
                                 setLspPopoverOpen(false)
-                                void openWorkspaceFile(
+                                void openFileAtLocation(
                                   activeSessionId,
                                   scopeId,
                                   locs[0].rel_path,
                                   locs[0].range.start.line + 1,
+                                  locs[0].range.start.character + 1,
                                 )
                               } else {
                                 setLspPopoverOpen(true)
@@ -2091,10 +2119,12 @@ export default function IdeEditorPane() {
               setLspPopoverOpen(false)
               setLspTriggerPos(null)
             }}
-            onNavigateLocation={(relPath, line) => {
+            onNavigateLocation={(relPath, line, col) => {
               setLspPopoverOpen(false)
               setLspTriggerPos(null)
-              if (activeSessionId && scopeId) void openWorkspaceFile(activeSessionId, scopeId, relPath, line)
+              if (activeSessionId && scopeId) {
+                void openFileAtLocation(activeSessionId, scopeId, relPath, line, col)
+              }
             }}
           />
         </div>
@@ -2212,6 +2242,8 @@ export default function IdeEditorPane() {
         y={contextMenu.y}
         target={contextMenu.target}
         returnFocusEl={contextMenu.returnFocusEl}
+        aiBusy={isAiStreamingOutput}
+        aiBusyHint={t('ide.aiStreamingBusyActionHint')}
         onAction={(action, target) => void handleContextMenuAction(action, target)}
         onClose={() => setContextMenu((prev) => ({ ...prev, open: false }))}
       />

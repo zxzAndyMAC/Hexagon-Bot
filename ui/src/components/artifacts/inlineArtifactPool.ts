@@ -1,12 +1,22 @@
-// V38 item:660 Inline HTML/SVG Artifact Pool (MAX_ACTIVE_INLINE_FRAMES=3 LRU + 400ms grace)
-// & dual-source extraction/deduplication helpers (INV-V38-D07 / INV-V38-D08).
+// V38 item:660 + D16.3 Inline HTML/SVG Artifact Pool (MAX_ACTIVE_INLINE_FRAMES=2 LRU, 800ms grace, 30s idle hibernation)
+// & dual-source extraction/deduplication helpers (INV-V38-D07 / INV-V38-D08 / INV-V48-SEC7-07).
 import type { SessionId, ToolReceiptSummary, WorkspaceScopeId } from '@hexagon/protocol-ts'
 import { readWorkspaceFileChunked, type HexClient } from '@/transport/client'
 
-export const MAX_ACTIVE_INLINE_FRAMES = 3
-export const INLINE_OFFVIEWPORT_GRACE_MS = 2000
+export const MAX_ACTIVE_INLINE_FRAMES = 2
+export const INLINE_OFFVIEWPORT_GRACE_MS = 800
+export const INLINE_IDLE_HIBERNATE_MS = 30_000
 export const INLINE_ARTIFACT_MAX_BYTES = 2 * 1024 * 1024
 export const INLINE_ARTIFACT_HEIGHT_BOUNDS = { min: 140, max: 460, initial: 240, debounceMs: 80, deadbandPx: 6 } as const
+
+/**
+ * D2.4 Interactive SVG Iron Red Line:
+ * Returns true if SVG markup contains `<script` or inline `on*=` event handler attributes,
+ * requiring sandboxed `hex-artifact://` iframe execution instead of the static `<img>` fast path.
+ */
+export function isInteractiveSvgMarkup(markup: string): boolean {
+  return /<script\b/i.test(markup) || /\bon[a-z]+\s*=/i.test(markup)
+}
 
 export type InlineArtifactKind = 'html' | 'svg'
 export type InlinePoolSlotState = 'idle' | 'active' | 'hibernated'
@@ -20,21 +30,100 @@ interface PoolEntry {
 }
 
 const entries = new Map<string, PoolEntry>()
+const hoveredIds = new Set<string>()
 let logicalClock = 0
+let idleTimer: ReturnType<typeof setTimeout> | null = null
+let activityListenersBound = false
+
+const ACTIVITY_EVENTS = ['pointerdown', 'pointermove', 'keydown', 'wheel', 'scroll'] as const
 
 function clearGrace(e: PoolEntry) {
   if (e.graceTimer !== null) { clearTimeout(e.graceTimer); e.graceTimer = null }
 }
 
+function clearIdleTimer() {
+  if (idleTimer !== null) {
+    clearTimeout(idleTimer)
+    idleTimer = null
+  }
+}
+
+function hasAnyActiveEntry(): boolean {
+  for (const entry of entries.values()) {
+    if (entry.active) return true
+  }
+  return false
+}
+
+function onHostActivity() {
+  if (!hasAnyActiveEntry() || hoveredIds.size > 0) return
+  armIdleTimer()
+}
+
+function bindActivityListeners() {
+  if (activityListenersBound || typeof window === 'undefined') return
+  activityListenersBound = true
+  for (const ev of ACTIVITY_EVENTS) {
+    window.addEventListener(ev, onHostActivity, { passive: true, capture: true })
+  }
+}
+
+function unbindActivityListeners() {
+  if (!activityListenersBound || typeof window === 'undefined') return
+  activityListenersBound = false
+  for (const ev of ACTIVITY_EVENTS) {
+    window.removeEventListener(ev, onHostActivity, { capture: true })
+  }
+}
+
+function armIdleTimer() {
+  clearIdleTimer()
+  if (!hasAnyActiveEntry() || hoveredIds.size > 0) return
+  idleTimer = setTimeout(() => {
+    idleTimer = null
+    if (hoveredIds.size === 0 && hasAnyActiveEntry()) {
+      inlineArtifactPool.hibernateAll()
+    }
+  }, INLINE_IDLE_HIBERNATE_MS)
+}
+
+function syncIdleGovernance(resetTimer = false) {
+  for (const id of [...hoveredIds]) {
+    if (!entries.get(id)?.active) hoveredIds.delete(id)
+  }
+  if (!hasAnyActiveEntry()) {
+    hoveredIds.clear()
+    clearIdleTimer()
+    unbindActivityListeners()
+    return
+  }
+  bindActivityListeners()
+  if (hoveredIds.size > 0) {
+    clearIdleTimer()
+  } else if (resetTimer || idleTimer === null) {
+    armIdleTimer()
+  }
+}
+
 function activateEntry(entry: PoolEntry) {
   clearGrace(entry)
-  if (entry.active) { entry.lastUsed = ++logicalClock; return }
+  if (entry.active) {
+    entry.lastUsed = ++logicalClock
+    syncIdleGovernance(true)
+    return
+  }
   const active = [...entries.values()].filter((e) => e.active && e.id !== entry.id).sort((a, b) => a.lastUsed - b.lastUsed)
   while (active.length >= MAX_ACTIVE_INLINE_FRAMES) {
     const victim = active.shift()!
-    clearGrace(victim); victim.active = false; victim.onChange('hibernated')
+    clearGrace(victim)
+    hoveredIds.delete(victim.id)
+    victim.active = false
+    victim.onChange('hibernated')
   }
-  entry.active = true; entry.lastUsed = ++logicalClock; entry.onChange('active')
+  entry.active = true
+  entry.lastUsed = ++logicalClock
+  entry.onChange('active')
+  syncIdleGovernance(true)
 }
 
 export const inlineArtifactPool = {
@@ -54,7 +143,11 @@ export const inlineArtifactPool = {
     return () => {
       const cur = entries.get(id)
       if (!cur) return
-      clearGrace(cur); cur.active = false; entries.delete(id)
+      clearGrace(cur)
+      hoveredIds.delete(id)
+      cur.active = false
+      entries.delete(id)
+      syncIdleGovernance(false)
     }
   },
   setVisible(id: string, visible: boolean) {
@@ -62,18 +155,35 @@ export const inlineArtifactPool = {
     if (!entry) return
     entry.visible = visible
     if (visible) { activateEntry(entry); return }
-    // D16.3: Restore bounded offscreen grace hibernation (2000ms) so scrolled-off iframes release WebContent memory.
+    // D16.3: Bounded offscreen grace hibernation (800ms) so scrolled-off iframes release WebContent memory.
     if (entry.active && entry.graceTimer === null) {
       entry.graceTimer = setTimeout(() => {
         entry.graceTimer = null
         if (!entry.visible && entry.active) {
+          hoveredIds.delete(entry.id)
           entry.active = false
           entry.onChange('hibernated')
+          syncIdleGovernance(false)
         }
       }, INLINE_OFFVIEWPORT_GRACE_MS)
     }
   },
+  setHoveringActiveFrame(id: string, hovering: boolean) {
+    if (hovering && entries.get(id)?.active) {
+      hoveredIds.add(id)
+    } else {
+      hoveredIds.delete(id)
+    }
+    syncIdleGovernance(false)
+  },
+  noteActivity() {
+    if (!hasAnyActiveEntry() || hoveredIds.size > 0) return
+    armIdleTimer()
+  },
   hibernateAll() {
+    hoveredIds.clear()
+    clearIdleTimer()
+    unbindActivityListeners()
     for (const entry of entries.values()) {
       clearGrace(entry)
       const wasActive = entry.active
@@ -91,28 +201,36 @@ export const inlineArtifactPool = {
     const entry = entries.get(id)
     if (!entry) return
     clearGrace(entry)
+    hoveredIds.delete(id)
     const wasActive = entry.active
     entry.visible = false; entry.active = false
     if (wasActive || nextState === 'idle') entry.onChange(nextState)
+    syncIdleGovernance(false)
   },
   releaseSession(sessionId: SessionId | null) {
     if (!sessionId) return
     for (const entry of entries.values()) {
       if (entry.sessionId === sessionId) {
         clearGrace(entry)
+        hoveredIds.delete(entry.id)
         const wasActive = entry.active
         entry.visible = false
         entry.active = false
         if (wasActive) entry.onChange('idle')
       }
     }
+    syncIdleGovernance(false)
   },
   getActiveIds(): string[] { return [...entries.values()].filter((e) => e.active).map((e) => e.id) },
 }
 
 export function resetInlineArtifactPoolForTest() {
   for (const entry of entries.values()) clearGrace(entry)
-  entries.clear(); logicalClock = 0
+  entries.clear()
+  hoveredIds.clear()
+  clearIdleTimer()
+  unbindActivityListeners()
+  logicalClock = 0
 }
 
 if (typeof document !== 'undefined') {

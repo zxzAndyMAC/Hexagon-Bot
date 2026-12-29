@@ -59,6 +59,8 @@ export interface IdeTreeContextMenuProps {
   y: number
   target: IdeTreeContextTarget | null
   returnFocusEl?: HTMLElement | null
+  aiBusy?: boolean
+  aiBusyHint?: string
   onAction: (action: IdeTreeContextAction, target: IdeTreeContextTarget) => void
   onClose: () => void
 }
@@ -69,6 +71,8 @@ export function IdeTreeContextMenu({
   y,
   target,
   returnFocusEl,
+  aiBusy = false,
+  aiBusyHint,
   onAction,
   onClose,
 }: IdeTreeContextMenuProps) {
@@ -78,10 +82,11 @@ export function IdeTreeContextMenu({
 
   const rows = useMemo<MenuRowSpec[]>(() => {
     if (!target) return []
+    const busyHint = aiBusy ? (aiBusyHint ?? t('ide.aiStreamingBusyActionHint')) : undefined
     if (target.kind === 'blank') {
       return [
-        { type: 'item', action: 'new_file', label: t('ide.newFile'), icon: FilePlus },
-        { type: 'item', action: 'new_folder', label: t('ide.newFolder'), icon: FolderPlus },
+        { type: 'item', action: 'new_file', label: t('ide.newFile'), icon: FilePlus, disabled: aiBusy, disabledHint: busyHint },
+        { type: 'item', action: 'new_folder', label: t('ide.newFolder'), icon: FolderPlus, disabled: aiBusy, disabledHint: busyHint },
         { type: 'divider' },
         { type: 'item', action: 'refresh', label: t('ide.refreshTree'), icon: RefreshCw },
         { type: 'item', action: 'collapse_all', label: t('ide.collapseAll'), icon: ChevronsDownUp },
@@ -89,6 +94,8 @@ export function IdeTreeContextMenu({
     }
     const protectedEntry = isProtectedTreeRelPath(target.relPath)
     const protectedHint = protectedEntry ? t('ide.protectedEntryHint') : undefined
+    const renameDisabled = protectedEntry || aiBusy
+    const renameHint = protectedEntry ? protectedHint : busyHint
 
     if (target.kind === 'file') {
       return [
@@ -100,8 +107,8 @@ export function IdeTreeContextMenu({
           action: 'rename',
           label: t('ide.ctxRename'),
           icon: Pencil,
-          disabled: protectedEntry,
-          disabledHint: protectedHint,
+          disabled: renameDisabled,
+          disabledHint: renameHint,
         },
         { type: 'item', action: 'copy_rel_path', label: t('ide.ctxCopyRelPath'), icon: Copy },
         { type: 'item', action: 'copy_abs_path', label: t('ide.ctxCopyAbsPath'), icon: Copy },
@@ -122,8 +129,8 @@ export function IdeTreeContextMenu({
     }
 
     return [
-      { type: 'item', action: 'new_file', label: t('ide.newFile'), icon: FilePlus },
-      { type: 'item', action: 'new_folder', label: t('ide.newFolder'), icon: FolderPlus },
+      { type: 'item', action: 'new_file', label: t('ide.newFile'), icon: FilePlus, disabled: aiBusy, disabledHint: busyHint },
+      { type: 'item', action: 'new_folder', label: t('ide.newFolder'), icon: FolderPlus, disabled: aiBusy, disabledHint: busyHint },
       { type: 'item', action: 'quote_to_ai', label: t('ide.ctxQuoteDirToAi'), icon: MessageSquareQuote },
       { type: 'divider' },
       {
@@ -131,8 +138,8 @@ export function IdeTreeContextMenu({
         action: 'rename',
         label: t('ide.ctxRename'),
         icon: Pencil,
-        disabled: protectedEntry,
-        disabledHint: protectedHint,
+        disabled: renameDisabled,
+        disabledHint: renameHint,
       },
       { type: 'item', action: 'copy_rel_path', label: t('ide.ctxCopyRelPath'), icon: Copy },
       { type: 'item', action: 'copy_abs_path', label: t('ide.ctxCopyAbsPath'), icon: Copy },
@@ -150,7 +157,7 @@ export function IdeTreeContextMenu({
         disabledHint: protectedHint,
       },
     ]
-  }, [target, t])
+  }, [target, t, aiBusy, aiBusyHint])
 
   const enabledIndices = useMemo(
     () =>

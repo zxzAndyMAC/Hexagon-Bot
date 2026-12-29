@@ -1526,7 +1526,10 @@
     "searchPlaceholder": "在工作区中搜索…",
     "searchResultCount": "{{files}} 个文件中共 {{matches}} 处匹配",
     "searchTabTitle": "搜索",
-    "searchTruncated": "已截断"
+    "searchTruncated": "已截断",
+    "aiStreamingBusyBanner": "AI 正在当前工作区流式输出，请等待暂停或完成后再新建、重命名或保存文件。",
+    "aiStreamingBusyActionHint": "AI 正在流式输出，暂不可新建或重命名",
+    "aiStreamingBusySaveHint": "AI 正在当前工作区流式输出，暂不可保存；编辑器中的未保存修改已保留。"
   },
   "keepAwake": {
     "title": "防休眠守护",
@@ -1947,7 +1950,8 @@
     "actionMcpInvoke": "调用 MCP 工具",
     "summaryNativeWorkspaceEdit": "工作区文件编辑",
     "summaryNativeWorkspaceCommand": "工作区命令执行",
-    "summaryReusedSessionGrant": "沿用本会话已批准授权"
+    "summaryReusedSessionGrant": "沿用本会话已批准授权",
+    "noCommandOutput": "命令未产生输出"
   },
   "shell": {
     "nativePromptWaiting": "正在等待系统确认…",
@@ -2235,7 +2239,8 @@
     "inlineLightCanvas": "浅色画布",
     "inlineFollowTheme": "跟随主题",
     "inlineExpandFullView": "展开完整视图 ↗",
-    "inlineStreamingHint": "生成完成后自动预览"
+    "inlineStreamingHint": "生成完成后自动预览",
+    "inlineIdlePausedHint": "空闲已暂停预览以节省内存"
   },
   "plan": {
     "statusPending": "待审批",
@@ -2878,8 +2883,8 @@
   },
   "p2a": {
     "lspPopoverTitle": "符号详情",
-    "tierL1Lsp": "L1 LSP",
-    "tierL0Lexer": "L0 词法",
+    "tierL1Lsp": "语义索引",
+    "tierL0Lexer": "词法索引",
     "lspWarm": "热态",
     "lspDormant": "休眠",
     "lspLoadingHover": "正在加载符号信息…",
@@ -2890,8 +2895,8 @@
     "referencesCount": "引用（{{count}}）",
     "truncatedHint": "已截断",
     "repoMapTitle": "代码仓地图",
-    "repoMapStaticL1": "静态 L1 前缀",
-    "repoMapDynamicL3": "动态 L3 切片",
+    "repoMapStaticL1": "静态核心符号",
+    "repoMapDynamicL3": "当前上下文符号",
     "repoMapLoading": "正在构建代码仓地图…",
     "repoMapEmpty": "暂无已索引符号。",
     "verifyPulseTitle": "全栈验证脉冲",
@@ -2925,7 +2930,11 @@
     },
     "lspL0FallbackNotice": "外部语言服务当前休眠，正在使用本地词法索引提供定义与引用查找。",
     "lspNoDefinitions": "当前符号位置未找到定义。",
-    "lspNoReferences": "当前符号未找到其他引用。"
+    "lspNoReferences": "当前符号未找到其他引用。",
+    "repoMapTotalTokens": "{{used}} / {{budget}} 词元",
+    "repoMapSegmentTokens": "{{used}} / {{budget}} 词元",
+    "repoMapSegmentStaticTag": "静态",
+    "repoMapSegmentDynamicTag": "动态"
   },
   "p2b": {
     "overlayToolbar": "视觉覆盖层工具",
@@ -3086,7 +3095,9 @@
       "noActiveEpoch": "请先在内置浏览器中打开页面，再发送批注。",
       "waitingForScreenshotDigest": "正在等待定格截图校验完成，请稍后重试。",
       "selectOrDrawRequired": "请先选中至少一个元素，或用画笔标注后再发送。"
-    }
+    },
+    "doctorRefreshFailed": "暂时无法刷新引擎状态，请稍后重试。",
+    "unknownEngine": "未知引擎"
   },
   "p2c": {
     "secretProvidersTitle": "外部凭据提供方",

@@ -6,6 +6,7 @@ import {
   MAX_CLI_MANIFEST_JSON_BYTES,
   containsPlaintextCredential,
   isValidSha256Hex,
+  type AgentBackendStatus,
   type BotId,
   type CliAdapterManifest,
   type CliInteropLeaseState,
@@ -300,8 +301,26 @@ export interface EnginesD61Slice {
   resetEnginesD61State: () => void
 }
 
+const UUID_LIKE_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+/** Resolves a backend ID to its human-readable `display_name`, never leaking raw UUIDs. */
+export function resolveBackendDisplayName(
+  backendId: string | null | undefined,
+  backends: readonly Pick<AgentBackendStatus, 'backend_id' | 'display_name'>[],
+  fallbackLabel?: string,
+): string {
+  const fallback = fallbackLabel ?? i18n.t('p2b.unknownEngine')
+  const trimmed = backendId?.trim() ?? ''
+  if (!trimmed) return fallback
+  const matched = backends.find((b) => b.backend_id === trimmed)?.display_name?.trim()
+  if (matched) return matched
+  if (UUID_LIKE_RE.test(trimmed)) return fallback
+  return trimmed
+}
+
 export interface EnginesD61SliceHost extends EnginesD61Slice {
   client: HexClient
+  backends?: AgentBackendStatus[]
   pushToast: (t: { tone: 'info' | 'ok' | 'err'; text: string; code?: string }) => number
   setPtyDrawerOpen: (open: boolean) => void
   attachPtySession: (pty: PtySessionSummary, initialLabel?: string | null) => Promise<PtySessionSummary | null>
@@ -492,16 +511,20 @@ export function createEnginesD61Slice<T extends EnginesD61SliceHost>(
           cliLeaseErrorBySession: { ...s.cliLeaseErrorBySession, [sessionId]: null },
         }) as Partial<T>)
         if (lease.pty_session_id) {
+          const resolvedBackendLabel = resolveBackendDisplayName(
+            lease.backend_id,
+            get().backends ?? [],
+          )
           await get().attachPtySession(
             {
               pty_session_id: lease.pty_session_id,
               session_id: sessionId,
-              title: lease.backend_id,
+              title: resolvedBackendLabel,
               state: 'running',
               dimensions: { cols, rows },
               started_at_ms: lease.started_at_ms,
             },
-            lease.backend_id,
+            resolvedBackendLabel,
           )
         } else {
           get().setPtyDrawerOpen(true)

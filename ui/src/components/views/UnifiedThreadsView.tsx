@@ -10,6 +10,8 @@ import { useAppStore } from '@/store'
 import { EMPTY_UNIFIED_THREADS, unifiedThreadsFilterKey } from '@/stores/workspaceWorkbenchSlice'
 import { bindingFor, isComposingEvent } from '@/keymap'
 import { readableWorkspaceName } from '@/lib/workspaceScope'
+import { isBackendReady, isDemoBackend, isDemoBackendId } from '@/components/ui/routeCascaderHelpers'
+import { isBackendDispatchReady } from '@/components/engines/enginesHelpers'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { IconButton } from '@/components/ui/icon-button'
@@ -31,6 +33,10 @@ import {
 } from '@/components/ui/select'
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+function isLegacyOfflineDemoName(title: string | null | undefined): boolean {
+  return Boolean(title && /^offline\s+demo$/i.test(title.trim()))
+}
 
 const STATUS_FACETS: Array<{ value: ThreadStatusFacet | 'all'; labelKey: string }> = [
   { value: 'all', labelKey: 'p2b.facetAll' },
@@ -94,6 +100,16 @@ export function UnifiedThreadsView() {
     }
   }
 
+  const hasReadyRealEngine = useMemo(
+    () =>
+      backends.some(
+        (b) =>
+          !isDemoBackend(b) &&
+          (isBackendDispatchReady(b) || isBackendReady(b) || b.ui_status.primary === 'ready'),
+      ),
+    [backends],
+  )
+
   const backendNameById = useMemo(
     () => new Map(backends.map((b) => [b.backend_id, b.display_name])),
     [backends],
@@ -103,10 +119,10 @@ export function UnifiedThreadsView() {
       if (!backendId) return null
       const known = backendNameById.get(backendId)?.trim()
       if (known) return known
-      if (UUID_RE.test(backendId.trim())) return null
+      if (UUID_RE.test(backendId.trim())) return t('p2b.unknownEngine')
       return backendId
     },
-    [backendNameById],
+    [backendNameById, t],
   )
 
   useEffect(() => {
@@ -344,6 +360,13 @@ export function UnifiedThreadsView() {
               {rows.map((row, idx) => {
                 const selected = idx === clampedIdx
                 const backendLabel = resolveBackendLabel(row.backend_id)
+                const rawTitle = row.title?.trim() ?? ''
+                const rowHasRealBackend = Boolean(row.backend_id && !isDemoBackendId(row.backend_id))
+                const displayTitle =
+                  !rawTitle ||
+                  ((hasReadyRealEngine || rowHasRealBackend) && isLegacyOfflineDemoName(rawTitle))
+                    ? t('sidebar.newChat')
+                    : rawTitle
                 return (
                   <button
                     key={row.session_id}
@@ -351,6 +374,7 @@ export function UnifiedThreadsView() {
                     role="option"
                     aria-selected={selected}
                     data-unified-thread-row={row.session_id}
+                    data-thread-backend-id={row.backend_id ?? undefined}
                     data-selected={selected ? 'true' : 'false'}
                     onMouseEnter={(e) => {
                       setSelectedIndex(idx)
@@ -367,7 +391,7 @@ export function UnifiedThreadsView() {
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-2">
                         <span className="truncate text-[13px] font-medium text-ink">
-                          {row.title}
+                          {displayTitle}
                         </span>
                         <Badge variant={facetVariant(row.status_facet)}>
                           {t(`p2b.facet.${row.status_facet}`)}
@@ -385,7 +409,14 @@ export function UnifiedThreadsView() {
                             {row.worktree_branch}
                           </span>
                         )}
-                        {backendLabel && <span data-thread-backend-label>{backendLabel}</span>}
+                        {backendLabel && (
+                          <span
+                            data-thread-backend-label
+                            data-thread-backend-id={row.backend_id ?? undefined}
+                          >
+                            {backendLabel}
+                          </span>
+                        )}
                         <span className="font-mono tabular-nums">
                           {t('p2b.epochBadge', { epoch: row.active_epoch_no ?? 1 })}
                         </span>

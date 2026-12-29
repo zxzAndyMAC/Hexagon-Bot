@@ -1526,7 +1526,10 @@
     "searchPlaceholder": "Rechercher dans l'espace de travail…",
     "searchResultCount": "{{matches}} correspondances dans {{files}} fichiers",
     "searchTabTitle": "Recherche",
-    "searchTruncated": "Tronqué"
+    "searchTruncated": "Tronqué",
+    "aiStreamingBusyBanner": "L’IA génère activement une réponse dans cet espace de travail. Attendez qu’elle se mette en pause ou termine avant de créer, renommer ou enregistrer des fichiers.",
+    "aiStreamingBusyActionHint": "Suspendu pendant que l’IA génère une réponse dans cet espace de travail",
+    "aiStreamingBusySaveHint": "Impossible d’enregistrer pendant que l’IA génère une réponse dans cet espace de travail. Vos modifications non enregistrées sont conservées dans l’éditeur."
   },
   "keepAwake": {
     "title": "Empêcher la veille",
@@ -1947,7 +1950,8 @@
     "actionMcpInvoke": "Appeler l’outil MCP",
     "summaryNativeWorkspaceEdit": "Modification de fichier de l’espace de travail",
     "summaryNativeWorkspaceCommand": "Exécution de commande de l’espace de travail",
-    "summaryReusedSessionGrant": "Autorisation de session approuvée réutilisée"
+    "summaryReusedSessionGrant": "Autorisation de session approuvée réutilisée",
+    "noCommandOutput": "La commande n’a produit aucune sortie"
   },
   "shell": {
     "nativePromptWaiting": "En attente de confirmation système…",
@@ -2235,7 +2239,8 @@
     "inlineLightCanvas": "Fond clair",
     "inlineFollowTheme": "Suivre le thème",
     "inlineExpandFullView": "Ouvrir en grand ↗",
-    "inlineStreamingHint": "Aperçu disponible dès la fin"
+    "inlineStreamingHint": "Aperçu disponible dès la fin",
+    "inlineIdlePausedHint": "Aperçu mis en pause après inactivité pour économiser la mémoire"
   },
   "plan": {
     "statusPending": "En attente de revue",
@@ -2878,8 +2883,8 @@
   },
   "p2a": {
     "lspPopoverTitle": "Détails du symbole",
-    "tierL1Lsp": "L1 LSP",
-    "tierL0Lexer": "L0 Lexeur",
+    "tierL1Lsp": "Index sémantique",
+    "tierL0Lexer": "Index lexical",
     "lspWarm": "Actif",
     "lspDormant": "En veille",
     "lspLoadingHover": "Chargement des détails du symbole…",
@@ -2890,8 +2895,8 @@
     "referencesCount": "Références ({{count}})",
     "truncatedHint": "Tronqué",
     "repoMapTitle": "Carte du dépôt",
-    "repoMapStaticL1": "Préfixe statique L1",
-    "repoMapDynamicL3": "Tranche dynamique L3",
+    "repoMapStaticL1": "Symboles principaux statiques",
+    "repoMapDynamicL3": "Symboles du contexte actif",
     "repoMapLoading": "Construction de la carte du dépôt…",
     "repoMapEmpty": "Aucun symbole indexé pour le moment.",
     "verifyPulseTitle": "Impulsion de vérification",
@@ -2925,7 +2930,11 @@
     },
     "lspL0FallbackNotice": "Le serveur de langage externe est en veille ; recherche lexicale locale affichée.",
     "lspNoDefinitions": "Aucune définition trouvée à cette position.",
-    "lspNoReferences": "Aucune référence trouvée pour ce symbole."
+    "lspNoReferences": "Aucune référence trouvée pour ce symbole.",
+    "repoMapTotalTokens": "{{used}} / {{budget}} jetons",
+    "repoMapSegmentTokens": "{{used}} / {{budget}} jetons",
+    "repoMapSegmentStaticTag": "Statique",
+    "repoMapSegmentDynamicTag": "Dynamique"
   },
   "p2b": {
     "overlayToolbar": "Outils de superposition visuelle",
@@ -3086,7 +3095,9 @@
       "noActiveEpoch": "Ouvrez une page dans le navigateur intégré avant d’envoyer des annotations.",
       "waitingForScreenshotDigest": "En attente de la capture figée. Réessayez dans un instant.",
       "selectOrDrawRequired": "Sélectionnez au moins un élément ou tracez une annotation avant d’envoyer."
-    }
+    },
+    "doctorRefreshFailed": "Impossible d’actualiser l’état du moteur pour le moment. Veuillez réessayer dans quelques instants.",
+    "unknownEngine": "Moteur inconnu"
   },
   "p2c": {
     "secretProvidersTitle": "Fournisseurs de secrets externes",

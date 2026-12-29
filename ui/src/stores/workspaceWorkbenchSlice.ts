@@ -7,22 +7,30 @@
 import {
   MAX_LINKED_WORKSPACE_ROOTS,
   MAX_UNIFIED_THREADS_LIMIT,
+  type ActiveRunEntry,
+  type AgentBackendStatus,
   type AllowlistedFixId,
   type BackendId,
+  type CanonicalSessionSnapshot,
   type CloneProgressEvent,
   type DoctorCheckItem,
   type DoctorDomain,
   type DoctorReport,
   type LinkedWorkspaceRoot,
+  type NeedsYouEntry,
   type ProtocolError,
+  type SessionId,
+  type SessionSummary,
   type StreamDeltaEvent,
   type ThreadStatusFacet,
+  type ToolReceiptSummary,
   type UnifiedThreadRow,
   type UuidV7,
   type WorkspaceScopeId,
   type WorkspaceSetView,
   type WorktreeId,
   type WorktreePoolSlotView,
+  type WorktreeSummary,
 } from '@hexagon/protocol-ts'
 import i18n from '@/i18n'
 import { formatProtocolErrorMessage } from '@/lib/formatProtocolError'
@@ -204,6 +212,120 @@ export function generateCanonicalUuidV7(): UuidV7 {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
 }
 
+export interface WorkspaceTurnActivityState {
+  isActiveTurnRunning: boolean
+  isApprovalWaitOnly: boolean
+  isAiStreamingOutput: boolean
+}
+
+export interface WorkspaceTurnActivityInput {
+  scopeId: WorkspaceScopeId | null
+  sessions: readonly SessionSummary[]
+  snapshots: Readonly<Record<SessionId, CanonicalSessionSnapshot>>
+  liveTurns: Readonly<
+    Record<
+      SessionId,
+      { turn_id: string; tool_receipts: readonly ToolReceiptSummary[]; status?: string } | undefined
+    >
+  >
+  activeRuns: readonly ActiveRunEntry[]
+  needsYouEntries: readonly NeedsYouEntry[]
+  worktreesByScope: Readonly<Record<WorkspaceScopeId, readonly WorktreeSummary[]>>
+}
+
+function isApprovalWaitPhase(phase: string): boolean {
+  return phase === 'waiting_approval' || phase === 'awaiting_approval'
+}
+
+function hasPendingLiveApproval(
+  live: { tool_receipts: readonly ToolReceiptSummary[] } | undefined,
+): boolean {
+  return Boolean(
+    live?.tool_receipts.some(
+      (r) => r.payload?.kind === 'approval' && r.payload.resolution == null,
+    ),
+  )
+}
+
+/**
+ * Derives whether a workspace scope has active turns, whether ALL active turns on that scope
+ * are paused awaiting human approval (`isApprovalWaitOnly`), and whether any turn is actively
+ * streaming output (`isAiStreamingOutput = isActiveTurnRunning && !isApprovalWaitOnly`).
+ */
+export function deriveWorkspaceTurnActivityState({
+  scopeId,
+  sessions,
+  snapshots,
+  liveTurns,
+  activeRuns,
+  needsYouEntries,
+  worktreesByScope,
+}: WorkspaceTurnActivityInput): WorkspaceTurnActivityState {
+  if (!scopeId) {
+    return {
+      isActiveTurnRunning: false,
+      isApprovalWaitOnly: false,
+      isAiStreamingOutput: false,
+    }
+  }
+
+  const hasPendingNeedsYouApproval = (sid: SessionId, turnId?: string | null): boolean =>
+    needsYouEntries.some(
+      (entry) =>
+        entry.detail.kind === 'tool_approval' &&
+        entry.detail.session_id === sid &&
+        (!turnId || !entry.detail.turn_id || entry.detail.turn_id === turnId),
+    )
+
+  let activeSessionCount = 0
+  let allActiveSessionsWaitingApproval = true
+
+  for (const s of sessions) {
+    const ws = snapshots[s.session_id]?.summary.workspace ?? s.workspace
+    if (ws.kind === 'unbound' || ws.scope_id !== scopeId) continue
+    const live = liveTurns[s.session_id]
+    const runs = activeRuns.filter((r) => r.session_id === s.session_id)
+    const snapRunning = Boolean(snapshots[s.session_id]?.summary.is_running)
+    const sessRunning = Boolean(s.is_running)
+    if (!live && runs.length === 0 && !snapRunning && !sessRunning) continue
+
+    activeSessionCount += 1
+    let sessionWaitingApproval = false
+    if (runs.length > 0) {
+      sessionWaitingApproval = runs.every(
+        (run) =>
+          isApprovalWaitPhase(run.phase) ||
+          (live?.turn_id === run.turn_id && hasPendingLiveApproval(live)) ||
+          hasPendingNeedsYouApproval(s.session_id, run.turn_id),
+      )
+    } else {
+      sessionWaitingApproval =
+        hasPendingLiveApproval(live) || hasPendingNeedsYouApproval(s.session_id, live?.turn_id)
+    }
+    if (!sessionWaitingApproval) {
+      allActiveSessionsWaitingApproval = false
+    }
+  }
+
+  const scopeWorktrees = worktreesByScope[scopeId] ?? []
+  const hasWorktreeTurn = scopeWorktrees.some(
+    (w) =>
+      w.lifecycle.kind === 'active' &&
+      ((w.active_turn_count ?? 0) > 0 || Boolean(w.destructive_git_blocked)),
+  )
+
+  const isActiveTurnRunning = activeSessionCount > 0 || hasWorktreeTurn
+  const isApprovalWaitOnly =
+    isActiveTurnRunning && activeSessionCount > 0 && allActiveSessionsWaitingApproval
+  const isAiStreamingOutput = isActiveTurnRunning && !isApprovalWaitOnly
+
+  return {
+    isActiveTurnRunning,
+    isApprovalWaitOnly,
+    isAiStreamingOutput,
+  }
+}
+
 export interface UnifiedThreadsFilter {
   statusFacet: ThreadStatusFacet | null
   workspaceScopeId: WorkspaceScopeId | null
@@ -230,6 +352,7 @@ export interface WorkspaceWorkbenchSlice {
   doctorModalOpen: boolean
   doctorApplyingFixId: AllowlistedFixId | null
   doctorLastFixSummary: string | null
+  doctorLastFailedFixId: AllowlistedFixId | null
   workbenchP2BusyByKey: Record<string, boolean>
   workbenchP2Error: ProtocolError | null
 
@@ -280,6 +403,7 @@ export function unifiedThreadsFilterKey(filter: UnifiedThreadsFilter): string {
 
 export interface WorkspaceWorkbenchSliceHost extends WorkspaceWorkbenchSlice {
   client: HexClient
+  backends?: AgentBackendStatus[]
 }
 
 export function createWorkspaceWorkbenchSlice<T extends WorkspaceWorkbenchSliceHost>(
@@ -326,6 +450,7 @@ export function createWorkspaceWorkbenchSlice<T extends WorkspaceWorkbenchSliceH
     doctorModalOpen: false,
     doctorApplyingFixId: null,
     doctorLastFixSummary: null,
+    doctorLastFailedFixId: null,
     workbenchP2BusyByKey: {},
     workbenchP2Error: null,
 
@@ -699,7 +824,11 @@ export function createWorkspaceWorkbenchSlice<T extends WorkspaceWorkbenchSliceH
     },
 
     setDoctorModalOpen: (doctorModalOpen) => {
-      set({ doctorModalOpen } as Partial<T>)
+      set({
+        doctorModalOpen,
+        workbenchP2Error: null,
+        doctorLastFailedFixId: null,
+      } as Partial<T>)
     },
 
     runDoctorChecks: async (includeAiGuidance = false) => {
@@ -714,12 +843,19 @@ export function createWorkspaceWorkbenchSlice<T extends WorkspaceWorkbenchSliceH
           include_ai_guidance: includeAiGuidance,
         })
         if (!isFresh(busyKey, seq, client) || res.op !== 'doctor_report') return null
-        set({ doctorReport: res.report, workbenchP2Error: null } as Partial<T>)
+        set({
+          doctorReport: res.report,
+          workbenchP2Error: null,
+          doctorLastFailedFixId: null,
+        } as Partial<T>)
         return res.report
       } catch (err) {
         if (isFresh(busyKey, seq, client)) {
           const pe = normalizeProtocolError(err)
-          set({ workbenchP2Error: pe.code === 'unsupported' ? null : pe } as Partial<T>)
+          set({
+            workbenchP2Error: pe.code === 'unsupported' ? null : pe,
+            doctorLastFailedFixId: null,
+          } as Partial<T>)
         }
         return null
       } finally {
@@ -733,7 +869,11 @@ export function createWorkspaceWorkbenchSlice<T extends WorkspaceWorkbenchSliceH
       if (busyKeys.has(busyKey)) return false
       const client = get().client
       setBusy(busyKey, true)
-      set({ doctorApplyingFixId: fixId, workbenchP2Error: null } as Partial<T>)
+      set({
+        doctorApplyingFixId: fixId,
+        workbenchP2Error: null,
+        doctorLastFailedFixId: null,
+      } as Partial<T>)
       try {
         const res = await client.command({
           op: 'apply_doctor_fix',
@@ -744,12 +884,31 @@ export function createWorkspaceWorkbenchSlice<T extends WorkspaceWorkbenchSliceH
         set({
           doctorLastFixSummary: sanitizeDoctorDetail(res.summary ?? ''),
           workbenchP2Error: null,
+          doctorLastFailedFixId: null,
         } as Partial<T>)
         void get().runDoctorChecks(false)
+        if (fixId === 'refresh_probe_cache') {
+          void client
+            .query({ op: 'list_backends' })
+            .catch(() => null)
+            .then((backendsRes) => {
+              if (get().client !== client || backendsRes?.op !== 'backend_list') return
+              set({ backends: backendsRes.backends } as Partial<T>)
+            })
+        }
         return Boolean(res.applied)
       } catch (err) {
         if (get().client === client) {
-          set({ workbenchP2Error: normalizeProtocolError(err) } as Partial<T>)
+          const pe = normalizeProtocolError(err)
+          const isRefreshBackendError =
+            fixId === 'refresh_probe_cache' &&
+            (pe.code === 'internal' || pe.code === 'backend_unavailable')
+          set({
+            workbenchP2Error: isRefreshBackendError
+              ? { ...pe, message: i18n.t('p2b.doctorRefreshFailed') }
+              : pe,
+            doctorLastFailedFixId: fixId,
+          } as Partial<T>)
         }
         return false
       } finally {
@@ -758,7 +917,8 @@ export function createWorkspaceWorkbenchSlice<T extends WorkspaceWorkbenchSliceH
       }
     },
 
-    clearWorkbenchP2Error: () => set({ workbenchP2Error: null } as Partial<T>),
+    clearWorkbenchP2Error: () =>
+      set({ workbenchP2Error: null, doctorLastFailedFixId: null } as Partial<T>),
 
     resetWorkspaceWorkbenchTransient: () => {
       reqSeq.clear()
@@ -767,6 +927,7 @@ export function createWorkspaceWorkbenchSlice<T extends WorkspaceWorkbenchSliceH
         workbenchP2BusyByKey: {},
         workbenchP2Error: null,
         doctorApplyingFixId: null,
+        doctorLastFailedFixId: null,
       } as Partial<T>)
     },
 
@@ -790,6 +951,7 @@ export function createWorkspaceWorkbenchSlice<T extends WorkspaceWorkbenchSliceH
         doctorModalOpen: false,
         doctorApplyingFixId: null,
         doctorLastFixSummary: null,
+        doctorLastFailedFixId: null,
         workbenchP2BusyByKey: {},
         workbenchP2Error: null,
       }

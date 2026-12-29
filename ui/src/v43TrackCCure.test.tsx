@@ -385,7 +385,7 @@ describe('V43-TRACK-C: Long-Chat Perf, Search Jump, Preview Keep-Alive & Safe Ty
     expect(CHAT_VIRTUALIZE_CHAR_THRESHOLD).toBe(16_000)
     expect(HIGHLIGHT_CACHE_CAP).toBe(64)
     expect(SNAPSHOT_LRU_CAP).toBe(4)
-    expect(ARTIFACTS_LRU_CAP).toBe(4)
+    expect(ARTIFACTS_LRU_CAP).toBe(2)
 
     // rAF coalescer batches N rapid deltas into 1 flush
     const queuedFrames: Array<() => void> = []
@@ -565,12 +565,19 @@ describe('V43-TRACK-C: Long-Chat Perf, Search Jump, Preview Keep-Alive & Safe Ty
       toggleBtn.click()
     })
     expect(useAppStore.getState().inlineCollapsedByKey['v43-keepalive-card']).toBe(true)
-    const bodyWrap = host.querySelector<HTMLElement>('[data-inline-artifact-body-wrap]')!
-    expect(bodyWrap.className).toContain('hidden')
-    // Iframe stays mounted (same DOM node) across collapse so interactive state never resets
-    expect(host.querySelector<HTMLIFrameElement>('iframe')).toBe(iframeBefore)
+    // D16.3 (§7.7): Collapse immediately unmounts body wrap and releases inline iframe at 0ms
+    expect(host.querySelector<HTMLElement>('[data-inline-artifact-body-wrap]')).toBeNull()
+    expect(host.querySelector<HTMLIFrameElement>('iframe')).toBeNull()
+    expect(inlineArtifactPool.getActiveIds()).not.toContain('v43-keepalive-card')
 
-    // Session switch releases the session's inline iframe pool slot
+    // Re-expanding and promoting restores iframe cleanly; session switch releases it
+    await act(async () => {
+      toggleBtn.click()
+    })
+    await act(async () => {
+      inlineArtifactPool.promote('v43-keepalive-card')
+    })
+    expect(host.querySelector<HTMLIFrameElement>('iframe')).not.toBeNull()
     await act(async () => {
       inlineArtifactPool.releaseSession(sid)
     })

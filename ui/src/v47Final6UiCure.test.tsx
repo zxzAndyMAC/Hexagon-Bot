@@ -1013,8 +1013,8 @@ describe('V471-UI-FINAL6: INV-V47F6-01..10', () => {
     expect(HIGHLIGHT_MAX_CACHE_ENTRY_BYTES).toBe(24 * 1024)
     expect(HIGHLIGHT_CACHE_IDLE_MS).toBe(60_000)
     expect(SHIKI_VIEWPORT_CACHE_CAP).toBe(32)
-    expect(INLINE_OFFVIEWPORT_GRACE_MS).toBe(2000)
-    expect(ARTIFACTS_LRU_CAP).toBe(4)
+    expect(INLINE_OFFVIEWPORT_GRACE_MS).toBe(800)
+    expect(ARTIFACTS_LRU_CAP).toBe(2)
     expect(MAX_CACHED_PREVIEW_BLOB_URLS).toBe(16)
 
     // Shiki cache cap=64, skips >24 KiB, clears on 60s idle
@@ -1050,7 +1050,7 @@ describe('V471-UI-FINAL6: INV-V47F6-01..10', () => {
     inlineArtifactPool.setVisible('art-grace-1', true)
     expect(inlineArtifactPool.getActiveIds()).toContain('art-grace-1')
     inlineArtifactPool.setVisible('art-grace-1', false)
-    vi.advanceTimersByTime(1999)
+    vi.advanceTimersByTime(799)
     expect(inlineArtifactPool.getActiveIds()).toContain('art-grace-1')
     vi.advanceTimersByTime(10)
     expect(inlineArtifactPool.getActiveIds()).not.toContain('art-grace-1')
@@ -1148,11 +1148,11 @@ describe('V471-UI-FINAL6: INV-V47F6-01..10', () => {
       ;(globalThis as unknown as { IntersectionObserver: typeof IntersectionObserver }).IntersectionObserver = origIo
     }
 
-    // Artifacts LRU cap = 4
+    // Artifacts LRU cap = 2
     for (let i = 0; i < 6; i += 1) {
       useAppStore.getState().openArtifactPreview({ title: `A${i}`, kind: 'html', content: `<div>${i}</div>` })
     }
-    expect(useAppStore.getState().artifacts).toHaveLength(4)
+    expect(useAppStore.getState().artifacts).toHaveLength(2)
 
     // Media preview Blob URLs capped at 16 + cleared on clearPreviewBlobUrls
     const revokeSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
@@ -1254,9 +1254,9 @@ describe('V471-UI-FINAL6: INV-V47F6-01..10', () => {
     expect(useAppStore.getState().ptyTabs[0].chunks[79]).toBe('line-199\n')
   })
 
-  it('INV-V47F6-10: APP_VERSION and DEFAULT_APP_VERSION equal 4.8.0 matching ui/package.json', () => {
-    expect(DEFAULT_APP_VERSION).toBe('4.8.0')
-    expect(APP_VERSION).toBe('4.8.0')
-    expect(uiPackageJson.version).toBe('4.8.0')
+  it('INV-V47F6-10: APP_VERSION and DEFAULT_APP_VERSION equal 4.9.0 matching ui/package.json', () => {
+    expect(DEFAULT_APP_VERSION).toBe('4.9.0')
+    expect(APP_VERSION).toBe('4.9.0')
+    expect(uiPackageJson.version).toBe('4.9.0')
   })
 })

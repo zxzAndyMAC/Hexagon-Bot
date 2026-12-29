@@ -2,7 +2,7 @@
 // Domains strictly match `bindings.ts::DoctorDomain` (`network_connectivity`, D41 compliant).
 // Plain localized cause/impact copy (zero raw OS/POSIX errno), closed-set `AllowlistedFixId`
 // action buttons only, and optional redacted summary export / AI guidance.
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { CheckCircle2, Copy, RefreshCw, Sparkles, Stethoscope, TriangleAlert, Wrench, X } from 'lucide-react'
 import type { DoctorSeverity } from '@hexagon/protocol-ts'
@@ -96,16 +96,38 @@ export function DoctorModal() {
   const loading = useAppStore((s) => Boolean(s.workbenchP2BusyByKey['doctor:run']))
   const applyingFixId = useAppStore((s) => s.doctorApplyingFixId)
   const lastFixSummary = useAppStore((s) => s.doctorLastFixSummary)
+  const lastFailedFixId = useAppStore((s) => s.doctorLastFailedFixId)
   const workbenchP2Error = useAppStore((s) => s.workbenchP2Error)
+  const clearWorkbenchP2Error = useAppStore((s) => s.clearWorkbenchP2Error)
   const runDoctorChecks = useAppStore((s) => s.runDoctorChecks)
   const applyDoctorFix = useAppStore((s) => s.applyDoctorFix)
 
   const [copiedSummary, setCopiedSummary] = useState(false)
+  const wasOpenRef = useRef(false)
 
   useEffect(() => {
-    if (!open) return
-    void runDoctorChecks(false)
-  }, [open, runDoctorChecks])
+    if (open) {
+      wasOpenRef.current = true
+      clearWorkbenchP2Error()
+      void runDoctorChecks(false)
+      return () => {
+        clearWorkbenchP2Error()
+      }
+    }
+    if (wasOpenRef.current) {
+      wasOpenRef.current = false
+      clearWorkbenchP2Error()
+    }
+  }, [open, clearWorkbenchP2Error, runDoctorChecks])
+
+  const doctorErrorMessage =
+    workbenchP2Error &&
+    lastFailedFixId === 'refresh_probe_cache' &&
+    (workbenchP2Error.code === 'internal' || workbenchP2Error.code === 'backend_unavailable')
+      ? t('p2b.doctorRefreshFailed')
+      : workbenchP2Error
+        ? formatProtocolErrorMessage(workbenchP2Error)
+        : null
 
   const checks = report?.checks ?? EMPTY_DOCTOR_CHECKS
 
@@ -161,13 +183,13 @@ export function DoctorModal() {
         </div>
 
         <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
-          {workbenchP2Error && (
+          {doctorErrorMessage && (
             <div
               role="alert"
               data-doctor-error
               className="mb-3 rounded-[var(--r-sm)] bg-inset px-3 py-2 text-[12px] text-red-ink ring-1 ring-line"
             >
-              {formatProtocolErrorMessage(workbenchP2Error)}
+              {doctorErrorMessage}
             </div>
           )}
 

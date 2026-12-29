@@ -65,10 +65,12 @@ export function createW3Slice<T extends W3Slice & W3SliceHost>(
   set: (partial: Partial<T> | ((state: T) => Partial<T>)) => void,
   get: () => T,
 ): W3Slice {
+  const workbench = createWorkbenchSlice(set, get)
+  const artifacts = createArtifactsSlice(set, get)
   return {
     ...createServicesSlice(set, get),
     ...createProjectsNeedsYouSlice(set, get),
-    ...createWorkbenchSlice(set, get),
+    ...workbench,
     ...createUiPrefsSlice(set, get),
     ...createAppSettingsSlice(set, get),
     ...createMediaAssetsSlice(set, get),
@@ -84,8 +86,20 @@ export function createW3Slice<T extends W3Slice & W3SliceHost>(
     ...createSlashCommandsSlice(set, get),
     ...createVoiceSlice(set, get),
     ...createActiveRunsSlice(set, get),
-    ...createArtifactsSlice(set, get),
+    ...artifacts,
     ...createHiringSlice(set, get),
+
+    closeWorkbenchTab: (id) => {
+      const closingTab = get().workbenchTabs.find((tb) => tb.id === id)
+      workbench.closeWorkbenchTab(id)
+      if (
+        closingTab?.kind === 'artifact' &&
+        !get().workbenchTabs.some((tb) => tb.kind === 'artifact') &&
+        get().artifacts.length > 0
+      ) {
+        artifacts.clearCachedArtifacts()
+      }
+    },
 
     refreshW3Core: async () => {
       const client = get().client

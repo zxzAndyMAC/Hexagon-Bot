@@ -694,7 +694,10 @@ describe('INV-V45-09 & INV-V45-10: Browser auto-freeze, screencast sync, 3-state
     expect(el.querySelector('[data-browser-stream-state="live"]')).toBeNull()
     expect(el.querySelector('[data-browser-resume-stream-btn]')).not.toBeNull()
 
-    // Switching visibility off (e.g. IDE tab) stops screencast for 0% background CPU
+    // Switching visibility off while live-streaming (e.g. IDE tab) stops screencast for 0% background CPU
+    await act(async () => {
+      useAppStore.setState({ browserScreencastActive: true })
+    })
     await act(async () => {
       root!.render(
         <TooltipProvider>
