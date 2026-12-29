@@ -1,4 +1,4 @@
-// V481-LISTBOTS-UI Regression Suite (INV-V48-SEC1-01..03, INV-V48-SEC1-07, INV-V48-SEC2-03..04, INV-V48-SEC3-06..08, INV-V48-SEC4-05..07, INV-V48-SEC6-04)
+// V481-LISTBOTS-UI Regression Suite (INV-V48-SEC1-01..03, INV-V48-SEC1-07..08, INV-V48-SEC2-03..04, INV-V48-SEC3-06..08, INV-V48-SEC4-05..07, INV-V48-SEC6-04)
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
@@ -18,11 +18,13 @@ import {
   type QueryRequest,
   type QueryResponse,
   type SoulPolishResult,
+  type StreamTopic,
   type TimelineEntry,
   type ToolReceiptSummary,
   type TurnDiffSnapshot,
   type UnifiedThreadRow,
 } from '@hexagon/protocol-ts'
+import { App } from '@/App'
 import { BotIdentitySoulTab } from '@/components/bots/BotIdentitySoulTab'
 import { ComposeAssembleBar } from '@/components/bots/ComposeAssembleBar'
 import { ChatMessageList } from '@/components/chat/ChatMessageList'
@@ -172,6 +174,8 @@ afterEach(async () => {
   await useAppStore.getState().disposeTransport()
   useAppStore.setState({
     toasts: [],
+    connectionError: null,
+    hostAlert: null,
     soulPolishPreview: null,
     composeDraft: null,
     composeDraftId: null,
@@ -659,6 +663,163 @@ describe('V481-LISTBOTS-UI: Direct receipt consumption & refresh resilience', ()
     expect(stateAfterProtoFail.connected).toBe(false)
     expect(stateAfterProtoFail.bootstrapping).toBe(false)
     expect(stateAfterProtoFail.connectionError?.code).toBe('invalid_frame')
+  })
+
+  it('INV-V48-SEC1-08: bootstrap survives list_bots + list_sessions + subscribe(cua_global_status/usage_micro_card/backend_status) bare InvalidFrame without TypeError/orphan session/null subRegistry, and App never renders raw InvalidFrame', async () => {
+    await i18n.changeLanguage('zh-CN')
+    const bareInvalidFrame = (): ProtocolErrorException =>
+      new ProtocolErrorException({
+        code: 'invalid_frame',
+        message: 'InvalidFrame',
+        details: null,
+        retryable: false,
+        recovery_action: { kind: 'none' },
+      })
+
+    // Part A: list_bots + list_sessions + subscribe(cua_global_status) reject with bare InvalidFrame.
+    const demo = new DemoTransport({ streamDelayMs: 0 })
+    const origQuery = demo.query.bind(demo)
+    vi.spyOn(demo, 'query').mockImplementation((req: QueryRequest): Promise<QueryResponse> => {
+      if (req.op === 'list_bots' || req.op === 'list_sessions') {
+        return Promise.reject(bareInvalidFrame())
+      }
+      return origQuery(req)
+    })
+
+    const origSubscribe = demo.subscribe.bind(demo)
+    const unsubscribedTopics: string[] = []
+    const rejectedTopics: string[] = []
+    vi.spyOn(demo, 'subscribe').mockImplementation(async (topic: StreamTopic, handlers, opts) => {
+      if (topic.kind === 'cua_global_status') {
+        rejectedTopics.push(topic.kind)
+        return Promise.reject(bareInvalidFrame())
+      }
+      const handle = await origSubscribe(topic, handlers, opts)
+      return {
+        ...handle,
+        unsubscribe: async () => {
+          unsubscribedTopics.push(topic.kind)
+          await handle.unsubscribe()
+        },
+      }
+    })
+
+    const origCommand = demo.command.bind(demo)
+    let createSessionCalls = 0
+    vi.spyOn(demo, 'command').mockImplementation((req: CommandRequest): Promise<CommandResponse> => {
+      if (req.op === 'create_session') createSessionCalls += 1
+      return origCommand(req)
+    })
+
+    await useAppStore.getState().setClient(demo)
+    useAppStore.setState({ toasts: [] })
+    await expect(useAppStore.getState().bootstrap()).resolves.toBeUndefined()
+
+    const stateAfterA = useAppStore.getState()
+    expect(rejectedTopics).toEqual(['cua_global_status'])
+    expect(stateAfterA.connected).toBe(true)
+    expect(stateAfterA.bootstrapping).toBe(false)
+    expect(stateAfterA.connectionError).toBeNull()
+    expect(createSessionCalls).toBe(0)
+    expect(stateAfterA.bots).toEqual([])
+    expect(stateAfterA.sessions).toEqual([])
+    // Healthy queries still hydrate normally.
+    expect(stateAfterA.groups.length).toBeGreaterThan(0)
+    expect(stateAfterA.fallbackChains.length).toBeGreaterThan(0)
+    expect(stateAfterA.backends.length).toBeGreaterThan(0)
+    expect(stateAfterA.usageReport).not.toBeNull()
+    // Non-blocking error toast surfaced with localized copy (zero raw "InvalidFrame").
+    const invalidFrameToast = stateAfterA.toasts.find((t) => t.tone === 'err' && t.code === 'invalid_frame')
+    expect(invalidFrameToast).toBeDefined()
+    expect(invalidFrameToast?.text).toBe(zhCnLocale.errors.invalidFrame)
+    expect(invalidFrameToast?.text).not.toContain('InvalidFrame')
+
+    // Cleanup/dispose runs cleanly without touching any null subscription handle.
+    await expect(useAppStore.getState().disposeTransport()).resolves.toBeUndefined()
+    expect(unsubscribedTopics).toEqual(expect.arrayContaining(['usage_micro_card', 'backend_status']))
+    expect(unsubscribedTopics).not.toContain('cua_global_status')
+
+    // Part B: usage_micro_card + backend_status subscriptions rejecting also degrade gracefully.
+    const demo2 = new DemoTransport({ streamDelayMs: 0 })
+    const origSub2 = demo2.subscribe.bind(demo2)
+    const unsub2: string[] = []
+    vi.spyOn(demo2, 'subscribe').mockImplementation(async (topic: StreamTopic, handlers, opts) => {
+      if (topic.kind === 'usage_micro_card' || topic.kind === 'backend_status') {
+        return Promise.reject(bareInvalidFrame())
+      }
+      const handle = await origSub2(topic, handlers, opts)
+      return {
+        ...handle,
+        unsubscribe: async () => {
+          unsub2.push(topic.kind)
+          await handle.unsubscribe()
+        },
+      }
+    })
+    await useAppStore.getState().setClient(demo2)
+    useAppStore.setState({ toasts: [] })
+    await expect(useAppStore.getState().bootstrap()).resolves.toBeUndefined()
+    expect(useAppStore.getState().connected).toBe(true)
+    expect(useAppStore.getState().toasts.some((t) => t.tone === 'err' && t.code === 'invalid_frame')).toBe(true)
+    await expect(useAppStore.getState().disposeTransport()).resolves.toBeUndefined()
+    expect(unsub2).toContain('cua_global_status')
+
+    // Part C: App renders localized human-readable copy for both connectionError and hostAlert with ZERO raw "InvalidFrame".
+    await setupDemoStore()
+    await i18n.changeLanguage('zh-CN')
+    const bareErr: ProtocolError = {
+      code: 'invalid_frame',
+      message: 'InvalidFrame',
+      details: null,
+      retryable: false,
+      recovery_action: { kind: 'none' },
+    }
+    useAppStore.setState({
+      activeView: 'chat',
+      connectionError: bareErr,
+      hostAlert: { error: bareErr, requestId: 'host_req_sec1c' },
+    })
+
+    host = document.createElement('div')
+    document.body.appendChild(host)
+    root = createRoot(host)
+    await act(async () => {
+      root!.render(
+        <TooltipProvider delayDuration={0}>
+          <App autoBootstrap={false} macOverride={true} />
+        </TooltipProvider>,
+      )
+    })
+    await flushUiTicks()
+
+    const liveRegionZh = host.querySelector<HTMLElement>('[data-host-alert-live]')!
+    expect(liveRegionZh).not.toBeNull()
+    expect(liveRegionZh.textContent).toBe(zhCnLocale.errors.invalidFrame)
+
+    const hostAlertElZh = host.querySelector<HTMLElement>('[data-slot="host-alert"]')!
+    expect(hostAlertElZh).not.toBeNull()
+    expect(hostAlertElZh.textContent).toContain(zhCnLocale.errors.invalidFrame)
+
+    const connErrElZh = host.querySelector<HTMLElement>('[data-slot="inline-error"]')!
+    expect(connErrElZh).not.toBeNull()
+    expect(connErrElZh.textContent).toContain(zhCnLocale.errors.invalidFrame)
+
+    expect(host.textContent).not.toContain('InvalidFrame')
+
+    // Verify English locale parity as well.
+    await act(async () => {
+      await i18n.changeLanguage('en')
+    })
+    await flushUiTicks()
+
+    expect(host.querySelector<HTMLElement>('[data-host-alert-live]')!.textContent).toBe(enLocale.errors.invalidFrame)
+    expect(host.querySelector<HTMLElement>('[data-slot="host-alert"]')!.textContent).toContain(
+      enLocale.errors.invalidFrame,
+    )
+    expect(host.querySelector<HTMLElement>('[data-slot="inline-error"]')!.textContent).toContain(
+      enLocale.errors.invalidFrame,
+    )
+    expect(host.textContent).not.toContain('InvalidFrame')
   })
 
   it('INV-V48-SEC2-03: ComposeAssembleBar localizes bare ValidationFailed, all 11 compose.rs validation strings, and offline rationale across 7 locales while preserving Conflict/SecretRedaction/ExecVerifyError', async () => {

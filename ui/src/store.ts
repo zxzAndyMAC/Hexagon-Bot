@@ -1261,80 +1261,94 @@ export const useAppStore = create<AppState>((set, get) => {
         const protoRes = await client.query({ op: 'protocol_info' })
         const daemonEpoch = protoRes.op === 'protocol_info' ? protoRes.info.daemon_instance_epoch : null
 
+        let firstHydrateErr: ProtocolError | null = null
+        const catchBootstrapNonFatal = (err: unknown): null => {
+          if (!firstHydrateErr) firstHydrateErr = normalizeProtocolError(err)
+          return null
+        }
+
         // Subscribe global streams with monotonic never-reused subscriptionIds allocated by transport.
         // W1W-RECHECK Defect 3: subscribe to `cua_global_status` (NOT single-run `cua_status`, which
         // emits NotFound when idle and can drop future active CUA runs).
         const [usageSub, backendSub, cuaSub] = await Promise.all([
-          client.subscribe(
-            { kind: 'usage_micro_card' },
-            {
-              onEvent: (payload) => {
-                if (payload.channel === 'usage_micro_card') {
-                  set({ usageMicroCard: payload.tick })
-                }
+          client
+            .subscribe(
+              { kind: 'usage_micro_card' },
+              {
+                onEvent: (payload) => {
+                  if (payload.channel === 'usage_micro_card') {
+                    set({ usageMicroCard: payload.tick })
+                  }
+                },
               },
-            },
-            { sinceSeq: null },
-          ),
-          client.subscribe(
-            { kind: 'backend_status' },
-            {
-              onEvent: (payload) => {
-                if (transportSessionEpoch !== epoch || get().client !== client) return
-                if (payload.channel === 'backend_updated') {
-                  let updatedBackends: AgentBackendStatus[] = []
-                  set((s) => {
-                    const idx = s.backends.findIndex((b) => b.backend_id === payload.backend.backend_id)
-                    const next = [...s.backends]
-                    if (idx >= 0) next[idx] = payload.backend
-                    else next.push(payload.backend)
-                    updatedBackends = next
-                    return { backends: next }
-                  })
-                  if (probeToastSettlementUntilMs > 0) {
-                    const hasLiveProbeToast = get().toasts.some(
-                      (t) => t.replaceKey === 'engines:probe-complete',
-                    )
-                    if (hasLiveProbeToast && Date.now() <= probeToastSettlementUntilMs) {
-                      const { text, tone, summary } = formatEngineProbeToast(updatedBackends)
-                      if (summary.probing === 0) {
+              { sinceSeq: null },
+            )
+            .catch(catchBootstrapNonFatal),
+          client
+            .subscribe(
+              { kind: 'backend_status' },
+              {
+                onEvent: (payload) => {
+                  if (transportSessionEpoch !== epoch || get().client !== client) return
+                  if (payload.channel === 'backend_updated') {
+                    let updatedBackends: AgentBackendStatus[] = []
+                    set((s) => {
+                      const idx = s.backends.findIndex((b) => b.backend_id === payload.backend.backend_id)
+                      const next = [...s.backends]
+                      if (idx >= 0) next[idx] = payload.backend
+                      else next.push(payload.backend)
+                      updatedBackends = next
+                      return { backends: next }
+                    })
+                    if (probeToastSettlementUntilMs > 0) {
+                      const hasLiveProbeToast = get().toasts.some(
+                        (t) => t.replaceKey === 'engines:probe-complete',
+                      )
+                      if (hasLiveProbeToast && Date.now() <= probeToastSettlementUntilMs) {
+                        const { text, tone, summary } = formatEngineProbeToast(updatedBackends)
+                        if (summary.probing === 0) {
+                          probeToastSettlementUntilMs = 0
+                        }
+                        get().pushToast({
+                          tone,
+                          text,
+                          replaceKey: 'engines:probe-complete',
+                        })
+                      } else {
                         probeToastSettlementUntilMs = 0
                       }
-                      get().pushToast({
-                        tone,
-                        text,
-                        replaceKey: 'engines:probe-complete',
-                      })
-                    } else {
-                      probeToastSettlementUntilMs = 0
                     }
                   }
-                }
+                },
               },
-            },
-            { sinceSeq: null },
-          ),
-          client.subscribe(
-            { kind: 'cua_global_status' },
-            {
-              onEvent: (payload) => {
-                if (payload.channel === 'cua_global_status') {
-                  applyCuaGlobalSnapshot(payload.snapshot)
-                } else if (payload.channel === 'cua_updated') {
-                  set({ cuaSnapshot: payload.snapshot })
-                }
+              { sinceSeq: null },
+            )
+            .catch(catchBootstrapNonFatal),
+          client
+            .subscribe(
+              { kind: 'cua_global_status' },
+              {
+                onEvent: (payload) => {
+                  if (payload.channel === 'cua_global_status') {
+                    applyCuaGlobalSnapshot(payload.snapshot)
+                  } else if (payload.channel === 'cua_updated') {
+                    set({ cuaSnapshot: payload.snapshot })
+                  }
+                },
+                onError: (error) => {
+                  // Idle `not_found` MUST NEVER terminate/unregister the global CUA subscription or
+                  // surface a false failure alert; keep the subscription alive for future active runs.
+                  if (error.code === 'not_found') return
+                  set({ cuaError: error })
+                },
               },
-              onError: (error) => {
-                // Idle `not_found` MUST NEVER terminate/unregister the global CUA subscription or
-                // surface a false failure alert; keep the subscription alive for future active runs.
-                if (error.code === 'not_found') return
-                set({ cuaError: error })
-              },
-            },
-            { sinceSeq: null },
-          ),
+              { sinceSeq: null },
+            )
+            .catch(catchBootstrapNonFatal),
         ])
-        subRegistry.global = [usageSub, backendSub, cuaSub]
+        subRegistry.global = [usageSub, backendSub, cuaSub].filter(
+          (sub): sub is StreamSubscriptionHandle => sub !== null,
+        )
 
         // Subscribe optional Wave 3 real-time streams (quota_windows, keep_awake, service_events) non-fatally.
         const w3Subs = await Promise.all([
@@ -1408,12 +1422,6 @@ export const useAppStore = create<AppState>((set, get) => {
           if (sub) subRegistry.global.push(sub)
         }
 
-        let firstHydrateErr: ProtocolError | null = null
-        const catchBootstrapQuery = (err: unknown): null => {
-          if (!firstHydrateErr) firstHydrateErr = normalizeProtocolError(err)
-          return null
-        }
-
         const [
           boundWsRes,
           sessRes,
@@ -1431,11 +1439,11 @@ export const useAppStore = create<AppState>((set, get) => {
           recoveryRes,
         ] = await Promise.all([
           client.query({ op: 'list_bound_workspaces' }).catch(() => null),
-          client.query({ op: 'list_sessions', search: null, limit: 100 }).catch(catchBootstrapQuery),
-          client.query({ op: 'list_bots' }).catch(catchBootstrapQuery),
-          client.query({ op: 'list_groups' }).catch(catchBootstrapQuery),
-          client.query({ op: 'list_fallback_chains' }).catch(catchBootstrapQuery),
-          client.query({ op: 'list_backends', kind_filter: null }).catch(catchBootstrapQuery),
+          client.query({ op: 'list_sessions', search: null, limit: 100 }).catch(catchBootstrapNonFatal),
+          client.query({ op: 'list_bots' }).catch(catchBootstrapNonFatal),
+          client.query({ op: 'list_groups' }).catch(catchBootstrapNonFatal),
+          client.query({ op: 'list_fallback_chains' }).catch(catchBootstrapNonFatal),
+          client.query({ op: 'list_backends', kind_filter: null }).catch(catchBootstrapNonFatal),
           client.query({ op: 'query_memories', scope: null, search: null, include_tombstoned: false }).catch(() => null),
           client
             .query({
@@ -1443,7 +1451,7 @@ export const useAppStore = create<AppState>((set, get) => {
               window: get().usageWindow,
               dimension: get().usageDimension,
             })
-            .catch(catchBootstrapQuery),
+            .catch(catchBootstrapNonFatal),
           client.query({ op: 'cua_global_snapshot' }).catch(() => null),
           client.query({ op: 'debug_log_status' }).catch(() => null),
           client.query({ op: 'list_mcp_servers', workspace_scope_id: null }).catch(() => null),
@@ -1452,30 +1460,30 @@ export const useAppStore = create<AppState>((set, get) => {
           client.query({ op: 'list_recovery_checkpoints', include_terminal: false }).catch(() => null),
         ])
 
-        const boundWorkspacesLoaded = Boolean(boundWsRes && boundWsRes.op === 'bound_workspaces')
+        const boundWorkspacesLoaded = Boolean(boundWsRes?.op === 'bound_workspaces')
         const boundWorkspaces =
-          boundWsRes && boundWsRes.op === 'bound_workspaces' ? dedupeBoundWorkspaces(boundWsRes.workspaces) : []
-        const sessions = sessRes && sessRes.op === 'session_list' ? sessRes.sessions : []
-        const bots = botsRes && botsRes.op === 'bot_list' ? botsRes.bots : []
-        const groups = groupsRes && groupsRes.op === 'group_list' ? groupsRes.groups : []
-        const fallbackChains = chainsRes && chainsRes.op === 'fallback_chain_list' ? chainsRes.chains : []
-        const backends = backendsRes && backendsRes.op === 'backend_list' ? backendsRes.backends : []
-        const memories = memRes && memRes.op === 'memory_list' ? memRes.entries : []
-        const usageReport = usageRes && usageRes.op === 'usage_report' ? usageRes.report : null
-        const debugLogStatus = debugRes && debugRes.op === 'debug_log_status' ? debugRes.status : null
-        const mcpServers = mcpRes && mcpRes.op === 'mcp_server_list' ? mcpRes.servers : []
-        const skillManifests = skillsRes && skillsRes.op === 'skill_catalog' ? skillsRes.manifests : []
-        const skillBindings = skillsRes && skillsRes.op === 'skill_catalog' ? skillsRes.bindings : []
+          boundWsRes?.op === 'bound_workspaces' ? dedupeBoundWorkspaces(boundWsRes.workspaces) : []
+        const sessionsLoaded = Boolean(sessRes?.op === 'session_list')
+        const sessions = sessRes?.op === 'session_list' ? sessRes.sessions : []
+        const bots = botsRes?.op === 'bot_list' ? botsRes.bots : []
+        const groups = groupsRes?.op === 'group_list' ? groupsRes.groups : []
+        const fallbackChains = chainsRes?.op === 'fallback_chain_list' ? chainsRes.chains : []
+        const backends = backendsRes?.op === 'backend_list' ? backendsRes.backends : []
+        const memories = memRes?.op === 'memory_list' ? memRes.entries : []
+        const usageReport = usageRes?.op === 'usage_report' ? usageRes.report : null
+        const debugLogStatus = debugRes?.op === 'debug_log_status' ? debugRes.status : null
+        const mcpServers = mcpRes?.op === 'mcp_server_list' ? mcpRes.servers : []
+        const skillManifests = skillsRes?.op === 'skill_catalog' ? skillsRes.manifests : []
+        const skillBindings = skillsRes?.op === 'skill_catalog' ? skillsRes.bindings : []
         const skillBindingsByBot: Record<string, SkillBindingSummary[]> = {}
         for (const binding of skillBindings) {
           if (binding.target.kind === 'bot') {
             ;(skillBindingsByBot[binding.target.bot_id] ??= []).push(binding)
           }
         }
-        const upgradeStatus = upgradeRes && upgradeRes.op === 'upgrade_status' ? upgradeRes.status : null
-        const recoveryQueue = recoveryRes && recoveryRes.op === 'recovery_checkpoint_list' ? recoveryRes.queue : null
-        const cuaGlobalSnapshot =
-          cuaGlobalRes && cuaGlobalRes.op === 'cua_global_snapshot' ? cuaGlobalRes.snapshot : null
+        const upgradeStatus = upgradeRes?.op === 'upgrade_status' ? upgradeRes.status : null
+        const recoveryQueue = recoveryRes?.op === 'recovery_checkpoint_list' ? recoveryRes.queue : null
+        const cuaGlobalSnapshot = cuaGlobalRes?.op === 'cua_global_snapshot' ? cuaGlobalRes.snapshot : null
         const initialCuaRun =
           cuaGlobalSnapshot && cuaGlobalSnapshot.active_run_count > 0
             ? cuaGlobalSnapshot.active_runs[0] ?? null
@@ -1519,7 +1527,7 @@ export const useAppStore = create<AppState>((set, get) => {
         const initialSessionId = sessions[0]?.session_id
         if (initialSessionId) {
           await get().selectSession(initialSessionId)
-        } else if (sessRes?.op === 'session_list') {
+        } else if (sessionsLoaded) {
           const preferredBot = pickPreferredDefaultBot(bots, fallbackChains, backends)
           const defaultTarget: SessionTarget = preferredBot
             ? { kind: 'direct_bot', bot_id: preferredBot.bot_id }
