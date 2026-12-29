@@ -61,6 +61,8 @@ export function SidebarSessionsList() {
   const downloadSessionMarkdown = useAppStore((s) => s.downloadSessionMarkdown)
   const deleteSession = useAppStore((s) => s.deleteSession)
   const activeRuns = useAppStore((s) => s.activeRuns)
+  const activeRunsSnapshotAtMs = useAppStore((s) => s.activeRunsSnapshotAtMs)
+  const liveTurns = useAppStore((s) => s.liveTurns)
   const jumpToActiveRun = useAppStore((s) => s.jumpToActiveRun)
   const stopActiveRun = useAppStore((s) => s.stopActiveRun)
 
@@ -82,6 +84,19 @@ export function SidebarSessionsList() {
     }
     return map
   }, [activeRuns])
+
+  const isSessionRunning = useCallback(
+    (sess: SessionSummary): boolean => {
+      if (activeRunsSnapshotAtMs !== null) {
+        return (
+          activeRunBySession.has(sess.session_id) ||
+          (sess.session_id === activeSessionId && Boolean(liveTurns[sess.session_id]))
+        )
+      }
+      return Boolean(sess.is_running) || activeRunBySession.has(sess.session_id)
+    },
+    [activeRunsSnapshotAtMs, activeRunBySession, activeSessionId, liveTurns],
+  )
 
   useEffect(() => {
     if (activeRuns.length === 0) return
@@ -186,7 +201,7 @@ export function SidebarSessionsList() {
       const singleBot: SessionSummary[] = []
       const instant: SessionSummary[] = []
       for (const s of list) {
-        if (s.is_running || activeRunBySession.has(s.session_id)) active.push(s)
+        if (isSessionRunning(s)) active.push(s)
         else if (s.is_instant) instant.push(s)
         else if (s.target.kind === 'group_chat') groupChats.push(s)
         else if (s.workspace.kind === 'unbound') instant.push(s)
@@ -214,19 +229,19 @@ export function SidebarSessionsList() {
       }
       return [...buckets.values()].map((b) => ({ ...b, items: sortPinnedRecent(b.items) }))
     }
-    const running = sortPinnedRecent(list.filter((s) => s.is_running || activeRunBySession.has(s.session_id)))
+    const running = sortPinnedRecent(list.filter((s) => isSessionRunning(s)))
     const pinned = sortPinnedRecent(
-      list.filter((s) => !s.is_running && !activeRunBySession.has(s.session_id) && (Boolean(s.pinned) || pinnedSet.has(s.session_id))),
+      list.filter((s) => !isSessionRunning(s) && (Boolean(s.pinned) || pinnedSet.has(s.session_id))),
     )
     const idle = sortPinnedRecent(
-      list.filter((s) => !s.is_running && !activeRunBySession.has(s.session_id) && !s.pinned && !pinnedSet.has(s.session_id)),
+      list.filter((s) => !isSessionRunning(s) && !s.pinned && !pinnedSet.has(s.session_id)),
     )
     return [
       { key: 'st:running', label: t('sessions.statusRunning'), items: running, collapsible: true },
       { key: 'st:pinned', label: t('sessions.groupPinned'), items: pinned, collapsible: true },
       { key: 'st:idle', label: t('sessions.statusIdle'), items: idle, collapsible: true },
     ].filter((g) => g.items.length > 0)
-  }, [filteredSessions, sessionSortMode, pinnedSet, sortPinnedRecent, projectDisplayNameByScope, activeRunBySession, t])
+  }, [filteredSessions, sessionSortMode, pinnedSet, sortPinnedRecent, projectDisplayNameByScope, isSessionRunning, t])
 
   const commitRename = async (sessionId: string) => {
     const trimmed = renameText.trim()
@@ -236,6 +251,7 @@ export function SidebarSessionsList() {
   }
 
   const renderSessionAvatar = (sess: SessionSummary) => {
+    const running = isSessionRunning(sess)
     if (sess.target.kind === 'group_chat') {
       const targetGroupId = sess.target.group_id
       const grp = groups.find((g) => g.group_id === targetGroupId)
@@ -247,7 +263,7 @@ export function SidebarSessionsList() {
           name: b.display_name,
           colorToken: b.color_token,
           customAvatar: resolveAvatar('bot', b.bot_id, b.avatar?.hash),
-          status: (sess.is_running ? 'working' : 'idle') as BotPresenceStatus,
+          status: (running ? 'working' : 'idle') as BotPresenceStatus,
         }))
       return (
         <GroupAvatar
@@ -256,7 +272,7 @@ export function SidebarSessionsList() {
           customAvatar={resolveAvatar('group', grp?.group_id, grp?.avatar?.hash)}
           variant="list"
           cutoutBg="page"
-          isStreaming={sess.is_running}
+          isStreaming={running}
         />
       )
     }
@@ -270,7 +286,7 @@ export function SidebarSessionsList() {
         name={displayBotName}
         colorToken={bot?.color_token}
         customAvatar={resolveAvatar('bot', bot?.bot_id, bot?.avatar?.hash)}
-        status={sess.is_running ? 'working' : 'idle'}
+        status={running ? 'working' : 'idle'}
         variant="list"
         cutoutBg="page"
       />
@@ -375,6 +391,7 @@ export function SidebarSessionsList() {
                         const isArchived = Boolean(sess.archived)
                         const isRenaming = renamingId === sess.session_id
                         const activeRun = activeRunBySession.get(sess.session_id) ?? null
+                        const isRunning = isSessionRunning(sess)
                         const confirmingStop = confirmStopSessionId === sess.session_id && Boolean(activeRun)
                         const runToolLabel = activeRun
                           ? activeRun.current_tool_name ?? t(`activeRuns.phase.${activeRun.phase}`)
@@ -559,7 +576,7 @@ export function SidebarSessionsList() {
                                     <button
                                       type="button"
                                       data-delete-session-btn={sess.session_id}
-                                      disabled={sess.is_running}
+                                      disabled={isRunning}
                                       aria-label={t('sessions.deletePermanently')}
                                       title={t('sessions.deletePermanently')}
                                       onClick={(e) => {
@@ -609,7 +626,7 @@ export function SidebarSessionsList() {
                               <ContextMenuSeparator />
                               <ContextMenuItem
                                 data-session-ctx-delete={sess.session_id}
-                                disabled={sess.is_running}
+                                disabled={isRunning}
                                 icon={<Trash2 className="size-3.5 text-red-ink" />}
                                 className="text-red-ink"
                                 onSelect={() => setDeleteTarget(sess)}

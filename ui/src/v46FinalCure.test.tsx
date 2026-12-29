@@ -21,6 +21,7 @@ import type {
   SessionId,
   SessionSummary,
   TimelineEntry,
+  TurnSummary,
   UnifiedThreadRow,
   WorkspaceScope,
 } from '@hexagon/protocol-ts'
@@ -35,6 +36,7 @@ import { BrowserCuaSidecar } from '@/components/views/BrowserCuaSidecar'
 import { VisualOverlayCanvas } from '@/components/browser/VisualOverlayCanvas'
 import { CssLiveTweakDrawer } from '@/components/browser/CssLiveTweakDrawer'
 import { UnifiedThreadsView } from '@/components/views/UnifiedThreadsView'
+import { SidebarSessionsList } from '@/components/shell/SidebarSessionsList'
 import { BranchWorktreePopover } from '@/components/views/BranchWorktreePopover'
 import { GroupDetailPanel } from '@/components/bots/GroupDetailPanel'
 import { ComposerMentionPopover } from '@/components/chat/ChatComposerOverlays'
@@ -647,35 +649,43 @@ describe('INV-V46-UI-04..05: Git branch localization & UnifiedThreads 0-Tab focu
         active_epoch_no: 1,
       },
     ]
-    const selectSpy = vi.spyOn(useAppStore.getState(), 'selectSession').mockResolvedValue()
-    const client = createMockClient({
-      query: async (req): Promise<QueryResponse> => {
-        if (req.op === 'list_unified_threads') {
-          return { op: 'unified_thread_list', rows, next_cursor: null, has_more: false }
-        }
-        return { op: 'session_draft', draft: null }
-      },
-    })
-    await useAppStore.getState().setClient(client)
-    useAppStore.setState({
-      unifiedThreadsOpen: true,
-      boundWorkspaces: [{ kind: 'directory', scope_id: 'ws-alpha', dir_hash: VALID_SHA, display_name: 'alpha' }],
-    })
-    await mountNode(<UnifiedThreadsView />)
-    await flushMicrotasks()
+    const origSelectSession = useAppStore.getState().selectSession
+    const selectSpy = vi.fn<typeof origSelectSession>(async () => {})
+    useAppStore.setState({ selectSession: selectSpy })
+    try {
+      const client = createMockClient({
+        query: async (req): Promise<QueryResponse> => {
+          if (req.op === 'list_unified_threads') {
+            return { op: 'unified_thread_list', rows, next_cursor: null, has_more: false }
+          }
+          return { op: 'session_draft', draft: null }
+        },
+      })
+      await useAppStore.getState().setClient(client)
+      useAppStore.setState({
+        unifiedThreadsOpen: true,
+        boundWorkspaces: [{ kind: 'directory', scope_id: 'ws-alpha', dir_hash: VALID_SHA, display_name: 'alpha' }],
+      })
+      await mountNode(<UnifiedThreadsView />)
+      await flushMicrotasks()
 
-    const listbox = document.querySelector<HTMLElement>('[data-unified-threads-listbox]')!
-    expect(listbox).not.toBeNull()
-    listbox.focus()
-    await act(async () => {
-      listbox.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }))
-    })
-    const secondRow = document.querySelector<HTMLButtonElement>('[data-unified-thread-row="thread-2"]')!
-    expect(document.activeElement).toBe(secondRow)
-    await act(async () => {
-      secondRow.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
-    })
-    expect(selectSpy).toHaveBeenCalledWith('thread-2')
+      const listbox = document.querySelector<HTMLElement>('[data-unified-threads-listbox]')!
+      expect(listbox).not.toBeNull()
+      listbox.focus()
+      await act(async () => {
+        listbox.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }))
+      })
+      const secondRow = document.querySelector<HTMLButtonElement>('[data-unified-thread-row="thread-2"]')!
+      expect(document.activeElement).toBe(secondRow)
+      await act(async () => {
+        secondRow.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+      })
+      expect(selectSpy).toHaveBeenCalledWith('thread-2')
+    } finally {
+      await act(async () => {
+        useAppStore.setState({ selectSession: origSelectSession })
+      })
+    }
   })
 })
 
@@ -1177,5 +1187,461 @@ describe('INV-V46-UI-06..09: Unified avatars, zero-jargon localization, P0-3 pat
         }
       }
     }
+  })
+})
+
+describe('INV-V46-IDLE-01..03: Idle background is_running reconciliation & compositor-only hx-ring-breathe', () => {
+  const makeActiveTurn = (turnId: string, startedAtMs: number): TurnSummary => ({
+    turn_id: turnId,
+    bot_id: 'bot-v46',
+    attempt_epoch: 1,
+    backend_id: 'codex-cli',
+    model_id: 'gpt-5',
+    state: 'streaming',
+    started_at_ms: startedAtMs,
+    finished_at_ms: null,
+  })
+
+  it('INV-V46-IDLE-01: long chat + 2 queued items + Cmd+N switch + background drain + ActiveRunsChanged([]) + UnifiedThreadsView leaves 0 stale running flags and 0 infinite animation nodes', async () => {
+    const s0 = 'sess-v46-idle-01-s0'
+    const s1 = 'sess-v46-idle-01-s1'
+    const sent: Array<{ session_id: string; text: string }> = []
+    let s0RunningOnDaemon = true
+    let s0ActiveTurns: TurnSummary[] = [makeActiveTurn('turn-0', 1_700_000_001_000)]
+    let s0UpdatedAtMs = 1_700_000_001_500
+    let s0HeadSeq = 20
+
+    const longEntries: TimelineEntry[] = Array.from({ length: 12 }, (_, idx) => ({
+      session_id: s0,
+      seq: idx + 1,
+      timestamp_ms: 1_700_000_000_000 + idx * 100,
+      kind:
+        idx % 2 === 0
+          ? { kind: 'user_message' as const, text: `Long chat prompt ${idx + 1}`, attachments: [], mentions: [] }
+          : {
+              kind: 'assistant_message' as const,
+              bot_id: 'bot-v46',
+              turn_id: `turn-hist-${idx}`,
+              attempt_epoch: 1,
+              backend_id: 'codex-cli',
+              model_id: 'gpt-5',
+              text: `Long chat reply ${idx + 1}`,
+              tool_receipts: [],
+            },
+    }))
+
+    const client = createMockClient({
+      query: async (req): Promise<QueryResponse> => {
+        if (req.op === 'load_session') {
+          if (req.session_id === s0) {
+            return {
+              op: 'session_loaded',
+              snapshot: makeSnapshot(s0, {
+                head_seq: s0HeadSeq,
+                entries: longEntries,
+                summary: makeSummary(s0, {
+                  title: 'Long Chat S0',
+                  is_running: s0RunningOnDaemon,
+                  updated_at_ms: s0UpdatedAtMs,
+                }),
+                active_turns: s0ActiveTurns,
+              }),
+            }
+          }
+          return {
+            op: 'session_loaded',
+            snapshot: makeSnapshot(s1, {
+              head_seq: 1,
+              summary: makeSummary(s1, { title: 'Fresh Chat S1', is_running: false, updated_at_ms: 1_700_000_002_000 }),
+            }),
+          }
+        }
+        if (req.op === 'list_unified_threads') {
+          return {
+            op: 'unified_thread_list',
+            rows: [
+              {
+                session_id: s0,
+                title: 'Long Chat S0',
+                status_facet: 'idle',
+                workspace_scope_id: null,
+                backend_id: 'codex-cli',
+                updated_at_ms: s0UpdatedAtMs,
+                has_needs_you: false,
+                has_verify_alert: false,
+                active_epoch_no: 1,
+              },
+              {
+                session_id: s1,
+                title: 'Fresh Chat S1',
+                status_facet: 'idle',
+                workspace_scope_id: null,
+                backend_id: 'codex-cli',
+                updated_at_ms: 1_700_000_002_000,
+                has_needs_you: false,
+                has_verify_alert: false,
+                active_epoch_no: 1,
+              },
+            ],
+            next_cursor: null,
+            has_more: false,
+          }
+        }
+        return { op: 'session_draft', draft: null }
+      },
+      command: async (req): Promise<CommandResponse> => {
+        if (req.op === 'send_message') {
+          const turnNum = sent.length + 1
+          const turnId = `turn-q-${turnNum}`
+          sent.push({ session_id: req.session_id, text: req.text })
+          s0HeadSeq += 2
+          s0RunningOnDaemon = true
+          s0UpdatedAtMs = 1_700_000_005_000 + turnNum * 2_000
+          s0ActiveTurns = [makeActiveTurn(turnId, s0UpdatedAtMs)]
+          return {
+            op: 'message_accepted',
+            session_id: req.session_id,
+            user_entry_seq: s0HeadSeq - 1,
+            dispatched_turn_ids: [turnId],
+          }
+        }
+        if (req.op === 'save_session_draft') {
+          return {
+            op: 'session_draft_saved',
+            session_id: req.session_id,
+            updated_at_ms: 1_700_000_002_000,
+            attachment_count: 0,
+            revision: 1,
+          }
+        }
+        throw new ProtocolErrorException({
+          code: 'unsupported',
+          message: `Unsupported command ${req.op}`,
+          retryable: false,
+          recovery_action: { kind: 'none' },
+        })
+      },
+    })
+
+    await act(async () => {
+      await useAppStore.getState().setClient(client)
+      useAppStore.setState({
+        activeView: 'chat',
+        activeSessionId: s0,
+        sessions: [
+          makeSummary(s0, { title: 'Long Chat S0', is_running: true, updated_at_ms: s0UpdatedAtMs }),
+          makeSummary(s1, { title: 'Fresh Chat S1', is_running: false, updated_at_ms: 1_700_000_002_000 }),
+        ],
+        snapshots: {
+          [s0]: makeSnapshot(s0, {
+            head_seq: s0HeadSeq,
+            entries: longEntries,
+            summary: makeSummary(s0, { title: 'Long Chat S0', is_running: true, updated_at_ms: s0UpdatedAtMs }),
+            active_turns: s0ActiveTurns,
+          }),
+          [s1]: makeSnapshot(s1, {
+            summary: makeSummary(s1, { title: 'Fresh Chat S1', is_running: false, updated_at_ms: 1_700_000_002_000 }),
+          }),
+        },
+        queuedMessagesBySession: {
+          [s0]: [
+            { id: 'q-idle-1', sessionId: s0, text: 'Queued item #1', mentions: [], createdAtMs: 1 },
+            { id: 'q-idle-2', sessionId: s0, text: 'Queued item #2', mentions: [], createdAtMs: 2 },
+          ],
+        },
+      })
+      useAppStore.getState().applyStreamDelta({
+        kind: 'turn_started',
+        session_id: s0,
+        turn_id: 'turn-0',
+        bot_id: 'bot-v46',
+        attempt_epoch: 1,
+        seq: 1,
+        backend_id: 'codex-cli',
+        model_id: 'gpt-5',
+        timestamp_ms: 1_700_000_001_000,
+      })
+    })
+
+    const el = await mountNode(
+      <div>
+        <SidebarSessionsList />
+        <UnifiedThreadsView />
+      </div>,
+    )
+    await flushMicrotasks()
+
+    // Cmd+N switch away to S1: clears liveTurns[S0], retains sessions[S0].is_running === true for auto-drain
+    await act(async () => {
+      await useAppStore.getState().selectSession(s1)
+    })
+    await flushMicrotasks()
+    expect(useAppStore.getState().activeSessionId).toBe(s1)
+    expect(useAppStore.getState().liveTurns[s0]).toBeUndefined()
+    expect(useAppStore.getState().sessions.find((s) => s.session_id === s0)?.is_running).toBe(true)
+
+    // Turn-0 finishes -> ActiveRunsChanged([turn-0]) -> [] -> background auto-drain sends #1
+    await act(async () => {
+      useAppStore.getState().applyActiveRunsChanged(
+        [
+          {
+            session_id: s0,
+            session_title: 'Long Chat S0',
+            turn_id: 'turn-0',
+            bot_id: 'bot-v46',
+            started_at_ms: 1_700_000_001_000,
+            updated_at_ms: 1_700_000_001_500,
+            current_tool_name: null,
+            phase: 'streaming',
+          },
+        ],
+        1_700_000_003_000,
+      )
+      s0RunningOnDaemon = false
+      s0ActiveTurns = []
+      useAppStore.getState().applyActiveRunsChanged([], 1_700_000_004_000)
+    })
+    await flushMicrotasks()
+    expect(sent).toEqual([{ session_id: s0, text: 'Queued item #1' }])
+
+    // #1 runs and finishes -> background auto-drain sends #2 (emptying queue)
+    await act(async () => {
+      useAppStore.getState().applyActiveRunsChanged(
+        [
+          {
+            session_id: s0,
+            session_title: 'Long Chat S0',
+            turn_id: 'turn-q-1',
+            bot_id: 'bot-v46',
+            started_at_ms: 1_700_000_007_000,
+            updated_at_ms: 1_700_000_007_500,
+            current_tool_name: null,
+            phase: 'streaming',
+          },
+        ],
+        1_700_000_007_500,
+      )
+      s0RunningOnDaemon = false
+      s0ActiveTurns = []
+      useAppStore.getState().applyActiveRunsChanged([], 1_700_000_008_000)
+    })
+    await flushMicrotasks()
+    expect(sent).toEqual([
+      { session_id: s0, text: 'Queued item #1' },
+      { session_id: s0, text: 'Queued item #2' },
+    ])
+    expect(useAppStore.getState().queuedMessagesBySession[s0] ?? []).toHaveLength(0)
+
+    // #2 finishes in background -> authoritative ActiveRunsChanged([]) arrives with empty queue
+    await act(async () => {
+      useAppStore.getState().applyActiveRunsChanged(
+        [
+          {
+            session_id: s0,
+            session_title: 'Long Chat S0',
+            turn_id: 'turn-q-2',
+            bot_id: 'bot-v46',
+            started_at_ms: 1_700_000_009_000,
+            updated_at_ms: 1_700_000_009_500,
+            current_tool_name: null,
+            phase: 'streaming',
+          },
+        ],
+        1_700_000_009_500,
+      )
+      s0RunningOnDaemon = false
+      s0ActiveTurns = []
+      useAppStore.getState().applyActiveRunsChanged([], 1_700_000_010_000)
+    })
+    await flushMicrotasks()
+
+    // Open UnifiedThreadsView (with SidebarSessionsList still mounted underneath)
+    await act(async () => {
+      useAppStore.setState({ unifiedThreadsOpen: true })
+    })
+    await flushMicrotasks()
+
+    expect(document.querySelector('[data-unified-threads-listbox]')).not.toBeNull()
+    expect(useAppStore.getState().sessions.find((s) => s.session_id === s0)?.is_running).toBe(false)
+    expect(useAppStore.getState().snapshots[s0]?.summary.is_running).toBe(false)
+    expect(useAppStore.getState().snapshots[s0]?.active_turns).toEqual([])
+
+    const deleteBtn = el.querySelector<HTMLButtonElement>(`[data-delete-session-btn="${s0}"]`)
+    expect(deleteBtn).not.toBeNull()
+    expect(deleteBtn?.disabled).toBe(false)
+
+    const infiniteAnimSelector =
+      '.hx-avatar-working-ring, .animate-hx-pulse, .animate-hx-spin, .animate-hx-skl, .animate-hx-px'
+    expect(document.querySelectorAll(infiniteAnimSelector)).toHaveLength(0)
+  })
+
+  it('INV-V46-IDLE-02: single background turn without queue completes cleanly and stale post-sendMessage snapshot cannot resurrect is_running', async () => {
+    const s0 = 'sess-v46-idle-02-s0'
+    const s1 = 'sess-v46-idle-02-s1'
+    let resolveStaleSnap: ((res: QueryResponse) => void) | null = null
+    let loadCallCount = 0
+
+    const client = createMockClient({
+      query: async (req): Promise<QueryResponse> => {
+        if (req.op === 'load_session') {
+          if (req.session_id === s0) {
+            loadCallCount += 1
+            if (loadCallCount === 1) {
+              return await new Promise<QueryResponse>((resolve) => {
+                resolveStaleSnap = resolve
+              })
+            }
+          }
+          return {
+            op: 'session_loaded',
+            snapshot: makeSnapshot(req.session_id, {
+              summary: makeSummary(req.session_id, { is_running: false, updated_at_ms: 1_700_000_002_000 }),
+            }),
+          }
+        }
+        return { op: 'session_draft', draft: null }
+      },
+      command: async (req): Promise<CommandResponse> => {
+        if (req.op === 'send_message') {
+          return {
+            op: 'message_accepted',
+            session_id: req.session_id,
+            user_entry_seq: 5,
+            dispatched_turn_ids: ['turn-bg-stale'],
+          }
+        }
+        if (req.op === 'save_session_draft') {
+          return {
+            op: 'session_draft_saved',
+            session_id: req.session_id,
+            updated_at_ms: 1_700_000_002_000,
+            attachment_count: 0,
+            revision: 1,
+          }
+        }
+        throw new ProtocolErrorException({
+          code: 'unsupported',
+          message: `Unsupported command ${req.op}`,
+          retryable: false,
+          recovery_action: { kind: 'none' },
+        })
+      },
+    })
+
+    await act(async () => {
+      await useAppStore.getState().setClient(client)
+      useAppStore.setState({
+        activeView: 'chat',
+        activeSessionId: s0,
+        sessions: [
+          makeSummary(s0, { title: 'Single Turn S0', is_running: true, updated_at_ms: 1_700_000_001_000 }),
+          makeSummary(s1, { title: 'Other S1', is_running: false, updated_at_ms: 1_700_000_002_000 }),
+        ],
+        snapshots: {
+          [s0]: makeSnapshot(s0, {
+            summary: makeSummary(s0, { title: 'Single Turn S0', is_running: true, updated_at_ms: 1_700_000_001_000 }),
+            active_turns: [makeActiveTurn('turn-single', 1_700_000_001_000)],
+          }),
+          [s1]: makeSnapshot(s1, {
+            summary: makeSummary(s1, { title: 'Other S1', is_running: false, updated_at_ms: 1_700_000_002_000 }),
+          }),
+        },
+        queuedMessagesBySession: {},
+      })
+    })
+
+    const el = await mountNode(<SidebarSessionsList />)
+    await flushMicrotasks()
+
+    // Switch to S1 while S0 is running in background (no queue)
+    await act(async () => {
+      await useAppStore.getState().selectSession(s1)
+    })
+    await flushMicrotasks()
+    expect(useAppStore.getState().activeSessionId).toBe(s1)
+
+    // Single turn finishes in background -> ActiveRunsChanged([])
+    await act(async () => {
+      useAppStore.getState().applyActiveRunsChanged(
+        [
+          {
+            session_id: s0,
+            session_title: 'Single Turn S0',
+            turn_id: 'turn-single',
+            bot_id: 'bot-v46',
+            started_at_ms: 1_700_000_001_000,
+            updated_at_ms: 1_700_000_001_500,
+            current_tool_name: null,
+            phase: 'streaming',
+          },
+        ],
+        1_700_000_005_000,
+      )
+      useAppStore.getState().applyActiveRunsChanged([], 1_700_000_006_000)
+    })
+    await flushMicrotasks()
+
+    expect(useAppStore.getState().sessions.find((s) => s.session_id === s0)?.is_running).toBe(false)
+    expect(useAppStore.getState().snapshots[s0]?.summary.is_running).toBe(false)
+    expect(useAppStore.getState().snapshots[s0]?.active_turns).toEqual([])
+    const s0Row = el.querySelector(`[data-session-item="${s0}"]`)
+    expect(s0Row?.querySelector('[data-slot="bot-avatar-presence"]')?.getAttribute('data-presence')).toBe('idle')
+
+    // Stale post-sendMessage background snapshot arrives AFTER newer ActiveRunsChanged([]) -> must NOT resurrect is_running
+    let sendPromise!: Promise<boolean>
+    await act(async () => {
+      sendPromise = useAppStore.getState().sendMessage(s0, 'background prompt', [], { isolateComposer: true })
+    })
+    await flushMicrotasks()
+
+    await act(async () => {
+      useAppStore.getState().applyActiveRunsChanged([], 1_700_000_020_000)
+      resolveStaleSnap?.({
+        op: 'session_loaded',
+        snapshot: makeSnapshot(s0, {
+          head_seq: 6,
+          summary: makeSummary(s0, {
+            title: 'Single Turn S0',
+            is_running: true,
+            updated_at_ms: 1_700_000_015_000,
+          }),
+          active_turns: [makeActiveTurn('turn-bg-stale', 1_700_000_015_000)],
+        }),
+      })
+      await sendPromise
+    })
+    await flushMicrotasks()
+
+    expect(useAppStore.getState().sessions.find((s) => s.session_id === s0)?.is_running).toBe(false)
+    expect(useAppStore.getState().snapshots[s0]?.summary.is_running).toBe(false)
+    expect(useAppStore.getState().snapshots[s0]?.active_turns).toEqual([])
+    expect(
+      el.querySelector(`[data-session-item="${s0}"] [data-slot="bot-avatar-presence"]`)?.getAttribute('data-presence'),
+    ).toBe('idle')
+    expect(el.querySelector('.hx-avatar-working-ring')).toBeNull()
+  })
+
+  it('INV-V46-IDLE-03: index.css keeps @keyframes hx-ring-breathe strictly compositor-only (opacity/transform) with static box-shadow on .hx-avatar-working-ring', async () => {
+    const modName = ['node', 'fs'].join(':')
+    const fsMod = (await import(/* @vite-ignore */ modName)) as {
+      readFileSync: (p: string, enc: string) => string
+    }
+    const css = fsMod.readFileSync('src/index.css', 'utf8')
+
+    const keyframeMatch = css.match(/@keyframes\s+hx-ring-breathe\s*\{([\s\S]*?)\n\}/)
+    expect(keyframeMatch).not.toBeNull()
+    const keyframeBody = keyframeMatch![1]
+
+    const propMatches = [...keyframeBody.matchAll(/([a-z-]+)\s*:/gi)].map((m) => m[1].toLowerCase())
+    expect(propMatches.length).toBeGreaterThan(0)
+    for (const prop of propMatches) {
+      expect(['opacity', 'transform'], `Non-compositor property "${prop}" in @keyframes hx-ring-breathe`).toContain(prop)
+    }
+    expect(keyframeBody).not.toMatch(/\b(box-shadow|background|border)\b/i)
+
+    const ringRuleMatch = css.match(/\.hx-avatar-working-ring\s*\{([^}]*)\}/)
+    expect(ringRuleMatch).not.toBeNull()
+    expect(ringRuleMatch![1]).toMatch(/box-shadow\s*:\s*0\s+0\s+0\s+1\.5px\s+var\(--accent\)/)
+    expect(ringRuleMatch![1]).toMatch(/animation\s*:[^;]*hx-ring-breathe/)
   })
 })
