@@ -3,10 +3,15 @@ use super::{approval_parse::Operation, *};
 use crate::transport::wire::turns::approval as ledger;
 use ToolApprovalResolution as Res;
 use agent::live::{NativeAuthority, NativeCall, NativeReceipt};
+use approval_parse::{MAX_CMD, MAX_PAYLOAD};
+use hex_core::PrivacyShield as Shield;
 use hex_core::{
     SessionPermissionMode as Mode, ToolPermissionVerdict as Verdict, ToolRiskClass as Risk,
 };
 use serde_json::Value;
+use std::path::PathBuf;
+use tools::{shell_lex, shell_risk};
+use w3_work::files::Root;
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Policy {
@@ -100,26 +105,22 @@ pub(super) fn policy(db: &Connection, lane: &Lane) -> Result<Policy> {
         .all(|s| s.permission_profile == slot.permission_profile);
     require(ok)?;
     use ToolPermissionProfile::{Custom, StandardWorkspace};
-    let capability = match bot.tool_permissions {
-        StandardWorkspace
-        | Custom {
-            allow_write: true, ..
-        } => match slot.permission_profile.as_deref() {
-            None | Some("full_autonomy") => Mode::FullAutonomy,
-            Some("workspace_auto" | "standard_workspace") => Mode::WorkspaceAuto,
-            Some("controlled_approval") => Mode::ControlledApproval,
-            _ => Mode::ReadOnlyPlan,
-        },
+    let (write, allow_shell) = match bot.tool_permissions {
+        StandardWorkspace => (true, true),
+        Custom {
+            allow_write,
+            allow_shell,
+            ..
+        } => (allow_write, allow_shell),
+        _ => (false, false),
+    };
+    let capability = match slot.permission_profile.as_deref() {
+        _ if !write => Mode::ReadOnlyPlan,
+        None | Some("full_autonomy") => Mode::FullAutonomy,
+        Some("workspace_auto" | "standard_workspace") => Mode::WorkspaceAuto,
+        Some("controlled_approval") => Mode::ControlledApproval,
         _ => Mode::ReadOnlyPlan,
     };
-    let allow_shell = matches!(
-        bot.tool_permissions,
-        StandardWorkspace
-            | Custom {
-                allow_shell: true,
-                ..
-            }
-    );
     let org = ledger::level(settings::load(db)?.default_autonomy_tier);
     Ok(Policy {
         requested: ledger::to_core_mode(session.permission_mode),
@@ -131,6 +132,7 @@ pub(super) fn policy(db: &Connection, lane: &Lane) -> Result<Policy> {
     })
 }
 
+#[cfg(test)]
 fn inspect_write(
     red: &core::SecretRedactor,
     path: &str,
@@ -159,7 +161,7 @@ impl tools::ToolExecCtx<'_> {
         cmd: &str,
         cwd: Option<&str>,
     ) -> bool {
-        approval_parse::recheck_direct_command(cmd, cwd, self.root).is_ok()
+        recheck_direct_command(cmd, cwd, self.root).is_ok()
     }
 }
 
@@ -174,6 +176,50 @@ pub(super) struct Approved {
 }
 
 impl NativeRun {
+    pub(super) fn operation(&self, request: &Value) -> Result<Operation> {
+        let mcp = [&request["tool_name"], &request["toolCall"]["name"]]
+            .iter()
+            .any(|v| v.as_str().is_some_and(|s| s.starts_with("mcp__")));
+        if mcp || self.root.is_none() {
+            require(self.binding.ade.as_ref().is_some_and(|(p, h)| {
+                crate::mcp::ade_server::is_verified_session_control_launcher(p, h)
+            }))?;
+        }
+        let Some(root) = &self.root else {
+            return approval_parse::parse_unbound_session_control_mcp(request, &self.redactor)?
+                .ok_or(Error::Denied);
+        };
+        // A pinned inference lease also launches via direct_local_login. Its peer may
+        // perform a reviewed file edit, never a shell command or an opaque mutation.
+        let direct = self.route.live_probe().is_some_and(|p| p.direct());
+        let file = request["item"]["type"] == "fileChange"
+            || matches!(
+                request["tool_name"].as_str(),
+                Some("Read" | "Write" | "Edit")
+            )
+            || request["toolCall"]["kind"] == "edit";
+        let native =
+            direct || file && self.channel.direct_home().is_some() && self.channel.current();
+        let ctx = action_intent::ParseCtx {
+            root,
+            red: &self.redactor,
+            linked_roots: &self.binding.linked_roots,
+            shell: direct && self.policy.allow_shell,
+            skill: direct
+                && matches!(
+                    self.binding.mode(),
+                    Mode::ControlledApproval | Mode::WorkspaceAuto
+                ),
+        };
+        require(native || request["toolCall"]["kind"] == "read")?;
+        let op = ctx.parse(request, native)?;
+        match &op {
+            Operation::Read(_) | Operation::DirectWrite(_, _, false) => {}
+            _ => require(direct)?,
+        }
+        Ok(op)
+    }
+
     fn check_hook(
         &self,
         op: &Operation,
@@ -184,7 +230,7 @@ impl NativeRun {
             return Ok((None, false));
         }
         let (tool, paths) = match op {
-            Operation::Write(path, ..) => ("native_write", std::slice::from_ref(path)),
+            Operation::UnknownMutating(paths, ..) => ("native_unknown", paths.as_slice()),
             Operation::DirectWrite(paths, ..) => ("native_write", paths.as_slice()),
             Operation::DirectCommand(..) => ("native_command", &[][..]),
             Operation::Read(paths) => ("native_read", paths.as_slice()),
@@ -274,62 +320,11 @@ impl NativeRun {
         request: &Value,
     ) -> Result<agent::live::NativeDecision> {
         use agent::live::AcpRejectionReason::*;
-        if self.root.is_none() {
-            let ade_verified = self.binding.ade.as_ref().is_some_and(|(p, h)| {
-                crate::mcp::ade_server::is_verified_session_control_launcher(p, h)
-            });
-            if ade_verified
-                && let Some(op @ Operation::Read(_)) =
-                    approval_parse::parse_unbound_session_control_mcp(request, &self.redactor)?
-            {
-                self.current()?;
-                require(
-                    self.active.load(Ordering::Acquire)
-                        && call.binding == self.binding
-                        && call.turn == 1
-                        && call.risk == Risk::ReadOnlyProbe,
-                )?;
-                let expires = self
-                    .binding
-                    .expires
-                    .min(Instant::now() + Duration::from_secs(300));
-                let Ok((hook, _)) = self.check_hook(&op, request) else {
-                    return Ok(Err(PolicyDenied {
-                        reason: "Hook denied the request",
-                    }));
-                };
-                let mut pending = self.pending.lock().map_err(|_| Error::Stopped)?;
-                require(pending.is_none() && Instant::now() < expires)?;
-                *pending = Some(Approved {
-                    hook,
-                    call: call.clone(),
-                    authority: NativeAuthority::Policy,
-                    expires,
-                    operation: op,
-                    result_key: extract_direct_effect_key(request),
-                    settled_receipt: None,
-                });
-                return Ok(Ok(NativeReceipt {
-                    call: call.clone(),
-                    authority: NativeAuthority::Policy,
-                    expires,
-                }));
-            }
-        }
-        let root = self.root.as_ref().ok_or(Error::Denied)?;
         self.current()?;
         require(
             self.active.load(Ordering::Acquire) && call.binding == self.binding && call.turn == 1,
         )?;
-        let direct = self.route.live_probe().is_some_and(|p| p.direct());
-        let op = Operation::parse_bound(
-            request,
-            root,
-            &self.redactor,
-            direct,
-            self.policy.allow_shell,
-            Some(&self.binding),
-        )?;
+        let op = self.operation(request)?;
         require(call.risk == op.risk())?;
         let Ok((hook, ask)) = self.check_hook(&op, request) else {
             return Ok(Err(PolicyDenied {
@@ -347,23 +342,15 @@ impl NativeRun {
         let clip = |s: &str| s[..s.floor_char_boundary(512.min(s.len()))].to_owned();
         let spec = match &op {
             Operation::Read(_) => None,
-            Operation::Write(path, text, before) => {
-                require(eff != Mode::ReadOnlyPlan)?;
-                inspect_write(&self.redactor, path, text, before.as_deref())?;
-                let b = before.as_deref().unwrap_or("new");
-                let sha = w3_work::files::sha(text);
-                let t = format!("{path} {b} → {sha} [{call_id}/{}]", self.binding.generation);
-                require(!tools::is_protected_workspace_metadata_path(path))?;
-                let bucket = before.is_none().then_some(
-                    tools::approval_broker::SessionGrantBucket::WorkspaceWriteNonDestructive,
-                );
+            Operation::UnknownMutating(_, preview, ..) => {
+                require(eff != Mode::ReadOnlyPlan && self.policy.allow_shell)?;
                 Some((
-                    "native_write",
-                    t,
-                    base_h,
+                    "native_unknown",
+                    preview.clone(),
                     true,
-                    "Native workspace edit",
-                    bucket,
+                    true,
+                    "Unknown native action",
+                    None,
                 ))
             }
             Operation::DirectWrite(paths, summary, destructive) => {
@@ -386,8 +373,13 @@ impl NativeRun {
                     "{summary} [{call_id}/{}]",
                     self.binding.generation
                 ));
-                let bucket = (!skill
-                    && !*destructive
+                // A leased peer may replace existing content only with a fresh human receipt.
+                let overwrite = *destructive
+                    || request["tool_name"] == "Edit"
+                        && !self.route.live_probe().is_some_and(|p| p.direct());
+                let bucket = (paths.len() == 1
+                    && !skill
+                    && !overwrite
                     && !paths.iter().any(|p| std::path::Path::new(p).is_absolute()))
                 .then_some(
                     tools::approval_broker::SessionGrantBucket::WorkspaceWriteNonDestructive,
@@ -395,7 +387,7 @@ impl NativeRun {
                 Some((
                     "native_write",
                     t,
-                    skill || base_h || *destructive,
+                    skill || base_h || overwrite,
                     true,
                     "Native workspace edit",
                     bucket,
@@ -405,7 +397,8 @@ impl NativeRun {
                 require(eff != Mode::ReadOnlyPlan && self.policy.allow_shell)?;
                 let high = *risk == Risk::DestructiveMutation || *hook;
                 let bucket = tools::is_safe_workspace_shell_for_bucket(
-                    root,
+                    self.root.as_ref().ok_or(Error::Denied)?,
+                    &self.binding.linked_roots,
                     &[],
                     eff,
                     cmd,
@@ -415,22 +408,28 @@ impl NativeRun {
                     false,
                 )
                 .then_some(tools::approval_broker::SessionGrantBucket::WorkspaceSafeCommand);
+                let scoped = self.binding.protocol == NativeProtocol::CodexAppServer
+                    && eff == Mode::WorkspaceAuto
+                    && !ask
+                    && !high
+                    && bucket.is_some()
+                    && call.verdict == Verdict::RequireScopedApproval;
+                if scoped {
+                    authority = NativeAuthority::Scoped;
+                }
                 Some((
                     "native_command",
-                    clip(display_cmd),
-                    base_h || high,
+                    display_cmd.clone(),
+                    !scoped && (base_h || high || bucket.is_none()),
                     high,
                     "Native workspace command",
                     bucket,
                 ))
             }
         };
-        let is_direct_async = matches!(
-            &op,
-            Operation::DirectWrite(..) | Operation::DirectCommand(..)
-        );
         let mut settled_receipt = None;
         if let Some((tool_name, target, human, high_severity, note, bucket)) = spec {
+            let root = self.root.as_ref().ok_or(Error::Denied)?;
             let bucket = if ask { None } else { bucket };
             let reused_grant = if human && let Some(bucket) = bucket {
                 let (sid, bid, scope, generation, tier) = (
@@ -563,21 +562,19 @@ impl NativeRun {
                     authority = NativeAuthority::Human;
                 }
             }
-            if is_direct_async || matches!(op, Operation::Write(..)) {
-                settled_receipt = Some((
-                    extract_direct_effect_key(request),
-                    ToolReceiptSummary {
-                        call_id,
-                        tool_name: tool_name.to_owned(),
-                        tier: ToolExecutionTier::WriteOrCommandCard,
-                        status: ToolExecutionStatus::Committed,
-                        summary: format!("{tool_name} approved"),
-                        digest: None,
-                        affected_target: Some(target),
-                        payload: approval_payload,
-                    },
-                ));
-            }
+            settled_receipt = Some((
+                extract_direct_effect_key(request),
+                ToolReceiptSummary {
+                    call_id,
+                    tool_name: tool_name.to_owned(),
+                    tier: ToolExecutionTier::WriteOrCommandCard,
+                    status: ToolExecutionStatus::Committed,
+                    summary: format!("{tool_name} approved"),
+                    digest: None,
+                    affected_target: Some(target),
+                    payload: approval_payload,
+                },
+            ));
         }
         self.current()?;
         let mut pending = self.pending.lock().map_err(|_| Error::Stopped)?;
@@ -616,7 +613,7 @@ impl NativeRun {
     }
 
     pub(super) fn commit_operation(&self, receipt: NativeReceipt) -> Result<()> {
-        let mut app = self
+        let app = self
             .pending
             .lock()
             .map_err(|_| Error::Stopped)?
@@ -637,23 +634,23 @@ impl NativeRun {
             return self.await_result(app.result_key, app.call.digest.to_hex(), app.hook);
         }
         let root = self.root.as_ref().ok_or(Error::Denied)?;
-        let managed = matches!(app.operation, Operation::Write(..));
         if let Operation::Read(paths) = &app.operation {
             for p in paths {
-                approval_parse::bound_path(
-                    p,
-                    root,
-                    &self.binding.linked_roots,
-                    false,
-                    true,
-                    false,
-                )?;
+                bound_path(p, root, &self.binding.linked_roots, false, true, false)?;
             }
         } else {
+            // Only a matching, unsealed commit template may enter the in-flight queue.
+            let (key, receipt) = app.settled_receipt.as_ref().ok_or(Error::Denied)?;
+            require(
+                receipt.status == ToolExecutionStatus::Committed
+                    && receipt.digest.is_none()
+                    && receipt.call_id == app.call.digest.to_hex()
+                    && *key == app.result_key,
+            )?;
             self.installation.recheck()?;
             let scm = matches!(
                 app.operation,
-                Operation::Write(..) | Operation::DirectWrite(..)
+                Operation::UnknownMutating(..) | Operation::DirectWrite(..)
             );
             let _guard = scm
                 .then(|| {
@@ -674,15 +671,9 @@ impl NativeRun {
             let channel = self.channel.clone();
             let providers = self.rt.providers.clone();
             let route = self.route.clone();
-            let is_direct_async = matches!(
-                app.operation,
-                Operation::DirectWrite(..) | Operation::DirectCommand(..)
-            );
             let links = self.binding.linked_roots.clone();
             let human = app.authority == NativeAuthority::Human;
             let op = app.operation;
-            let started = Arc::new(AtomicBool::new(false));
-            let executing = started.clone();
             let result = self.rt.store.db.write(move |db| {
                 claim.check(db)?;
                 root.check(db)?;
@@ -694,76 +685,659 @@ impl NativeRun {
                     && inst.current_identity()
                     && Instant::now() < app.expires;
                 require(live)?;
+                require(
+                    p2::native_roots(
+                        db,
+                        &SessionSummary::get(db, &lane.active.session_id)?,
+                        Some(root.path()),
+                    )? == links,
+                )?;
+                if let Operation::UnknownMutating(_, _, command, cwd) = &op {
+                    require(human && cur.allow_shell)?;
+                    if let Some(command) = command {
+                        recheck_direct_command_inner(command, cwd.as_deref(), &root, &links)?;
+                    } else if let Some(dir) = cwd {
+                        check_cwd_path(dir, &root, &links, true)?;
+                    }
+                }
                 match op {
                     Operation::Read(_) => Ok(()),
-                    Operation::Write(path, text, before) => {
-                        tools::check_ancestors_and_file(&root.shield()?, &path, false)
-                            .map_err(|_| Error::Denied)?;
-                        let mut old = before.map(|sha| root.lock(&path, &sha)).transpose()?;
-                        if let Some(lock) = old.as_mut() {
-                            root.prepare(&path, &text, lock)?;
-                        }
-                        executing.store(true, Ordering::Release);
-                        root.replace(&path, &text, old.as_mut())
-                    }
-                    Operation::DirectWrite(paths, ..) => {
-                        require(
-                            p2::native_roots(
-                                db,
-                                &SessionSummary::get(db, &lane.active.session_id)?,
-                                Some(root.path()),
-                            )? == links,
-                        )?;
+                    Operation::UnknownMutating(paths, ..) | Operation::DirectWrite(paths, ..) => {
                         for p in &paths {
-                            approval_parse::bound_path(p, &root, &links, true, false, human)?;
+                            bound_path(p, &root, &links, true, false, human)?;
                         }
                         Ok(())
                     }
                     Operation::DirectCommand(raw_cmd, _, cwd, ..) => {
                         require(cur.allow_shell)?;
-                        approval_parse::recheck_direct_command_inner(
-                            &raw_cmd,
-                            cwd.as_deref(),
-                            &root,
-                            &links,
-                        )
-                        .map(drop)
+                        recheck_direct_command_inner(&raw_cmd, cwd.as_deref(), &root, &links)
+                            .map(drop)
                     }
                 }
             });
-            if started.load(Ordering::Acquire) {
-                self.run_post_hook(app.hook.as_ref(), result.is_err())?;
-            }
-            if managed && let Some((_, mut receipt)) = app.settled_receipt.take() {
-                receipt.digest = (result.is_ok()
-                    && receipt.status == ToolExecutionStatus::Committed)
-                    .then(|| "settled".into());
-                if result.is_err() {
-                    receipt.status = ToolExecutionStatus::Failed;
-                    receipt.summary = "Native tool failed".into();
-                }
-                let turn = self.lane.active.turn_id.clone();
-                self.rt
-                    .store
-                    .db
-                    .write(move |db| Active::get(db, &turn)?.publish_tool(db, receipt, None))?;
-                self.rt.changes.notify();
-            }
             result?;
-            if is_direct_async {
-                self.effect_dispatched.store(true, Ordering::Release);
-                if let Some(entry) = app.settled_receipt
-                    && let Ok(mut queue) = self.in_flight_receipts.lock()
-                {
-                    queue.push_back(entry);
-                }
+            self.effect_dispatched.store(true, Ordering::Release);
+            if let Some(entry) = app.settled_receipt {
+                self.in_flight_receipts
+                    .lock()
+                    .map_err(|_| Error::Stopped)?
+                    .push_back(entry);
             }
         }
-        if !managed {
-            self.await_result(app.result_key, app.call.digest.to_hex(), app.hook)?;
-        }
+        self.await_result(app.result_key, app.call.digest.to_hex(), app.hook)?;
         self.negotiated(true).map_err(|_| Error::Stale)
     }
+}
+
+#[cfg(test)]
+pub(super) fn recheck_read_paths(ps: &[String], root: &Root) -> Result<()> {
+    ps.iter()
+        .try_for_each(|p| require(validate_read_path(p, root, false)?.as_ref() == Some(p)))
+}
+pub(super) fn recheck_direct_paths(
+    paths: &[String],
+    root: &Root,
+    base: &Path,
+    links: &[agent::live::LinkedNativeRoot],
+    write: bool,
+) -> Result<()> {
+    for path in paths {
+        require(!path.is_empty())?;
+        let target = base.join(path);
+        let raw = target.to_str().ok_or(Error::Denied)?;
+        require(!tools::is_protected_workspace_metadata_path(raw))?;
+        bound_path(raw, root, links, write, !write, false)?;
+    }
+    Ok(())
+}
+pub(super) fn unwrap_heredoc(cmd: &str) -> Result<(String, Vec<(String, String)>)> {
+    require(cmd.len() <= MAX_CMD + MAX_PAYLOAD && !cmd.contains('\0'))?;
+    let u = shell_lex::unwrap_single_login_shell(cmd);
+    let inner = u.as_str().ok_or(Error::Denied)?;
+    let (hdr, docs) = shell_lex::strip_quoted_heredocs(inner).ok_or(Error::Denied)?;
+    let body_bytes: usize = docs.iter().map(|(_, b)| b.len()).sum();
+    require(hdr.len() <= MAX_CMD && body_bytes <= MAX_PAYLOAD)?;
+    Ok((hdr, docs))
+}
+pub(super) fn recheck_direct_command(cmd: &str, cwd: Option<&str>, root: &Root) -> Result<()> {
+    recheck_direct_command_inner(cmd, cwd, root, &[]).map(|_| ())
+}
+fn audit_read_repo(dir: &Path, owner: &Path) -> Result<()> {
+    let repo = dir
+        .ancestors()
+        .take_while(|p| p.starts_with(owner))
+        .find(|p| p.join(".git").symlink_metadata().is_ok())
+        .ok_or(Error::Denied)?;
+    crate::scm::audit_wt_git_config(repo)?;
+    Ok(())
+}
+
+// Re-quote static words so the shared extractor sees exactly one command at a time.
+fn inspection_paths(seg: &shell_lex::StaticBucketCommand) -> Option<Vec<String>> {
+    if !seg.env_assigns.is_empty() || !seg.redirects.is_empty() {
+        return None;
+    }
+    if seg.command.rsplit('/').next() == Some("git") {
+        // Directory changes are validated separately for exact status/diff probes.
+        if !matches!(seg.command.as_str(), "git" | "/usr/bin/git")
+            || !matches!(
+                seg.args.first().map(String::as_str),
+                Some("status" | "diff")
+            )
+            || seg.args.iter().skip(1).any(|arg| {
+                arg.starts_with('-')
+                    && !matches!(
+                        arg.as_str(),
+                        "--" | "--stat" | "--short" | "-s" | "--name-only" | "--cached"
+                    )
+            })
+        {
+            return None;
+        }
+    }
+    // tree accepts an attached output filename as well as a separate -o argument.
+    if seg.command.rsplit('/').next() == Some("tree")
+        && seg
+            .args
+            .iter()
+            .any(|a| a.starts_with('-') && !a.starts_with("--") && a.contains('o'))
+    {
+        return None;
+    }
+    let mut line = String::new();
+    for word in std::iter::once(&seg.command).chain(&seg.args) {
+        if word.contains('\'') {
+            return None;
+        }
+        line.push_str(" '");
+        line.push_str(word);
+        line.push('\'');
+    }
+    shell_risk::extract_readonly_inspection_paths(&line)
+}
+
+impl action_intent::ParseCtx<'_> {
+    pub(super) fn command(
+        &self,
+        cmd: &str,
+        cwd: Option<&str>,
+        codex: Option<(&Value, &Value)>,
+    ) -> Result<Operation> {
+        use action_intent::array;
+        let (hdr, docs) = unwrap_heredoc(cmd)?;
+        require(!hdr.trim().is_empty())?;
+        let git = NativeBinding::status_probe(&hdr);
+        let skill = shell_risk::workspace_skill_reader(&hdr);
+        let links = self.linked_roots;
+        let root = self.root;
+        if git || codex.is_some() {
+            let (base, owner, _) = check_cwd_path(cwd.unwrap_or("."), root, links, false)?;
+            let mut targets = std::collections::BTreeSet::new();
+            let mut readonly = docs.is_empty() && !hdr.contains(['<', '>']);
+            if let Some((item, params)) = codex {
+                readonly &= NativeBinding::readonly_actions(params, item);
+                for source in [item, params] {
+                    for a in array(&source["commandActions"])? {
+                        if let Some(command) = a.get("command").filter(|s| !s.is_null()) {
+                            valid(
+                                command == cmd || command == &hdr || command == &source["command"],
+                            )?;
+                        }
+                        if !a["path"].is_null() && a["path"] != "" {
+                            targets.insert(a["path"].as_str().ok_or(Error::Invalid)?.to_owned());
+                        }
+                    }
+                }
+            }
+            if git && docs.is_empty() {
+                let mut args = hdr.split_ascii_whitespace().skip(1);
+                let dir = if args.next() == Some("-C") {
+                    args.next().ok_or(Error::Invalid)?
+                } else {
+                    "."
+                };
+                let target = base.join(dir);
+                let (dir, owner, _) =
+                    check_cwd_path(target.to_str().ok_or(Error::Denied)?, root, links, false)?;
+                audit_read_repo(&dir, &owner)?;
+                targets.insert(dir.to_string_lossy().into_owned());
+            } else if docs.is_empty() {
+                let segments = shell_lex::lex_static_bucket_tokens(&hdr).unwrap_or_default();
+                readonly &= !segments.is_empty();
+                let mut simple = true;
+                for seg in segments {
+                    let Some(args) = inspection_paths(&seg) else {
+                        readonly = false;
+                        continue;
+                    };
+                    if matches!(seg.command.as_str(), "git" | "/usr/bin/git") {
+                        audit_read_repo(&base, &owner)?;
+                    }
+                    // For ordinary reads every operand is a validated path or a plain word.
+                    // Re-run the general scanner for expressions and option payloads.
+                    simple &= seg.args.iter().all(|a| {
+                        args.contains(a)
+                            || a.bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+                    });
+                    targets.extend(args);
+                }
+                if readonly && !skill {
+                    require(
+                        !shell_risk::has_sensitive_shell(&hdr)
+                            && !shell_risk::has_sensitive_shell(cmd),
+                    )?;
+                    if !simple {
+                        recheck_direct_command_inner(cmd, cwd, root, links)?;
+                    }
+                }
+            }
+            require(targets.len() <= 64)?;
+            let mut paths = Vec::new();
+            for arg in targets {
+                require(
+                    !arg.is_empty()
+                        && !arg.starts_with('~')
+                        && !arg.contains('\\')
+                        && !env_path(&arg),
+                )?;
+                let target = base.join(arg);
+                let raw = target.to_str().ok_or(Error::Denied)?;
+                paths.extend(bound_path(raw, root, links, false, true, false)?);
+            }
+            if readonly {
+                let protected = paths
+                    .iter()
+                    .any(|p| tools::is_protected_workspace_metadata_path(p));
+                require(if skill { paths.len() == 1 } else { !protected })?;
+                return Ok(Operation::Read(paths));
+            }
+        }
+        require(self.shell && !skill)?;
+        let risky = recheck_direct_command_inner(cmd, cwd, self.root, self.linked_roots)
+            .map_err(|_| Error::Public(ErrorCode::PolicyHardRefusal, "CommandPolicyDenied"))?;
+        let risk = if risky {
+            Risk::DestructiveMutation
+        } else {
+            shell_risk::classify_shell_risk(&hdr).max(Risk::CommandExec)
+        };
+        let hook = shell_risk::is_push_or_setup_hook(&hdr);
+        Ok(Operation::DirectCommand(
+            cmd.into(),
+            hdr,
+            cwd.map(str::to_owned),
+            risk,
+            hook,
+        ))
+    }
+}
+
+pub(super) fn recheck_direct_command_inner(
+    cmd: &str,
+    cwd: Option<&str>,
+    root: &Root,
+    links: &[agent::live::LinkedNativeRoot],
+) -> Result<bool> {
+    use shell_lex::ShellTokenKind::{Arg, Command};
+    let (hdr, docs) = unwrap_heredoc(cmd)?;
+    let segments = if !docs.is_empty() {
+        vec![]
+    } else {
+        shell_lex::lex_static_bucket_tokens(&hdr).unwrap_or_default()
+    };
+    let mut reads = segments.iter().map(|s| inspection_paths(s).is_some());
+    let write = segments.is_empty() || hdr.contains(['<', '>']) || !reads.clone().all(|r| r);
+    let (mut base, mut canon, mut sh) = check_cwd_path(cwd.unwrap_or("."), root, links, write)?;
+    let (mut py, mut scan_buf) = (false, String::new());
+    if !docs.is_empty() {
+        let ds: Vec<&str> = docs.iter().map(|(d, _)| d.as_str()).collect();
+        let p: shell_lex::HeredocPlan =
+            shell_lex::validate_heredoc_write_sinks(&hdr, &ds).ok_or(Error::Denied)?;
+        recheck_direct_paths(&p.write_targets, root, &base, links, true)?;
+        recheck_direct_paths(&p.read_paths, root, &base, links, false)?;
+        (scan_buf, py) = (p.scan_header, p.has_inline_verifier);
+    }
+    let mut scan = if docs.is_empty() {
+        hdr.as_str()
+    } else {
+        &scan_buf
+    };
+    let sens = shell_risk::has_sensitive_shell;
+    require(!sens(&hdr) && (!docs.is_empty() || !sens(cmd)))?;
+    // Only a leading static cd followed by && gives the next command a known directory.
+    if let Some(first) = segments.first().filter(|s| s.command == "cd") {
+        let [dir] = first.args.as_slice() else {
+            return Err(Error::Denied);
+        };
+        require(
+            !dir.is_empty()
+                && !dir.starts_with(['-', '~'])
+                && first.env_assigns.is_empty()
+                && first.redirects.is_empty(),
+        )?;
+        let dir = base.join(dir);
+        (base, canon, sh) = check_cwd_path(dir.to_str().ok_or(Error::Denied)?, root, links, true)?;
+        if segments.len() == 1 {
+            return Ok(false);
+        }
+        let (head, tail) = scan.split_once("&&").ok_or(Error::Denied)?;
+        require(shell_lex::lex_static_bucket_tokens(head).as_deref() == Some(&segments[..1]))?;
+        require(!tail.contains([';', '\n']) && !tail.contains("||"))?;
+        scan = tail;
+        let _ = reads.next();
+    }
+    // Validate literal data at its argument position. Never exempt a matching
+    // filename or redirect elsewhere in the pipeline.
+    let commands = shell_lex::split_shell_commands(scan).ok_or(Error::Denied)?;
+    let mut literals = std::collections::HashMap::new();
+    for (_, words) in &commands {
+        let Some((_, program)) = words.iter().find(|(k, _)| *k == Command) else {
+            continue;
+        };
+        let args: Vec<_> = words
+            .iter()
+            .filter(|(k, _)| *k == Arg)
+            .map(|(_, s)| s.as_str())
+            .collect();
+        let bin = program.rsplit('/').next().ok_or(Error::Denied)?;
+        match bin {
+            "python3" if py && args == ["-c"] => continue, // verifier body was validated by the heredoc plan
+            "python" | "python3" => require(!args.iter().any(|a| a.starts_with("-c")))?,
+            "node" | "perl" => require(
+                !args
+                    .iter()
+                    .any(|a| a.starts_with("-e") || a.starts_with("--eval")),
+            )?,
+            "sed" if !shell_risk::is_safe_ro_sed_args(&args) => {
+                let tokens = shell_lex::lex_static_bucket_tokens(scan).ok_or(Error::Denied)?;
+                let [seg] = tokens.as_slice() else {
+                    return Err(Error::Denied);
+                };
+                require(
+                    seg.command == "sed" && seg.env_assigns.is_empty() && seg.redirects.is_empty(),
+                )?;
+                let [opts @ .., file] = seg.args.as_slice() else {
+                    return Err(Error::Denied);
+                };
+                let opts = if opts.first().is_some_and(|s| s == "-E") {
+                    &opts[1..]
+                } else {
+                    opts
+                };
+                let [flag, backup, scripts @ ..] = opts else {
+                    return Err(Error::Denied);
+                };
+                require(
+                    flag == "-i"
+                        && backup.is_empty()
+                        && !scripts.is_empty()
+                        && !file.starts_with('-'),
+                )?;
+                for pair in scripts.chunks(2) {
+                    let expr = match pair {
+                        [expr] if scripts.len() == 1 => expr,
+                        [e, expr] if e == "-e" => expr,
+                        _ => return Err(Error::Denied),
+                    };
+                    require(
+                        !expr.chars().any(char::is_control)
+                            && !expr.contains(['\\', ';', '$', '\x60']),
+                    )?;
+                    let fields: Vec<_> = expr.split('/').collect();
+                    require(matches!(fields.as_slice(),
+                        ["s", old, _, "" | "g"] | ["", _, "s", old, _, "" | "g"] if !old.is_empty()))?;
+                }
+                recheck_direct_paths(std::slice::from_ref(file), root, &base, links, true)?;
+                return Ok(py);
+            }
+            _ => {}
+        }
+        let plain = |s: &str| {
+            !s.is_empty()
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+        };
+        let literal = match (program.as_str(), args.as_slice()) {
+            ("printf", [fmt, ..])
+                if *fmt == r"%s\n" || fmt.strip_suffix(r"=%s\n").is_some_and(plain) =>
+            {
+                Some(*fmt)
+            }
+            ("rg" | "grep", ["-q", url, file])
+                if !file.starts_with('-')
+                    && url
+                        .strip_prefix("http://")
+                        .or_else(|| url.strip_prefix("https://"))
+                        .is_some_and(|rest| rest.split(['/', '.']).all(plain)) =>
+            {
+                Some(*url)
+            }
+            _ => None,
+        };
+        if let Some(data) = literal {
+            *literals.entry(data).or_insert(0usize) += 1;
+        }
+    }
+    let mut normalized = std::borrow::Cow::Borrowed(scan);
+    let words = commands.iter().flat_map(|(_, words)| words);
+    for (data, count) in literals {
+        let uses = words
+            .clone()
+            .filter(|(_, word)| word.contains(data))
+            .count();
+        require(uses == count && scan.matches(data).count() == count)?;
+        normalized = normalized.replace(data, "literal").into();
+    }
+    let cands = shell_risk::expand_command_candidates(&normalized).ok_or(Error::Denied)?;
+    let mut readonly = false;
+    for (kind, candidate) in cands {
+        if kind == Command {
+            require(candidate != "cd")?;
+            readonly = reads.next().unwrap_or(false);
+        }
+        require(!env_path(&candidate))?;
+        let mapped = resolve_link(&candidate, links)?;
+        let candidate = mapped.to_str().ok_or(Error::Denied)?.to_owned();
+        if let Some(link) = links
+            .iter()
+            .find(|l| Path::new(&candidate).starts_with(&l.root))
+        {
+            require(!link.read_only || (kind == Arg && readonly))?;
+            check_link_path(Path::new(&candidate), link, kind == Arg, false)?;
+            continue;
+        }
+        let primary = (canon != root.path() && Path::new(&candidate).starts_with(root.path()))
+            .then(|| root_healthy(root))
+            .transpose()?;
+        let (canon, sh) = primary.as_ref().map_or((&canon, &sh), |(c, s)| (c, s));
+        require(tools::check_shell_candidate(
+            kind, &candidate, &base, canon, sh,
+        ))?;
+        let path: PathBuf = base.join(&candidate).components().collect();
+        if let Ok(rel) = path.strip_prefix(canon)
+            && !rel.as_os_str().is_empty()
+        {
+            let path =
+                super::super::validate_safe_rel_path(canon, rel.to_str().ok_or(Error::Denied)?)?;
+            use std::os::unix::fs::MetadataExt;
+            require(
+                !path
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.is_file() && m.nlink() > 1),
+            )?;
+        }
+    }
+    Ok(py)
+}
+
+fn workspace_alias<'a>(raw: &'a str, root: &Root) -> Result<std::borrow::Cow<'a, str>> {
+    let path = Path::new(raw);
+    if !path.is_absolute() || path.starts_with(root.path()) {
+        return Ok(raw.into());
+    }
+    require(
+        raw.len() <= 4096
+            && !raw.chars().any(char::is_control)
+            && !raw.split('/').any(|s| s == ".."),
+    )?;
+    let resolved = resolve_prefix(path, |p| p == root.path()).ok_or(Error::Denied)?;
+    Ok(resolved.to_str().ok_or(Error::Denied)?.to_owned().into())
+}
+
+// Only resolve aliases up to a pinned root. Keep the lexical suffix for symlink checks.
+fn resolve_prefix(path: &Path, owns: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    for prefix in path.ancestors() {
+        if let Ok(canon) = prefix.canonicalize()
+            && owns(&canon)
+        {
+            return Some(canon.join(path.strip_prefix(prefix).ok()?));
+        }
+    }
+    None
+}
+
+pub(super) fn check_cwd_path(
+    c: &str,
+    root: &Root,
+    links: &[agent::live::LinkedNativeRoot],
+    write: bool,
+) -> Result<(PathBuf, PathBuf, Shield)> {
+    let mapped = resolve_link(c, links)?;
+    let c = mapped.to_str().ok_or(Error::Denied)?;
+    let path = Path::new(c);
+    if let Some(link) = links.iter().find(|l| path.starts_with(&l.root)) {
+        root_healthy(root)?;
+        require(!write || !link.read_only)?;
+        let shield = check_link_path(path, link, true, false)?;
+        require(path.is_dir())?;
+        return Ok((path.to_owned(), link.root.clone(), shield));
+    }
+    let (canon, sh) = root_healthy(root)?;
+    if path == canon || c == "." {
+        return Ok((canon.clone(), canon, sh));
+    }
+    let base = validate_path(c, root, true, false, false)?
+        .map_or_else(|| canon.clone(), |p| canon.join(p));
+    require(base.is_dir())?;
+    Ok((base, canon, sh))
+}
+fn root_healthy(root: &Root) -> Result<(PathBuf, Shield)> {
+    let sh = root.shield()?;
+    let c = root.path().canonicalize().map_err(|_| Error::Denied)?;
+    require(!matches!(sh.state(), core::HexignoreState::Error { .. }) && c == root.path())?;
+    Ok((c, sh))
+}
+fn check_contained(joined: &Path, canon: &Path, sh: &Shield) -> Result<()> {
+    require(tools::path_contained(joined, canon, sh, true))
+}
+fn env_path(path: &str) -> bool {
+    path.split(['/', '\\', '=']).any(|part| {
+        part.get(..4)
+            .is_some_and(|p| p.eq_ignore_ascii_case(".env"))
+    })
+}
+
+fn check_link_path(
+    path: &Path,
+    link: &agent::live::LinkedNativeRoot,
+    dot: bool,
+    read: bool,
+) -> Result<Shield> {
+    use std::{
+        fs::File,
+        os::unix::fs::{MetadataExt, OpenOptionsExt},
+    };
+    let fd = File::options()
+        .read(true)
+        .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
+        .open(&link.root)?;
+    let m = fd.metadata()?;
+    require((m.dev(), m.ino()) == link.identity && link.root.canonicalize()? == link.root)?;
+    let shield = crate::p2::shield(&fd)?;
+    let rel = path
+        .strip_prefix(&link.root)
+        .map_err(|_| Error::Denied)?
+        .to_str()
+        .ok_or(Error::Denied)?;
+    if read && core::privacy_shield::is_safe_workspace_skill_path(rel, false) {
+        crate::skills::read_workspace_skill(&fd, &link.root, rel, &shield)?;
+    } else if rel.is_empty() {
+        require(dot)?;
+    } else {
+        require(!env_path(rel) && !tools::is_protected_workspace_metadata_path(rel))?;
+        let target = super::super::validate_safe_rel_path(&link.root, rel)?;
+        check_contained(&target, &link.root, &shield)?;
+        require(
+            !target
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file() && m.nlink() != 1),
+        )?;
+        tools::check_ancestors_and_file(&shield, rel, target.is_dir())
+            .map_err(|_| Error::Denied)?;
+    }
+    Ok(shield)
+}
+pub(super) fn bound_path(
+    raw: &str,
+    root: &Root,
+    links: &[agent::live::LinkedNativeRoot],
+    write: bool,
+    dot: bool,
+    skill: bool,
+) -> Result<Option<String>> {
+    require(
+        !raw.is_empty()
+            && raw.len() <= 4096
+            && !raw.chars().any(char::is_control)
+            && !raw.starts_with('~')
+            && !raw.contains(['$', '`']),
+    )?;
+    let mapped = resolve_link(raw, links)?;
+    let raw = mapped.to_str().ok_or(Error::Denied)?;
+    let path = Path::new(raw);
+    if let Some(link) = links.iter().find(|l| path.starts_with(&l.root)) {
+        require(!write || !link.read_only && !path.symlink_metadata().is_ok_and(|m| !m.is_file()))?;
+        check_link_path(path, link, dot && !write, !write)?;
+        return Ok(Some(raw.to_owned()));
+    }
+    validate_path(raw, root, dot, write, skill || !write)
+}
+
+#[cfg(test)]
+pub(super) fn validate_read_path(raw: &str, root: &Root, dot: bool) -> Result<Option<String>> {
+    bound_path(raw, root, &[], false, dot, false)
+}
+
+fn validate_path(
+    raw: &str,
+    root: &Root,
+    dot: bool,
+    write: bool,
+    skill: bool,
+) -> Result<Option<String>> {
+    use std::os::unix::fs::MetadataExt;
+    require(!raw.is_empty() && !raw.chars().any(char::is_control))?;
+    let mapped = workspace_alias(raw, root)?;
+    let raw = mapped.as_ref();
+    let (c, sh) = root_healthy(root)?;
+    if matches!(raw, "." | "./") || Path::new(raw) == c {
+        require(dot)?;
+        return Ok(None);
+    }
+    let t = dot.then(|| raw.strip_suffix('/')).flatten().unwrap_or(raw);
+    let rel = if Path::new(t).is_absolute() {
+        let s = Path::new(t).strip_prefix(&c).ok().and_then(Path::to_str);
+        s.ok_or(Error::Denied)?
+    } else {
+        require(!t.starts_with("../"))?;
+        t.strip_prefix("./").unwrap_or(t)
+    };
+    if skill && core::privacy_shield::is_safe_workspace_skill_path(rel, false) {
+        if write {
+            root.check_skill_target(rel)?;
+        } else {
+            root.read_skill(rel, &sh).map_err(|_| Error::Denied)?;
+        }
+        return Ok(Some(rel.to_owned()));
+    }
+    require(!tools::is_protected_workspace_metadata_path(rel))?;
+    let bad = rel.split('/').any(|s| s.is_empty() || s.starts_with('.'));
+    require(!rel.is_empty() && rel.len() <= 240 && !rel.chars().any(char::is_control) && !bad)?;
+    let j = super::super::validate_safe_rel_path(&c, rel)?;
+    if let Ok(meta) = j.symlink_metadata() {
+        require((!write || meta.is_file()) && (!meta.is_file() || meta.nlink() == 1))?;
+    }
+    check_contained(&j, &c, &sh)?;
+    tools::check_ancestors_and_file(&sh, rel, dot && j.is_dir()).map_err(|_| Error::Denied)?;
+    Ok(Some(rel.to_owned()))
+}
+
+fn resolve_link(raw: &str, links: &[agent::live::LinkedNativeRoot]) -> Result<PathBuf> {
+    if let Some((alias, tail)) = raw.split_once("://") {
+        let link = links
+            .iter()
+            .find(|l| l.alias == alias)
+            .ok_or(Error::Denied)?;
+        require(
+            !tail.is_empty()
+                && !tail.contains(['%', '\\'])
+                && tail.split('/').all(|part| !matches!(part, "" | "." | "..")),
+        )?;
+        return Ok(link.root.join(tail));
+    }
+    let path = Path::new(raw);
+    require(
+        !path
+            .components()
+            .any(|c| c == std::path::Component::ParentDir),
+    )?;
+    if path.is_absolute()
+        && !links.is_empty()
+        && let Some(mapped) = resolve_prefix(path, |p| links.iter().any(|l| l.root == p))
+    {
+        return Ok(mapped);
+    }
+    Ok(path.to_owned())
 }
 
 #[cfg(test)]
@@ -811,11 +1385,18 @@ mod tests {
         inspect_write(&g, "note", &old, None)?;
         root.replace("note", &old, None)?;
         let req = serde_json::json!({"tool_name":"Write","input":{"file_path":"note","content":"revised"}});
-        let Operation::Write(path, text, before) = Operation::parse(&req, &root, &g, false, false)?
+        let Operation::DirectWrite(paths, _, false) =
+            Operation::parse(&req, &root, &g, true, false)?
         else {
             return Err(Error::Invalid);
         };
-        let digest = before.ok_or(Error::Invalid)?;
+        assert_eq!(paths, ["note"]);
+        let path = paths[0].clone();
+        let text = req["input"]["content"]
+            .as_str()
+            .ok_or(Error::Invalid)?
+            .to_owned();
+        let digest = w3_work::files::sha(&root.text(&path)?);
         assert_eq!(digest, core::sha256(old.as_bytes()).to_hex());
         inspect_write(&g, &path, &text, Some(&digest))?;
         let mut lock = root.lock(&path, &digest)?;

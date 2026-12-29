@@ -405,7 +405,15 @@ pub(crate) struct NewHiringRecord {
 pub(crate) fn create_initial_session_tx(
     db: &Connection,
     rec: NewHiringRecord,
+    now_ms: u64,
 ) -> Result<hex_protocol::HiringSessionView> {
+    // Revalidate inside the writer transaction after the unlocked inference interval.
+    if super::active_after_sweep(db, now_ms)?
+        || rec.expires_at_ms.get() <= now_ms
+        || load_session(db, &rec.hiring_id)?.is_some()
+    {
+        return Err(super::active_session_conflict_error());
+    }
     let cand = super::HiringCandidateRow {
         candidate_id: rec.profile.candidate_id.clone(),
         hiring_id: rec.hiring_id.clone(),
@@ -483,6 +491,7 @@ fn v44_agy_offers_do_not_share_private_chains() -> Result<()> {
                     ts,
                     expires_at_ms: SafeU64::from_u32(1000),
                 },
+                ts.get(),
             )?;
             let (bot, _) = extend_offer_tx(
                 db,
@@ -511,6 +520,65 @@ fn v44_agy_offers_do_not_share_private_chains() -> Result<()> {
             assert!(!own.shared);
             assert!(owners.insert(own.chain_id));
         }
+        Ok(())
+    })
+}
+
+#[test]
+fn inv_v46_sec5_04_recheck_at_commit_and_preserve_terminal_rows() -> Result<()> {
+    let dir = tempfile::tempdir_in("/tmp")?;
+    let store = crate::store::Store::open(dir.path())?;
+    store.db.write(|db| {
+        let draft = |ts: u32| -> Result<NewHiringRecord> {
+            Ok(NewHiringRecord {
+                hiring_id: HiringId::new(Uuid::now_v7().to_string()),
+                role_intent: "Writer".into(),
+                workspace_scope_id: None,
+                target_group_id: None,
+                prestudy_status: hex_protocol::PreStudyStatus::NotStarted,
+                prestudy_summary: None,
+                prestudy_capsule: None,
+                profile: super::interview::local_candidate("Writer", None, 1, &[], None)?,
+                ts: SafeU64::from_u32(ts),
+                expires_at_ms: SafeU64::from_u32(ts + super::HIRING_SESSION_TTL_MS as u32),
+            })
+        };
+        let expires = 10 + super::HIRING_SESSION_TTL_MS;
+        let first = draft(10)?;
+        let late = draft(10)?;
+        let second = draft(11)?;
+        // Both requests passed preflight before either finished generating a candidate.
+        assert!(!super::active_after_sweep(db, 10)?);
+        assert!(!super::active_after_sweep(db, 11)?);
+        let winner = create_initial_session_tx(db, first, 12)?;
+        assert!(matches!(
+            create_initial_session_tx(db, second, expires - 1),
+            Err(Error::Rpc(ErrorCode::Conflict))
+        ));
+        let row = load_session(db, &winner.hiring_id)?.ok_or(Error::Invalid)?;
+        assert_eq!(super::to_session_view(db, &row)?, winner);
+        assert!(!super::active_after_sweep(db, expires)?);
+        assert!(load_session(db, &winner.hiring_id)?.is_none());
+        assert!(matches!(
+            create_initial_session_tx(db, late, expires),
+            Err(Error::Rpc(ErrorCode::Conflict))
+        ));
+        let next = expires as u32 + 1;
+        for terminal in ["offered", "rejected"] {
+            let view = create_initial_session_tx(db, draft(next)?, u64::from(next))?;
+            db.execute(
+                "UPDATE hiring_sessions SET state=? WHERE hiring_id=?",
+                params![terminal, view.hiring_id.as_str()],
+            )?;
+        }
+        let restart = u64::from(next) + super::HIRING_SESSION_TTL_MS;
+        super::recover_and_sweep(db, restart)?;
+        assert!(!super::active_after_sweep(db, restart)?);
+        let counts: (i64, i64) = db.query_row(
+            "SELECT (SELECT count(*) FROM hiring_sessions), (SELECT count(*) FROM hiring_candidates)",
+            [], |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(counts, (2, 2));
         Ok(())
     })
 }

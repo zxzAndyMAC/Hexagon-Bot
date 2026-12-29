@@ -18,8 +18,8 @@ static_assertions::assert_not_impl_any!(Snapshot: std::fmt::Debug, std::fmt::Dis
 static_assertions::assert_not_impl_any!(BrowserSession: std::fmt::Debug, std::fmt::Display, serde::Serialize, Clone);
 
 #[derive(Default)]
-struct Trace {
-    methods: Mutex<Vec<String>>,
+pub(super) struct Trace {
+    pub(super) methods: Mutex<Vec<String>>,
     next_tree_event: Mutex<Option<&'static str>>,
     closes: AtomicUsize,
     scroll: AtomicUsize,
@@ -27,7 +27,7 @@ struct Trace {
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
-enum Mode {
+pub(super) enum Mode {
     #[default]
     Normal,
     WrongReply,
@@ -86,7 +86,7 @@ fn launch(fake: Fake, gate: Arc<Gate>) -> Result<BrowserSession> {
     let link = Link::start(move |_| Ok(fake), filter(), Opening::new(&cancel), gate)?;
     BrowserSession::attach(link, id(1))
 }
-fn open(mode: Mode) -> Result<(BrowserSession, Arc<Trace>)> {
+pub(super) fn open(mode: Mode) -> Result<(BrowserSession, Arc<Trace>)> {
     let fake = Fake {
         mode,
         ..Fake::default()
@@ -2120,5 +2120,117 @@ fn public_proxy_rejects_non_public_mixed_and_control_targets()
     assert!(matches!(sentinel.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
     proxy.revoke();
     assert!(TcpStream::connect(("127.0.0.1", proxy.port())).is_err());
+    Ok(())
+}
+
+#[test]
+fn inv_d85_be_idle_and_command_wakeup() -> Result<()> {
+    use std::time::{Duration, Instant};
+    struct Idle(Arc<AtomicUsize>, Option<Value>);
+    impl CdpTransport for Idle {
+        fn waker(&self) -> Option<crate::transport::Wake> {
+            let worker = thread::current();
+            Some(Arc::new(move || worker.unpark()))
+        }
+        fn send(&mut self, packet: Value) -> Result<()> {
+            self.1 = Some(json!({"id":packet["id"],"result":{}}));
+            Ok(())
+        }
+        fn receive(&mut self) -> Result<Option<Value>> {
+            Ok(self.1.take())
+        }
+        fn receive_timeout(&mut self, limit: Option<Duration>) -> Result<Option<Value>> {
+            if self.1.is_none() {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                if let Some(t) = limit {
+                    thread::park_timeout(t)
+                } else {
+                    thread::park()
+                }
+            }
+            self.receive()
+        }
+        fn shutdown(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+    let count = Arc::<AtomicUsize>::default();
+    let calls = count.clone();
+    let mut link = Link::start(
+        move |_| Ok(Idle(calls, None)),
+        filter(),
+        Opening::new(&OpenCancel::default()),
+        Arc::default(),
+    )?;
+    link.ready()?;
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(count.load(Ordering::Acquire), 1);
+    let start = Instant::now();
+    link.call("Page.enable", json!({}), None)?;
+    link.close()?;
+    let _ = std::io::Write::write_fmt(
+        &mut std::io::stderr(),
+        format_args!("300ms idle=1 call and close {:?}\n", start.elapsed()),
+    );
+    assert!(start.elapsed() < Duration::from_millis(50));
+    let proxy = DevProxy::public(&[])?;
+    let start = Instant::now();
+    proxy.revoke();
+    let _ = std::io::Write::write_fmt(
+        &mut std::io::stderr(),
+        format_args!("proxy revoke {:?}\n", start.elapsed()),
+    );
+    assert!(proxy.is_revoked() && start.elapsed() < Duration::from_millis(50));
+    Ok(())
+}
+
+#[test]
+fn inv_v46_sec4b_first_navigation_sent_once() -> Result<()> {
+    let (mut session, trace) = open(Mode::Normal)?;
+    session.set_viewport(Viewport::default())?;
+    session.navigate("https://example.test/page")?;
+    let methods = trace.methods.lock().map_err(|_| Error::Protocol)?;
+    assert_eq!(methods.iter().filter(|s| *s == "Page.navigate").count(), 1);
+    Ok(())
+}
+
+#[test]
+fn inv_d85_injected_transport_parks_until_command_or_close() -> Result<()> {
+    use std::time::{Duration, Instant};
+    struct Pull(Arc<AtomicUsize>, Option<Value>);
+    impl DevCdpTransport for Pull {
+        fn send(&mut self, packet: Value) -> Result<()> {
+            self.1 = Some(json!({"id":packet["id"],"result":{}}));
+            Ok(())
+        }
+        fn receive(&mut self) -> Result<Option<Value>> {
+            self.0.fetch_add(1, Ordering::AcqRel);
+            Ok(self.1.take())
+        }
+        fn shutdown(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+    let calls = Arc::<AtomicUsize>::default();
+    let dev: Box<dyn DevCdpTransport> = Box::new(Pull(calls.clone(), None));
+    let mut link = Link::start(
+        move |_| Ok(dev),
+        filter(),
+        Opening::new(&OpenCancel::default()),
+        Arc::default(),
+    )?;
+    link.ready()?;
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(calls.load(Ordering::Acquire), 1);
+    let start = Instant::now();
+    link.call("Page.enable", json!({}), None)?;
+    assert!(start.elapsed() < Duration::from_millis(50));
+    thread::sleep(Duration::from_millis(50));
+    let idle = calls.load(Ordering::Acquire);
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(calls.load(Ordering::Acquire), idle);
+    let start = Instant::now();
+    link.close()?;
+    assert!(start.elapsed() < Duration::from_millis(50));
     Ok(())
 }

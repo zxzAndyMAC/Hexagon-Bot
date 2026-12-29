@@ -20,6 +20,7 @@ pub(super) struct Pool {
     session_guards: Arc<Mutex<HashMap<SessionId, crate::pty::proc_host::ManagedProcSessionGuard>>>,
 }
 struct Job {
+    pgid: i32,
     owner: Owner,
     input: Input,
     express: AtomicUsize,
@@ -49,6 +50,31 @@ impl Drop for Job {
     }
 }
 impl Pool {
+    fn active_session_identities(
+        &self,
+        app: Uuid,
+        sid: &SessionId,
+    ) -> Result<Vec<crate::pty::port_scan::OwnedProcessIdentity>> {
+        let jobs = self.jobs.lock().map_err(|_| Error::Stopped)?;
+        let mut active = Vec::new();
+        for (id, j) in jobs.iter() {
+            if j.owner.app == app
+                && j.owner.session.as_ref() == Some(sid)
+                && j.pgid > 1
+                && !j.stop.load(Ordering::Acquire)
+                && j.log.lock().map_err(|_| Error::Stopped)?.exit.is_none()
+            {
+                active.push(crate::pty::port_scan::OwnedProcessIdentity {
+                    proc_id: None,
+                    run_ref_id: id.as_str().to_owned(),
+                    pid: j.pgid as u32,
+                    pgid: j.pgid,
+                });
+            }
+        }
+        Ok(active)
+    }
+
     pub(super) fn reap_exited(&self) {
         if let Ok(mut jobs) = self.jobs.try_lock() {
             jobs.retain(|_, j| j.tail.is_some() || !j.log.lock().is_ok_and(|l| l.exit.is_some()));
@@ -584,6 +610,7 @@ impl Kernel {
                     title,
                     raw_ansi: true,
                 };
+                let pgid = terminal.owned_group();
                 let input = terminal.input()?;
                 let stop = Arc::new(AtomicBool::new(false));
                 let log = Arc::new(Mutex::new(Log {
@@ -618,6 +645,7 @@ impl Kernel {
                 jobs.insert(
                     id,
                     Arc::new(Job {
+                        pgid,
                         owner,
                         input,
                         express: AtomicUsize::new(0),
@@ -834,6 +862,7 @@ impl Kernel {
             title: Some(spec.title),
             raw_ansi: true,
         };
+        let pgid = terminal.owned_group();
         let input = terminal.input()?;
         let stop = Arc::new(AtomicBool::new(false));
         let log = Arc::new(Mutex::new(Log {
@@ -866,6 +895,7 @@ impl Kernel {
         jobs.insert(
             id,
             Arc::new(Job {
+                pgid,
                 owner,
                 input,
                 express: AtomicUsize::new(0),
@@ -1151,8 +1181,13 @@ impl Kernel {
                     let _ = SessionSummary::get(db, &sid_chk)?;
                     Ok(())
                 })?;
-                let ports =
-                    crate::pty::proc_host::ManagedProcHost::global().list_ports(&session_id)?;
+                let app = self.gate.application(s)?;
+                let extra = self
+                    .resources
+                    .terminals
+                    .active_session_identities(app, &session_id)?;
+                let ports = crate::pty::proc_host::ManagedProcHost::global()
+                    .list_ports_with_extra(&session_id, extra)?;
                 Ok(R::ManagedPortList {
                     session_id,
                     ports,

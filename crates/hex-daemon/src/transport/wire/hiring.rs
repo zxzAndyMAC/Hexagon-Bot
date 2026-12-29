@@ -47,18 +47,29 @@ pub(super) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
                 .as_ref()
                 .map(|ws| k.directory(ws))
                 .transpose()?;
+            // Commit expiry cleanup even if a different, live draft blocks this request.
+            if k.store
+                .db
+                .write(|db| hiring::active_after_sweep(db, now()?.get()))?
+            {
+                return Err(hiring::active_session_conflict_error());
+            }
             let (ts, hid, cancel) = (now()?, HiringId::new(fresh()), TurnCancel::default());
             let expires_at_ms = safe(ts.get().saturating_add(HIRING_SESSION_TTL_MS))?;
-            k.hiring.register_cancel(&hid, cancel.clone());
             let has_ws = !k.store.db.call(|db| workspace::list(db))?.is_empty();
-            let (status, summary, capsule) =
-                prestudy::resolve_for_session(auth.as_deref(), has_ws, &cancel)?;
-            let profile = gen_candidate(
-                k,
-                (&hid, &routes, 1, &role),
-                (capsule.as_deref(), &[], None),
-                preferred_backend_id.is_some(),
-            )?;
+            k.hiring.register_cancel(&hid, cancel.clone());
+            let prepared = prestudy::resolve_for_session(auth.as_deref(), has_ws, &cancel)
+                .and_then(|(status, summary, capsule)| {
+                    let profile = gen_candidate(
+                        k,
+                        (&hid, &routes, 1, &role),
+                        (capsule.as_deref(), &[], None),
+                        preferred_backend_id.is_some(),
+                    )?;
+                    Ok((status, summary, capsule, profile))
+                });
+            k.hiring.cancel_session(&hid);
+            let (status, summary, capsule, profile) = prepared?;
             let rec = offer::NewHiringRecord {
                 hiring_id: hid,
                 role_intent: role,
@@ -72,7 +83,7 @@ pub(super) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
                 expires_at_ms,
             };
             let view = k.store.db.write(move |db| {
-                let v = offer::create_initial_session_tx(db, rec)?;
+                let v = offer::create_initial_session_tx(db, rec, now()?.get())?;
                 emit_tx(db, &v.hiring_id, |h, seq| Ev::PreStudyFinished {
                     hiring_id: h,
                     seq,
@@ -315,10 +326,17 @@ pub(super) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
         } => {
             let (ts, h_c) = (now()?, hiring_id.clone());
             cancel_active(k, &h_c);
-            let fallback_route = k
+            let fallback_route = if fallback_chain_id.is_some() {
+                None
+            } else if let Some(r) = k
                 .providers
                 .pick_internal_route(None, turns::providers::InternalRoutePolicy::HttpOnly)
-                .map(|r| (r.id.clone(), resolve_offer_model(k, &r)));
+            {
+                Some((r.id.clone(), resolve_offer_model(k, &r)))
+            } else {
+                // Match OfferConfirmCard without invoking a foreground route.
+                k.backends(false)?.into_iter().find_map(offline_offer_route)
+            };
             let input = offer::ExtendOfferInput {
                 command_id,
                 hiring_id,
@@ -451,6 +469,33 @@ fn pick_routes(k: &Kernel, pref: Option<&BackendId>) -> Result<Vec<Arc<turns::pr
         return Err(http_required());
     }
     Ok(routes)
+}
+
+fn offline_offer_route(b: AgentBackendStatus) -> Option<(BackendId, String)> {
+    use BackendDispatchReadiness as D;
+    let ready = match b.dispatch_readiness {
+        Some(D::ReadyDirect | D::ReadyRelay) => true,
+        None | Some(D::NeedsDirectOrRelay) => b.ui_status.primary == BackendUiPrimaryState::Ready,
+        _ => false,
+    };
+    if !ready
+        || matches!(
+            b.backend_id.as_str().to_ascii_lowercase().as_str(),
+            "offline-demo" | "offline/backup" | "demo"
+        )
+    {
+        return None;
+    }
+    let model = b
+        .available_models
+        .iter()
+        .chain(b.model_descriptors.iter().map(|d| &d.id))
+        .map(|m| m.trim())
+        .find(|m| {
+            let lower = m.to_ascii_lowercase();
+            !lower.is_empty() && lower != "default" && !lower.starts_with("demo-")
+        })?;
+    Some((b.backend_id, model.to_owned()))
 }
 
 fn resolve_offer_model(k: &Kernel, r: &turns::providers::Route) -> String {

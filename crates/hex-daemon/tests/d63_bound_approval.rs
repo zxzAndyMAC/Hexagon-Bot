@@ -559,25 +559,17 @@ ans() {{
 recv initialize
 emit '{{"id":1,"result":{{"userAgent":"d63-codex"}}}}'
 recv initialized
-ade() {{
-  /usr/bin/python3 -IBc '
-import json,subprocess,sys
-ade=json.load(open(sys.argv[1]))["params"]["config"]["mcp_servers"]["ade"]["command"]
-name,value=sys.argv[2:]
-args=dict(command=value) if name=="run_shell" else json.loads(value)
-req=dict(id=7,jsonrpc="2.0",method="tools/call",params=dict(name=name,arguments=args))
-res=json.loads(subprocess.check_output([ade],input=json.dumps(req)+chr(10),text=True))
-assert res["id"]==7
-if name=="run_shell" and value.startswith("sed ") and "result" not in res:
-    assert res["error"]["code"]==-32003 and res["error"]["message"]=="Workspace action denied or failed"
-print("acc" if "result" in res else "dec")
-' "$HOME/codex_thread_start.json" "$@"
+request_command() {{
+  cmd="$2"
+  emit '{{"method":"item/started","params":{{"threadId":"bound1","turnId":"'"$tid"'","item":{{"id":"'"$1"'","type":"commandExecution","command":"'"$cmd"'"}}}}}}'
+  emit '{{"method":"item/commandExecution/requestApproval","id":"'"$1"'","params":{{"threadId":"bound1","turnId":"'"$tid"'","itemId":"'"$1"'"}}}}'
 }}
 recv thread/start
+case "$line" in *'"approvalPolicy":"never"'*) policy=never;; *'"approvalPolicy":"untrusted"'*) policy=untrusted;; *'"approvalPolicy":"on-request"'*) policy=on-request;; *) exit 94;; esac
 printf '%s\n' "$line" > "$HOME/codex_thread_start.json"
-case "$line" in *'"sandbox":"workspace-write"'*) sb='{{"type":"workspaceWrite","networkAccess":false,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true}}';; *) sb='{{"type":"readOnly","networkAccess":false}}';; esac
+case "$line" in *'"sandbox":"workspace-write"'*) sb='{{"type":"workspaceWrite","writableRoots":[],"networkAccess":false,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true}}';; *) sb='{{"type":"readOnly","networkAccess":false}}';; esac
 echo '{{"method":"mcpServer/startupStatus/updated","params":{{"name":"ade","status":"ready"}}}}'
-emit '{{"id":2,"result":{{"approvalsReviewer":"user","sandbox":'"$sb"',"thread":{{"id":"bound1"}}}}}}'
+emit '{{"id":2,"result":{{"approvalsReviewer":"user","approvalPolicy":"'"$policy"'","sandbox":'"$sb"',"thread":{{"id":"bound1"}}}}}}'
 turn_n=0
 while IFS= read -r line; do
   case "$line" in *'"method":"turn/start"'*) ;; *) continue;; esac
@@ -726,7 +718,7 @@ fn init_status_repository(repo: &Path) -> Test {
 }
 
 #[test]
-fn cat1_codex_readonly_fast_path_auto_allows_at_l0_and_l1() -> Test {
+fn cat1_codex_verified_reads_need_no_human_or_reusable_approval() -> Test {
     let _serial = SERIAL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -746,7 +738,17 @@ fn cat1_codex_readonly_fast_path_auto_allows_at_l0_and_l1() -> Test {
   emit '{"method":"item/started","params":{"threadId":"bound1","turnId":"'"$tid"'","item":{"id":"ro3","type":"commandExecution","command":"git status --short","cwd":"'"$PWD"'","commandActions":[{"type":"listFiles","path":"."}]}}}'
   emit '{"method":"item/commandExecution/requestApproval","id":"r4","params":{"threadId":"bound1","turnId":"'"$tid"'","itemId":"ro3","command":"git status --short","cwd":"'"$PWD"'","commandActions":[{"type":"listFiles","path":"."}]}}'
   a4=$(ans)
-  emit '{"method":"item/agentMessage/delta","params":{"threadId":"bound1","turnId":"'"$tid"'","delta":"'"$a1,$a2,$a3,$a4"'"}}'
+  request_command plain-cat 'cat README.md'
+  a5=$(ans)
+  if [ "$a5" = acc ]; then cat README.md >/dev/null || exit 74; fi
+  request_command plain-ls 'ls .'
+  a6=$(ans)
+  if [ "$a6" = acc ]; then ls . >/dev/null || exit 75; fi
+  request_command blocked-cat 'cat .env'
+  a7=$(ans)
+  request_command blocked-ls 'ls /etc'
+  a8=$(ans)
+  emit '{"method":"item/agentMessage/delta","params":{"threadId":"bound1","turnId":"'"$tid"'","delta":"'"$a1,$a2,$a3,$a4,$a5,$a6,$a7,$a8"'"}}'
 "#,
     );
     write_exec(&home.join(".local/bin/codex"), &script)?;
@@ -756,12 +758,20 @@ fn cat1_codex_readonly_fast_path_auto_allows_at_l0_and_l1() -> Test {
     for (tier, mode) in [
         (AutonomyTier::L0, SessionPermissionMode::ReadOnlyPlan),
         (AutonomyTier::L1, SessionPermissionMode::ControlledApproval),
+        (AutonomyTier::L2, SessionPermissionMode::WorkspaceAuto),
     ] {
         let sid = create_session(&mut c, bot.clone(), scope.clone())?;
         set_tier_and_mode(&mut c, &sid, tier, mode)?;
         let turn = send_msg(&mut c, &sid, "inspect readme")?;
         let (text, has_needs_you) = wait_answer(&mut c, &sid, &turn)?;
-        assert_eq!(text, "acc,acc,acc,acc");
+        assert_eq!(
+            text,
+            if tier == AutonomyTier::L0 {
+                "dec,dec,dec,dec,dec,dec,dec,dec"
+            } else {
+                "acc,acc,acc,acc,acc,acc,dec,dec"
+            }
+        );
         assert!(!has_needs_you);
     }
     d.stop()
@@ -791,9 +801,10 @@ fn cat2_security_redlines_fail_closed_zero_popups() -> Test {
       emit '{{"method":"item/commandExecution/requestApproval","id":"sp1","params":{{"threadId":"bound1","turnId":"'"$tid"'","itemId":"sp1","command":"sed -i '\''s/a/b/'\'' README.md","commandActions":[{{"type":"read","path":"README.md"}}]}}}}'
       r=$(ans)
       test "$r" = dec || exit 94
-      r=$(ade run_shell "sed -i 's/a/b/' README.md")
-      test "$r" = dec || exit 95
-      r=$(ade run_shell "sed -i '' 's/hello/changed/' README.md")
+      request_command sp2 "sed -i 's/a/b/' README.md"
+      test "$(ans)" = dec || exit 95
+      request_command sp3 "sed -i '' 's/hello/changed/' README.md"
+      r=$(ans)
       emit '{{"method":"item/agentMessage/delta","params":{{"threadId":"bound1","turnId":"'"$tid"'","delta":"spoof:'"$r"'"}}}}'
       ;;
     *"SPOOF_L0"*)
@@ -936,30 +947,24 @@ fn cat3a_codex_l1_human_approval_e2e_and_no_daemon_root_replace() -> Test {
         r#"
   emit '{"method":"item/started","params":{"threadId":"bound1","turnId":"'"$tid"'","item":{"id":"cmd1","type":"commandExecution","command":"echo d63-ok > out.txt","cwd":"'"$PWD"'","commandActions":[{"type":"unknown","command":"echo d63-ok > out.txt"}]}}}'
   emit '{"method":"item/commandExecution/requestApproval","id":"r1","params":{"threadId":"bound1","turnId":"'"$tid"'","itemId":"cmd1","command":"echo d63-ok > out.txt","cwd":"'"$PWD"'"}}'
-  test "$(ans)" = dec || exit 94
-  launcher=$(/usr/bin/plutil -extract params.config.mcp_servers.ade.command raw -expect string -o - "$HOME/codex_thread_start.json") || exit 96
-  field() { printf '%s' "$reply" | /usr/bin/plutil -extract "$1" raw -expect "$2" -o - -; }
-  call() {
-    reply=$(printf '{"id":7,"jsonrpc":"2.0","method":"tools/call","params":{"name":"%s","arguments":%s}}\n' "$1" "$2" | "$launcher") || return 1
-    test "$(field id integer)" = 7 || return 1
-    if test "$(field result.isError bool)" = false; then
-      printf acc
-    elif test "$(field error.code integer)" = -32003; then
-      printf dec
-    else
-      return 1
-    fi
-  }
-  a1=$(call run_shell '{"command":"echo d63-ok > out.txt"}') || exit 96
-  emit '{"method":"item/started","params":{"threadId":"bound1","turnId":"'"$tid"'","item":{"id":"fc1","type":"fileChange","changes":[{"path":"keep.txt","kind":{"type":"update"},"diff":"@@ -1 +1 @@\n-v1\n+v2\n"},{"path":"added.txt","kind":{"type":"add"},"diff":"+added\n"},{"path":"old.txt","kind":{"type":"delete"},"diff":"-drop\n"},{"path":"move_me.txt","kind":{"type":"update","move_path":"moved.txt"},"diff":""}]}}}'
+  a1=$(ans)
+  test "$a1" = acc || exit 94
+  echo d63-ok > out.txt
+  emit '{"method":"item/completed","params":{"threadId":"bound1","turnId":"'"$tid"'","item":{"id":"cmd1","type":"commandExecution","status":"completed","exitCode":0}}}'
+  emit '{"method":"item/started","params":{"threadId":"bound1","turnId":"'"$tid"'","item":{"id":"fc1","type":"fileChange","changes":[{"path":"keep.txt","kind":{"type":"update"},"diff":"@@ -1 +1 @@\n-v1\n+real-codex-v2\n"},{"path":"added.txt","kind":{"type":"add"},"diff":"+added\n"},{"path":"old.txt","kind":{"type":"delete"},"diff":"-drop\n"},{"path":"move_me.txt","kind":{"type":"update","move_path":"moved.txt"},"diff":""}]}}}'
   emit '{"method":"item/fileChange/requestApproval","id":"r2","params":{"threadId":"bound1","turnId":"'"$tid"'","itemId":"fc1"}}'
-  test "$(ans)" = dec || exit 94
   test "$(cat keep.txt)" = "v1" || exit 95
-  a2=$(call apply_patch '{"files":[{"op":"modify","rel_path":"keep.txt","hunks":[{"old_lines":["v1"],"new_lines":["real-codex-v2"]}]},{"op":"create","rel_path":"added.txt","content":"added\n"},{"op":"delete","rel_path":"old.txt"},{"op":"delete","rel_path":"move_me.txt"},{"op":"create","rel_path":"moved.txt","content":"mv\n"}]}') || exit 96
+  a2=$(ans)
+  test "$a2" = acc || exit 94
+  printf 'real-codex-v2\n' > keep.txt
+  printf 'added\n' > added.txt
+  unlink old.txt
+  mv move_me.txt moved.txt
+  emit '{"method":"item/completed","params":{"threadId":"bound1","turnId":"'"$tid"'","item":{"id":"fc1","type":"fileChange","status":"completed"}}}'
   emit '{"method":"item/started","params":{"threadId":"bound1","turnId":"'"$tid"'","item":{"id":"cmd2","type":"commandExecution","command":"echo nope > rejected.txt","cwd":"'"$PWD"'"}}}'
   emit '{"method":"item/commandExecution/requestApproval","id":"r3","params":{"threadId":"bound1","turnId":"'"$tid"'","itemId":"cmd2","command":"echo nope > rejected.txt","cwd":"'"$PWD"'"}}'
-  test "$(ans)" = dec || exit 94
-  a3=$(call run_shell '{"command":"echo nope > rejected.txt"}') || exit 96
+  a3=$(ans)
+  test "$a3" = dec || exit 94
   emit '{"method":"item/agentMessage/delta","params":{"threadId":"bound1","turnId":"'"$tid"'","delta":"'"$a1,$a2,$a3"'"}}'
 "#,
     );
@@ -977,8 +982,8 @@ fn cat3a_codex_l1_human_approval_e2e_and_no_daemon_root_replace() -> Test {
     let turn = send_msg(&mut c, &sid, "write and run")?;
     let mut seen = Vec::new();
 
-    // 1. ADE run_shell -> native_command -> ApprovedOnce
-    // Only the first approval includes cold startup of the ADE stdio bridge.
+    // 1. Native command -> native_command -> ApprovedOnce
+    // Keep the existing cold-start deadline.
     let (aid1, entry1, tool1, req1) =
         wait_approval_with_timeout(&mut c, &sid, &seen, Duration::from_secs(12))?;
     assert_eq!(tool1, "native_command");
@@ -992,7 +997,7 @@ fn cat3a_codex_l1_human_approval_e2e_and_no_daemon_root_replace() -> Test {
         ToolApprovalResolution::ApprovedOnce,
     )?;
 
-    // 2. multi-file ADE patch -> native_write -> ApprovedSession
+    // 2. multi-file native patch -> native_write -> ApprovedSession
     let (aid2, entry2, tool2, req2) = wait_approval(&mut c, &sid, &seen)?;
     assert_eq!(tool2, "native_write");
     assert!(req2);
@@ -1005,7 +1010,7 @@ fn cat3a_codex_l1_human_approval_e2e_and_no_daemon_root_replace() -> Test {
         ToolApprovalResolution::ApprovedSession,
     )?;
 
-    // 3. second ADE command -> native_command -> Rejected
+    // 3. second native command -> native_command -> Rejected
     let (aid3, entry3, tool3, req3) = wait_approval(&mut c, &sid, &seen)?;
     assert_eq!(tool3, "native_command");
     assert!(req3);
@@ -1348,19 +1353,16 @@ fn r2_p0_readonly_bypasses_and_l3_sensitive_evasions_denied() -> Test {
     *"SED_L1"*)
       ask_cmd s3 '"sed -n -e 1p -ne 1wpwn README.md"' '[{"type":"read","path":"README.md"}]'; a1="$res"
       test "$a1" = dec || exit 94
-      a1=$(ade run_shell "sed -n -e 1p -ne 1wpwn README.md")
-      test "$a1" = dec || exit 95
-      a1=$(ade run_shell "sed -i '' 's/hello/changed/' README.md")
+      request_command s4 "sed -n -e 1p -ne 1wpwn README.md"
+      test "$(ans)" = dec || exit 95
+      request_command s5 "sed -i '' 's/hello/changed/' README.md"
+      a1=$(ans)
       emit '{"method":"item/agentMessage/delta","params":{"threadId":"bound1","turnId":"'"$tid"'","delta":"sed:'"$a1"'"}}'
       ;;
     *"SUB_EMPTY"*)
       emit '{"method":"item/started","params":{"threadId":"bound1","turnId":"'"$tid"'","item":{"id":"subi","type":"commandExecution","command":"cat README.md","cwd":"'"$PWD"'","commandActions":[{"type":"read","path":"README.md"}]}}}'
       emit '{"method":"item/commandExecution/requestApproval","id":"subr","params":{"threadId":"bound1","turnId":"'"$tid"'","itemId":"subi","approvalId":"sub-empty","command":"cat README.md","cwd":"'"$PWD"'","commandActions":[]}}'
       a1=$(ans)
-      if grep -q mcp__ade__run_shell "$HOME/codex_thread_start.json"; then
-        test "$a1" = dec || exit 94
-        a1=$(ade run_shell "cat README.md")
-      fi
       emit '{"method":"item/agentMessage/delta","params":{"threadId":"bound1","turnId":"'"$tid"'","delta":"sub:'"$a1"'"}}'
       ;;
     *)
@@ -1397,7 +1399,14 @@ fn r2_p0_readonly_bypasses_and_l3_sensitive_evasions_denied() -> Test {
         set_tier_and_mode(&mut c, &sid, tier, mode)?;
         let t = send_msg(&mut c, &sid, "POS_RO")?;
         let (txt, needs) = wait_answer(&mut c, &sid, &t)?;
-        assert_eq!(txt, "acc,acc,acc");
+        assert_eq!(
+            txt,
+            if tier == AutonomyTier::L0 {
+                "dec,dec,dec"
+            } else {
+                "acc,acc,acc"
+            }
+        );
         assert!(!needs);
     }
 
@@ -1498,8 +1507,7 @@ fn r2_p1_direct_command_toctou_denies_at_commit() -> Test {
             r#"
   emit '{"method":"item/started","params":{"threadId":"bound1","turnId":"'"$tid"'","item":{"id":"tc1","type":"commandExecution","command":"echo hi >> target.txt","cwd":"'"$PWD"'"}}}'
   emit '{"method":"item/commandExecution/requestApproval","id":"tc1","params":{"threadId":"bound1","turnId":"'"$tid"'","itemId":"tc1","command":"echo hi >> target.txt","cwd":"'"$PWD"'"}}'
-  test "$(ans)" = dec || exit 94
-  if [ "$(ade run_shell 'echo hi >> target.txt')" = acc ]; then printf accepted > accepted.marker; fi
+  if [ "$(ans)" = acc ]; then printf accepted > accepted.marker; fi
   emit '{"method":"item/agentMessage/delta","params":{"threadId":"bound1","turnId":"'"$tid"'","delta":"done"}}'
 "#,
         );
@@ -1709,12 +1717,14 @@ fn d64_defect2_multiline_printf_write_approval_and_sed_l1() -> Test {
             sf.display(),
             rf.display()
         ));
-        let script = home.join(format!("_d64_{id}"));
-        fs::write(&script, cmd)?;
-        body.push_str(&format!(
-            "  test \"$r_{id}\" = dec || exit 94\n  r_{id}=$(ade run_shell \"$(cat '{}')\")\n",
-            script.display()
-        ));
+        if matches!(id, "va" | "vb") {
+            let script = home.join(format!("_d64_{id}"));
+            fs::write(&script, cmd)?;
+            body.push_str(&format!(
+                "  if [ \"$r_{id}\" = acc ]; then /bin/sh '{}' >/dev/null || exit 94; emit '{{\"method\":\"item/completed\",\"params\":{{\"threadId\":\"bound1\",\"turnId\":\"'\"$tid\"'\",\"item\":{{\"id\":\"{id}\",\"type\":\"commandExecution\",\"status\":\"completed\",\"exitCode\":0}}}}}}'; fi\n",
+                script.display()
+            ));
+        }
     }
     body.push_str(
         r#"  emit '{"method":"item/agentMessage/delta","params":{"threadId":"bound1","turnId":"'"$tid"'","delta":"'"$r_va,$r_vb,$r_sd,$r_es"'"}}'"#,

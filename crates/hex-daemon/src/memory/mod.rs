@@ -241,7 +241,7 @@ fn publish(root: &Path, bytes: &[u8]) -> Result<()> {
                 .open(&dest)?;
             let mut current = vec![0; bytes.len()];
             std::io::Read::read_exact(&mut old, &mut current)?;
-            if current == bytes {
+            if current == bytes && old.metadata()?.len() == bytes.len() as u64 {
                 return Ok(());
             }
         }
@@ -256,7 +256,7 @@ fn publish(root: &Path, bytes: &[u8]) -> Result<()> {
 impl Store {
     pub(crate) fn repair_memory(&self) -> Result<()> {
         let root = self.root.clone();
-        self.db.write(move |db| publish(&root, &projection(db)?))
+        self.db.call(move |db| publish(&root, &projection(db)?))
     }
     pub fn memory_for(&self, f: crate::store::Fence) -> Result<Memory> {
         let mut view = self.memory(f.session, f.bot)?;

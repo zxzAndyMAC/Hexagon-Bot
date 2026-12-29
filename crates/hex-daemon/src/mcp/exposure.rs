@@ -452,7 +452,6 @@ pub enum AdeToolSurface {
     FullWorkspaceAde,
     FullWorkspaceWithExternalMcp,
     SessionControlOnly,
-    ControlledCodexWorkspace,
 }
 
 /// All 10 tools exposed by the full workspace-bound local ADE MCP server.
@@ -593,9 +592,7 @@ pub(super) fn ade_tools(
         AdeToolSurface::FullWorkspaceAde | AdeToolSurface::FullWorkspaceWithExternalMcp => {
             &ADE_MCP_TOOLS
         }
-        AdeToolSurface::SessionControlOnly | AdeToolSurface::ControlledCodexWorkspace => {
-            &SESSION_CONTROL_MCP_TOOLS
-        }
+        AdeToolSurface::SessionControlOnly => &SESSION_CONTROL_MCP_TOOLS,
     };
     let controls = if surface == AdeToolSurface::FullWorkspaceWithExternalMcp {
         &SESSION_CONTROL_MCP_TOOLS[..]

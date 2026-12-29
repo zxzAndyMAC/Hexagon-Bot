@@ -131,6 +131,20 @@ fn literal(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b"._-".contains(&b)
 }
 
+fn binary_path_char(c: char) -> bool {
+    if c.is_ascii() {
+        return literal(c as u8) || c == '/';
+    }
+    !c.is_whitespace()
+        && !c.is_control()
+        && !crate::privacy_shield::is_zero_width_or_bidi(c)
+        && !matches!(c as u32, 0xad | 0x34f | 0x600..=0x605 | 0x6dd | 0x70f | 0x890..=0x891 |
+            0x8e2 | 0x115f..=0x1160 | 0x17b4..=0x17b5 | 0x180b..=0x180f | 0x2060..=0x206f |
+            0x3164 | 0xfe00..=0xfe0f | 0xff0f | 0xff3c | 0xffa0 | 0xfff0..=0xfffb |
+            0x110bd | 0x110cd | 0x13430..=0x1343f | 0x1bca0..=0x1bca3 |
+            0x1d173..=0x1d17a | 0xe0000..=0xe0fff)
+}
+
 fn valid_arg(arg: &str) -> bool {
     // An assignment can itself carry another assignment. Validate every atom.
     arg.split('=').all(valid_arg_atom) && SecretRedactor::new().inspect(arg).is_ok()
@@ -203,7 +217,7 @@ pub fn validate_cli_manifest(
     let path = m.bin_path.strip_prefix('/').ok_or(Binary)?;
     if !allowed.contains(&(m.bin_path, m.bin_sha256))
         || validate_workspace_rel_path(path, false).is_err()
-        || !path.bytes().all(|b| literal(b) || b == b'/')
+        || !path.chars().all(binary_path_char)
     {
         return Err(Binary);
     }

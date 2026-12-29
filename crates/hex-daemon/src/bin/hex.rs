@@ -23,7 +23,10 @@ use serde_json::json;
 
 const MAX_FRAME: usize = 64 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+const VERSION: &str = match option_env!("HEX_APP_VERSION") {
+    Some(version) => version,
+    None => "4.7.0",
+};
 
 fn main() -> ExitCode {
     match run() {

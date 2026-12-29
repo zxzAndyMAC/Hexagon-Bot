@@ -136,12 +136,7 @@ pub fn switch_branch(
                 .with_details(format!("stash_ref={sr}"));
             return Err(Error::Protocol(Box::new(err)));
         }
-        let miss = String::from_utf8_lossy(&sw.stderr).contains("invalid reference");
-        return Err(if miss {
-            Error::Rpc(ErrorCode::NotFound)
-        } else {
-            Error::Stale
-        });
+        return Err(super::switch_error(&sw.stderr));
     }
     Ok(GitBranchSwitchResult {
         workspace_scope_id: scope_id,

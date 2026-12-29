@@ -319,9 +319,9 @@ read -r _init
 echo '{"id":1,"result":{}}'
 read -r _inited
 read -r _thread
-case "$_thread" in *'"sandbox":"workspace-write"'*) sb='{"type":"workspaceWrite","networkAccess":false,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true}';; *) sb='{"type":"readOnly","networkAccess":false}';; esac
+sb='{"type":"readOnly","networkAccess":false}'
 echo '{"method":"mcpServer/startupStatus/updated","params":{"name":"ade","status":"ready"}}'
-echo '{"id":2,"result":{"approvalsReviewer":"user","sandbox":'"$sb"',"thread":{"id":"th-stream"}}}'
+echo '{"id":2,"result":{"approvalsReviewer":"user","approvalPolicy":"on-request","sandbox":'"$sb"',"thread":{"id":"th-stream"}}}'
 read -r _turn
 echo '{"id":3,"result":{"turn":{"id":"tu-stream"}}}'
 echo '{"method":"item/agentMessage/delta","params":{"threadId":"th-stream","turnId":"tu-stream","itemId":"m1","delta":"First chunk "}}'
@@ -828,9 +828,9 @@ read -r _init
 echo '{{"id":1,"result":{{}}}}'
 read -r _inited
 read -r _thread
-case "$_thread" in *'"sandbox":"workspace-write"'*) sb='{{"type":"workspaceWrite","networkAccess":false,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true}}';; *) sb='{{"type":"readOnly","networkAccess":false}}';; esac
+sb='{{"type":"readOnly","networkAccess":false}}'
 echo '{{"method":"mcpServer/startupStatus/updated","params":{{"name":"ade","status":"ready"}}}}'
-echo '{{"id":2,"result":{{"approvalsReviewer":"user","sandbox":'"$sb"',"thread":{{"id":"th-cancel"}}}}}}'
+echo '{{"id":2,"result":{{"approvalsReviewer":"user","approvalPolicy":"on-request","sandbox":'"$sb"',"thread":{{"id":"th-cancel"}}}}}}'
 read -r _turn
 echo '{{"id":3,"result":{{"turn":{{"id":"tu-cancel"}}}}}}'
 echo '{{"method":"item/agentMessage/delta","params":{{"threadId":"th-cancel","turnId":"tu-cancel","itemId":"m1","delta":"Visible "}}}}'
@@ -980,9 +980,9 @@ read -r _init
 echo '{{"id":1,"result":{{}}}}'
 read -r _inited
 read -r _thread
-case "$_thread" in *'"sandbox":"workspace-write"'*) sb='{{"type":"workspaceWrite","networkAccess":false,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true}}';; *) sb='{{"type":"readOnly","networkAccess":false}}';; esac
+sb='{{"type":"readOnly","networkAccess":false}}'
 echo '{{"method":"mcpServer/startupStatus/updated","params":{{"name":"ade","status":"ready"}}}}'
-echo '{{"id":2,"result":{{"approvalsReviewer":"user","sandbox":'"$sb"',"thread":{{"id":"th-sec"}}}}}}'
+echo '{{"id":2,"result":{{"approvalsReviewer":"user","approvalPolicy":"on-request","sandbox":'"$sb"',"thread":{{"id":"th-sec"}}}}}}'
 read -r _turn
 echo '{{"id":3,"result":{{"turn":{{"id":"tu-sec"}}}}}}'
 echo '{{"method":"item/agentMessage/delta","params":{{"threadId":"th-sec","turnId":"tu-sec","itemId":"m1","delta":"Safe intro "}}}}'
@@ -1149,9 +1149,9 @@ case "$*" in
   echo '{{"id":1,"result":{{}}}}'
   read -r _inited
   read -r _thread
-  case "$_thread" in *'"sandbox":"workspace-write"'*) sb='{{"type":"workspaceWrite","networkAccess":false,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true}}';; *) sb='{{"type":"readOnly","networkAccess":false}}';; esac
+  sb='{{"type":"readOnly","networkAccess":false}}'
   echo '{{"method":"mcpServer/startupStatus/updated","params":{{"name":"ade","status":"ready"}}}}'
-  echo '{{"id":2,"result":{{"approvalsReviewer":"user","sandbox":'"$sb"',"thread":{{"id":"th-d66"}}}}}}'
+  echo '{{"id":2,"result":{{"approvalsReviewer":"user","approvalPolicy":"on-request","sandbox":'"$sb"',"thread":{{"id":"th-d66"}}}}}}'
   read -r _turn
   echo '{{"id":3,"result":{{"turn":{{"id":"tu-d66"}}}}}}'
   echo '{{"method":"item/agentMessage/delta","params":{{"threadId":"th-d66","turnId":"tu-d66","itemId":"m1","delta":"d66 target ok"}}}}'

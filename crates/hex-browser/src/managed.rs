@@ -12,7 +12,7 @@ use hex_core::{SecretRedactor, SessionId};
 use nix::{
     errno::Errno,
     fcntl::{FcntlArg, OFlag, fcntl},
-    poll::{PollFd, PollFlags, poll},
+    poll::{PollFd, PollFlags, PollTimeout, poll},
     sys::signal::{Signal, killpg},
     unistd::{Pid, getpgid},
 };
@@ -392,6 +392,8 @@ impl Drop for Owner {
 struct Pipe {
     owner: Owner,
     public_proxy: Option<DevProxy>,
+    signal: io::PipeReader,
+    wake: crate::transport::Wake,
     reader: io::PipeReader,
     writer: io::PipeWriter,
     data: Vec<u8>,
@@ -500,6 +502,14 @@ impl Pipe {
 
     fn launch_dev(driver: &BrowserDriver, proxy_port: u16, opening: &Opening) -> Result<Self> {
         opening.check()?;
+        let (signal, sender) = io::pipe().map_err(|_| Error::Disconnected)?;
+        for fd in [signal.as_fd(), sender.as_fd()] {
+            fcntl(fd, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).map_err(|_| Error::Disconnected)?;
+        }
+        let wake = Arc::new(move || {
+            // A full pipe already carries the wakeup.
+            let _ = (&sender).write_all(&[1]);
+        });
         let (input, writer) = io::pipe().map_err(|_| Error::Disconnected)?;
         let (reader, output) = io::pipe().map_err(|_| Error::Disconnected)?;
         fcntl(&writer, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).map_err(|_| Error::Disconnected)?;
@@ -533,6 +543,8 @@ impl Pipe {
         Ok(Self {
             owner,
             public_proxy: None,
+            signal,
+            wake,
             reader,
             writer,
             data: Vec::new(),
@@ -542,7 +554,19 @@ impl Pipe {
     }
 }
 
+fn poll_limit(end: Option<Instant>) -> PollTimeout {
+    end.map_or(PollTimeout::NONE, |end| {
+        let left = end.saturating_duration_since(Instant::now());
+        PollTimeout::try_from(left.as_nanos().div_ceil(1_000_000) as u64)
+            .unwrap_or(PollTimeout::MAX)
+    })
+}
+
 impl CdpTransport for Pipe {
+    fn waker(&self) -> Option<crate::transport::Wake> {
+        Some(self.wake.clone())
+    }
+
     fn send(&mut self, packet: Value) -> Result<()> {
         let method = packet["method"].as_str().ok_or(Error::Protocol)?;
         if method.starts_with("Runtime.") && method != "Runtime.enable" {
@@ -564,7 +588,12 @@ impl CdpTransport for Pipe {
                 Ok(0) => return Err(Error::Disconnected),
                 Ok(n) => rest = &rest[n..],
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(1))
+                    let mut fds = [PollFd::new(self.writer.as_fd(), PollFlags::POLLOUT)];
+                    match poll(&mut fds, poll_limit(Some(until))) {
+                        Ok(0) => return Err(Error::Timeout),
+                        Err(Errno::EINTR) | Ok(_) => {}
+                        Err(_) => return Err(Error::Disconnected),
+                    }
                 }
                 Err(_) => return Err(Error::Disconnected),
             }
@@ -573,6 +602,11 @@ impl CdpTransport for Pipe {
     }
 
     fn receive(&mut self) -> Result<Option<Value>> {
+        self.receive_timeout(Some(Duration::from_millis(32)))
+    }
+
+    fn receive_timeout(&mut self, limit: Option<Duration>) -> Result<Option<Value>> {
+        let end = limit.map(|t| Instant::now() + t);
         let mut scanned = self.scanned;
         loop {
             if let Some(n) = self.data[scanned..].iter().position(|b| *b == 0) {
@@ -595,13 +629,21 @@ impl CdpTransport for Pipe {
             if scanned > MAX_PACKET {
                 return Err(Error::Protocol);
             }
-            if poll(
-                &mut [PollFd::new(self.reader.as_fd(), PollFlags::POLLIN)],
-                2u16,
-            )
-            .map_err(|_| Error::Disconnected)?
-                == 0
-            {
+            let mut fds = [
+                PollFd::new(self.reader.as_fd(), PollFlags::POLLIN),
+                PollFd::new(self.signal.as_fd(), PollFlags::POLLIN),
+            ];
+            match poll(&mut fds, poll_limit(end)) {
+                Ok(0) => return Ok(None),
+                Err(Errno::EINTR) => continue,
+                Err(_) => return Err(Error::Disconnected),
+                Ok(_) => {}
+            }
+            if !fds[1].revents().ok_or(Error::Disconnected)?.is_empty() {
+                let _ = self
+                    .signal
+                    .read(&mut [0; 4096])
+                    .map_err(|_| Error::Disconnected)?;
                 return Ok(None);
             }
             let mut buf = [0; 65536];

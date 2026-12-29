@@ -1921,6 +1921,7 @@ fn suite2b_mock_native_cli_checkpoint_revert_hunk_and_unconfirmed_exit_recovery(
         "type": "control_request",
         "request_id": "edit1",
         "request": {
+            "tool_use_id": "edit1",
             "subtype": "can_use_tool",
             "tool_name": "Edit",
             "input": {
@@ -1935,6 +1936,7 @@ fn suite2b_mock_native_cli_checkpoint_revert_hunk_and_unconfirmed_exit_recovery(
         "type": "control_request",
         "request_id": "edit2",
         "request": {
+            "tool_use_id": "edit2",
             "subtype": "can_use_tool",
             "tool_name": "Edit",
             "input": {
@@ -1949,6 +1951,7 @@ fn suite2b_mock_native_cli_checkpoint_revert_hunk_and_unconfirmed_exit_recovery(
         "type": "control_request",
         "request_id": "crash_edit",
         "request": {
+            "tool_use_id": "crash_edit",
             "subtype": "can_use_tool",
             "tool_name": "Edit",
             "input": {
@@ -1978,12 +1981,23 @@ case \"$_line\" in\n\
 *FAIL_EXIT_UNCONFIRMED*)\n\
 printf '%s\\n' {crash_edit_shell}\n\
 IFS= read -r _resp_crash || exit 94\n\
+case \"$_resp_crash\" in *'\"request_id\":\"crash_edit\"'*) ;; *) exit 95;; esac\n\
+case \"$_resp_crash\" in *'\"behavior\":\"allow\"'*) ;; *) exit 96;; esac\n\
+grep -Fxq 'crash base 21' crash_target.txt && /usr/bin/sed -i '' 's/^crash base 21$/crash partial 1/' crash_target.txt && grep -Fxq 'crash partial 1' crash_target.txt || exit 97\n\
 exit 2;;\n\
 esac\n\
 printf '%s\\n' {edit1_shell}\n\
 IFS= read -r _resp1 || exit 92\n\
+case \"$_resp1\" in *'\"request_id\":\"edit1\"'*) ;; *) exit 95;; esac\n\
+case \"$_resp1\" in *'\"behavior\":\"allow\"'*) ;; *) exit 96;; esac\n\
+grep -Fxq 'line 04' multi.txt && /usr/bin/sed -i '' 's/^line 04$/native hunk a 1/' multi.txt && grep -Fxq 'native hunk a 1' multi.txt || exit 97\n\
+printf '%s\\n' '{{\"type\":\"user\",\"session_id\":\"bound1\",\"message\":{{\"content\":[{{\"type\":\"tool_result\",\"tool_use_id\":\"edit1\",\"is_error\":false}}]}}}}'\n\
 printf '%s\\n' {edit2_shell}\n\
 IFS= read -r _resp2 || exit 93\n\
+case \"$_resp2\" in *'\"request_id\":\"edit2\"'*) ;; *) exit 95;; esac\n\
+case \"$_resp2\" in *'\"behavior\":\"allow\"'*) ;; *) exit 96;; esac\n\
+grep -Fxq 'line 16' multi.txt && /usr/bin/sed -i '' 's/^line 16$/native hunk b 4/' multi.txt && grep -Fxq 'native hunk b 4' multi.txt || exit 97\n\
+printf '%s\\n' '{{\"type\":\"user\",\"session_id\":\"bound1\",\"message\":{{\"content\":[{{\"type\":\"tool_result\",\"tool_use_id\":\"edit2\",\"is_error\":false}}]}}}}'\n\
 printf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"bound1\",\"is_error\":false,\"result\":\"native ok\"}}'\n\
 while IFS= read -r _ignored; do :; done\n"
     );

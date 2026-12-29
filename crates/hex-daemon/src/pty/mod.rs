@@ -1280,6 +1280,10 @@ pub struct Terminal {
     shell_name: String,
 }
 impl Terminal {
+    pub(crate) fn owned_group(&self) -> i32 {
+        self.run.owned_group()
+    }
+
     pub fn open(
         store: &Store,
         gate: &AuthGate,

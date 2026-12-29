@@ -222,7 +222,7 @@ fn track(st: &Shared, s: &TcpStream) -> bool {
 pub struct DevProxy {
     port: u16,
     shared: Arc<Shared>,
-    accept: Mutex<Option<JoinHandle<()>>>,
+    accept: Mutex<Option<(TcpListener, JoinHandle<()>)>>,
 }
 impl DevProxy {
     pub fn start<C: DevConnector + Send + 'static>(sid: SessionId, connector: C) -> Result<Self>
@@ -243,10 +243,10 @@ impl DevProxy {
     fn listen(gate: Box<dyn HopGate>) -> Result<Self> {
         let ln = TcpListener::bind("127.0.0.1:0").map_err(|_| Error::Disconnected)?;
         let port = ln.local_addr().map_err(|_| Error::Disconnected)?.port();
-        ln.set_nonblocking(true).map_err(|_| Error::Disconnected)?;
+        let pin = ln.try_clone().map_err(|_| Error::Disconnected)?;
         let shared = Arc::new(Shared(AtomicBool::new(false), gate, Mutex::new(Vec::new())));
         let st = Arc::clone(&shared);
-        let accept = Mutex::new(Some(thread::spawn(move || accept_loop(ln, st))));
+        let accept = Mutex::new(Some((pin, thread::spawn(move || accept_loop(ln, st)))));
         Ok(Self {
             port,
             shared,
@@ -276,7 +276,10 @@ impl DevProxy {
                 v.drain(..).for_each(|s| drop(s.shutdown(Both)));
             }
             if i == 0
-                && let Some(h) = self.accept.lock().ok().and_then(|mut a| a.take())
+                && let Some((pin, h)) = self.accept.lock().ok().and_then(|mut a| a.take())
+                && let Ok(addr) = pin.local_addr()
+                && (TcpStream::connect_timeout(&addr, Duration::from_millis(50)).is_ok()
+                    || h.is_finished())
             {
                 let _ = h.join();
             }
@@ -304,9 +307,7 @@ fn accept_loop(ln: TcpListener, st: Arc<Shared>) {
                     let _ = c.shutdown(Both);
                 });
             }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(5))
-            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             _ => break,
         }
     }

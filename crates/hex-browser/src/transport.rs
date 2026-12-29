@@ -8,7 +8,7 @@ use base64::prelude::*;
 use serde_json::{Value, json};
 use std::{
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc, Condvar, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
     },
@@ -19,7 +19,7 @@ use std::{
 pub(super) const OPEN: Duration = Duration::from_secs(10);
 pub(super) const ACTION: Duration = Duration::from_secs(2);
 const DRAIN: Duration = Duration::from_secs(2);
-const TICK: Duration = Duration::from_millis(5);
+pub(super) type Wake = Arc<dyn Fn() + Send + Sync>;
 
 /// Controlled CDP transport seam for dev-egress sessions (e.g. offline test
 /// drivers routing HTTP/WS through `DevProxy`). Never exposed as a raw write
@@ -33,6 +33,12 @@ pub trait DevCdpTransport: Send + 'static {
 /// Kept private so a consumer cannot feed a CDP command through the typed API.
 /// Implementations bound each read/write, including backpressure and EOF.
 pub(super) trait CdpTransport: Send + 'static {
+    fn waker(&self) -> Option<Wake> {
+        None
+    }
+    fn receive_timeout(&mut self, _timeout: Option<Duration>) -> Result<Option<Value>> {
+        self.receive()
+    }
     fn send(&mut self, packet: Value) -> Result<()>;
     fn receive(&mut self) -> Result<Option<Value>>;
     fn shutdown(&mut self) -> Result<()>;
@@ -84,11 +90,14 @@ pub(super) struct Events {
     pub cast: Option<Screencast>,
     pub epoch: u64,
     pub committed: u64,
+    pub resize_epoch: Option<u64>,
+    pub resize_armed: bool,
     pub main: Option<String>,
     pub loader: Option<String>,
     pub loaded: bool,
     pub kind: Commit,
     pub navigating: bool,
+    pub waiting_for_navigation: bool,
     pub rings: Rings,
     pub styles: std::sync::Weak<Mutex<crate::engine::StyleLedger>>,
     pub dead: bool,
@@ -96,11 +105,19 @@ pub(super) struct Events {
 
 pub(super) struct Shared {
     events: Mutex<Events>,
+    pub events_cv: Condvar,
+    wake: std::sync::OnceLock<Wake>,
     pub filter: Filter,
     stop: AtomicBool,
 }
 
 impl Shared {
+    pub(super) fn wake(&self) {
+        if let Some(wake) = self.wake.get() {
+            wake();
+        }
+    }
+
     pub fn events(&self) -> Result<MutexGuard<'_, Events>> {
         self.events.lock().map_err(|_| Error::Disconnected)
     }
@@ -111,6 +128,17 @@ struct Request {
     params: Value,
     guard: Option<u64>,
     answer: SyncSender<Result<Value>>,
+    opening: Option<OpenCancel>,
+}
+
+impl Request {
+    fn respond(self, result: Result<Value>) -> Result<()> {
+        let sent = self.answer.send(result);
+        if let Some(cancel) = self.opening {
+            cancel.notify();
+        }
+        sent.map_err(|_| Error::Disconnected)
+    }
 }
 
 /// One monotonic budget from driver entry through target acknowledgement.
@@ -161,64 +189,69 @@ enum Slot {
 /// An open timeout transfers the join handle, never cleanup authority. A new
 /// claim must first observe successful shutdown on the previous worker.
 #[derive(Default)]
-pub(super) struct Gate(Mutex<Slot>);
-impl Gate {
-    fn inspect(&self, claim: bool) -> Result<()> {
-        let mut slot = self.0.lock().map_err(|_| Error::CleanupUnconfirmed)?;
-        if let Slot::Draining(handle) = &*slot {
-            if !handle.is_finished() {
-                return Err(Error::Busy);
-            }
-            if let Slot::Draining(handle) = std::mem::replace(&mut *slot, Slot::Failed)
-                && matches!(handle.join(), Ok(Ok(())))
-            {
-                *slot = Slot::Idle;
-            }
+pub(super) struct Gate(Mutex<(Slot, bool)>, Condvar);
+
+struct WorkerExit(Arc<Gate>, OpenCancel);
+impl Drop for WorkerExit {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.0.0.lock() {
+            state.1 = true;
+            self.0.1.notify_all();
         }
-        match *slot {
-            Slot::Idle => {
-                if claim {
-                    *slot = Slot::Active;
+        self.1.notify();
+    }
+}
+
+impl Gate {
+    fn inspect(&self, claim: bool, until: Instant) -> Result<()> {
+        let mut state = self.0.lock().map_err(|_| Error::CleanupUnconfirmed)?;
+        loop {
+            match &state.0 {
+                Slot::Idle => {
+                    if claim {
+                        *state = (Slot::Active, false);
+                    }
+                    return Ok(());
                 }
-                Ok(())
+                Slot::Failed => return Err(Error::CleanupUnconfirmed),
+                Slot::Draining(_) if state.1 => {
+                    // WorkerExit has released this mutex and will never take it again.
+                    if let Slot::Draining(worker) = std::mem::replace(&mut state.0, Slot::Failed)
+                        && matches!(worker.join(), Ok(Ok(())))
+                    {
+                        state.0 = Slot::Idle;
+                    }
+                    self.1.notify_all();
+                }
+                _ => {
+                    let left = until.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return Err(Error::Busy);
+                    }
+                    state = self
+                        .1
+                        .wait_timeout(state, left)
+                        .map_err(|_| Error::CleanupUnconfirmed)?
+                        .0;
+                }
             }
-            Slot::Failed => Err(Error::CleanupUnconfirmed),
-            _ => Err(Error::Busy),
         }
     }
 
-    fn release(&self, state: Slot) -> Result<()> {
-        *self.0.lock().map_err(|_| Error::CleanupUnconfirmed)? = state;
+    fn release(&self, slot: Slot) -> Result<()> {
+        self.0.lock().map_err(|_| Error::CleanupUnconfirmed)?.0 = slot;
+        self.1.notify_all();
         Ok(())
     }
 
     pub fn confirm(&self) -> Result<()> {
-        let limit = Instant::now() + DRAIN;
-        loop {
-            match self.inspect(false) {
-                Err(Error::Busy) if Instant::now() < limit => {
-                    thread::sleep(Duration::from_millis(1))
-                }
-                other => return other,
-            }
-        }
+        self.inspect(false, Instant::now() + DRAIN)
     }
 
     fn finish(&self, worker: Worker, until: Instant) -> Result<()> {
-        while !worker.is_finished() {
-            let remaining = until.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                self.release(Slot::Draining(worker))?;
-                return Err(Error::CleanupUnconfirmed);
-            }
-            thread::sleep(remaining.min(Duration::from_millis(1)));
-        }
-        if matches!(worker.join(), Ok(Ok(()))) {
-            self.release(Slot::Idle)
-        } else {
-            self.release(Slot::Failed)?;
-            Err(Error::CleanupUnconfirmed)
-        }
+        self.release(Slot::Draining(worker))?;
+        self.inspect(false, until)
+            .map_err(|_| Error::CleanupUnconfirmed)
     }
 }
 
@@ -239,9 +272,11 @@ impl Link {
         gate: Arc<Gate>,
     ) -> Result<Self> {
         opening.check()?;
-        gate.inspect(true)?;
+        gate.inspect(true, Instant::now())?;
         let shared = Arc::new(Shared {
             events: Mutex::default(),
+            events_cv: Condvar::new(),
+            wake: Default::default(),
             filter,
             stop: AtomicBool::new(false),
         });
@@ -249,29 +284,46 @@ impl Link {
         let (commands, requests) = mpsc::sync_channel(1);
         let (notify, ready) = mpsc::sync_channel(1);
         let budget = opening.clone();
+        let monitor = gate.clone();
         let worker = thread::Builder::new()
             .name("hex-browser-pipe".into())
-            .spawn(
-                move || match budget.check().and_then(|()| launch(&budget)) {
+            .spawn(move || {
+                let _exit = WorkerExit(monitor, budget.cancel.clone());
+                match budget.check().and_then(|()| launch(&budget)) {
                     Ok(mut io) => {
-                        if budget.check().is_ok() && notify.send(Ok(())).is_ok() {
-                            let _ = Pump::default().run(&mut io, &state, requests);
+                        let mut pull = None;
+                        let wake = io.waker().unwrap_or_else(|| {
+                            // A private token survives blocking operations in third-party receive().
+                            let (tx, rx) = mpsc::sync_channel(1);
+                            pull = Some(rx);
+                            Arc::new(move || {
+                                let _ = tx.try_send(());
+                            })
+                        });
+                        let _ = state.wake.set(wake);
+                        let ready = budget.check().is_ok() && notify.send(Ok(())).is_ok();
+                        budget.cancel.notify();
+                        if ready {
+                            let _ = Pump::default().run(&mut io, &state, requests, pull);
                         }
                         if let Ok(mut events) = state.events() {
                             events.dead = true;
+                            state.events_cv.notify_all();
+                            budget.cancel.notify();
                         }
                         io.shutdown()
                     }
                     Err(error) => {
                         let _ = notify.send(Err(error));
+                        budget.cancel.notify();
                         if error == Error::CleanupUnconfirmed {
                             Err(error)
                         } else {
                             Ok(())
                         }
                     }
-                },
-            );
+                }
+            });
         let Ok(worker) = worker else {
             gate.release(Slot::Idle)?;
             return Err(Error::Disconnected);
@@ -312,27 +364,30 @@ impl Link {
     }
 
     fn wait<T>(&self, answers: &Receiver<Result<T>>, deadline: Instant) -> Result<T> {
+        let Some(opening) = &self.opening else {
+            let left = deadline.saturating_duration_since(Instant::now());
+            return answers.recv_timeout(left).map_err(|e| match e {
+                RecvTimeoutError::Timeout => Error::Timeout,
+                RecvTimeoutError::Disconnected => Error::Disconnected,
+            })?;
+        };
+        let (lock, cv) = &*opening.cancel.changed;
+        let mut guard = lock.lock().map_err(|_| Error::Cancelled)?;
         loop {
-            self.check()?;
+            opening.check()?;
+            match answers.try_recv() {
+                Ok(answer) => return answer,
+                Err(mpsc::TryRecvError::Disconnected) => return Err(Error::Disconnected),
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return Err(Error::Timeout);
             }
-            match answers.recv_timeout(TICK.min(left)) {
-                Ok(answer) => {
-                    if let Some(opening) = &self.opening {
-                        opening.check()?;
-                    }
-                    return answer;
-                }
-                Err(RecvTimeoutError::Disconnected) => {
-                    if let Some(opening) = &self.opening {
-                        opening.check()?;
-                    }
-                    return Err(Error::Disconnected);
-                }
-                Err(RecvTimeoutError::Timeout) => {}
-            }
+            guard = cv
+                .wait_timeout(guard, left)
+                .map_err(|_| Error::Cancelled)?
+                .0;
         }
     }
 
@@ -350,11 +405,10 @@ impl Link {
                 params,
                 guard,
                 answer,
+                opening: self.opening.as_ref().map(|o| o.cancel.clone()),
             })
             .map_err(|_| Error::Disconnected)?;
-        if let Some(worker) = &self.worker {
-            worker.thread().unpark();
-        }
+        self.shared.wake();
         let end = self
             .opening
             .as_ref()
@@ -365,6 +419,7 @@ impl Link {
             Err(Error::Timeout | Error::Disconnected | Error::Cancelled)
         ) {
             self.shared.stop.store(true, Ordering::Release);
+            self.shared.wake();
         }
         result
     }
@@ -379,7 +434,7 @@ impl Link {
             until = until.min(opening.until);
         }
         let worker = self.worker.take().ok_or(Error::CleanupUnconfirmed)?;
-        worker.thread().unpark();
+        self.shared.wake();
         let result = self.gate.finish(worker, until);
         self.closed = Some(result);
         result
@@ -417,8 +472,8 @@ impl Pump {
         io: &mut impl CdpTransport,
         shared: &Shared,
         requests: Receiver<Request>,
+        pull: Option<Receiver<()>>,
     ) -> Result<()> {
-        let mut last_packet = Instant::now();
         while !shared.stop.load(Ordering::Acquire) {
             if self
                 .acks
@@ -451,21 +506,67 @@ impl Pump {
                 if let Some(expected) = req.guard
                     && expected != shared.events()?.epoch
                 {
-                    let _ = req.answer.send(Err(Error::StaleFrame));
+                    let _ = req.respond(Err(Error::StaleFrame));
                     continue;
+                }
+                if req.method == "Emulation.setDeviceMetricsOverride" {
+                    shared.events()?.resize_armed = true;
                 }
                 let id = match self.send(io, req.method, req.params.take()) {
                     // A DOM-only transport may decline optional screenshot observations.
                     Err(Error::Denied) if req.method == "Page.getLayoutMetrics" => {
-                        let _ = req.answer.send(Err(Error::Denied));
+                        let _ = req.respond(Err(Error::Denied));
                         continue;
                     }
                     sent => sent?,
                 };
                 self.pending = Some((id, req));
             }
-            if let Some(packet) = io.receive()? {
-                last_packet = Instant::now();
+            let delivery = if self.wake_pending {
+                shared
+                    .events()?
+                    .cast
+                    .as_ref()
+                    .map(|cast| cast.next_delivery)
+            } else {
+                None
+            };
+            let deadline = [
+                self.acks.front().map(|a| a.1),
+                self.dialog.map(|d| d.1),
+                delivery,
+            ]
+            .into_iter()
+            .flatten()
+            .min();
+            let timeout = deadline.map(|end| end.saturating_duration_since(Instant::now()));
+            let mut packet = io.receive_timeout(timeout)?;
+            if packet.is_none()
+                && let Some(rx) = &pull
+            {
+                // Only pull while an RPC, subscription or navigation is active.
+                let active = {
+                    let events = shared.events()?;
+                    self.pending.is_some()
+                        || events.cast.is_some()
+                        || events.navigating
+                        || events.waiting_for_navigation
+                };
+                if active || deadline.is_some() {
+                    let interval = Duration::from_millis(32);
+                    let limit = deadline.map_or(interval, |end| {
+                        end.saturating_duration_since(Instant::now()).min(interval)
+                    });
+                    if matches!(rx.recv_timeout(limit), Err(RecvTimeoutError::Disconnected)) {
+                        return Err(Error::Disconnected);
+                    }
+                } else {
+                    rx.recv().map_err(|_| Error::Disconnected)?;
+                    // ACK a late frame before dispatching a command or closing.
+                    packet = io.receive()?;
+                }
+            }
+            if let Some(packet) = packet {
                 if let Some(id) = packet["id"].as_u64() {
                     self.reply(id, packet)?;
                 } else if self.session.is_some()
@@ -478,15 +579,6 @@ impl Pump {
                 {
                     return Err(Error::Disconnected);
                 }
-            } else if self.pending.is_none()
-                && self.dialog.is_none()
-                && self.acks.is_empty()
-                && !self.wake_pending
-                && last_packet.elapsed() >= Duration::from_millis(200)
-                && shared.events()?.cast.is_some()
-            {
-                // Back off the pipe's 2 ms idle timeout. Commands and close unpark immediately.
-                thread::park_timeout(Duration::from_millis(32));
             }
         }
         Ok(())
@@ -518,7 +610,7 @@ impl Pump {
         }
         let mut result = packet["result"].take();
         if !result.is_object() || packet.get("error").is_some() {
-            let _ = req.answer.send(Err(Error::Protocol));
+            let _ = req.respond(Err(Error::Protocol));
             return Ok(());
         }
         if req.method == "Target.attachToTarget" {
@@ -529,7 +621,7 @@ impl Pump {
             self.session = Some(id.to_owned());
             result = Value::Null;
         }
-        req.answer.send(Ok(result)).map_err(|_| Error::Disconnected)
+        req.respond(Ok(result))
     }
 
     fn event(&mut self, io: &mut impl CdpTransport, shared: &Shared, packet: Value) -> Result<()> {
@@ -585,7 +677,11 @@ impl Pump {
             | "Page.navigatedWithinDocument"
             | "DOM.documentUpdated"
             | "Page.frameResized" => {
-                events.epoch = events.epoch.checked_add(1).ok_or(Error::Protocol)?;
+                let before = events.epoch;
+                events.epoch = before.checked_add(1).ok_or(Error::Protocol)?;
+                events.resize_epoch =
+                    (method == "Page.frameResized" && events.resize_armed).then_some(before);
+                events.resize_armed = false;
                 if let Some(cast) = &mut events.cast {
                     cast.frames = [None, None];
                 }
@@ -649,6 +745,7 @@ impl Pump {
             }
             _ => events.rings.collect(&shared.filter, method, params),
         }
+        shared.events_cv.notify_all();
         Ok(())
     }
 }

@@ -33,6 +33,33 @@ def permit(name,args,kind='other',want='yes',key=None):
  opts=[dict(kind=k+'_once',optionId=i) for k,i in [('allow','yes'),('reject','no')]]
  emit(id=key,method='session/request_permission',params=dict(sessionId='agy',toolCall=tc,options=opts,_meta=meta))
  assert json.loads(next(sys.stdin))['result']['outcome']['optionId']==want
+serial=100
+def native(name,args,ok=True):
+ global serial
+ serial+=1
+ key=str(serial)
+ item=dict(id=key)
+ files=args.get('files',[args])
+ if name=='run_shell':
+    item.update(type='commandExecution',command=args['command'],cwd=os.getcwd())
+ else:
+    item.update(type='fileChange',changes=[dict(path=f['rel_path'],kind=dict(type='add' if f['op']=='create' else 'update'),diff=f.get('content','after')) for f in files])
+ emit(method='item/started',params=dict(ctx,item=item))
+ emit(id=serial,method='item/'+item['type']+'/requestApproval',params=dict(ctx,itemId=key))
+ reply=json.loads(next(sys.stdin))
+ assert reply['id']==serial and reply['result']==dict(decision='accept' if ok else 'decline'),(args,reply)
+ if ok:
+    if name=='run_shell':
+        assert args['command'] in ['printf hello > approved','printf reused > approved2']
+        item['exitCode']=subprocess.run(['/bin/sh','-c',args['command']],check=True).returncode
+    else:
+        for f in files:
+            path=pathlib.Path(f['rel_path'])
+            path.parent.mkdir(parents=True,exist_ok=True)
+            if f['op']=='modify':assert path.read_text()=='before\n'
+            path.write_text(f.get('content','after\n'))
+ item['status']='completed' if ok else 'declined'
+ emit(method='item/completed',params=dict(ctx,item=item))
 def call(name,args,ok=True):
  if acp and name.startswith('group_'): permit('mcp__ade__'+name,args)
  def line(**d):return json.dumps(dict(jsonrpc='2.0',**d))+'\n'
@@ -51,24 +78,28 @@ for row in sys.stdin:
  if m in ('thread/start','thread/resume'):
     if mode=='pre-switch':
         acp=False
-        assert m=='thread/start' and p['sandbox']=='read-only'
-        emit(id=v['id'],result=dict(thread=dict(id='lead'),approvalsReviewer='user',sandbox=dict(type='readOnly',networkAccess=False)))
+        assert m=='thread/start' and p['sandbox']=='read-only' and p['approvalPolicy']=='on-request'
+        emit(id=v['id'],result=dict(thread=dict(id='lead'),approvalPolicy=p['approvalPolicy'],approvalsReviewer='user',sandbox=dict(type='readOnly',networkAccess=False)))
         emit(method='mcpServer/startupStatus/updated',params=dict(name='ade',threadId='lead',status='ready'))
         continue
     acp=False; server=p['config']['mcp_servers']['ade']; ade=server['command']
-    assert server['default_tools_approval_mode']=='approve' and server['enabled'] and p['approvalsReviewer']=='user' and p['sandbox']=='read-only'
+    assert server['default_tools_approval_mode']=='approve' and server['enabled'] and p['approvalsReviewer']=='user'
+    assert p['sandbox']=='workspace-write' and p['approvalPolicy']=='untrusted'
+    assert p['config']['sandbox_workspace_write']==dict(writable_roots=[os.getcwd()],network_access=False,exclude_tmpdir_env_var=True,exclude_slash_tmp=True)
     assert server['tool_timeout_sec']==1800
     if mode=='team-long' and not (home/mode).exists():assert m=='thread/start'
-    if m=='thread/start':assert 'mcp__ade__apply_patch' in p['developerInstructions']
+    if m=='thread/start':assert 'linked_roots' in p['developerInstructions']
     else:assert 'developerInstructions' not in p
-    out=dict(thread=dict(id='lead'),approvalsReviewer='auto_review' if mode=='reviewer' else 'user',sandbox=dict(type='readOnly',networkAccess=False))
+    out=dict(thread=dict(id='lead'),approvalPolicy='untrusted',approvalsReviewer='auto_review' if mode=='reviewer' else 'user',sandbox=dict(type='workspaceWrite',networkAccess=False,writableRoots=[],excludeTmpdirEnvVar=True,excludeSlashTmp=True))
     emit(id=v['id'],result=out)
     if mode!='timeout':emit(method='mcpServer/startupStatus/updated',params=dict(name='ade',threadId='lead',status='ready'))
     continue
  if m in ('turn/start','session/prompt'):
     text='done'
     if not acp:
-        assert p['approvalsReviewer']=='user' and p['sandboxPolicy']==dict(type='readOnly',networkAccess=False)
+        expected=dict(type='readOnly',networkAccess=False) if mode=='pre-switch' else dict(type='workspaceWrite',networkAccess=False,writableRoots=[],excludeTmpdirEnvVar=True,excludeSlashTmp=True)
+        assert p['approvalsReviewer']=='user' and p['sandboxPolicy']==expected
+        assert p['approvalPolicy']==('on-request' if mode=='pre-switch' else 'untrusted')
         if mode=='ade-race':
             emit(method='mcpServer/startupStatus/updated',params=dict(name='ade',threadId='lead',status='failed',error='private-marker'))
         emit(id=v['id'],result=dict(turn=dict(id='active')))
@@ -111,32 +142,32 @@ for row in sys.stdin:
                 if tool['name'] in ('apply_patch','run_shell','ask_question'):
                     assert not tool['annotations']['readOnlyHint']
             names={t['name'] for t in tools}
-            assert {'apply_patch','run_shell'} <= names and not {'hex_proc_start','mcp_invoke','tool_search'} & names
+            assert not {'apply_patch','run_shell','hex_proc_start','mcp_invoke','tool_search'} & names
             emit(method='mcpServer/elicitation/request',id=70,params=dict(ctx,serverName='other',mode='form',message='Continue?',environmentId='local',_meta=dict(codex_approval_kind='mcp_tool_call',tool_name='apply_patch'),requestedSchema=dict(type='object',properties={},required=[],**{'$schema':'https://json-schema.org/draft/2020-12/schema'})))
             assert 'error' in json.loads(next(sys.stdin))
             for n,a in [('apply_patch',dict(op='create',rel_path=x,content='x')) for x in ['.env','.hexagon/hooks.json','link','broken','alias/file','../escape']]+[('run_shell',dict(command='cat .env'))]:
-                call(n,a,False)
+                native(n,a,False)
             for x in ['denied','once','grant','reuse']:
                 files=[dict(op='create',rel_path=x,content='data')]
                 if x=='once':files+=[dict(op='modify',rel_path='old',hunks=[dict(old_lines=['before'],new_lines=['after'])])]
-                call('apply_patch',dict(files=files),x!='denied')
+                native('apply_patch',dict(files=files),x!='denied')
             skill='.hexagon/skills/v45/SKILL.md'
-            call('apply_patch',dict(files=[dict(op='create',rel_path=skill,content='ok'),dict(op='create',rel_path='.git/config',content='bad')]),False)
+            native('apply_patch',dict(files=[dict(op='create',rel_path=skill,content='ok'),dict(op='create',rel_path='.git/config',content='bad')]),False)
             assert not pathlib.Path(skill).exists()
-            call('apply_patch',dict(op='create',rel_path=skill,content='ok'),False)
+            native('apply_patch',dict(op='create',rel_path=skill,content='ok'),False)
             assert not pathlib.Path(skill).exists()
-            call('apply_patch',dict(op='create',rel_path=skill,content='ok'))
+            native('apply_patch',dict(op='create',rel_path=skill,content='ok'))
             assert pathlib.Path(skill).read_text()=='ok'
             batch=[dict(op='create',rel_path='batch'+str(i),content='data') for i in range(9)]
-            call('apply_patch',dict(files=batch[:8]+[dict(op='create',rel_path='.hexagon/private',content='bad')]),False)
-            call('apply_patch',dict(files=batch),False)
-            call('run_shell',dict(command='echo hello > shell'),False)
-            call('run_shell',dict(command='printf hello > approved'))
-            call('run_shell',dict(command='printf reused > approved2'))
-            call('run_shell',dict(command='rm -r approved'),False)
+            native('apply_patch',dict(files=batch[:8]+[dict(op='create',rel_path='.hexagon/private',content='bad')]),False)
+            native('apply_patch',dict(files=batch),False)
+            native('run_shell',dict(command='echo hello > shell'),False)
+            native('run_shell',dict(command='printf hello > approved'))
+            native('run_shell',dict(command='printf reused > approved2'))
+            native('run_shell',dict(command='rm -r approved'),False)
             for path in ['.env','link','broken','alias/file','.hexagon/config']:
-                call('run_shell',dict(command='echo nope > '+path),False)
-            call('apply_patch',dict(rel_path='.env',op='create',content='bad'),False)
+                native('run_shell',dict(command='echo nope > '+path),False)
+            native('apply_patch',dict(rel_path='.env',op='create',content='bad'),False)
     if acp and mode=='hot-read':
         permit('mcp__ade__ask_question',dict(questions=[dict(question_id='q',header='test',prompt='test',options=[dict(option_id='a',label='A'),dict(option_id='b',label='B')])]),key='ask:1')
         permit('write_to_file',dict(targetFile='unauthorized',codeContent='bad'),'edit','no','edit:blocked')
@@ -147,7 +178,7 @@ for row in sys.stdin:
         emit(method='session/update',params=dict(sessionId='agy',update=dict(sessionUpdate='tool_call_update',toolCallId='write_to_file',status='completed')))
         if mode=='auto':
             permit('run_command',dict(CommandLine="python3 -c 'print(1)'"),'execute','no','policy')
-            permit('run_command',dict(CommandLine='pwd',unexpected=True),'execute','no','schema')
+            permit('run_command',dict(unexpected=True),'execute','no','schema')
             for idx,x in enumerate(['.git/config','.env','.hexagon/hooks.json']):
                 permit('write_to_file',dict(targetFile=x,codeContent='bad'),'edit','no','deny'+str(idx))
             for idx,prefix in enumerate(['./','']):
@@ -198,7 +229,6 @@ for row in sys.stdin:
                     result=reply['result']
                     if not name:return {t['name'] for t in result['tools']}
                     assert not result['isError']
-                    if name=='apply_patch':return
                     return json.loads(result['content'][0]['text'])
                 assert {'group_list_members','group_create_task','group_list_tasks'} <= rpc(1)
                 time.sleep(6)
@@ -210,7 +240,7 @@ for row in sys.stdin:
                 time.sleep(6)
                 assert any(t['task_id']==task['task_id'] and t['owner_bot_id']==owner for t in rpc(4,'group_list_tasks'))
                 files=[dict(op='create',rel_path='qa45/'+s+'游便签.md',content=s) for s in '春秋']
-                rpc(5,'apply_patch',files=files)
+                native('apply_patch',dict(files=files))
                 bridge.stdin.close()
                 assert bridge.wait(timeout=2)==0
             (home/'listed').touch()

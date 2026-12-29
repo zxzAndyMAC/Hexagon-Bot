@@ -88,7 +88,7 @@ pub(super) fn is_protected_workspace_metadata_path(path: &str) -> bool {
     path.split(['/', '\\', '=']).any(|s| {
         matches!(
             s.to_ascii_lowercase().as_str(),
-            ".hexagon" | ".hexignore" | ".git" | ".env"
+            ".hexagon" | ".hexignore" | ".git" | ".env" | ".mcp.json" | ".ssh"
         ) || hex_core::is_builtin_high_risk_segment(s)
     })
 }
@@ -653,6 +653,7 @@ pub(super) fn check_shell_candidate(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn is_safe_workspace_shell_for_bucket(
     root: &files::Root,
+    links: &[hex_agent::live::LinkedNativeRoot],
     secret: &[u8],
     core_mode: CoreMode,
     cmd: &str,
@@ -668,7 +669,10 @@ pub(crate) fn is_safe_workspace_shell_for_bucket(
         true,
         false,
     );
-    if risk != Risk::CommandExec
+    if links.iter().any(|link| {
+        cwd.is_some_and(|dir| std::path::Path::new(dir).starts_with(&link.root))
+            || cmd.contains(link.root.to_string_lossy().as_ref())
+    }) || risk != Risk::CommandExec
         || is_push_or_hook
         || guardian_denied
         || cmd.contains('\0')
@@ -1385,86 +1389,6 @@ pub(super) fn before(
     Ok((Some(req), true))
 }
 
-pub(super) enum ControlledRequest {
-    Patch(patch_tool::ParsedPatch),
-    Shell(bash_tool::RunShellArgs, Risk, bool),
-}
-
-/// L1 never enters the autonomous or model-reviewed branch of the direct tool dispatcher.
-pub(super) fn execute_controlled(
-    ctx: ToolExecCtx<'_>,
-    call_id: &str,
-    request: ControlledRequest,
-    authorize: impl FnOnce(
-        Option<SessionGrantBucket>,
-        &dyn Fn() -> Result<()>,
-    ) -> Result<Option<ToolApprovalId>>,
-) -> Result<ToolCallExecution> {
-    let check = || {
-        require(!ctx.cancel.is_cancelled())?;
-        let root = ctx.root.clone();
-        ctx.rt.store.db.call(move |db| root.check(db))?;
-        let (name, risk, hook) = match &request {
-            ControlledRequest::Patch(p) => {
-                require(preflight_apply_patch_paths(&ctx, p))?;
-                let mut seen = std::collections::HashSet::new();
-                for op in &p.ops {
-                    require(seen.insert(op.rel_path()))?;
-                    let path = super::validate_safe_rel_path(ctx.root.path(), op.rel_path())?;
-                    require(!path.symlink_metadata().is_ok_and(|m| {
-                        !m.is_file() || std::os::unix::fs::MetadataExt::nlink(&m) > 1
-                    }))?;
-                }
-                (
-                    TOOL_APPLY_PATCH,
-                    if p.has_delete() {
-                        Risk::DestructiveMutation
-                    } else {
-                        Risk::WorkspaceWrite
-                    },
-                    false,
-                )
-            }
-            ControlledRequest::Shell(p, risk, hook) => {
-                require(ctx.private_shell(&p.command, None))?;
-                (TOOL_RUN_SHELL, *risk, *hook)
-            }
-        };
-        let (_, _, mode, verdict, allowed) = evaluate_policy(ctx.rt, ctx.active, name, risk, hook)?;
-        require(
-            allowed && mode >= CoreMode::ControlledApproval && verdict != Verdict::DenyReadOnlyPlan,
-        )?;
-        Ok::<_, Error>(())
-    };
-    check()?;
-    let mode = CoreMode::ControlledApproval;
-    let bucket = match &request {
-        ControlledRequest::Patch(p) if !p.has_delete() && !p.has_skill() => {
-            Some(SessionGrantBucket::WorkspaceWriteNonDestructive)
-        }
-        ControlledRequest::Shell(p, risk, hook)
-            if is_safe_workspace_shell_for_bucket(
-                ctx.root, ctx.secret, mode, &p.command, None, *risk, *hook, false,
-            ) =>
-        {
-            Some(SessionGrantBucket::WorkspaceSafeCommand)
-        }
-        _ => None,
-    };
-    let approval_id = authorize(bucket, &check)?;
-    check()?;
-    match request {
-        ControlledRequest::Patch(p) => Ok(execute_apply_patch(
-            &ctx,
-            call_id,
-            &p,
-            mode,
-            confirmed_patch(&ctx, call_id, &p, approval_id)?,
-        )),
-        ControlledRequest::Shell(p, ..) => run_shell_with_shadow_taint(&ctx, call_id, &p),
-    }
-}
-
 /// Dispatches one of the trusted DirectLlm ADE primitives with full security gating.
 ///
 /// Called by `LiveHost::execute_tool` after `LiveTurn::http` has already dropped the HTTP
@@ -1725,6 +1649,7 @@ pub(super) fn dispatch_coding_tool(
             let bucket = (!review
                 && is_safe_workspace_shell_for_bucket(
                     ctx.root,
+                    &[],
                     ctx.secret,
                     core_mode,
                     &parsed.command,

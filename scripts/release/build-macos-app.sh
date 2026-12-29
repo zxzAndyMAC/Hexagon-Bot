@@ -33,7 +33,7 @@ Build and package macOS arm64 Hexagon.app with inside-out codesigning and determ
 
 Options:
   --output-dir <dir>           Output directory (default: /Volumes/HexagonBuildCache/releases/<ver>-<shortsha>)
-  --version <ver>              Release version (default: 4.6.0)
+  --version <ver>              Release version (default: tauri.conf.json)
   --bundle-id <id>             CFBundleIdentifier (default: identifier in crates/hex-desktop/tauri.conf.json)
   --min-macos-version <ver>    LSMinimumSystemVersion (default: 13.0)
   --tcc-source-plist <path>    Single-source TCC Info.plist (default: crates/hex-desktop/Info.plist)
@@ -211,7 +211,10 @@ if [[ -z "$ICON_PATH" && -f "$REPO_ROOT/crates/hex-desktop/icons/icon.icns" ]]; 
 fi
 
 # Release versions sort before the build count, independent of workspace crate versions.
-VERSION="${VERSION:-4.6.0}"
+if [[ -z "$VERSION" ]]; then
+  VERSION="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$REPO_ROOT/crates/hex-desktop/tauri.conf.json")"
+fi
+export HEX_APP_VERSION="$VERSION" VITE_APP_VERSION="$VERSION"
 GIT_COUNT="$(git -C "$REPO_ROOT" rev-list --count HEAD)"
 BUILD_VERSION="$(python3 - "$VERSION" "$GIT_COUNT" <<'PY'
 import re, sys
@@ -568,6 +571,7 @@ sign_app_bundle "$STAGED_APP"
 # Verify nested hex-daemon, hex CLI, and THIRD-PARTY-NOTICES.json were not mutated by outer bundle signing.
 POST_DAEMON_SHA256="$(shasum -a 256 "$STAGED_DAEMON" | awk '{print $1}')"
 [[ "$POST_DAEMON_SHA256" == "$DAEMON_SHA256" ]] || die "hex-daemon digest changed during outer bundle signing!"
+[[ "$("$STAGED_CLI" --version)" == "hex $VERSION" ]] || die "Bundled hex version mismatch"
 POST_CLI_SHA256="$(shasum -a 256 "$STAGED_CLI" | awk '{print $1}')"
 [[ "$POST_CLI_SHA256" == "$CLI_SHA256" ]] || die "hex CLI digest changed during outer bundle signing!"
 POST_NOTICES_SHA256="$(shasum -a 256 "$STAGED_NOTICES" | awk '{print $1}')"

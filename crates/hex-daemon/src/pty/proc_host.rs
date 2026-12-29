@@ -299,7 +299,31 @@ impl ManagedProcHost {
         Ok(out)
     }
     pub fn list_ports(&self, sid: &SessionId) -> Result<Vec<ManagedPortSummary>> {
-        let owned = self.owned_identities(sid)?;
+        self.list_ports_with_extra(sid, Vec::new())
+    }
+    pub(crate) fn list_ports_with_extra(
+        &self,
+        sid: &SessionId,
+        extra: Vec<OwnedProcessIdentity>,
+    ) -> Result<Vec<ManagedPortSummary>> {
+        let mut owned = extra;
+        let map = self.slots.lock().map_err(|_| Error::Stopped)?;
+        for s in map
+            .values()
+            .filter(|s| &s.meta.session_id == sid && s.is_active())
+        {
+            let pid = u32::try_from(s.pid.load(Ordering::Acquire)).unwrap_or_default();
+            let pgid = i32::try_from(s.pgid.load(Ordering::Acquire)).unwrap_or_default();
+            if pid > 1 && pgid > 1 {
+                owned.push(OwnedProcessIdentity {
+                    proc_id: Some(s.meta.proc_id.clone()),
+                    run_ref_id: s.meta.run_ref_id.clone(),
+                    pid,
+                    pgid,
+                });
+            }
+        }
+        drop(map);
         self.scanner.scan_session_ports(sid.as_str(), sid, &owned)
     }
     pub fn owned_port_grant(
@@ -307,12 +331,8 @@ impl ManagedProcHost {
         sid: &SessionId,
         port: u16,
     ) -> Option<(ManagedProcessId, String, u64)> {
-        let id = self
-            .list_ports(sid)
-            .ok()?
-            .into_iter()
-            .find(|p| p.port == port)?
-            .proc_id?;
+        let ports = self.list_ports(sid).ok()?;
+        let id = ports.into_iter().find(|p| p.port == port)?.proc_id?;
         let slot = self.verified_slot(sid, &id).ok()?;
         slot.is_active()
             .then(|| (id, slot.meta.run_ref_id.clone(), slot.meta.owner_generation))
@@ -410,30 +430,10 @@ impl ManagedProcHost {
     }
     fn verified_slot(&self, sid: &SessionId, id: &ManagedProcessId) -> Result<Arc<ProcSlot>> {
         let map = self.slots.lock().map_err(|_| Error::Stopped)?;
-        let slot = map
-            .get(id)
-            .cloned()
-            .ok_or(Error::Rpc(ErrorCode::NotFound))?;
+        let slot = map.get(id).ok_or(Error::Rpc(ErrorCode::NotFound))?.clone();
         (&slot.meta.session_id == sid)
             .then_some(slot)
             .ok_or(Error::Denied)
-    }
-    fn owned_identities(&self, sid: &SessionId) -> Result<Vec<OwnedProcessIdentity>> {
-        let map = self.slots.lock().map_err(|_| Error::Stopped)?;
-        Ok(map
-            .values()
-            .filter(|s| &s.meta.session_id == sid && s.is_active())
-            .filter_map(|s| {
-                let pid = u32::try_from(s.pid.load(Ordering::Acquire)).ok()?;
-                let pgid = i32::try_from(s.pgid.load(Ordering::Acquire)).ok()?;
-                (pid > 1 && pgid > 1).then(|| OwnedProcessIdentity {
-                    proc_id: s.meta.proc_id.clone(),
-                    run_ref_id: s.meta.run_ref_id.clone(),
-                    pid,
-                    pgid,
-                })
-            })
-            .collect())
     }
 }
 

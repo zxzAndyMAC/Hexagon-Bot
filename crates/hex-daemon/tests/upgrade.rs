@@ -571,7 +571,10 @@ fn different_candidate_after_rollback_commits_before_recovery_and_missing_main_s
     drop(Store::open(root)?);
     let current: serde_json::Value = serde_json::from_slice(&fs::read(&state)?)?;
     assert_eq!(current["phase"], "Committed");
-    assert_eq!(current["active_ver"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        current["active_ver"],
+        option_env!("HEX_APP_VERSION").unwrap_or("4.7.0")
+    );
     fs::write(&state, previous)?;
     fs::rename(root.join("main.sqlite"), root.join("preserved"))?;
     assert!(Store::open(root).is_err());

@@ -128,16 +128,33 @@ pub(crate) fn init(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Converges interrupted `PreStudying`/`PeerReviewing` sessions on daemon restart and sweeps
-/// expired `> 24h` TTL sessions so nothing remains stuck in a loading state.
-pub(crate) fn recover_and_sweep(db: &Connection, now_ms: u64) -> Result<()> {
-    let mut exp = db.prepare("SELECT hiring_id FROM hiring_sessions WHERE expires_at_ms <= ?")?;
+pub(crate) fn active_session_conflict_error() -> Error {
+    Error::Rpc(ErrorCode::Conflict)
+}
+
+/// Offered sessions retain their idempotency receipts. Only unfinished drafts expire.
+pub(crate) fn sweep_expired(db: &Connection, now_ms: u64) -> Result<()> {
+    let mut exp = db.prepare(
+        "SELECT hiring_id FROM hiring_sessions
+         WHERE state NOT IN ('offered', 'rejected') AND expires_at_ms <= ?",
+    )?;
     let ids: Vec<String> = exp
         .query_map([now_ms as i64], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     for id in ids {
         delete_session_rows(db, &HiringId::new(id))?;
     }
+    Ok(())
+}
+
+pub(crate) fn active_after_sweep(db: &Connection, now_ms: u64) -> Result<bool> {
+    sweep_expired(db, now_ms)?;
+    Ok(load_active_session(db, now_ms)?.is_some())
+}
+
+/// Only startup may recover interrupted pre-study or peer review.
+pub(crate) fn recover_and_sweep(db: &Connection, now_ms: u64) -> Result<()> {
+    sweep_expired(db, now_ms)?;
     let mut inflight = db.prepare(
         "SELECT hiring_id, state, prestudy_capsule_json, current_candidate_id
          FROM hiring_sessions WHERE state IN ('pre_studying', 'peer_reviewing')",

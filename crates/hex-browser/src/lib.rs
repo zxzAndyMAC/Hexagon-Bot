@@ -70,6 +70,7 @@ pub trait BrowserBackend {
 #[derive(Clone, Default)]
 pub struct OpenCancel {
     cancelled: Arc<AtomicBool>,
+    changed: Arc<(std::sync::Mutex<()>, std::sync::Condvar)>,
     // Serializes cancellation with the launcher's final check and OS spawn.
     // The caller enforcing the absolute deadline never waits on this mutex.
     spawning: Arc<std::sync::Mutex<()>>,
@@ -78,6 +79,11 @@ impl OpenCancel {
     pub fn cancel(&self) {
         let _guard = self.spawning.lock().unwrap_or_else(|p| p.into_inner());
         self.cancelled.store(true, Ordering::Release);
+        self.notify();
+    }
+    fn notify(&self) {
+        let _guard = self.changed.0.lock().unwrap_or_else(|p| p.into_inner());
+        self.changed.1.notify_all();
     }
     fn cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
@@ -170,6 +176,25 @@ impl Snapshot {
             FrameFormat::Png => "image/png",
             FrameFormat::Jpeg => "image/jpeg",
         }
+    }
+
+    /// A host-only attachment copy. The original capture remains unchanged.
+    pub fn annotated_png(&self, pixels: Vec<u8>) -> Result<Self> {
+        if self.format != FrameFormat::Png
+            || pixels.len() > 5 * 1024 * 1024
+            || pixels.len() < 32
+            || pixels.get(..24) != self.pixels.get(..24)
+            || !pixels.ends_with(b"IEND\xaeB`\x82")
+        {
+            return Err(BrowserError::InvalidInput);
+        }
+        Ok(Self {
+            origin: self.origin.clone(),
+            id: self.id,
+            viewport: self.viewport,
+            format: self.format,
+            pixels,
+        })
     }
 
     pub fn host_bytes(&self) -> &[u8] {

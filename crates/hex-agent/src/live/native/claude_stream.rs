@@ -1,5 +1,5 @@
 use super::{session::*, *};
-use hex_core::{SessionPermissionMode as Mode, ToolRiskClass as Risk};
+use hex_core::ToolRiskClass as Risk;
 use serde_json::json;
 
 pub(super) fn configure(
@@ -8,16 +8,7 @@ pub(super) fn configure(
     resume: Option<&str>,
     payload: Option<&crate::prompt_projector::NativePromptPayload>,
 ) -> Result<()> {
-    let (mode, tools) = if !binding.workspace_bound {
-        ("default", "")
-    } else {
-        match binding.mode() {
-            Mode::ReadOnlyPlan => ("plan", "Read,Grep,Glob"),
-            Mode::ControlledApproval | Mode::WorkspaceAuto | Mode::FullAutonomy => {
-                ("default", "Read,Grep,Glob,Edit,Write,Bash")
-            }
-        }
-    };
+    let (mode, tools) = binding.claude_policy();
     command
         .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
         .args(ClaudeStreamV1.args())
@@ -81,23 +72,32 @@ impl<H: NativeHost> Run<'_, H> {
             Some(tool) if tool.starts_with("mcp__ade__") && self.binding().ade.is_some() => {
                 Some(Risk::ExternalSideEffect)
             }
+            Some(name) if !name.is_empty() => Some(Risk::ExternalSideEffect),
             _ => None,
         };
-        let allow = if let Some(floor) = risk {
-            !self.id.is_empty()
-                && request["subtype"] == "can_use_tool"
-                && request["input"].is_object()
-                && self
-                    .binding()
-                    .may_mutate(floor, request["input"]["file_path"].as_str())
-                && self.permit_with_risk(id, request, floor).await?.is_some()
+        let mut reason = None;
+        let allow = if let Some(floor) = risk
+            && !self.id.is_empty()
+            && request["subtype"] == "can_use_tool"
+            && request["input"].is_object()
+            && self
+                .binding()
+                .targets_writable(&request["input"], &Value::Null, floor)
+        {
+            self.permit_checked(id, request, floor, &mut reason)
+                .await?
+                .is_some()
         } else {
             false
         };
         let response = if allow {
             json!({"behavior":"allow","updatedInput":request["input"]})
         } else {
-            json!({"behavior":"deny","message":"Denied by workspace policy"})
+            let why = reason.unwrap_or(AcpRejectionReason::PolicyDenied {
+                reason: "Invalid action or read-only linked workspace",
+            });
+            self.host().on_acp_rejection(&why)?;
+            json!({"behavior":"deny","message":why.message()})
         };
         self.send(json!({"type":"control_response","response":{
             "subtype":"success","request_id":id,"response":response
@@ -167,12 +167,15 @@ impl<H: NativeHost> Run<'_, H> {
                 {
                     for result in event["message"]["content"].as_array().into_iter().flatten() {
                         if result["type"] == "tool_result"
-                            && let Ok(key) = identifier(&result["tool_use_id"])
+                            && let Ok(key) = acp_identifier(&result["tool_use_id"])
                         {
                             let failed = match result.get("is_error") {
                                 Some(v) => v.as_bool().ok_or(Denied)?,
                                 None => false,
                             };
+                            if self.in_flight_direct_effects.remove(key) && !failed {
+                                self.host().on_direct_effect_settled(key);
+                            }
                             self.host().on_tool_result(key, failed)?;
                         }
                     }

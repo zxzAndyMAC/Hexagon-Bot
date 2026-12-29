@@ -319,13 +319,13 @@ emit '{"id":1,"result":{"userAgent":"test"}}'
 recv initialized
 recv THREAD
 case "$row" in *'"approvalsReviewer":"user"'*) ;; *) exit 79 ;; esac
-emit '{"id":2,"result":{"approvalsReviewer":"user","thread":{"id":"bound1"},"sandbox":SANDBOX_ECHO}}'
+emit '{"id":2,"result":{"approvalsReviewer":"user","approvalPolicy":"POLICY","thread":{"id":"bound1"},"sandbox":SANDBOX_ECHO}}'
 while :; do
     recv turn/start
     case "$row" in *'"approvalsReviewer":"user"'*) ;; *) exit 79 ;; esac
     case "$row" in *'POLICY'*) ;; *) exit 74 ;; esac
     case "$row" in *'SANDBOX'*) ;; *) exit 75 ;; esac
-    case "$row" in *workspaceWrite*) case "$row" in *'"writableRoots":["'"$PWD"'"]'*) ;; *) exit 76 ;; esac ;; esac
+    case "$row" in *workspaceWrite*) case "$row" in *'"writableRoots":[]'*) ;; *) exit 76 ;; esac ;; esac
     emit '{"id":'"$((i*2+1))"',"result":{"turn":{"id":"t"}}}'
     if [ "$i" = 1 ]; then
         recv turn/steer
@@ -383,11 +383,15 @@ fn script(protocol: NativeProtocol, mode: Permission, resume: bool) -> String {
                     "thread/start"
                 },
             )
-            .replace("POLICY", "on-request")
-            .replace("SANDBOX_ECHO",if mode<=Permission::ControlledApproval {r#"{"type":"readOnly","networkAccess":false}"#}else{r#"{"type":"workspaceWrite","networkAccess":false,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true}"#})
+            .replace("POLICY", match mode {
+                Permission::ReadOnlyPlan => "on-request",
+                Permission::FullAutonomy => "never",
+                _ => "untrusted",
+            })
+            .replace("SANDBOX_ECHO",if mode==Permission::ReadOnlyPlan {r#"{"type":"readOnly","networkAccess":false}"#}else{r#"{"type":"workspaceWrite","writableRoots":[],"networkAccess":false,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true}"#})
             .replace(
                 "SANDBOX",
-                if mode <= Permission::ControlledApproval {
+                if mode == Permission::ReadOnlyPlan {
                     "readOnly"
                 } else {
                     "workspaceWrite"
@@ -529,7 +533,7 @@ async fn four_engines_four_modes_keep_one_process_for_two_turns() -> Check {
                     let flag = format!("sandbox_workspace_write.{key}");
                     assert_eq!(
                         args.windows(2).any(|w| w[0] == "--config" && w[1] == flag),
-                        mode > MODES[1]
+                        mode > MODES[0]
                     );
                 }
             }
@@ -545,7 +549,7 @@ async fn four_engines_four_modes_keep_one_process_for_two_turns() -> Check {
             if engine == GeminiAcp {
                 assert!(args.iter().any(|v| v == "--acp"));
             }
-            if mode == MODES[0] || engine == CodexAppServer && mode == MODES[1] {
+            if mode == MODES[0] {
                 assert_eq!(host.reviews.load(Ordering::Acquire), 0);
                 unchanged(&host)?;
             } else {
@@ -565,7 +569,7 @@ async fn four_engines_four_modes_keep_one_process_for_two_turns() -> Check {
 #[tokio::test]
 async fn stale_resume_missing_bridge_refusal_and_late_approval_have_no_effect() -> Check {
     for engine in ENGINES {
-        // L1 declines native mutations before review. Force a reviewable higher-mode action too,
+        // Exercise both the native L1 callback and a higher-mode action,
         // so expired, changed and revoked decisions still exercise receipt consumption.
         let mode = if engine == CodexAppServer {
             Permission::WorkspaceAuto
@@ -593,10 +597,15 @@ async fn stale_resume_missing_bridge_refusal_and_late_approval_have_no_effect() 
                 if decision == Response::MissingBridge {
                     assert_eq!(result.err(), Some(Denied));
                     assert_eq!(host.launched.load(Ordering::Acquire), 0);
+                    assert_eq!(host.reviews.load(Ordering::Acquire), 0);
                 } else {
-                    assert_eq!(result?.len(), 1);
+                    if decision == Response::Downgrade {
+                        assert_eq!(result.err(), Some(AgentError::UnknownWrite));
+                    } else {
+                        assert_eq!(result?.len(), 1);
+                    }
+                    assert_eq!(host.reviews.load(Ordering::Acquire), 1);
                 }
-                assert_eq!(host.reviews.load(Ordering::Acquire), 0);
                 unchanged(&host)?;
             }
             let (installation, mut host) = fixture(engine, mode, decision, &program)?;
@@ -1060,9 +1069,9 @@ recv initialized
 recv thread/start
 if [ "{sandbox}" = workspaceWrite ]; then
     case "$row" in *'"exclude_slash_tmp":true'*'"exclude_tmpdir_env_var":true'*'"network_access":false'*) tmp=true;; *) tmp=false;; esac
-    emit '{{"id":2,"result":{{"approvalsReviewer":"user","thread":{{"id":"bound1"}},"sandbox":{{"type":"workspaceWrite","excludeTmpdirEnvVar":'"$tmp"',"excludeSlashTmp":'"$tmp"',"networkAccess":false,"writableRoots":["'"$PWD"'/." ]}}}}}}'
+    emit '{{"id":2,"result":{{"approvalsReviewer":"user","approvalPolicy":"{policy}","thread":{{"id":"bound1"}},"sandbox":{{"type":"workspaceWrite","excludeTmpdirEnvVar":'"$tmp"',"excludeSlashTmp":'"$tmp"',"networkAccess":false,"writableRoots":[]}}}}}}'
 else
-    emit '{{"id":2,"result":{{"approvalsReviewer":"user","thread":{{"id":"bound1"}},"sandbox":{{"type":"readOnly","networkAccess":false}}}}}}'
+    emit '{{"id":2,"result":{{"approvalsReviewer":"user","approvalPolicy":"{policy}","thread":{{"id":"bound1"}},"sandbox":{{"type":"readOnly","networkAccess":false}}}}}}'
 fi
 recv turn/start
 case "$row" in *'{policy}'*) ;; *) exit 74 ;; esac
@@ -1094,14 +1103,32 @@ emit '{"method":"item/commandExecution/requestApproval","id":"r3","params":{"thr
 a3=$(ans)
 emit '{"method":"item/agentMessage/delta","params":{"threadId":"bound1","turnId":"t","delta":"'"$a1,$a2,$a3"'"}}'
 "#;
-    for (mode, sandbox) in [(MODES[0], "readOnly"), (MODES[1], "readOnly")] {
-        let prog = codex_cmd_script("on-request", sandbox, multi_body);
+    for (mode, policy, sandbox) in [
+        (MODES[0], "on-request", "readOnly"),
+        (MODES[1], "untrusted", "workspaceWrite"),
+        (MODES[2], "untrusted", "workspaceWrite"),
+    ] {
+        let prog = codex_cmd_script(policy, sandbox, multi_body);
         let (inst, mut host) = fixture(CodexAppServer, mode, Response::Auto, &prog)?;
         host.classify_risk = Risk::ReadOnlyProbe;
         let replies = exchange(inst, &host, None, 1).await?;
-        assert_eq!(replies[0].text, "acc,acc,dec");
-        assert_eq!(host.reviews.load(Ordering::Acquire), 2);
-        assert_eq!(host.used.lock().map_err(|_| Denied)?.len(), 2);
+        let read_only = mode == Permission::ReadOnlyPlan;
+        assert_eq!(
+            replies[0].text,
+            if read_only {
+                "dec,dec,dec"
+            } else {
+                "acc,acc,dec"
+            }
+        );
+        assert_eq!(
+            host.reviews.load(Ordering::Acquire),
+            if read_only { 0 } else { 2 }
+        );
+        assert_eq!(
+            host.used.lock().map_err(|_| Denied)?.len(),
+            if read_only { 0 } else { 2 }
+        );
         assert_eq!(
             fs::read(host.binding.root.join("source.rs"))?,
             b"sourceOK\n"
@@ -1145,7 +1172,7 @@ emit '{{"method":"item/agentMessage/delta","params":{{"threadId":"bound1","turnI
         assert_eq!(exchange(inst, &host, None, 1).await?[0].text, "dec");
         assert_eq!(host.reviews.load(Ordering::Acquire), 0);
 
-        let prog_l1 = codex_cmd_script("on-request", "readOnly", &body);
+        let prog_l1 = codex_cmd_script("untrusted", "workspaceWrite", &body);
         let (inst, mut host) = fixture(CodexAppServer, MODES[1], Response::Auto, &prog_l1)?;
         host.classify_risk = Risk::ReadOnlyProbe;
         assert_eq!(exchange(inst, &host, None, 1).await?[0].text, "dec");
@@ -1169,7 +1196,7 @@ a1=$(ans)
 emit '{{"method":"item/agentMessage/delta","params":{{"threadId":"bound1","turnId":"t","delta":"'"$a1"'"}}}}'
 "#
         );
-        let prog = codex_cmd_script("on-request", "workspaceWrite", &body);
+        let prog = codex_cmd_script("never", "workspaceWrite", &body);
         let (inst, mut host) = fixture(CodexAppServer, MODES[3], Response::Human, &prog)?;
         host.classify_risk = Risk::ReadOnlyProbe;
         assert_eq!(exchange(inst, &host, None, 1).await?[0].text, "dec");
@@ -1198,7 +1225,7 @@ emit '{"method":"item/agentMessage/delta","params":{"threadId":"bound1","turnId"
 emit '{"method":"item/agentMessage/delta","params":{"threadId":"bound1","turnId":"t","itemId":"msg_2","delta":"ANCHOR_9481"}}'
 emit '{"method":"item/completed","params":{"threadId":"bound1","turnId":"t","item":{"id":"msg_2","type":"agentMessage"}}}'
 "#;
-    let prog = codex_cmd_script("on-request", "readOnly", codex_two_msg);
+    let prog = codex_cmd_script("untrusted", "workspaceWrite", codex_two_msg);
     let (inst, mut host) = fixture(CodexAppServer, MODES[1], Response::Auto, &prog)?;
     host.classify_risk = Risk::ReadOnlyProbe;
     let reply = &exchange(inst, &host, None, 1).await?[0].text;
@@ -1291,7 +1318,7 @@ a1=$(ans)
 emit '{{"method":"item/agentMessage/delta","params":{{"threadId":"bound1","turnId":"t","delta":"'"$a1"'"}}}}'
 "#
         );
-        let prog = codex_cmd_script("on-request", "workspaceWrite", &body);
+        let prog = codex_cmd_script("never", "workspaceWrite", &body);
         let (inst, mut host) = fixture(CodexAppServer, MODES[3], Response::Human, &prog)?;
         host.classify_risk = Risk::ReadOnlyProbe;
         assert_eq!(

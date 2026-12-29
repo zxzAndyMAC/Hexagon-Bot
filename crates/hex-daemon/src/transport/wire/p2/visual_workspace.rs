@@ -4,6 +4,9 @@ use engines::workspace_set::{Grant, WorkspaceSet};
 use hex_browser as br;
 use hex_core as h;
 
+#[path = "visual_raster.rs"]
+mod visual_raster;
+
 fn view(db: &Connection, id: &str) -> Result<WorkspaceSetView> {
     let set = WorkspaceSet::load(db, id)?;
     let (name,primary,created,updated)=db.query_row("SELECT display_name,primary_scope_id,created_at_ms,updated_at_ms FROM workspace_sets WHERE set_id=?",[id],|r|Ok((r.get(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?)))?;
@@ -194,6 +197,7 @@ impl Visual {
                     && bundle.trust == TRUST
                     && bundle.requires_human_confirmation,
             )?;
+            self.pending = None;
             if bundle.document_epoch != epoch {
                 return Err(Error::Stale);
             }
@@ -401,7 +405,6 @@ impl Visual {
                                 })
                         }),
                 )?;
-                let frozen = Arc::clone(shot);
                 let mut context = if count == 0 {
                     json(&bundle)?
                 } else {
@@ -476,6 +479,9 @@ impl Visual {
                         })
                     })
                     .transpose()?;
+                let strokes = brush.as_ref().map_or(&[][..], |b| b.strokes.as_slice());
+                let (frozen, viewport_px) =
+                    visual_raster::compose(shot, strokes, &bundle.elements)?;
                 let mut samples = vec![];
                 let trace = if let Some(t) = bundle.cursor_trace {
                     require(
@@ -576,6 +582,12 @@ impl Visual {
                     self.draft = Some(draft);
                     self.brush_draft = None;
                 }
+                let mut metadata: serde_json::Value =
+                    serde_json::from_str(&context).map_err(|_| Error::Invalid)?;
+                require(metadata.is_object())?;
+                metadata["viewport_px"] = serde_json::json!(viewport_px);
+                context = json(&metadata)?;
+                engine.validate_frame_epoch(frame).map_err(map)?;
                 h::SecretRedactor::new()
                     .inspect_workspace_source(&context)
                     .map_err(|_| Error::Rpc(ErrorCode::SecretRedactionBlocked))?;
@@ -642,7 +654,7 @@ mod v46_frames {
                     json!({"cssVisualViewport":{"scale":1,"offsetX":0,"offsetY":0},"cssLayoutViewport":{"pageX":0,"pageY":0}})
                 }
                 "Page.captureScreenshot" => {
-                    json!({"data":"iVBORw0KGgoAAAANSUhEUgAABkAAAASwSUVORK5CYII="})
+                    json!({"data":crate::assets::Sips::test_frame().map_err(|_| br::BrowserError::Protocol)?})
                 }
                 "Page.getNavigationHistory" => {
                     json!({"currentIndex":if self.generation==0 {1} else {0},"entries":[{"id":1,"url":"about:blank"},{"id":2,"url":"about:blank"}]})
@@ -689,7 +701,10 @@ mod v46_frames {
     #[test]
     fn inv_v46_br_history_ring_and_static_resume()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let id = h::SessionId::generate(&mut h::DeterministicIdGen::new(1_700_000_000_000, 46));
+        let uuid = uuid::Uuid::now_v7();
+        let id = h::SessionId::from_uuid(
+            h::UuidV7::try_from_bytes(uuid.into_bytes()).map_err(|_| Error::Invalid)?,
+        );
         let mut engine = br::BrowserSession::open_dev_with_transport(
             id,
             br::DevProxy::start(id, Offline)?,
@@ -701,7 +716,7 @@ mod v46_frames {
         engine.reload()?;
         let tmp = tempfile::tempdir()?;
         let store = Store::open(tmp.path())?;
-        let session: SessionId = uuid::Uuid::now_v7().to_string().into();
+        let session: SessionId = uuid.to_string().into();
         let mut visual = Visual {
             sequences: 1..32,
             ..Default::default()
@@ -718,7 +733,7 @@ mod v46_frames {
         assert!(visual.read(safe(1)?).is_none());
         assert!(visual.read(safe(2)?).is_some());
         let send = C::SubmitVisualAnnotationBundle {
-            session_id: session,
+            session_id: session.clone(),
             human_confirmed: true,
             bundle: Box::new(MultiElementAnnotationBundle {
                 trust: TRUST,
@@ -734,14 +749,56 @@ mod v46_frames {
                     requires_human_confirmation: true,
                     strokes: vec![BrushStroke {
                         kind: BrushStrokeKind::Freehand,
-                        points: vec![BrushPoint::default()],
+                        points: vec![BrushPoint {
+                            x_permille: 500,
+                            y_permille: 500,
+                        }],
                         anchored_element_indices: vec![],
                     }],
                 }),
             }),
         };
         engine.start_screencast(|| {})?;
+        let original = visual.latest.as_ref().ok_or(Error::Invalid)?.0.clone();
         visual.command(&mut engine, &store, send.clone())?;
+        {
+            let pending = visual
+                .pending
+                .as_ref()
+                .ok_or(Error::Invalid)?
+                .lock()
+                .map_err(|_| Error::Stopped)?;
+            let (marked, metadata) = pending.as_ref().ok_or(Error::Invalid)?;
+            assert_eq!(
+                serde_json::from_str::<Value>(metadata)?["viewport_px"],
+                json!([1600, 1200])
+            );
+            assert_ne!(marked.host_png(), original.host_png());
+            let latest = &visual.latest.as_ref().ok_or(Error::Invalid)?.0;
+            assert!(!Arc::ptr_eq(marked, latest));
+            assert_eq!(latest.host_png(), original.host_png());
+            assert_eq!(
+                visual.frames.last().ok_or(Error::Invalid)?.0,
+                h::sha256(original.host_png())
+            );
+            crate::assets::Sips::edit_png(marked.host_png(), |bmp, w, h| {
+                let mut pixels = visual_raster::Raster::open(bmp, w, h)?;
+                assert_eq!(&pixels.pixel(800, 600)[..3], &[22, 115, 249]);
+                Ok(())
+            })?;
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir_in("/tmp")?;
+            let path = dir.path().canonicalize()?;
+            let image = path.join(format!("{}.png", h::sha256(marked.host_png()).to_hex()));
+            std::fs::write(&image, marked.host_png())?;
+            std::fs::set_permissions(image, std::fs::Permissions::from_mode(0o400))?;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o500))?;
+            let (mut turn, _, _) = hex_agent::live::NativeTurn::prepare("visual".into());
+            let attached = turn.attach_image(&path, "image/png", marked.host_png());
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+            assert!(attached.is_ok());
+        }
+        (engine, visual) = browser::check_visual_sources(session, engine, visual)?;
         assert!(!engine.is_screencast_active());
         let start = Instant::now();
         engine.start_screencast(|| {})?;
@@ -754,4 +811,32 @@ mod v46_frames {
         engine.close()?;
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn inv_sec4b_bitmap_stride_bad_offsets_and_badges() -> Result<()> {
+    for depth in [24u16, 32] {
+        let stride = (41 * usize::from(depth / 8)).next_multiple_of(4);
+        let mut bytes = vec![0u8; 54 + stride * 40];
+        bytes[..2].copy_from_slice(b"BM");
+        let len = bytes.len() as u32;
+        for (offset, value) in [(2, len), (10, 54), (14, 40), (18, 41), (22, 40)] {
+            bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        bytes[26] = 1;
+        bytes[28..30].copy_from_slice(&depth.to_le_bytes());
+        let mut img = visual_raster::Raster::open(&mut bytes, 41, 40)?;
+        for digit in 1..=8 {
+            img.badge(0, 0, digit);
+            assert_eq!(&img.pixel(0, 0)[..3], &[22, 115, 249]);
+            assert!((14..24).any(|x| img.pixel(x, 2)[..3] == [255; 3]));
+        }
+        bytes[10] = 53;
+        assert!(visual_raster::Raster::open(&mut bytes, 41, 40).is_err());
+        bytes[10] = 54;
+        bytes.pop();
+        assert!(visual_raster::Raster::open(&mut bytes, 41, 40).is_err());
+    }
+    Ok(())
 }

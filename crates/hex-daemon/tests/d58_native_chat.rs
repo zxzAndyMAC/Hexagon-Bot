@@ -1524,15 +1524,15 @@ while IFS= read -r line; do
       if [ -f "$count_file" ]; then n=$(( $(cat "$count_file") + 1 )); fi
       printf '%s' "$n" > "$count_file"
       tid="codex-th-$n"
-      case "$line" in *'"sandbox":"workspace-write"'*) sb='{"type":"workspaceWrite","networkAccess":false,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true}';; *) sb='{"type":"readOnly","networkAccess":false}';; esac
+      case "$line" in *'"sandbox":"workspace-write"'*) sb='{"type":"workspaceWrite","writableRoots":[],"networkAccess":false,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true}' ; policy=untrusted;; *'"sandbox":"read-only"'*) policy=on-request; sb='{"type":"readOnly","networkAccess":false}';; *) exit 89;; esac
       echo '{"method":"mcpServer/startupStatus/updated","params":{"name":"ade","status":"ready"}}'
-      printf '{"id":%s,"result":{"approvalsReviewer":"user","sandbox":'"$sb"',"thread":{"id":"%s"}}}\n' "$id" "$tid"
+      printf '{"id":%s,"result":{"approvalsReviewer":"user","approvalPolicy":"'"$policy"'","sandbox":'"$sb"',"thread":{"id":"%s"}}}\n' "$id" "$tid"
       ;;
     *'"method":"thread/resume"'*)
       tid=$(printf '%s' "$line" | sed -n 's/.*"threadId":"\([^"]*\)".*/\1/p')
-      case "$line" in *'"sandbox":"workspace-write"'*) sb='{"type":"workspaceWrite","networkAccess":false,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true}';; *) sb='{"type":"readOnly","networkAccess":false}';; esac
+      case "$line" in *'"sandbox":"workspace-write"'*) sb='{"type":"workspaceWrite","writableRoots":[],"networkAccess":false,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true}' ; policy=untrusted;; *'"sandbox":"read-only"'*) policy=on-request; sb='{"type":"readOnly","networkAccess":false}';; *) exit 89;; esac
       echo '{"method":"mcpServer/startupStatus/updated","params":{"name":"ade","status":"ready"}}'
-      printf '{"id":%s,"result":{"approvalsReviewer":"user","sandbox":'"$sb"',"thread":{"id":"%s"}}}\n' "$id" "$tid"
+      printf '{"id":%s,"result":{"approvalsReviewer":"user","approvalPolicy":"'"$policy"'","sandbox":'"$sb"',"thread":{"id":"%s"}}}\n' "$id" "$tid"
       ;;
     *'"method":"turn/start"'*)
       tid=$(printf '%s' "$line" | sed -n 's/.*"threadId":"\([^"]*\)".*/\1/p')
