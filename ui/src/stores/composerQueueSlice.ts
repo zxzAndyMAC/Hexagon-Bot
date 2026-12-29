@@ -28,11 +28,18 @@ import {
   writePersistedDraft,
 } from './draftPersistence'
 import { readW3Storage, writeW3Storage } from './storage'
-import type { ComposerQueueSlice, ComposerSendSnapshot, QueuedComposerMessage, SteerOutcomeRecord, W3Slice, W3SliceHost } from './w3Types'
+import type {
+  ComposerQueueSlice,
+  ComposerSendSnapshot,
+  QueuePausedReason,
+  QueuedComposerMessage,
+  SteerOutcomeRecord,
+  W3Slice,
+  W3SliceHost,
+} from './w3Types'
 
 export { readPersistedDrafts, writePersistedDraft }
-
-export type QueuePausedReason = 'previous_turn_failed' | 'restored_after_restart'
+export type { QueuePausedReason }
 
 export interface LiveTurnSlot {
   session_id: SessionId
@@ -118,6 +125,7 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
   const completedTurnWhileQueueDispatchBySession = new Map<SessionId, TurnId>()
   const pendingRetireQueuedItemIdBySession = new Map<SessionId, string>()
   const waveHadFailureBySession = new Map<SessionId, boolean>()
+  const waveWasCancelledBySession = new Map<SessionId, boolean>()
   interface SessionSnapshotBaseline {
     headSeq: SafeU64
     updatedAtMs: SafeU64
@@ -203,6 +211,7 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
         for (const tid of turnIds) bucket.add(tid)
       }
       waveHadFailureBySession.set(sessionId, false)
+      waveWasCancelledBySession.set(sessionId, false)
       setPaused(sessionId, null)
     },
 
@@ -249,6 +258,7 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
       const isNewWave = !prevMap || Object.keys(prevMap).length === 0
       if (isNewWave) {
         waveHadFailureBySession.set(sessionId, false)
+        waveWasCancelledBySession.set(sessionId, false)
       }
       set((s) => {
         const curBySess = (s as unknown as Partial<ComposerQueueV45Extensions>).liveTurnsBySession ?? {}
@@ -286,8 +296,10 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
         const remainingCount = Object.keys(ext.liveTurnsBySession?.[sessionId] ?? {}).length
         return { remainingCount, waveHadFailure: Boolean(waveHadFailureBySession.get(sessionId)) }
       }
-      if (outcome === 'failed' || outcome === 'cancelled' || opts?.errorCode === 'unknown_side_effect_in_flight') {
+      if (outcome === 'failed' || opts?.errorCode === 'unknown_side_effect_in_flight') {
         waveHadFailureBySession.set(sessionId, true)
+      } else if (outcome === 'cancelled') {
+        waveWasCancelledBySession.set(sessionId, true)
       }
       let remainingCount = 0
       set((s) => {
@@ -318,14 +330,18 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
         } as unknown as Partial<T>
       })
       const waveHadFailure = Boolean(waveHadFailureBySession.get(sessionId))
+      const waveWasCancelled = Boolean(waveWasCancelledBySession.get(sessionId))
       const curPaused = getExt().queuePausedReasonBySession?.[sessionId] ?? null
       if (
         remainingCount === 0 &&
-        waveHadFailure &&
         (get().queuedMessagesBySession[sessionId]?.length ?? 0) > 0 &&
         curPaused !== 'restored_after_restart'
       ) {
-        setPaused(sessionId, 'previous_turn_failed')
+        if (waveHadFailure) {
+          setPaused(sessionId, 'previous_turn_failed')
+        } else if (waveWasCancelled) {
+          setPaused(sessionId, 'user_stopped')
+        }
       }
       return { remainingCount, waveHadFailure }
     },
@@ -375,6 +391,10 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
         setPaused(sessionId, 'previous_turn_failed')
         return
       }
+      if (waveWasCancelledBySession.get(sessionId)) {
+        setPaused(sessionId, 'user_stopped')
+        return
+      }
       if (
         opts?.autoDrain &&
         canAutoDrainAfterSnapshot({
@@ -393,6 +413,7 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
 
     continueQueuedMessages: async (sessionId: SessionId) => {
       waveHadFailureBySession.set(sessionId, false)
+      waveWasCancelledBySession.set(sessionId, false)
       setPaused(sessionId, null)
       return await get().relayNextQueuedMessage(sessionId)
     },
@@ -434,6 +455,7 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
       completedTurnWhileQueueDispatchBySession.clear()
       pendingRetireQueuedItemIdBySession.clear()
       waveHadFailureBySession.clear()
+      waveWasCancelledBySession.clear()
       initialSnapshotBaselineBySession.clear()
       dispatchedTurnIdsBySession.clear()
       draftHandlers.resetDraftPersistenceTransient()
@@ -545,6 +567,7 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
       if (!isSessionExecuting && hasQueuedItems && isPlainTextOnly) {
         if (!enqueuePlainText(explicitText !== undefined)) return 'noop'
         waveHadFailureBySession.set(sessionId, false)
+        waveWasCancelledBySession.set(sessionId, false)
         setPaused(sessionId, null)
         await get().relayNextQueuedMessage(sessionId)
         return 'queued'

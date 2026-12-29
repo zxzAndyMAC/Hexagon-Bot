@@ -2572,7 +2572,8 @@ export const useAppStore = create<AppState>((set, get) => {
         }
         // B4b / B1: revoke composer ObjectURLs ONLY for non-isolated sends after daemon accepts.
         if (!isolateComposer) {
-          get().onSessionDraftSendAccepted(sessionId)
+          const forceClearServerDraft = (res.dispatched_turn_ids?.length ?? 0) === 0
+          get().onSessionDraftSendAccepted(sessionId, { forceClearServerDraft })
           revokeAttachmentObjectUrls(richAttachments)
         }
         if (override) {
@@ -2618,11 +2619,25 @@ export const useAppStore = create<AppState>((set, get) => {
         })
         if (loadedSnap && get().client === state.client) {
           set((s) => {
-            const mergedSnap = applyMonotonicSnapshotPlans(s.snapshots[sessionId], loadedSnap, s.planVersionById)
+            const staleBackgroundRunning =
+              sessionId !== s.activeSessionId &&
+              s.activeRunsSnapshotAtMs !== null &&
+              s.activeRunsSnapshotAtMs > loadedSnap.summary.updated_at_ms &&
+              !s.activeRuns.some((r) => r.session_id === sessionId)
+            const normalizedSnap = staleBackgroundRunning
+              ? {
+                  ...loadedSnap,
+                  summary: loadedSnap.summary.is_running
+                    ? { ...loadedSnap.summary, is_running: false }
+                    : loadedSnap.summary,
+                  active_turns: loadedSnap.active_turns.length > 0 ? [] : loadedSnap.active_turns,
+                }
+              : loadedSnap
+            const mergedSnap = applyMonotonicSnapshotPlans(s.snapshots[sessionId], normalizedSnap, s.planVersionById)
             return {
               snapshots: { ...s.snapshots, [sessionId]: mergedSnap.snapshot },
               planVersionById: mergedSnap.planVersionById,
-              sessions: s.sessions.map((x) => (x.session_id === sessionId ? loadedSnap.summary : x)),
+              sessions: s.sessions.map((x) => (x.session_id === sessionId ? normalizedSnap.summary : x)),
             }
           })
         }

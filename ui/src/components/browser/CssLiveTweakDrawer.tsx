@@ -71,7 +71,7 @@ export function CssLiveTweakDrawer({ sessionId }: { sessionId: SessionId | null 
     <section
       data-slot="css-live-tweak-drawer"
       aria-label={t('p2b.cssDrawerTitle')}
-      className="flex flex-col gap-2.5 rounded-[var(--r-card)] bg-surface p-3 shadow-[var(--shadow-card)]"
+      className="@container flex flex-col gap-2.5 rounded-[var(--r-card)] bg-surface p-3 shadow-[var(--shadow-card)]"
     >
       <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-1.5">
@@ -103,13 +103,13 @@ export function CssLiveTweakDrawer({ sessionId }: { sessionId: SessionId | null 
         </div>
       )}
 
-      <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+      <div className="grid grid-cols-2 gap-2 @[600px]:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(0,1.4fr)]">
         <Select
           value={String(clampedRef)}
           onValueChange={(v) => setSelectedRefIdx(Number(v) || 1)}
           disabled={pickedElements.length === 0}
         >
-          <SelectTrigger aria-label={t('p2b.cssTargetElement')} data-css-element-select>
+          <SelectTrigger aria-label={t('p2b.cssTargetElement')} data-css-element-select className="w-full min-w-0">
             <SelectValue placeholder={t('p2b.cssNoElementPicked')} />
           </SelectTrigger>
           <SelectContent>
@@ -125,7 +125,7 @@ export function CssLiveTweakDrawer({ sessionId }: { sessionId: SessionId | null 
           value={property}
           onValueChange={(v) => setProperty(v as AllowedCssProperty)}
         >
-          <SelectTrigger aria-label={t('p2b.cssPropertyLabel')} data-css-property-select>
+          <SelectTrigger aria-label={t('p2b.cssPropertyLabel')} data-css-property-select className="w-full min-w-0">
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
@@ -137,7 +137,7 @@ export function CssLiveTweakDrawer({ sessionId }: { sessionId: SessionId | null 
           </SelectContent>
         </Select>
 
-        <div className="flex items-center gap-1.5">
+        <div className="col-span-2 flex min-w-0 items-center gap-1.5 @[600px]:col-span-1">
           <Input
             value={valueDraft}
             onChange={(e) => {
@@ -147,7 +147,7 @@ export function CssLiveTweakDrawer({ sessionId }: { sessionId: SessionId | null 
             placeholder={t('p2b.cssValuePlaceholder')}
             aria-label={t('p2b.cssValuePlaceholder')}
             data-css-value-input
-            className="h-[34px] font-mono text-[12px]"
+            className="h-[34px] min-w-0 flex-1 font-mono text-[12px]"
           />
           <Button
             size="sm"
@@ -155,6 +155,7 @@ export function CssLiveTweakDrawer({ sessionId }: { sessionId: SessionId | null 
             loading={visualBusy}
             disabled={!sessionId || !activeElement || visualDocumentEpoch === null}
             data-css-apply-btn
+            className="shrink-0"
             onClick={() => void handleApply()}
           >
             {t('p2b.cssApply')}

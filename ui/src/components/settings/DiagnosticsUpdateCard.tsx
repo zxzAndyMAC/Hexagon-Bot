@@ -3,6 +3,7 @@ import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { UpgradePhase } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
+import { APP_VERSION } from '@/lib/appVersion'
 import { iconKeyForBackendStatus } from '@/providerIcons'
 import { Icon } from '@/components/Icon'
 import { ProviderIcon } from '@/components/ProviderIcon'
@@ -122,7 +123,7 @@ export function DiagnosticsUpdateCard({ onCloseDialog }: { onCloseDialog: () => 
         <span>
           {t('updates.currentVersion')}:{' '}
           <strong className="font-mono text-ink" data-upgrade-current-version>
-            {upgradeStatus?.current_version ?? '0.2.0'}
+            {upgradeStatus?.current_version ?? APP_VERSION}
           </strong>
         </span>
         <span>

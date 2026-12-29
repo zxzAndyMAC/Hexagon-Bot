@@ -15,6 +15,7 @@ import {
   MAX_SEMANTIC_KEYFRAMES,
   MIN_SEMANTIC_KEYFRAMES,
   isValidSha256Hex,
+  type BrowserFrameSummary,
   type BrushPoint,
   type BrushStroke,
   type CssDiffEntry,
@@ -294,6 +295,9 @@ export interface VisualOverlaySlice {
 
 export interface VisualOverlaySliceHost extends VisualOverlaySlice {
   client: HexClient
+  browserFrame?: BrowserFrameSummary | null
+  browserSessionId?: SessionId | null
+  fetchBrowserFrameBlob?: (sessionId: SessionId, frame: BrowserFrameSummary) => Promise<string | null>
 }
 
 export function createVisualOverlaySlice<T extends VisualOverlaySliceHost>(
@@ -305,6 +309,38 @@ export function createVisualOverlaySlice<T extends VisualOverlaySliceHost>(
   let inFlightCss = false
   let inFlightSubmit = false
   let cursorWindowOffsetMs = 0
+
+  // INV-V47-TAIL-03: Refresh frozen annotation frame after CSS preview/revert without breaking
+  // browserCuaSlice's unsolicited push lock and with 0 extra CDP captures.
+  const refreshAnnotatedFrameAfterCssMutation = async (
+    client: HexClient,
+    sessionId: SessionId,
+    expectedDocumentEpoch: SafeU64,
+  ): Promise<void> => {
+    try {
+      const summaryRes = await client.query({
+        op: 'get_browser_frame_summary',
+        session_id: sessionId,
+      })
+      if (get().client !== client || summaryRes.op !== 'browser_frame_summary') return
+      const latest = summaryRes.frame ?? null
+      if (!latest || latest.frame_id.document_epoch !== expectedDocumentEpoch) return
+      const cur = get()
+      if (cur.browserSessionId && cur.browserSessionId !== sessionId) return
+      const prevFrame = cur.browserFrame ?? null
+      const isNewer =
+        !prevFrame ||
+        prevFrame.frame_id.document_epoch !== latest.frame_id.document_epoch ||
+        latest.frame_id.sequence > prevFrame.frame_id.sequence
+      if (!isNewer) return
+      set({ browserFrame: latest } as Partial<T>)
+      if (latest.png_byte_len > 0) {
+        await get().fetchBrowserFrameBlob?.(sessionId, latest)
+      }
+    } catch {
+      // Non-fatal: CSS edit/revert succeeded; keep pickedElements, brushStrokes, and cssDiffPatch intact.
+    }
+  }
 
   return {
     visualDocumentEpoch: null,
@@ -564,6 +600,7 @@ export function createVisualOverlaySlice<T extends VisualOverlaySliceHost>(
             visualError: null,
           } as Partial<T>
         })
+        await refreshAnnotatedFrameAfterCssMutation(client, sessionId, patch.document_epoch)
         return mergedPatch
       } catch (err) {
         if (get().client === client) {
@@ -608,6 +645,7 @@ export function createVisualOverlaySlice<T extends VisualOverlaySliceHost>(
             visualError: null,
           } as Partial<T>
         })
+        await refreshAnnotatedFrameAfterCssMutation(client, sessionId, expectedDocumentEpoch)
         return true
       } catch (err) {
         if (get().client === client) {

@@ -7,7 +7,7 @@ import { useTranslation } from 'react-i18next'
 import type { NeedsYouDecision, NeedsYouEntry, ToolApprovalResolution } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
 import { readableWorkspaceName } from '@/lib/workspaceScope'
-import { parseOptionRecommendedLabel } from '@/lib/formatProtocolError'
+import { localizeDaemonPromptText, parseOptionRecommendedLabel } from '@/lib/formatProtocolError'
 import { AskQuestionWizardCard, QuestionBubbleCard } from '@/components/chat/AskQuestionWizardCard'
 import { Icon } from '@/components/Icon'
 import { Button } from '@/components/ui/button'
@@ -129,6 +129,8 @@ export function NeedsYouView() {
   const localizeEntryTitle = (raw: string): string => {
     if (raw === 'Tool permission') return t('needsYou.toolPermissionTitle')
     if (raw === 'Recovery review') return t('needsYou.recoveryReviewTitle')
+    const daemonMapped = localizeDaemonPromptText(raw, t)
+    if (daemonMapped !== raw) return daemonMapped
     return localizePatrolText(raw)
   }
 
@@ -136,6 +138,8 @@ export function NeedsYouView() {
     if (raw === 'External write requires reconciliation') {
       return t('needsYou.externalWriteReconciliationSummary')
     }
+    const daemonMapped = localizeDaemonPromptText(raw, t)
+    if (daemonMapped !== raw) return daemonMapped
     return localizePatrolText(raw)
   }
 
@@ -427,7 +431,9 @@ export function NeedsYouView() {
 
                   {entry.detail.kind === 'bot_question' && (
                     <div className="flex flex-col gap-2">
-                      <p className="text-[12.5px] font-medium text-ink">{entry.detail.question}</p>
+                      <p className="text-[12.5px] font-medium text-ink">
+                        {localizeDaemonPromptText(entry.detail.question, t)}
+                      </p>
                       <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                         {entry.detail.options.map((opt) => {
                           const { cleanLabel, isRecommended } = parseOptionRecommendedLabel(
@@ -446,8 +452,8 @@ export function NeedsYouView() {
                                   entry.detail.kind === 'bot_question' ? entry.detail.allow_multiple : false,
                                 )
                               }
-                              title={cleanLabel}
-                              description={opt.description}
+                              title={localizeDaemonPromptText(cleanLabel, t)}
+                              description={opt.description ? localizeDaemonPromptText(opt.description, t) : opt.description}
                               badge={
                                 isRecommended ? (
                                   <Badge variant="neutral" data-needs-you-recommended={opt.option_id}>

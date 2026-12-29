@@ -958,7 +958,11 @@
     "scSkipHooks": "跳过钩子",
     "scPullRebase": "变基拉取",
     "scPushForceWithLease": "安全强制推送",
-    "branchSwitchUnauthorizedRebind": "当前工作区授权状态需要刷新，请先在工作区菜单重新绑定该目录，然后再切换分支。"
+    "branchSwitchUnauthorizedRebind": "当前工作区授权状态需要刷新，请先在工作区菜单重新绑定该目录，然后再切换分支。",
+    "branchSwitchNotFound": "目标分支不存在，请检查分支名称后重试。",
+    "branchSwitchNotFoundNamed": "分支「{{branch}}」不存在，请检查分支名称后重试。",
+    "branchSwitchAlreadyInWorktree": "该分支已在其他工作树中检出，请改选其他分支或先切换对应工作树。",
+    "branchSwitchAlreadyInWorktreeNamed": "分支「{{branch}}」已在其他工作树中检出，请改选其他分支或先切换对应工作树。"
   },
   "mcp": {
     "sectionTitle": "集中式 MCP 复用器",
@@ -1159,7 +1163,9 @@
     "commandPolicyDeniedTitle": "该命令被工作区安全策略拦截",
     "commandPolicyDeniedHint": "请改用内置文件编辑工具修改文件，或拆分为安全命令后重试。",
     "nativePermissionDeniedTitle": "该操作被工作区权限策略拦截",
-    "nativePermissionDeniedHint": "请检查当前权限模式，或在已授权的工作区目录中操作。"
+    "nativePermissionDeniedHint": "请检查当前权限模式，或在已授权的工作区目录中操作。",
+    "browserFileUrlBlockedTitle": "内置浏览器出于安全原因禁止打开本地 file:// 链接",
+    "browserFileUrlBlocked": "为保障安全，内置浏览器不支持直接打开 file:// 本地路径。请通过 http://127.0.0.1:<port> 启动本地服务，或使用工作区预览查看。"
   },
   "attachments": {
     "clickPreviewIde": "点击在右侧 IDE 预览",
@@ -1546,7 +1552,11 @@
     "patrolReviewProjectRulesTitle": "检查项目规则",
     "patrolReviewProjectRulesSummary": "所选项目尚未保存规则。",
     "patrolReviewWorkspaceTitle": "检查工作区选择",
-    "patrolReviewWorkspaceSummary": "这个机器人还没有默认工作区。"
+    "patrolReviewWorkspaceSummary": "这个机器人还没有默认工作区。",
+    "botQuestionTitle": "Bot 提问",
+    "coordinatorBudgetReached": "总控派工上限已达，请检查剩余任务分配。",
+    "haltOptionKeepStopped": "保持暂停",
+    "haltOptionReviewLimits": "检查上限后再重试"
   },
   "permission": {
     "title": "会话权限模式",
@@ -1853,7 +1863,8 @@
     "restoredPausedBadge": "已恢复 · 待发送",
     "failedPausedBadge": "上轮失败 · 已暂停",
     "pausedBadge": "已暂停 · 待发送",
-    "continueSending": "继续发送"
+    "continueSending": "继续发送",
+    "userStoppedPausedBadge": "已手动停止 · 待发送"
   },
   "permissions": {
     "kind": {
@@ -1911,7 +1922,10 @@
     "guardianSourceDeterministic": "确定性规则",
     "guardianSourcePrewarmed": "预热 Guardian",
     "guardianSourceFallback": "安全回退人工审批",
-    "nativePermissionDeniedLabel": "权限拦截"
+    "nativePermissionDeniedLabel": "权限拦截",
+    "executionFailed": "执行失败",
+    "executionFailedExitCode": "执行失败（退出码 {{code}}）",
+    "commandExecutionFailed": "命令已获批准，但在执行过程中失败。"
   },
   "shell": {
     "nativePromptWaiting": "正在等待系统确认…",
@@ -2389,7 +2403,16 @@
     "submittingBannerDesc": "通常需要 10–30 秒，候选人就绪前表单已锁定，请稍候。",
     "continueHiringBtn": "继续招聘",
     "suggestCustomTitle": "定制专职角色",
-    "suggestCustomSummary": "按你的岗位描述定制一位专属角色。"
+    "suggestCustomSummary": "按你的岗位描述定制一位专属角色。",
+    "conflictTitle": "当前有一场未完成的面试",
+    "conflictDesc": "同一时间仅保留一场进行中的面试。请选择继续原面试，或放弃旧草稿并开始新岗位面试。",
+    "conflictExistingLabel": "当前未完成草稿",
+    "conflictExistingMeta": "候选人：{{candidate}} · 已换人 {{swaps}} 次",
+    "conflictNewLabel": "本次新岗位意向",
+    "conflictContinueBtn": "继续原面试",
+    "conflictReplaceBtn": "放弃旧草稿，开始新面试",
+    "conflictCancelBtn": "取消",
+    "prestudyCompletedSummary": "已只读预研 {{files}} 个文件（约 {{tokens}} tokens）"
   },
   "speech": {
     "diag": {

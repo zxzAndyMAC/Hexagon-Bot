@@ -45,6 +45,9 @@ export interface HiringTtsUiState {
 
 export interface HiringEntryContext {
   roleIntent?: string
+  roleTitle?: string
+  sourceSessionId?: string | null
+  source?: 'passive_suggestion' | 'manual'
   workspaceScopeId?: WorkspaceScopeId | null
   targetGroupId?: GroupId | null
 }
@@ -114,6 +117,12 @@ export interface HiringSlice {
   dismissHiringDraftBanner: () => void
   dismissHiringSuggestion: (sessionId: string) => void
   startHiringSession: (args: {
+    roleIntent: string
+    workspaceScopeId?: WorkspaceScopeId | null
+    targetGroupId?: GroupId | null
+    preferredBackendId?: BackendId | null
+  }) => Promise<HiringSessionView | null>
+  replaceHiringSession: (args: {
     roleIntent: string
     workspaceScopeId?: WorkspaceScopeId | null
     targetGroupId?: GroupId | null

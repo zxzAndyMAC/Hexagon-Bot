@@ -5,9 +5,9 @@
 import type { ActiveRunEntry, CanonicalSessionSnapshot, SafeU64, SessionId } from '@hexagon/protocol-ts'
 import type { StreamSubscriptionHandle } from '@/transport'
 import { findLastUserIndexInActiveEpoch } from './sessionEpochSlice'
-import type { W3Slice, W3SliceHost } from './w3Types'
+import type { QueuePausedReason, W3Slice, W3SliceHost } from './w3Types'
 
-export type ActiveRunsQueuePausedReason = 'previous_turn_failed' | 'restored_after_restart' | null
+export type ActiveRunsQueuePausedReason = QueuePausedReason | null
 
 const NON_FATAL_SOFT_NOTICE_CODES: ReadonlySet<string> = new Set(['max_bot_hops_reached'])
 
@@ -168,6 +168,68 @@ export function createActiveRunsSlice<T extends W3Slice & W3SliceHost>(
     }
   }
 
+  const commitActiveRuns = (runs: ActiveRunEntry[], snapshotAtMs: SafeU64): boolean => {
+    const cur = get().activeRunsSnapshotAtMs
+    if (cur !== null && snapshotAtMs < cur) return false
+    const prevRunIds = new Set(lastKnownRunSessionIds)
+    const nextRunIds = new Set(runs.map((r) => r.session_id))
+    lastKnownRunSessionIds = nextRunIds
+    set((s) => {
+      const ext = s as unknown as {
+        liveTurnsBySession?: Record<SessionId, Record<string, unknown>>
+      }
+      const shouldResetRunning = (sid: SessionId): boolean =>
+        !nextRunIds.has(sid) &&
+        !s.isQueueDispatchInFlight(sid) &&
+        (sid !== s.activeSessionId ||
+          (!s.liveTurns[sid] && Object.keys(ext.liveTurnsBySession?.[sid] ?? {}).length === 0))
+
+      let sessionsChanged = false
+      const nextSessions = s.sessions.map((sess) => {
+        if (sess.is_running && shouldResetRunning(sess.session_id)) {
+          sessionsChanged = true
+          prevRunIds.add(sess.session_id)
+          return { ...sess, is_running: false }
+        }
+        return sess
+      })
+
+      let snapshotsChanged = false
+      let nextSnapshots = s.snapshots
+      for (const [sid, snap] of Object.entries(s.snapshots)) {
+        if (!snap) continue
+        const needsSummaryReset = snap.summary.is_running
+        const needsTurnsReset = (snap.active_turns?.length ?? 0) > 0
+        if ((needsSummaryReset || needsTurnsReset) && shouldResetRunning(sid)) {
+          if (!snapshotsChanged) {
+            nextSnapshots = { ...s.snapshots }
+            snapshotsChanged = true
+          }
+          if (needsSummaryReset) prevRunIds.add(sid)
+          nextSnapshots[sid] = {
+            ...snap,
+            summary: needsSummaryReset ? { ...snap.summary, is_running: false } : snap.summary,
+            active_turns: needsTurnsReset ? [] : snap.active_turns,
+          }
+        }
+      }
+
+      const patch: Partial<T> = {
+        activeRuns: runs,
+        activeRunsSnapshotAtMs: snapshotAtMs,
+      } as Partial<T>
+      if (sessionsChanged) {
+        patch.sessions = nextSessions
+      }
+      if (snapshotsChanged) {
+        patch.snapshots = nextSnapshots
+      }
+      return patch
+    })
+    scheduleBackgroundAutoDrainChecks(prevRunIds, runs)
+    return true
+  }
+
   return {
     activeRuns: [],
     activeRunsSnapshotAtMs: null,
@@ -180,17 +242,9 @@ export function createActiveRunsSlice<T extends W3Slice & W3SliceHost>(
         const res = await client.query({ op: 'list_active_runs' })
         if (get().client !== client || epoch !== runsEpoch || seq !== listSeq) return []
         if (res.op === 'active_run_list') {
-          const cur = get().activeRunsSnapshotAtMs
-          if (cur !== null && res.snapshot_at_ms < cur) {
+          if (!commitActiveRuns(res.runs, res.snapshot_at_ms)) {
             return get().activeRuns
           }
-          const prevRunIds = lastKnownRunSessionIds
-          lastKnownRunSessionIds = new Set(res.runs.map((r) => r.session_id))
-          set({
-            activeRuns: res.runs,
-            activeRunsSnapshotAtMs: res.snapshot_at_ms,
-          } as Partial<T>)
-          scheduleBackgroundAutoDrainChecks(prevRunIds, res.runs)
           return res.runs
         }
         return get().activeRuns
@@ -200,15 +254,7 @@ export function createActiveRunsSlice<T extends W3Slice & W3SliceHost>(
     },
 
     applyActiveRunsChanged: (runs, snapshotAtMs) => {
-      const cur = get().activeRunsSnapshotAtMs
-      if (cur !== null && snapshotAtMs < cur) return
-      const prevRunIds = lastKnownRunSessionIds
-      lastKnownRunSessionIds = new Set(runs.map((r) => r.session_id))
-      set({
-        activeRuns: runs,
-        activeRunsSnapshotAtMs: snapshotAtMs,
-      } as Partial<T>)
-      scheduleBackgroundAutoDrainChecks(prevRunIds, runs)
+      commitActiveRuns(runs, snapshotAtMs)
     },
 
     subscribeActiveRuns: async () => {

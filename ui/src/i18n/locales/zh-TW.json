@@ -958,7 +958,11 @@
     "scSkipHooks": "略過鉤子",
     "scPullRebase": "變基拉取",
     "scPushForceWithLease": "安全強制推送",
-    "branchSwitchUnauthorizedRebind": "目前工作區授權狀態需要重新整理，請先在工作區選單重新綁定此目錄，再切換分支。"
+    "branchSwitchUnauthorizedRebind": "目前工作區授權狀態需要重新整理，請先在工作區選單重新綁定此目錄，再切換分支。",
+    "branchSwitchNotFound": "目標分支不存在，請檢查分支名稱後重試。",
+    "branchSwitchNotFoundNamed": "分支「{{branch}}」不存在，請檢查分支名稱後重試。",
+    "branchSwitchAlreadyInWorktree": "此分支已在其他工作樹中檢出，請改選其他分支或先切換對應工作樹。",
+    "branchSwitchAlreadyInWorktreeNamed": "分支「{{branch}}」已在其他工作樹中檢出，請改選其他分支或先切換對應工作樹。"
   },
   "mcp": {
     "sectionTitle": "集中式 MCP 多工器",
@@ -1159,7 +1163,9 @@
     "commandPolicyDeniedTitle": "此命令已被工作區安全策略攔截",
     "commandPolicyDeniedHint": "請改用內建檔案編輯工具修改檔案，或拆分為安全命令後重試。",
     "nativePermissionDeniedTitle": "此操作已被工作區權限策略攔截",
-    "nativePermissionDeniedHint": "請檢查目前的權限模式，或在已授權的工作區目錄中操作。"
+    "nativePermissionDeniedHint": "請檢查目前的權限模式，或在已授權的工作區目錄中操作。",
+    "browserFileUrlBlockedTitle": "內建瀏覽器出於安全原因禁止開啟本機 file:// 連結",
+    "browserFileUrlBlocked": "為保障安全，內建瀏覽器不支援直接開啟 file:// 本機路徑。請透過 http://127.0.0.1:<port> 啟動本機服務，或使用工作區預覽檢視。"
   },
   "attachments": {
     "clickPreviewIde": "點擊在右側 IDE 預覽",
@@ -1546,7 +1552,11 @@
     "patrolReviewProjectRulesTitle": "檢查專案規則",
     "patrolReviewProjectRulesSummary": "所選專案尚未儲存規則。",
     "patrolReviewWorkspaceTitle": "檢查工作區選擇",
-    "patrolReviewWorkspaceSummary": "此機器人尚未設定預設工作區。"
+    "patrolReviewWorkspaceSummary": "此機器人尚未設定預設工作區。",
+    "botQuestionTitle": "Bot 提問",
+    "coordinatorBudgetReached": "總控派工上限已達，請檢查剩餘任務分配。",
+    "haltOptionKeepStopped": "保持暫停",
+    "haltOptionReviewLimits": "檢查上限後再重試"
   },
   "permission": {
     "title": "工作階段權限模式",
@@ -1853,7 +1863,8 @@
     "restoredPausedBadge": "已恢復 · 待傳送",
     "failedPausedBadge": "上輪失敗 · 已暫停",
     "pausedBadge": "已暫停 · 待傳送",
-    "continueSending": "繼續傳送"
+    "continueSending": "繼續傳送",
+    "userStoppedPausedBadge": "已手動停止 · 待傳送"
   },
   "permissions": {
     "kind": {
@@ -1911,7 +1922,10 @@
     "guardianSourceDeterministic": "確定性規則",
     "guardianSourcePrewarmed": "預熱 Guardian",
     "guardianSourceFallback": "安全回退人工審批",
-    "nativePermissionDeniedLabel": "權限攔截"
+    "nativePermissionDeniedLabel": "權限攔截",
+    "executionFailed": "執行失敗",
+    "executionFailedExitCode": "執行失敗（結束碼 {{code}}）",
+    "commandExecutionFailed": "命令已獲核准，但在執行過程中失敗。"
   },
   "shell": {
     "nativePromptWaiting": "正在等待系統確認…",
@@ -2389,7 +2403,16 @@
     "submittingBannerDesc": "通常需要 10–30 秒，候選人就緒前表單已鎖定，請稍候。",
     "continueHiringBtn": "繼續招聘",
     "suggestCustomTitle": "客製專職角色",
-    "suggestCustomSummary": "依你的職務描述客製一位專屬角色。"
+    "suggestCustomSummary": "依你的職務描述客製一位專屬角色。",
+    "conflictTitle": "目前有一場未完成的面試",
+    "conflictDesc": "同一時間僅保留一場進行中的面試。請選擇繼續原面試，或放棄舊草稿並開始新職位面試。",
+    "conflictExistingLabel": "目前未完成草稿",
+    "conflictExistingMeta": "候選人：{{candidate}} · 已換人 {{swaps}} 次",
+    "conflictNewLabel": "本次新職位意向",
+    "conflictContinueBtn": "繼續原面試",
+    "conflictReplaceBtn": "放棄舊草稿，開始新面試",
+    "conflictCancelBtn": "取消",
+    "prestudyCompletedSummary": "已唯讀預研 {{files}} 個檔案（約 {{tokens}} tokens）"
   },
   "speech": {
     "diag": {

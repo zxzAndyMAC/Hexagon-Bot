@@ -229,7 +229,7 @@
 
   /* §6 动效：只动 transform / opacity；减少动效时由下方全局规则关掉 */
   --animate-hx-px: hx-px 1.2s ease-in-out infinite;
-  --animate-hx-sh: hx-sh 2s linear infinite;
+  --animate-hx-sh: hx-sh 2s ease-in-out infinite;
   --animate-hx-spin: hx-spin .8s linear infinite;
   --animate-hx-pulse: hx-pulse 1.6s ease-in-out infinite;
   /* 单次脉冲（foundations §6，owner-followups-1015 #11）：会话胶囊转入 failed / reconnecting 时提醒一次，不循环 */
@@ -237,11 +237,29 @@
   --animate-hx-skl: hx-skl 1.4s linear infinite;
   --animate-hx-jumpin: hx-jumpin 180ms var(--ease) both;
   @keyframes hx-px { 0%, 100% { opacity: .2; } 40% { opacity: 1; } }
-  @keyframes hx-sh { from { background-position: 100% 0; } to { background-position: -100% 0; } }
+  @keyframes hx-sh { 0%, 100% { opacity: 1; } 50% { opacity: .48; } }
   @keyframes hx-spin { to { transform: rotate(360deg); } }
   @keyframes hx-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .45; } }
-  @keyframes hx-skl { from { background-position: 100% 0; } to { background-position: -100% 0; } }
+  @keyframes hx-skl { from { transform: translateX(-100%); } to { transform: translateX(100%); } }
   @keyframes hx-jumpin { from { transform: translateY(6px); } to { transform: translateY(0); } }
+}
+
+@layer components {
+  /* D85 GPU-only skeleton sweep: static --canvas surface + ::after translateX shimmer (0 new tokens) */
+  .hx-skl-bar {
+    position: relative;
+    overflow: hidden;
+    background: var(--canvas);
+  }
+  .hx-skl-bar::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(90deg, transparent 0%, var(--hover-2) 50%, transparent 100%);
+    transform: translateX(-100%);
+    animation: hx-skl 1.4s linear infinite;
+    pointer-events: none;
+  }
 }
 
 /* 主题切换走 html[data-theme]（store.ts），shadcn 的 dark: 变体跟随它 */
@@ -694,10 +712,21 @@ input[type='checkbox']:not([role='switch']):disabled, input[type='radio']:disabl
 .icon-btn:hover { color: var(--ink); background: var(--hover); }
 
 @keyframes flash-row {
-  0% { background: var(--accent-tint); }
-  100% { background: transparent; }
+  0% { opacity: 1; }
+  100% { opacity: 0; }
 }
-.flash-row { animation: flash-row 1.4s ease-out; }
+.flash-row {
+  position: relative;
+}
+.flash-row::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: var(--accent-tint);
+  pointer-events: none;
+  animation: flash-row 1.4s ease-out forwards;
+}
 @keyframes pulse-soft {
   0%, 100% { opacity: 1; }
   50% { opacity: 0.35; }
@@ -718,8 +747,8 @@ input[type='checkbox']:not([role='switch']):disabled, input[type='radio']:disabl
   to { transform: translateY(0); }
 }
 @keyframes shimmer-text {
-  from { background-position: 200% 0; }
-  to { background-position: -200% 0; }
+  0%, 100% { opacity: 0.96; }
+  50% { opacity: 0.48; }
 }
 /* 像素格波前（LoadingState Drive）：格子常态 dim，波前扫过瞬时点亮 */
 @keyframes pixel-on {
@@ -772,12 +801,8 @@ input[type='checkbox']:not([role='switch']):disabled, input[type='radio']:disabl
 
 /* 微光扫字标签：live 态文字提示（思考中 / 等待中） */
 .shimmer-text {
-  background: linear-gradient(90deg, var(--ink-3) 40%, var(--ink) 50%, var(--ink-3) 60%);
-  background-size: 200% 100%;
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent;
-  animation: shimmer-text 1.6s linear infinite;
+  color: var(--ink-2);
+  animation: shimmer-text 1.6s ease-in-out infinite;
 }
 
 /* ---- 执行卡（exec-cards 票 02，Devin 借形）----
@@ -866,30 +891,22 @@ input[type='checkbox']:not([role='switch']):disabled, input[type='radio']:disabl
 .hx-reveal { animation: hx-reveal 160ms var(--ease) both; }
 
 @keyframes hx-ring-breathe {
-  0%, 100% { box-shadow: 0 0 0 1.5px var(--accent); opacity: 0.65; }
-  50% { box-shadow: 0 0 0 1.5px var(--accent); opacity: 0.25; }
+  0%, 100% { opacity: 0.65; }
+  50% { opacity: 0.25; }
 }
-.hx-avatar-working-ring { animation: hx-ring-breathe 2.2s ease-in-out infinite; }
+.hx-avatar-working-ring {
+  box-shadow: 0 0 0 1.5px var(--accent);
+  animation: hx-ring-breathe 2.2s ease-in-out infinite;
+}
 
-/* §1.1–1.3 W32B-UI-SUPPLEMENT restrained micro-motion (100% existing OKLCH tokens) */
+/* §1.1–1.3 W32B-UI-SUPPLEMENT restrained micro-motion (100% existing OKLCH tokens, D85 GPU-only opacity) */
 @keyframes hx-thinking-shimmer {
-  0% { background-position: 120% 0; }
-  100% { background-position: -120% 0; }
+  0%, 100% { opacity: 0.96; }
+  50% { opacity: 0.52; }
 }
 .hx-thinking-shimmer {
-  background: linear-gradient(
-    90deg,
-    var(--ink-3) 0%,
-    var(--ink-3) 38%,
-    var(--ink) 50%,
-    var(--ink-3) 62%,
-    var(--ink-3) 100%
-  );
-  background-size: 220% 100%;
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent;
-  animation: hx-thinking-shimmer 1.8s linear infinite;
+  color: var(--ink-2);
+  animation: hx-thinking-shimmer 1.8s ease-in-out infinite;
 }
 
 .hx-thinking-grid {
@@ -1048,12 +1065,16 @@ input[type='checkbox']:not([role='switch']):disabled, input[type='radio']:disabl
     animation: none !important;
     opacity: 0.7;
   }
-  .hx-thinking-shimmer {
+  .hx-thinking-shimmer,
+  .shimmer-text {
     animation: none !important;
-    background: none !important;
-    -webkit-background-clip: initial;
-    background-clip: initial;
+    opacity: 1 !important;
     color: var(--ink-2) !important;
+  }
+  .hx-skl-bar::after,
+  .flash-row::after {
+    animation: none !important;
+    display: none !important;
   }
   .hx-thinking-grid {
     transition: none !important;

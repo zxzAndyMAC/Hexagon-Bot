@@ -70,12 +70,13 @@ export function CursorReplayBar({
       data-slot="cursor-replay-bar"
       className="flex flex-col gap-2 rounded-[var(--r-card)] bg-surface p-2.5 shadow-[var(--shadow-card)]"
     >
-      <div className="flex items-center gap-2">
+      <div className="flex min-w-0 items-center gap-2">
         <Button
           size="xs"
           variant="default"
           disabled={!canPlay}
           data-cursor-replay-toggle
+          className="shrink-0"
           onClick={() => {
             if (!canPlay) return
             setPlaying((p) => !p)
@@ -96,19 +97,19 @@ export function CursorReplayBar({
             setPlaying(false)
             onActiveIndexChange(Number(e.target.value) || 0)
           }}
-          className="h-1.5 flex-1 cursor-pointer accent-[var(--accent)]"
+          className="h-1.5 min-w-[64px] flex-1 cursor-pointer accent-[var(--accent)]"
         />
 
         <span
           data-cursor-replay-time
-          className="font-mono text-[11.5px] text-ink-2 tabular-nums"
+          className="shrink-0 whitespace-nowrap font-mono text-[11.5px] text-ink-2 tabular-nums"
         >
           {(current.t_ms / 1000).toFixed(2)}s · ({current.x_permille}, {current.y_permille})
         </span>
       </div>
 
       {keyframes.length > 0 && (
-        <div className="flex flex-wrap items-center gap-1.5" data-cursor-keyframes-list>
+        <div className="flex items-center gap-1.5 overflow-x-auto whitespace-nowrap pb-0.5" data-cursor-keyframes-list>
           {keyframes.map((kf, idx) => (
             <button
               key={`${kf.asset_ref}-${idx}`}
@@ -118,7 +119,7 @@ export function CursorReplayBar({
                 setPlaying(false)
                 onActiveIndexChange(findNearestSampleIndex(kf.t_ms))
               }}
-              className="hx-focus cursor-pointer rounded-full"
+              className="hx-focus shrink-0 cursor-pointer rounded-full"
             >
               <Badge variant="neutral">
                 <Sparkles className="size-3" />

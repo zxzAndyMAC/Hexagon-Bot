@@ -958,7 +958,11 @@
     "scSkipHooks": "Skip hooks",
     "scPullRebase": "Pull with rebase",
     "scPushForceWithLease": "Force with lease",
-    "branchSwitchUnauthorizedRebind": "Workspace access needs to be refreshed. Rebind this folder in the workspace menu, then switch branches again."
+    "branchSwitchUnauthorizedRebind": "Workspace access needs to be refreshed. Rebind this folder in the workspace menu, then switch branches again.",
+    "branchSwitchNotFound": "Target branch does not exist.",
+    "branchSwitchNotFoundNamed": "Branch \"{{branch}}\" does not exist.",
+    "branchSwitchAlreadyInWorktree": "This branch is already checked out in another worktree.",
+    "branchSwitchAlreadyInWorktreeNamed": "Branch \"{{branch}}\" is already checked out in another worktree."
   },
   "mcp": {
     "sectionTitle": "Centralized MCP Multiplexer",
@@ -1159,7 +1163,9 @@
     "commandPolicyDeniedTitle": "Command blocked by workspace safety rules",
     "commandPolicyDeniedHint": "Use the built-in file editing tool to change files, or split this into a safe command.",
     "nativePermissionDeniedTitle": "Action blocked by workspace permission rules",
-    "nativePermissionDeniedHint": "Review the current permission mode or approve the operation in a permitted folder."
+    "nativePermissionDeniedHint": "Review the current permission mode or approve the operation in a permitted folder.",
+    "browserFileUrlBlockedTitle": "Local file:// URLs are blocked in the built-in browser",
+    "browserFileUrlBlocked": "For security, local file:// pages cannot open in the built-in browser. Serve the page over http://127.0.0.1:<port> or open it in workspace preview."
   },
   "attachments": {
     "clickPreviewIde": "Click to preview in IDE",
@@ -1546,7 +1552,11 @@
     "patrolReviewProjectRulesTitle": "Review project rules",
     "patrolReviewProjectRulesSummary": "The selected project has no saved rules.",
     "patrolReviewWorkspaceTitle": "Review workspace selection",
-    "patrolReviewWorkspaceSummary": "This bot has no default workspace."
+    "patrolReviewWorkspaceSummary": "This bot has no default workspace.",
+    "botQuestionTitle": "Bot question",
+    "coordinatorBudgetReached": "Coordinator budget reached. Review the remaining assignments.",
+    "haltOptionKeepStopped": "Keep stopped",
+    "haltOptionReviewLimits": "Review limits before retrying"
   },
   "permission": {
     "title": "Session Permission Mode",
@@ -1853,7 +1863,8 @@
     "restoredPausedBadge": "Restored · ready to send",
     "failedPausedBadge": "Paused after previous error",
     "pausedBadge": "Paused · ready to send",
-    "continueSending": "Continue sending"
+    "continueSending": "Continue sending",
+    "userStoppedPausedBadge": "Stopped manually · ready to send"
   },
   "permissions": {
     "kind": {
@@ -1911,7 +1922,10 @@
     "guardianSourceDeterministic": "Deterministic rule",
     "guardianSourcePrewarmed": "Pre-warmed Guardian",
     "guardianSourceFallback": "Fail-closed fallback",
-    "nativePermissionDeniedLabel": "Permission blocked"
+    "nativePermissionDeniedLabel": "Permission blocked",
+    "executionFailed": "Execution Failed",
+    "executionFailedExitCode": "Failed (exit {{code}})",
+    "commandExecutionFailed": "Approved command failed during execution."
   },
   "shell": {
     "nativePromptWaiting": "Waiting for macOS confirmation…",
@@ -2389,7 +2403,16 @@
     "submittingBannerDesc": "This usually takes 10–30 seconds. Inputs are locked until the candidate is ready.",
     "continueHiringBtn": "Continue hiring",
     "suggestCustomTitle": "Custom Specialist",
-    "suggestCustomSummary": "Tailor a dedicated specialist based on your role request."
+    "suggestCustomSummary": "Tailor a dedicated specialist based on your role request.",
+    "conflictTitle": "An unfinished interview is already in progress",
+    "conflictDesc": "Only one hiring interview can stay active at a time. Choose whether to resume your current draft or replace it with this new role.",
+    "conflictExistingLabel": "Current unfinished draft",
+    "conflictExistingMeta": "Candidate: {{candidate}} · Swaps: {{swaps}}",
+    "conflictNewLabel": "New hiring request",
+    "conflictContinueBtn": "Continue original interview",
+    "conflictReplaceBtn": "Discard old draft & start new",
+    "conflictCancelBtn": "Cancel",
+    "prestudyCompletedSummary": "Studied {{files}} files (~{{tokens}} tokens)"
   },
   "speech": {
     "diag": {

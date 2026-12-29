@@ -26,7 +26,7 @@ function Progress({
       aria-busy={loading || undefined}
       className={cn(
         "relative h-1.5 w-full overflow-hidden rounded-full bg-canvas shadow-[inset_0_0_0_1px_var(--line-soft)]",
-        loading && "animate-hx-skl bg-[linear-gradient(90deg,var(--canvas)_25%,var(--hover-2)_50%,var(--canvas)_75%)] bg-[length:200%_100%]",
+        loading && "hx-skl-bar",
         className
       )}
       {...props}

@@ -209,6 +209,7 @@ export function createDraftPersistenceHandlers<T extends W3Slice & W3SliceHost>(
   const unsyncedSessions = new Set<SessionId>()
   const serverHadQueuedSessions = new Set<SessionId>()
   const tombstoneRebased = new Set<SessionId>()
+  const forceEmptyClearSessions = new Set<SessionId>()
   const pendingUserSendSessions = new Set<SessionId>()
   const sessionEpoch = new Map<SessionId, number>()
 
@@ -273,6 +274,16 @@ export function createDraftPersistenceHandlers<T extends W3Slice & W3SliceHost>(
     const saveGenAtStart = saveGen.get(sid) ?? 0
     const retainedAtSend = new Set(retainedAttachmentIds)
     const baseRevision: SafeU64 = get().draftRevisionBySession[sid] ?? 0
+    const isEmptyLocalSave =
+      !text.trim() &&
+      stashedText === null &&
+      retainedAttachmentIds.length === 0 &&
+      newAttachmentTokens.length === 0 &&
+      queuedMessages.length === 0
+    const isForceEmptyClear = isEmptyLocalSave && forceEmptyClearSessions.has(sid)
+    if (!isEmptyLocalSave) {
+      forceEmptyClearSessions.delete(sid)
+    }
     const includeQueued = queuedMessages.length > 0 || serverHadQueuedSessions.has(sid)
     const cmd: SaveSessionDraftCommandV45 = {
       op: 'save_session_draft',
@@ -302,18 +313,47 @@ export function createDraftPersistenceHandlers<T extends W3Slice & W3SliceHost>(
           const conflictV45 = res.conflict as DraftConflictV45
           const serverRev = conflictV45.server_revision ?? 0
           const serverWriter = conflictV45.server_writer_window_id ?? ''
-          const isEmptyServerTombstone =
+          const serverIsEmptyTombstone =
             !(conflictV45.server_text ?? '').trim() &&
             !(conflictV45.server_stashed_text ?? '').trim() &&
-            !(conflictV45.server_queued_messages?.length) &&
-            (!serverWriter || serverWriter === selfWindowId)
-          if (isEmptyServerTombstone && serverRev !== baseRevision && !tombstoneRebased.has(sid)) {
+            !(conflictV45.server_queued_messages?.length)
+          const isOwnOrDaemonEmptyTombstone =
+            serverIsEmptyTombstone && (!serverWriter || serverWriter === selfWindowId)
+          // INV-V47-TAIL-01: When flushing an empty tombstone and server is already empty,
+          // silently converge without surfacing a conflict banner (never clobbering newly typed text).
+          if (serverIsEmptyTombstone && isEmptyLocalSave) {
+            forceEmptyClearSessions.delete(sid)
+            tombstoneRebased.delete(sid)
+            unsyncedSessions.delete(sid)
+            resaveQueued.delete(sid)
+            setRevision(sid, serverRev)
+            setConflict(sid, null)
+            return
+          }
+          // When force-clearing an empty server draft after natural epoch rotation and server
+          // revision advanced concurrently while local draft is still empty, rebase once and retry.
+          if (
+            isForceEmptyClear &&
+            serverRev !== baseRevision &&
+            !tombstoneRebased.has(sid) &&
+            (dirtyGen.get(sid) ?? 0) === dirtyAtStart &&
+            (get().draftsBySession[sid] ?? '').length === 0 &&
+            (get().richAttachmentsBySession[sid]?.length ?? 0) === 0
+          ) {
             tombstoneRebased.add(sid)
             setRevision(sid, serverRev)
             setConflict(sid, null)
             resaveQueued.add(sid)
             return
           }
+          if (isOwnOrDaemonEmptyTombstone && serverRev !== baseRevision && !tombstoneRebased.has(sid)) {
+            tombstoneRebased.add(sid)
+            setRevision(sid, serverRev)
+            setConflict(sid, null)
+            resaveQueued.add(sid)
+            return
+          }
+          forceEmptyClearSessions.delete(sid)
           tombstoneRebased.delete(sid)
           unsyncedSessions.add(sid)
           resaveQueued.delete(sid)
@@ -321,6 +361,7 @@ export function createDraftPersistenceHandlers<T extends W3Slice & W3SliceHost>(
           return
         }
         if (res.op !== 'session_draft_saved') { unsyncedSessions.add(sid); return }
+        forceEmptyClearSessions.delete(sid)
         tombstoneRebased.delete(sid)
         if (queuedMessages.length > 0) serverHadQueuedSessions.add(sid)
         else serverHadQueuedSessions.delete(sid)
@@ -537,17 +578,27 @@ export function createDraftPersistenceHandlers<T extends W3Slice & W3SliceHost>(
       if (get().client.mode === 'demo') writePersistedDraft(sid, '')
       else { setWarning(sid, null); setConflict(sid, null) }
     },
-    onSessionDraftSendAccepted: (sid: SessionId) => {
-      clearTimer(sid); resaveQueued.delete(sid); unsyncedSessions.delete(sid); tombstoneRebased.delete(sid); bumpEpoch(sid); bumpSaveGen(sid)
+    onSessionDraftSendAccepted: (sid: SessionId, opts?: { forceClearServerDraft?: boolean }) => {
+      clearTimer(sid); resaveQueued.delete(sid); unsyncedSessions.delete(sid); tombstoneRebased.delete(sid); forceEmptyClearSessions.delete(sid); bumpEpoch(sid); bumpSaveGen(sid)
       setWarning(sid, null); setConflict(sid, null)
-      if (get().client.mode !== 'demo' && (get().stashedDraftBySession[sid] ?? '').length > 0) onSessionDraftMutated(sid, 'stash')
+      if (get().client.mode === 'demo') return
+      if (opts?.forceClearServerDraft) {
+        const curText = get().draftsBySession[sid] ?? ''
+        const curRich = get().richAttachmentsBySession[sid] ?? []
+        if (curText.length === 0 && curRich.length === 0) {
+          forceEmptyClearSessions.add(sid)
+          void dispatchSave(sid)
+          return
+        }
+      }
+      if ((get().stashedDraftBySession[sid] ?? '').length > 0) onSessionDraftMutated(sid, 'stash')
     },
     onSessionDraftSendFailed: (sid: SessionId, restoredDraft: string) => {
       if (get().client.mode === 'demo') writePersistedDraft(sid, restoredDraft)
       else onSessionDraftMutated(sid, 'text')
     },
     clearSessionDraftPersistence: (sid: SessionId) => {
-      clearTimer(sid); resaveQueued.delete(sid); unsyncedSessions.delete(sid); serverHadQueuedSessions.delete(sid); tombstoneRebased.delete(sid); pendingUserSendSessions.delete(sid); bumpEpoch(sid); bumpSaveGen(sid); dirtyGen.delete(sid); saveGen.delete(sid); hydrationSeq.delete(sid)
+      clearTimer(sid); resaveQueued.delete(sid); unsyncedSessions.delete(sid); serverHadQueuedSessions.delete(sid); tombstoneRebased.delete(sid); forceEmptyClearSessions.delete(sid); pendingUserSendSessions.delete(sid); bumpEpoch(sid); bumpSaveGen(sid); dirtyGen.delete(sid); saveGen.delete(sid); hydrationSeq.delete(sid)
       inFlightSave.delete(sid); setWarning(sid, null); setConflict(sid, null); setRevision(sid, 0)
       if (get().client.mode === 'demo') {
         writePersistedDraft(sid, '')
@@ -556,7 +607,7 @@ export function createDraftPersistenceHandlers<T extends W3Slice & W3SliceHost>(
       }
     },
     migrateSessionDraftPersistence: (fromSid: SessionId, toSid: SessionId, carriedDraft: string) => {
-      clearTimer(fromSid); resaveQueued.delete(fromSid); unsyncedSessions.delete(fromSid); serverHadQueuedSessions.delete(fromSid); bumpEpoch(fromSid); bumpSaveGen(fromSid); dirtyGen.delete(fromSid); saveGen.delete(fromSid); hydrationSeq.delete(fromSid)
+      clearTimer(fromSid); resaveQueued.delete(fromSid); unsyncedSessions.delete(fromSid); serverHadQueuedSessions.delete(fromSid); forceEmptyClearSessions.delete(fromSid); bumpEpoch(fromSid); bumpSaveGen(fromSid); dirtyGen.delete(fromSid); saveGen.delete(fromSid); hydrationSeq.delete(fromSid)
       setWarning(fromSid, null); setConflict(fromSid, null); setRevision(fromSid, 0)
       if (get().client.mode === 'demo') { writePersistedDraft(fromSid, ''); if (carriedDraft) writePersistedDraft(toSid, carriedDraft) }
       else if (carriedDraft) onSessionDraftMutated(toSid, 'text')
@@ -700,7 +751,7 @@ export function createDraftPersistenceHandlers<T extends W3Slice & W3SliceHost>(
     resetDraftPersistenceTransient: () => {
       for (const t of timers.values()) clearTimeout(t)
       timers.clear(); dirtyGen.clear(); saveGen.clear(); hydrationSeq.clear(); inFlightSave.clear()
-      resaveQueued.clear(); unsyncedSessions.clear(); serverHadQueuedSessions.clear(); tombstoneRebased.clear(); pendingUserSendSessions.clear(); sessionEpoch.clear()
+      resaveQueued.clear(); unsyncedSessions.clear(); serverHadQueuedSessions.clear(); tombstoneRebased.clear(); forceEmptyClearSessions.clear(); pendingUserSendSessions.clear(); sessionEpoch.clear()
       set({
         draftSaveWarningBySession: {},
         draftRevisionBySession: {},

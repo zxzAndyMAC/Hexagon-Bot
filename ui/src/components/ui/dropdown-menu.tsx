@@ -102,7 +102,7 @@ function DropdownMenuSkeleton({ label }: { label: string }) {
   return (
     <div data-slot="dropdown-menu-skeleton" role="status" aria-label={label} className="flex flex-col gap-1 p-1">
       {[0, 1, 2].map((i) => (
-        <span key={i} className="h-6 animate-hx-skl rounded-[7px] bg-[linear-gradient(90deg,var(--canvas)_25%,var(--hover-2)_50%,var(--canvas)_75%)] bg-[length:200%_100%]" />
+        <span key={i} className="block h-6 rounded-[7px] hx-skl-bar" />
       ))}
     </div>
   )
@@ -138,6 +138,8 @@ export {
   DropdownMenuSeparator,
   DropdownMenuSkeleton,
   DropdownMenuTrigger,
+  // oxlint-disable-next-line react/only-export-components
   itemBase as menuItemBase,
+  // oxlint-disable-next-line react/only-export-components
   popSurface,
 }

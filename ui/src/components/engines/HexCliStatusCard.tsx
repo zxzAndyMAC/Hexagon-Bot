@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Check, Copy, Terminal } from 'lucide-react'
 import { useAppStore } from '@/store'
+import { APP_VERSION } from '@/lib/appVersion'
 import { toastOk } from '@/toast'
 import { HexagonLogo } from '@/components/ui/HexagonLogo'
 import { Button } from '@/components/ui/button'
@@ -46,7 +47,7 @@ export function HexCliStatusCard({
     [],
   )
 
-  const appVer = bundledVersion ?? upgradeStatus?.current_version ?? '0.3.5'
+  const appVer = bundledVersion ?? upgradeStatus?.current_version ?? APP_VERSION
   const effectiveMode: HexCliCardMode =
     modeOverride ??
     (cliStatus === 'installed'
@@ -140,7 +141,7 @@ export function HexCliStatusCard({
           {effectiveMode === 'update_available' && (
             <>
               <span className="font-mono text-[11px] tabular-nums text-ink-3" data-hex-cli-delta>
-                v{installedVersion ?? '0.2.0'} → v{appVer}
+                v{installedVersion ?? APP_VERSION} → v{appVer}
               </span>
               <Button
                 size="xs"

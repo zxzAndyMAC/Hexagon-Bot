@@ -19,7 +19,10 @@ import {
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog'
 import { Button } from '@/components/ui/button'
+import { Spinner } from '@/components/ui/spinner'
+import type { HiringEntryContext } from '@/stores/hiringSliceTypes'
 import { HIRING_NO_PROJECT, HIRING_STANDALONE_BOT, HiringDraftStage } from './HiringDraftStage'
+import { HiringConflictGate } from './HiringConflictGate'
 import { PreStudyCard } from './PreStudyCard'
 import { CandidateInterviewStage } from './CandidateInterviewStage'
 import { PeerReviewPanel } from './PeerReviewPanel'
@@ -53,6 +56,7 @@ export function HiringDrawer() {
   const clearHiringLastOfferedBot = useAppStore((s) => s.clearHiringLastOfferedBot)
   const dismissHiringDraftBanner = useAppStore((s) => s.dismissHiringDraftBanner)
   const startHiringSession = useAppStore((s) => s.startHiringSession)
+  const replaceHiringSession = useAppStore((s) => s.replaceHiringSession)
   const sendHiringInterviewTurn = useAppStore((s) => s.sendHiringInterviewTurn)
   const swapHiringCandidate = useAppStore((s) => s.swapHiringCandidate)
   const requestHiringPeerReview = useAppStore((s) => s.requestHiringPeerReview)
@@ -64,9 +68,27 @@ export function HiringDrawer() {
   const pickAndBindWorkspace = useAppStore((s) => s.pickAndBindWorkspace)
   const setCustomAvatar = useAppStore((s) => s.setCustomAvatar)
 
+  const [refreshSettled, setRefreshSettled] = useState(false)
+  const [pendingConflictCtx, setPendingConflictCtx] = useState<HiringEntryContext | null>(() =>
+    hiringEntryContext?.roleIntent?.trim() ? hiringEntryContext : null,
+  )
+
   useEffect(() => {
+    let active = true
     void refreshActiveHiringSession()
+      .then((session) => {
+        if (!active) return
+        if (!session || !isHiringDraftUnfinished(session.state)) {
+          setPendingConflictCtx(null)
+        }
+      })
+      .finally(() => {
+        if (active) setRefreshSettled(true)
+      })
     void refreshSpeechConfig()
+    return () => {
+      active = false
+    }
   }, [refreshActiveHiringSession, refreshSpeechConfig])
 
   // Stop any live background TTS playback when navigating away from HiringDrawer,
@@ -129,7 +151,11 @@ export function HiringDrawer() {
 
   if (hiringEntryContext && hiringEntryContext !== appliedEntryCtx) {
     setAppliedEntryCtx(hiringEntryContext)
-    if (hiringEntryContext.roleIntent) setRoleIntent(hiringEntryContext.roleIntent)
+    if (hiringEntryContext.roleIntent?.trim()) {
+      setRoleIntent(hiringEntryContext.roleIntent)
+      setPendingConflictCtx(hiringEntryContext)
+      setResumedActive(false)
+    }
     if (hiringEntryContext.workspaceScopeId !== undefined) {
       setSelectedWorkspaceId(hiringEntryContext.workspaceScopeId ?? HIRING_NO_PROJECT)
     }
@@ -152,7 +178,11 @@ export function HiringDrawer() {
 
   const hasReadyEngine = backends.some((b) => b.ui_status.primary === 'ready')
   const hasUnfinishedDraft = Boolean(hiringSession && isHiringDraftUnfinished(hiringSession.state))
-  const showResumeBanner = hasUnfinishedDraft && !hiringDraftBannerDismissed && !resumedActive
+  const hasPendingNewIntent = Boolean(pendingConflictCtx?.roleIntent?.trim())
+  const awaitingHydrationForConflict = hasPendingNewIntent && !hasUnfinishedDraft && !refreshSettled
+  const showConflictGate = hasPendingNewIntent && hasUnfinishedDraft
+  const showResumeBanner =
+    hasUnfinishedDraft && !hiringDraftBannerDismissed && !resumedActive && !showConflictGate && !awaitingHydrationForConflict
 
   const eligibleVeterans = useMemo(() => {
     const gid = hiringSession?.target_group_id ?? (selectedGroupId === HIRING_STANDALONE_BOT ? null : selectedGroupId)
@@ -177,15 +207,64 @@ export function HiringDrawer() {
     [activeCandidate, interviewPersonaByCandidate],
   )
 
-  const handleStart = () => {
+  const handleStart = async () => {
     if (!hasReadyEngine || !roleIntent.trim() || hiringSubmitting) return
+    const nextIntent = roleIntent.trim()
+    const nextWorkspace = selectedWorkspaceId === HIRING_NO_PROJECT ? null : selectedWorkspaceId
+    const nextGroup = selectedGroupId === HIRING_STANDALONE_BOT ? null : selectedGroupId
+    if (hasUnfinishedDraft) {
+      setPendingConflictCtx({
+        roleIntent: nextIntent,
+        workspaceScopeId: nextWorkspace,
+        targetGroupId: nextGroup,
+        source: 'manual',
+      })
+      return
+    }
     setInterviewPersonaByCandidate({})
     setResumedActive(true)
-    void startHiringSession({
-      roleIntent: roleIntent.trim(),
-      workspaceScopeId: selectedWorkspaceId === HIRING_NO_PROJECT ? null : selectedWorkspaceId,
-      targetGroupId: selectedGroupId === HIRING_STANDALONE_BOT ? null : selectedGroupId,
+    const started = await startHiringSession({
+      roleIntent: nextIntent,
+      workspaceScopeId: nextWorkspace,
+      targetGroupId: nextGroup,
     })
+    if (!started) {
+      const latest = useAppStore.getState().hiringSession
+      if (latest && isHiringDraftUnfinished(latest.state)) {
+        setResumedActive(false)
+        setPendingConflictCtx({
+          roleIntent: nextIntent,
+          workspaceScopeId: nextWorkspace,
+          targetGroupId: nextGroup,
+          source: 'manual',
+        })
+      }
+    }
+  }
+
+  const handleConflictContinue = () => {
+    setPendingConflictCtx(null)
+    setResumedActive(true)
+    dismissHiringDraftBanner()
+  }
+
+  const handleConflictReplace = async () => {
+    if (!pendingConflictCtx?.roleIntent?.trim() || hiringSubmitting) return
+    const next = await replaceHiringSession({
+      roleIntent: pendingConflictCtx.roleIntent.trim(),
+      workspaceScopeId: pendingConflictCtx.workspaceScopeId ?? null,
+      targetGroupId: pendingConflictCtx.targetGroupId ?? null,
+    })
+    if (next) {
+      setPendingConflictCtx(null)
+      setInterviewPersonaByCandidate({})
+      setResumedActive(true)
+    }
+  }
+
+  const handleConflictCancel = () => {
+    setPendingConflictCtx(null)
+    setActiveView('chat')
   }
 
   const handleProceedFromPreStudy = async () => {
@@ -227,7 +306,9 @@ export function HiringDrawer() {
     }
   }
 
-  const showActiveStage = Boolean(hiringSession && (resumedActive || hiringDraftBannerDismissed))
+  const showActiveStage = Boolean(
+    hiringSession && (resumedActive || hiringDraftBannerDismissed) && !showConflictGate && !awaitingHydrationForConflict,
+  )
 
   return (
     <section
@@ -258,7 +339,25 @@ export function HiringDrawer() {
         </div>
       )}
 
-      {!hiringSession && hiringLastOfferedBot ? (
+      {awaitingHydrationForConflict ? (
+        <div
+          role="status"
+          data-slot="hiring-conflict-hydrating"
+          className="flex flex-1 items-center justify-center p-6 text-[12.5px] text-ink-2"
+        >
+          <Spinner size={18} />
+        </div>
+      ) : showConflictGate && hiringSession && pendingConflictCtx ? (
+        <HiringConflictGate
+          existingSession={hiringSession}
+          incoming={pendingConflictCtx}
+          submitting={hiringSubmitting}
+          error={hiringError}
+          onContinue={handleConflictContinue}
+          onReplace={() => void handleConflictReplace()}
+          onCancel={handleConflictCancel}
+        />
+      ) : !hiringSession && hiringLastOfferedBot ? (
         <div className="flex flex-1 items-center justify-center p-6">
           <div data-slot="hiring-offered-card" className="flex w-full max-w-[480px] flex-col items-center gap-3 rounded-[var(--r-card)] bg-surface p-6 text-center shadow-[var(--shadow-card)] ring-1 ring-line-soft">
             <CheckCircle2 className="size-8 text-green-ink" />
@@ -347,7 +446,7 @@ export function HiringDrawer() {
           onGroupChange={setSelectedGroupId}
           onGoToEngines={() => setActiveView('usage')}
           onAddProject={() => void pickAndBindWorkspace(null, { registerOnly: true })}
-          onStart={handleStart}
+          onStart={() => void handleStart()}
         />
       )}
 

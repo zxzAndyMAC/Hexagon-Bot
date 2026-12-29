@@ -28,7 +28,7 @@ import type {
   QuestionBubbleView,
 } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
-import { parseOptionRecommendedLabel } from '@/lib/formatProtocolError'
+import { localizeDaemonPromptText, parseOptionRecommendedLabel } from '@/lib/formatProtocolError'
 import {
   EMPTY_WIZARD_DRAFT_ANSWER,
   wizardDraftKey,
@@ -218,7 +218,7 @@ export function AskQuestionWizardCard({
                 ].join(' ')}
               >
                 <span className="font-mono tabular-nums">{idx + 1}</span>
-                <span className="max-w-[140px] truncate">{q.header}</span>
+                <span className="max-w-[140px] truncate">{localizeDaemonPromptText(q.header, t)}</span>
                 {answered && <Check className="size-3 text-green-ink" aria-hidden="true" />}
               </button>
             )
@@ -255,14 +255,18 @@ export function AskQuestionWizardCard({
       <div className="flex flex-col gap-2.5" data-wizard-question-id={currentQuestion.question_id}>
         <div>
           <div className="flex flex-wrap items-center gap-1.5">
-            <h4 className="text-[13px] font-semibold text-ink">{currentQuestion.header}</h4>
+            <h4 className="text-[13px] font-semibold text-ink">
+              {localizeDaemonPromptText(currentQuestion.header, t)}
+            </h4>
             <Badge variant="line">
               {currentQuestion.multi_select
                 ? t('askWizard.multiSelectBadge')
                 : t('askWizard.singleSelectBadge')}
             </Badge>
           </div>
-          <p className="mt-1 text-[12.5px] leading-relaxed text-ink-2">{currentQuestion.prompt}</p>
+          <p className="mt-1 text-[12.5px] leading-relaxed text-ink-2">
+            {localizeDaemonPromptText(currentQuestion.prompt, t)}
+          </p>
         </div>
 
         {/* Context file refs */}
@@ -298,7 +302,7 @@ export function AskQuestionWizardCard({
         {/* Option cards */}
         <div
           role={currentQuestion.multi_select ? 'group' : 'radiogroup'}
-          aria-label={currentQuestion.header}
+          aria-label={localizeDaemonPromptText(currentQuestion.header, t)}
           className="grid grid-cols-1 gap-2 sm:grid-cols-2"
         >
           {currentQuestion.options.map((opt) => {
@@ -311,8 +315,8 @@ export function AskQuestionWizardCard({
                 selected={selected}
                 disabled={isReadOnly || busy}
                 data-wizard-option={opt.option_id}
-                title={cleanLabel}
-                description={opt.description ?? undefined}
+                title={localizeDaemonPromptText(cleanLabel, t)}
+                description={opt.description ? localizeDaemonPromptText(opt.description, t) : undefined}
                 badge={
                   isRecommended ? (
                     <Badge variant="neutral" data-wizard-recommended={opt.option_id}>
@@ -496,7 +500,7 @@ export function QuestionBubbleCard({
       </p>
 
       <p className="break-words text-[12.5px] font-medium text-ink" data-bubble-question>
-        {bubble.question}
+        {localizeDaemonPromptText(bubble.question, t)}
       </p>
 
       {bubble.evidence_refs && bubble.evidence_refs.length > 0 && (

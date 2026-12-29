@@ -10,7 +10,7 @@ import {
   type WorktreeReclaimStage, type WorktreeSummary,
 } from '@hexagon/protocol-ts'
 import i18n from '@/i18n'
-import { formatProtocolErrorMessage } from '@/lib/formatProtocolError'
+import { formatBranchSwitchError, formatProtocolErrorMessage } from '@/lib/formatProtocolError'
 import type { ToastTone } from '@/components/ui/sonner'
 import { normalizeProtocolError, type HexClient } from '@/transport'
 
@@ -195,7 +195,12 @@ export function createWorktreeGitHubSlice<T extends WorktreeGitHubHostState>(
         get().pushToast({ tone: 'ok', text: i18n.t('git.worktreeSwitchedToast', { branch: res.worktree.branch_name }) })
         return res.worktree
       } catch (err) {
-        if (get().client === client) deps.pushErrorToast(normalizeProtocolError(err))
+        if (get().client === client) {
+          const pe = normalizeProtocolError(err)
+          if (pe.code !== 'user_cancelled') {
+            get().pushToast({ tone: 'err', text: formatBranchSwitchError(pe, branchName), code: pe.code })
+          }
+        }
         return null
       }
     },

@@ -958,7 +958,11 @@
     "scSkipHooks": "Ignorar hooks",
     "scPullRebase": "Puxar com rebase",
     "scPushForceWithLease": "Forçar com lease",
-    "branchSwitchUnauthorizedRebind": "O acesso ao espaço de trabalho precisa ser atualizado. Vincule novamente esta pasta no menu do espaço de trabalho e tente trocar de branch outra vez."
+    "branchSwitchUnauthorizedRebind": "O acesso ao espaço de trabalho precisa ser atualizado. Vincule novamente esta pasta no menu do espaço de trabalho e tente trocar de branch outra vez.",
+    "branchSwitchNotFound": "O branch de destino não existe. Verifique o nome e tente novamente.",
+    "branchSwitchNotFoundNamed": "O branch \"{{branch}}\" não existe. Verifique o nome e tente novamente.",
+    "branchSwitchAlreadyInWorktree": "Este branch já está em uso em outra árvore de trabalho. Escolha outro branch ou troque essa árvore primeiro.",
+    "branchSwitchAlreadyInWorktreeNamed": "O branch \"{{branch}}\" já está em uso em outra árvore de trabalho. Escolha outro branch ou troque essa árvore primeiro."
   },
   "mcp": {
     "sectionTitle": "Multiplexador MCP centralizado",
@@ -1159,7 +1163,9 @@
     "commandPolicyDeniedTitle": "Comando bloqueado pelas regras de segurança do espaço de trabalho",
     "commandPolicyDeniedHint": "Use a ferramenta integrada de edição de arquivos para alterar arquivos ou execute um comando seguro.",
     "nativePermissionDeniedTitle": "Ação bloqueada pelas regras de permissão do espaço de trabalho",
-    "nativePermissionDeniedHint": "Verifique o modo de permissão atual ou aprove a operação em uma pasta permitida."
+    "nativePermissionDeniedHint": "Verifique o modo de permissão atual ou aprove a operação em uma pasta permitida.",
+    "browserFileUrlBlockedTitle": "URLs locais file:// são bloqueadas no navegador integrado",
+    "browserFileUrlBlocked": "Por segurança, o navegador integrado não abre caminhos locais file://. Sirva a página em http://127.0.0.1:<port> ou abra na visualização do espaço de trabalho."
   },
   "attachments": {
     "clickPreviewIde": "Clique para visualizar no IDE",
@@ -1546,7 +1552,11 @@
     "patrolReviewProjectRulesTitle": "Revisar as regras do projeto",
     "patrolReviewProjectRulesSummary": "O projeto selecionado não tem regras salvas.",
     "patrolReviewWorkspaceTitle": "Revisar o espaço de trabalho",
-    "patrolReviewWorkspaceSummary": "Este bot não tem um espaço de trabalho padrão."
+    "patrolReviewWorkspaceSummary": "Este bot não tem um espaço de trabalho padrão.",
+    "botQuestionTitle": "Pergunta do bot",
+    "coordinatorBudgetReached": "Limite do coordenador atingido. Revise as atribuições restantes.",
+    "haltOptionKeepStopped": "Manter parado",
+    "haltOptionReviewLimits": "Revisar limites antes de tentar novamente"
   },
   "permission": {
     "title": "Modo de permissão",
@@ -1853,7 +1863,8 @@
     "restoredPausedBadge": "Restaurado · pronto para enviar",
     "failedPausedBadge": "Pausado após erro anterior",
     "pausedBadge": "Pausado · pronto para enviar",
-    "continueSending": "Continuar enviando"
+    "continueSending": "Continuar enviando",
+    "userStoppedPausedBadge": "Parado manualmente · pronto para enviar"
   },
   "permissions": {
     "kind": {
@@ -1911,7 +1922,10 @@
     "guardianSourceDeterministic": "Regra determinística",
     "guardianSourcePrewarmed": "Guardian pré-aquecido",
     "guardianSourceFallback": "Fallback seguro para aprovação manual",
-    "nativePermissionDeniedLabel": "Permissão bloqueada"
+    "nativePermissionDeniedLabel": "Permissão bloqueada",
+    "executionFailed": "Falha na execução",
+    "executionFailedExitCode": "Falha (código {{code}})",
+    "commandExecutionFailed": "O comando aprovado falhou durante a execução."
   },
   "shell": {
     "nativePromptWaiting": "Aguardando confirmação do sistema…",
@@ -2389,7 +2403,16 @@
     "submittingBannerDesc": "Isso normalmente leva de 10 a 30 segundos. Os campos ficam bloqueados até o candidato ficar pronto.",
     "continueHiringBtn": "Continuar contratando",
     "suggestCustomTitle": "Especialista personalizado",
-    "suggestCustomSummary": "Configure um especialista dedicado conforme a descrição da função."
+    "suggestCustomSummary": "Configure um especialista dedicado conforme a descrição da função.",
+    "conflictTitle": "Já existe uma entrevista em andamento",
+    "conflictDesc": "Apenas uma entrevista de contratação pode ficar ativa por vez. Escolha retomar o rascunho atual ou descartá-lo para iniciar esta nova função.",
+    "conflictExistingLabel": "Rascunho atual inacabado",
+    "conflictExistingMeta": "Candidato: {{candidate}} · Trocas: {{swaps}}",
+    "conflictNewLabel": "Nova solicitação de contratação",
+    "conflictContinueBtn": "Continuar entrevista original",
+    "conflictReplaceBtn": "Descartar rascunho e iniciar nova",
+    "conflictCancelBtn": "Cancelar",
+    "prestudyCompletedSummary": "{{files}} arquivos analisados em somente leitura (~{{tokens}} tokens)"
   },
   "speech": {
     "diag": {
