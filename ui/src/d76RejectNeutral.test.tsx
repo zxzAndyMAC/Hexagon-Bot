@@ -238,7 +238,10 @@ describe('D76-UI-REJECT-NEUTRAL: RichToolReceiptCard user-rejected neutrality vs
       )
 
       for (const { callId, expectedSummary } of [
-        { callId: 'call-bash-fail-1', expectedSummary: 'Command exited with status 1' },
+        {
+          callId: 'call-bash-fail-1',
+          expectedSummary: lang === 'zh-CN' ? '命令未产生输出' : 'Command produced no output',
+        },
         { callId: 'call-approved-fail-1', expectedSummary: 'Permission denied writing src/demo.ts' },
       ]) {
         const card = el.querySelector<HTMLElement>(`[data-tool-call-id="${callId}"]`)!

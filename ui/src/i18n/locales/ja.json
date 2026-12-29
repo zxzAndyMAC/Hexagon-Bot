@@ -407,6 +407,7 @@
     "composeRemoveMember": "{{name}} を削除",
     "composeDefaultMemberName": "スペシャリスト {{n}}",
     "composeDefaultMemberSoul": "# {{name}}\n\nこのメンバーの担当範囲・制約・協働方針を記述してください。",
+    "composeOfflineTemplateRationale": "オフラインテンプレート · モデル未接続",
     "renameAction": "名前を変更",
     "renameLabel": "新しい表示名",
     "botDeletedToast": "Bot「{{name}}」を削除しました",
@@ -1168,7 +1169,18 @@
     "nativePermissionDeniedTitle": "この操作はワークスペースの権限ルールによりブロックされました",
     "nativePermissionDeniedHint": "現在の権限モードを確認するか、許可されたフォルダ内で再度実行してください。",
     "browserFileUrlBlockedTitle": "内蔵ブラウザではセキュリティ上 file:// URL を開けません",
-    "browserFileUrlBlocked": "セキュリティ保護のため、内蔵ブラウザではローカルの file:// ページを開けません。http://127.0.0.1:<port> でローカル配信するか、ワークスペースプレビューで開いてください。"
+    "browserFileUrlBlocked": "セキュリティ保護のため、内蔵ブラウザではローカルの file:// ページを開けません。http://127.0.0.1:<port> でローカル配信するか、ワークスペースプレビューで開いてください。",
+    "composeDraftIdMismatch": "この構成ドラフトは変更されたか期限切れです。新しく生成してやり直してください。",
+    "composeDraftIncomplete": "構成ドラフトが生成中または未完了です。完了してから確定してください。",
+    "composeDraftKindGroupMismatch": "ドラフト種別とグループ設定が一致しません。メンバーとグループ設定を確認してやり直してください。",
+    "composeBotCountOutOfRange": "構成ドラフトのメンバー数は 1〜16 名の範囲で指定してください。",
+    "composeSingleBotExpected": "単一メンバーのドラフトにはメンバーを 1 名だけ含めてください。",
+    "composeMissingTempBotId": "ドラフトメンバーの識別子が不足しています。ドラフトを再生成してやり直してください。",
+    "composeDuplicateTempBotId": "ドラフト内に同じ識別子のメンバーが重複しています。重複を削除するかドラフトを再生成してください。",
+    "composeGroupMembersMismatch": "グループメンバー一覧とドラフト内のメンバーが一致しません。メンバー構成を確認してやり直してください。",
+    "composeLeadBotNotMember": "指定されたリーダーはグループメンバーに含まれている必要があります。現在のメンバーから選んでやり直してください。",
+    "composeMissingFallbackSlots": "モデルルートが未設定のメンバーがいます。すべてのメンバーにモデルルートを設定してやり直してください。",
+    "composeInvalidFallbackSlots": "無効または利用できないモデルルートが含まれています。有効なモデルルートを選び直してやり直してください。"
   },
   "attachments": {
     "clickPreviewIde": "クリックして IDE でプレビュー",
@@ -1514,7 +1526,10 @@
     "searchPlaceholder": "ワークスペースを検索…",
     "searchResultCount": "{{files}} ファイルで {{matches}} 件一致",
     "searchTabTitle": "検索",
-    "searchTruncated": "一部省略"
+    "searchTruncated": "一部省略",
+    "aiStreamingBusyBanner": "AI がこのワークスペースで出力中です。ファイルの作成・名前変更・保存の前に一時停止または完了をお待ちください。",
+    "aiStreamingBusyActionHint": "AI の出力中は作成・名前変更できません",
+    "aiStreamingBusySaveHint": "AI の出力中は保存できません。未保存の編集内容はエディタに保持されています。"
   },
   "keepAwake": {
     "title": "スリープ防止",
@@ -1935,7 +1950,8 @@
     "actionMcpInvoke": "MCP ツール呼び出し",
     "summaryNativeWorkspaceEdit": "ワークスペースのファイル編集",
     "summaryNativeWorkspaceCommand": "ワークスペースのコマンド実行",
-    "summaryReusedSessionGrant": "承認済みのセッション権限を再利用"
+    "summaryReusedSessionGrant": "承認済みのセッション権限を再利用",
+    "noCommandOutput": "コマンドの出力はありませんでした"
   },
   "shell": {
     "nativePromptWaiting": "システム確認を待機中…",
@@ -2223,7 +2239,8 @@
     "inlineLightCanvas": "明るい背景",
     "inlineFollowTheme": "テーマに合わせる",
     "inlineExpandFullView": "全体表示で開く ↗",
-    "inlineStreamingHint": "生成完了後にプレビュー表示"
+    "inlineStreamingHint": "生成完了後にプレビュー表示",
+    "inlineIdlePausedHint": "メモリ節約のためアイドル時にプレビューを一時停止しました"
   },
   "plan": {
     "statusPending": "レビュー待ち",
@@ -2866,8 +2883,8 @@
   },
   "p2a": {
     "lspPopoverTitle": "シンボル詳細",
-    "tierL1Lsp": "L1 LSP",
-    "tierL0Lexer": "L0 レキサー",
+    "tierL1Lsp": "セマンティック索引",
+    "tierL0Lexer": "字句索引",
     "lspWarm": "ウォーム",
     "lspDormant": "休止中",
     "lspLoadingHover": "シンボル情報を読み込み中…",
@@ -2878,8 +2895,8 @@
     "referencesCount": "参照（{{count}}）",
     "truncatedHint": "省略あり",
     "repoMapTitle": "リポジトリマップ",
-    "repoMapStaticL1": "静的 L1 プレフィックス",
-    "repoMapDynamicL3": "動的 L3 スライス",
+    "repoMapStaticL1": "静的コアシンボル",
+    "repoMapDynamicL3": "現在コンテキストシンボル",
     "repoMapLoading": "リポジトリマップを構築中…",
     "repoMapEmpty": "インデックス済みのシンボルはありません。",
     "verifyPulseTitle": "フルスタック検証パルス",
@@ -2913,7 +2930,11 @@
     },
     "lspL0FallbackNotice": "外部言語サーバーは休止中のため、ローカルの字句解析による検索結果を表示しています。",
     "lspNoDefinitions": "このシンボル位置の定義は見つかりませんでした。",
-    "lspNoReferences": "このシンボルの参照は見つかりませんでした。"
+    "lspNoReferences": "このシンボルの参照は見つかりませんでした。",
+    "repoMapTotalTokens": "{{used}} / {{budget}} トークン",
+    "repoMapSegmentTokens": "{{used}} / {{budget}} トークン",
+    "repoMapSegmentStaticTag": "静的",
+    "repoMapSegmentDynamicTag": "動的"
   },
   "p2b": {
     "overlayToolbar": "ビジュアルオーバーレイツール",
@@ -3074,7 +3095,9 @@
       "noActiveEpoch": "注釈を送信する前に内蔵ブラウザでページを開いてください。",
       "waitingForScreenshotDigest": "静止フレームの検証を待っています。少し待ってから再試行してください。",
       "selectOrDrawRequired": "送信する前に要素を 1 つ以上選択するか、ブラシで注釈を描いてください。"
-    }
+    },
+    "doctorRefreshFailed": "現在エンジン状態を更新できません。しばらくしてからもう一度お試しください。",
+    "unknownEngine": "不明なエンジン"
   },
   "p2c": {
     "secretProvidersTitle": "外部シークレットプロバイダー",

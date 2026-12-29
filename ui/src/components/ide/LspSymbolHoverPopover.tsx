@@ -19,7 +19,7 @@ export interface LspSymbolHoverPopoverProps {
   relPath: string | null
   position: LspPosition
   onClose: () => void
-  onNavigateLocation: (relPath: string, line: number) => void
+  onNavigateLocation: (relPath: string, line: number, col?: number) => void
 }
 
 function inferLspLanguageIdForPath(relPath: string | null): LspLanguageId | null {
@@ -135,7 +135,11 @@ export function LspSymbolHoverPopover({
     setQueriedDefKey(posKey)
     void refreshLspHostStatus()
     if (locs.length === 1) {
-      onNavigateLocation(locs[0].rel_path, locs[0].range.start.line + 1)
+      onNavigateLocation(
+        locs[0].rel_path,
+        locs[0].range.start.line + 1,
+        locs[0].range.start.character + 1,
+      )
     }
   }
 
@@ -233,7 +237,13 @@ export function LspSymbolHoverPopover({
               key={`def-${loc.rel_path}-${loc.range.start.line}-${idx}`}
               type="button"
               data-lsp-def-item
-              onClick={() => onNavigateLocation(loc.rel_path, loc.range.start.line + 1)}
+              onClick={() =>
+                onNavigateLocation(
+                  loc.rel_path,
+                  loc.range.start.line + 1,
+                  loc.range.start.character + 1,
+                )
+              }
               className="hx-focus flex w-full cursor-pointer items-center justify-between gap-2 rounded-[var(--r-xs)] bg-canvas px-2 py-1 text-left text-[12px] text-ink hover:bg-hover"
             >
               <span className="min-w-0 truncate font-mono">
@@ -264,7 +274,13 @@ export function LspSymbolHoverPopover({
               key={`ref-${loc.rel_path}-${loc.range.start.line}-${idx}`}
               type="button"
               data-lsp-ref-item
-              onClick={() => onNavigateLocation(loc.rel_path, loc.range.start.line + 1)}
+              onClick={() =>
+                onNavigateLocation(
+                  loc.rel_path,
+                  loc.range.start.line + 1,
+                  loc.range.start.character + 1,
+                )
+              }
               className="hx-focus flex w-full cursor-pointer items-center justify-between gap-2 rounded-[var(--r-xs)] bg-canvas px-2 py-1 text-left text-[12px] text-ink hover:bg-hover"
             >
               <span className="min-w-0 truncate font-mono">

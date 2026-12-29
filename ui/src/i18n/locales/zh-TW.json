@@ -407,6 +407,7 @@
     "composeRemoveMember": "移除 {{name}}",
     "composeDefaultMemberName": "協作成員 {{n}}",
     "composeDefaultMemberSoul": "# {{name}}\n\n描述此成員的職責、邊界與協作方式。",
+    "composeOfflineTemplateRationale": "離線範本 · 未連線模型",
     "renameAction": "重新命名",
     "renameLabel": "輸入新名稱",
     "botDeletedToast": "已刪除 Bot「{{name}}」",
@@ -1168,7 +1169,18 @@
     "nativePermissionDeniedTitle": "此操作已被工作區權限策略攔截",
     "nativePermissionDeniedHint": "請檢查目前的權限模式，或在已授權的工作區目錄中操作。",
     "browserFileUrlBlockedTitle": "內建瀏覽器出於安全原因禁止開啟本機 file:// 連結",
-    "browserFileUrlBlocked": "為保障安全，內建瀏覽器不支援直接開啟 file:// 本機路徑。請透過 http://127.0.0.1:<port> 啟動本機服務，或使用工作區預覽檢視。"
+    "browserFileUrlBlocked": "為保障安全，內建瀏覽器不支援直接開啟 file:// 本機路徑。請透過 http://127.0.0.1:<port> 啟動本機服務，或使用工作區預覽檢視。",
+    "composeDraftIdMismatch": "目前的組裝草稿已變更或失效，請重新產生草稿後再試。",
+    "composeDraftIncomplete": "組裝草稿尚未產生完成，請等待完成後再確認。",
+    "composeDraftKindGroupMismatch": "草稿類型與群組設定不一致，請檢查成員與群組選項後再試。",
+    "composeBotCountOutOfRange": "組裝草稿必須包含 1 到 16 名成員。",
+    "composeSingleBotExpected": "單一角色草稿只能包含 1 名成員。",
+    "composeMissingTempBotId": "草稿中有成員缺少暫時識別碼，請重新產生草稿後再試。",
+    "composeDuplicateTempBotId": "草稿中存在重複的成員識別碼，請移除重複成員或重新產生草稿。",
+    "composeGroupMembersMismatch": "群組成員清單與草稿成員不一致，請核對成員清單後再試。",
+    "composeLeadBotNotMember": "指定的主控成員必須屬於目前群組，請重新選擇群內成員後再試。",
+    "composeMissingFallbackSlots": "至少有一名成員尚未設定模型路由，請為所有成員選擇模型後再試。",
+    "composeInvalidFallbackSlots": "存在無效或無法使用的成員模型路由，請重新選擇有效的模型路由後再試。"
   },
   "attachments": {
     "clickPreviewIde": "點擊在右側 IDE 預覽",
@@ -1514,7 +1526,10 @@
     "searchPlaceholder": "在工作區中搜尋…",
     "searchResultCount": "{{files}} 個檔案中共 {{matches}} 處符合",
     "searchTabTitle": "搜尋",
-    "searchTruncated": "已截斷"
+    "searchTruncated": "已截斷",
+    "aiStreamingBusyBanner": "AI 正在目前工作區串流輸出，請等待暫停或完成後再新建、重新命名或儲存檔案。",
+    "aiStreamingBusyActionHint": "AI 正在串流輸出，暫不可新建或重新命名",
+    "aiStreamingBusySaveHint": "AI 正在目前工作區串流輸出，暫不可儲存；編輯器中的未儲存修改已保留。"
   },
   "keepAwake": {
     "title": "防休眠守護",
@@ -1935,7 +1950,8 @@
     "actionMcpInvoke": "呼叫 MCP 工具",
     "summaryNativeWorkspaceEdit": "工作區檔案編輯",
     "summaryNativeWorkspaceCommand": "工作區命令執行",
-    "summaryReusedSessionGrant": "沿用本工作階段已核准授權"
+    "summaryReusedSessionGrant": "沿用本工作階段已核准授權",
+    "noCommandOutput": "命令未產生輸出"
   },
   "shell": {
     "nativePromptWaiting": "正在等待系統確認…",
@@ -2223,7 +2239,8 @@
     "inlineLightCanvas": "淺色畫布",
     "inlineFollowTheme": "跟隨主題",
     "inlineExpandFullView": "展開完整檢視 ↗",
-    "inlineStreamingHint": "產生完成後自動預覽"
+    "inlineStreamingHint": "產生完成後自動預覽",
+    "inlineIdlePausedHint": "閒置已暫停預覽以節省記憶體"
   },
   "plan": {
     "statusPending": "待審核",
@@ -2866,8 +2883,8 @@
   },
   "p2a": {
     "lspPopoverTitle": "符號詳情",
-    "tierL1Lsp": "L1 LSP",
-    "tierL0Lexer": "L0 詞法",
+    "tierL1Lsp": "語意索引",
+    "tierL0Lexer": "詞法索引",
     "lspWarm": "熱態",
     "lspDormant": "休眠",
     "lspLoadingHover": "正在載入符號資訊…",
@@ -2878,8 +2895,8 @@
     "referencesCount": "參考（{{count}}）",
     "truncatedHint": "已截斷",
     "repoMapTitle": "程式碼庫地圖",
-    "repoMapStaticL1": "靜態 L1 前綴",
-    "repoMapDynamicL3": "動態 L3 切片",
+    "repoMapStaticL1": "靜態核心符號",
+    "repoMapDynamicL3": "目前上下文符號",
     "repoMapLoading": "正在建構程式碼庫地圖…",
     "repoMapEmpty": "尚無已索引符號。",
     "verifyPulseTitle": "全端驗證脈衝",
@@ -2913,7 +2930,11 @@
     },
     "lspL0FallbackNotice": "外部語言服務目前休眠，正使用本機詞法索引提供定義與引用查詢。",
     "lspNoDefinitions": "目前符號位置未找到定義。",
-    "lspNoReferences": "目前符號未找到其他參考。"
+    "lspNoReferences": "目前符號未找到其他參考。",
+    "repoMapTotalTokens": "{{used}} / {{budget}} 詞元",
+    "repoMapSegmentTokens": "{{used}} / {{budget}} 詞元",
+    "repoMapSegmentStaticTag": "靜態",
+    "repoMapSegmentDynamicTag": "動態"
   },
   "p2b": {
     "overlayToolbar": "視覺覆蓋層工具",
@@ -3074,7 +3095,9 @@
       "noActiveEpoch": "請先在內建瀏覽器中開啟頁面，再傳送批註。",
       "waitingForScreenshotDigest": "正在等待定格截圖驗證完成，請稍後重試。",
       "selectOrDrawRequired": "請先選取至少一個元素，或使用畫筆標註後再傳送。"
-    }
+    },
+    "doctorRefreshFailed": "暫時無法重新整理引擎狀態，請稍後再試。",
+    "unknownEngine": "未知引擎"
   },
   "p2c": {
     "secretProvidersTitle": "外部憑證提供方",

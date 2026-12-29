@@ -1,5 +1,5 @@
 // Wave 3 + W33A Turn Diff, Single-Hunk CAS Revert & Inline @diff-comment Workbench Pane.
-import { useEffect } from 'react'
+import { useEffect, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 import { ExternalLink, RefreshCw, RotateCcw } from 'lucide-react'
 import { useAppStore } from '@/store'
@@ -16,6 +16,9 @@ export function DiffWorkbenchPane() {
   const turnDiffBySession = useAppStore((s) => s.turnDiffBySession)
   const isLiveTurnRunning = useAppStore((s) =>
     s.activeSessionId ? Boolean(s.liveTurns[s.activeSessionId]) : false,
+  )
+  const activeHeadSeq = useAppStore((s) =>
+    s.activeSessionId ? (s.snapshots[s.activeSessionId]?.head_seq ?? null) : null,
   )
   const revertingHunkKey = useAppStore((s) =>
     s.activeSessionId ? s.revertingHunkBySession[s.activeSessionId] ?? null : null,
@@ -35,11 +38,30 @@ export function DiffWorkbenchPane() {
     : { kind: 'unbound' as const }
   const scopeId = workspace.kind !== 'unbound' ? workspace.scope_id : null
 
+  const lastLoadTriggerRef = useRef<{
+    sessionId: string | null
+    wasRunning: boolean
+    headSeq: number | null
+  }>({ sessionId: null, wasRunning: false, headSeq: null })
+
   useEffect(() => {
-    if (activeSessionId) {
-      void loadTurnDiff(activeSessionId, null)
+    if (!activeSessionId) {
+      lastLoadTriggerRef.current = { sessionId: null, wasRunning: false, headSeq: null }
+      return
     }
-  }, [activeSessionId, loadTurnDiff])
+    const prev = lastLoadTriggerRef.current
+    const sessionChanged = prev.sessionId !== activeSessionId
+    const turnFinished = !sessionChanged && prev.wasRunning && !isLiveTurnRunning
+    const headSeqChanged = !sessionChanged && prev.headSeq !== activeHeadSeq
+    lastLoadTriggerRef.current = {
+      sessionId: activeSessionId,
+      wasRunning: isLiveTurnRunning,
+      headSeq: activeHeadSeq,
+    }
+    if (sessionChanged || turnFinished || headSeqChanged) {
+      void loadTurnDiff(activeSessionId, undefined, { silent: true })
+    }
+  }, [activeSessionId, isLiveTurnRunning, activeHeadSeq, loadTurnDiff])
 
   if (!activeSessionId) {
     return (

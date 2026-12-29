@@ -10,9 +10,12 @@ import {
   type SessionId,
   type SessionPermissionMode,
   type Sha256Hex,
+  type TurnDiffSnapshot,
+  type TurnId,
   type WorkspaceScopeId,
 } from '@hexagon/protocol-ts'
 import i18n from '@/i18n'
+import { formatProtocolErrorMessage } from '@/lib/formatProtocolError'
 import { normalizeProtocolError, readWorkspaceFileChunked, writeWorkspaceFileChunked } from '@/transport/client'
 import { revokeAttachmentObjectUrls, revokeTrackedObjectUrl } from '@/lib/attachments'
 import { nextW3CommandId, readW3Storage, writeW3Storage } from './storage'
@@ -23,9 +26,13 @@ export { readWorkspaceFileChunked, writeWorkspaceFileChunked }
 
 const utf8Encoder = new TextEncoder()
 const LEGACY_SINGLE_FRAME_MAX_BYTES = 48 * 1024
-const SAFE_HUNK_ID_RE = /^[A-Za-z0-9._:-]+$/
+const SAFE_HUNK_ID_RE = /^[^\p{Cc}\p{Cf}\p{Cs}\p{Z}\s\\<>"'`[\]{}|;$&*?!]+$/u
 export const MAX_WORKSPACE_FILES_CACHE_KEYS = 64 as const
 export const MAX_TURN_DIFF_SESSIONS = 3 as const
+
+export interface LoadTurnDiffOptions {
+  silent?: boolean
+}
 
 export interface WorkbenchIdeExtensions {
   ideByteLengthByPath: Record<string, number>
@@ -38,6 +45,8 @@ export interface WorkbenchIdeExtensions {
   dismissIdeCandidateBackup: (relPath: string) => void
   forceReapplyIdeCandidate: (sessionId: SessionId, scopeId: WorkspaceScopeId, relPath: string) => Promise<'saved' | 'conflict' | 'failed'>
   clearWorkspaceWorkbenchState: (scopeId: WorkspaceScopeId, affectedSessionIds?: readonly SessionId[]) => void
+  loadTurnDiff: (sessionId: SessionId, turnId?: TurnId | null, opts?: LoadTurnDiffOptions) => Promise<TurnDiffSnapshot | null>
+  invalidateTurnDiff: (sessionId: SessionId) => void
 }
 
 export const normalizeDiffCommentText = (text: string): string => text.replace(/\r\n?/g, '\n').trim()
@@ -64,7 +73,7 @@ export function validateDiffAnnotationRef(
   if (trimmed.length === 0) return { ok: false, errorKey: 'diff.annotationEmptyError' }
   if (diffCommentUtf8Bytes(trimmed) > MAX_DIFF_ANNOTATION_COMMENT_BYTES) return { ok: false, errorKey: 'diff.annotationTooLongError' }
   if (hasIllegalDiffCommentControlChar(trimmed)) return { ok: false, errorKey: 'diff.annotationInvalidCharsError' }
-  const rawHunkId = ref.hunk_id?.trim() ?? ''
+  const rawHunkId = ref.hunk_id ?? ''
   const safeHunkId = rawHunkId.length > 0 && diffCommentUtf8Bytes(rawHunkId) <= 128 && SAFE_HUNK_ID_RE.test(rawHunkId) ? rawHunkId : null
   return {
     ok: true,
@@ -75,7 +84,7 @@ export function validateDiffAnnotationRef(
 export function createWorkbenchSlice<T extends W3Slice & W3SliceHost>(
   set: (partial: Partial<T> | ((state: T) => Partial<T>)) => void,
   get: () => T,
-): WorkbenchSlice & WorkbenchIdeExtensions {
+): Omit<WorkbenchSlice, 'loadTurnDiff'> & WorkbenchIdeExtensions {
   const getExt = () => get() as T & WorkbenchIdeExtensions
   const setExt = (p: Partial<WorkbenchSlice & WorkbenchIdeExtensions> | ((s: T & WorkbenchIdeExtensions) => Partial<WorkbenchSlice & WorkbenchIdeExtensions>)) =>
     set(typeof p === 'function' ? (s) => p(s as T & WorkbenchIdeExtensions) as Partial<T> : (p as Partial<T>))
@@ -83,13 +92,14 @@ export function createWorkbenchSlice<T extends W3Slice & W3SliceHost>(
   let openFileSeq = 0
   let inspectUnknownSeq = 0
   const loadFilesSeqByKey = new Map<string, number>()
+  const loadTurnDiffSeqBySession = new Map<SessionId, number>()
   const inFlightSaves = new Set<string>()
   let workbenchEpoch = 0
 
   const notifyErr = (err: unknown) => {
     const pe = normalizeProtocolError(err)
     if (pe.code === 'user_cancelled') return pe
-    get().pushToast({ tone: 'err', text: pe.message, code: pe.code })
+    get().pushToast({ tone: 'err', text: formatProtocolErrorMessage(pe), code: pe.code })
     return pe
   }
 
@@ -457,11 +467,18 @@ export function createWorkbenchSlice<T extends W3Slice & W3SliceHost>(
 
     setIdeActivePath: (relPath) => set({ ideActivePath: relPath } as Partial<T>),
 
-    loadTurnDiff: async (sessionId, turnId = null) => {
+    loadTurnDiff: async (sessionId, turnId = null, opts) => {
       const client = get().client
+      const reqEpoch = workbenchEpoch
+      const nextSeq = (loadTurnDiffSeqBySession.get(sessionId) ?? 0) + 1
+      loadTurnDiffSeqBySession.set(sessionId, nextSeq)
+      const isStillValid = () =>
+        get().client === client &&
+        reqEpoch === workbenchEpoch &&
+        loadTurnDiffSeqBySession.get(sessionId) === nextSeq
       try {
         const res = await client.query({ op: 'get_turn_diff', session_id: sessionId, turn_id: turnId })
-        if (get().client !== client || res.op !== 'turn_diff') return null
+        if (!isStillValid() || res.op !== 'turn_diff') return null
         set((s) => ({
           turnDiffBySession: upsertRecordWithLru(
             s.turnDiffBySession,
@@ -471,7 +488,47 @@ export function createWorkbenchSlice<T extends W3Slice & W3SliceHost>(
           ),
         }) as Partial<T>)
         return res.diff
-      } catch (err) { if (get().client === client) notifyErr(err); return null }
+      } catch (err) {
+        if (!isStillValid()) return null
+        const pe = normalizeProtocolError(err)
+        if (pe.code === 'not_found') {
+          const emptyDiff: TurnDiffSnapshot = {
+            session_id: sessionId,
+            turn_id: turnId ?? null,
+            checkpoint_available: false,
+            total_added_lines: 0,
+            total_removed_lines: 0,
+            files: [],
+            generated_at_ms: Date.now(),
+          }
+          set((s) => ({
+            turnDiffBySession: upsertRecordWithLru(
+              s.turnDiffBySession,
+              sessionId,
+              emptyDiff,
+              MAX_TURN_DIFF_SESSIONS,
+            ),
+          }) as Partial<T>)
+          return emptyDiff
+        }
+        const isRunning =
+          Boolean(get().liveTurns[sessionId]) ||
+          Boolean(get().sessions.find((x) => x.session_id === sessionId)?.is_running)
+        if (pe.code === 'conflict' && (opts?.silent || isRunning)) return null
+        if (!opts?.silent) notifyErr(pe)
+        return null
+      }
+    },
+
+    invalidateTurnDiff: (sessionId) => {
+      loadTurnDiffSeqBySession.set(sessionId, (loadTurnDiffSeqBySession.get(sessionId) ?? 0) + 1)
+      if (!(sessionId in get().turnDiffBySession)) return
+      set((s) => {
+        if (!(sessionId in s.turnDiffBySession)) return s as Partial<T>
+        const nextTurnDiff = { ...s.turnDiffBySession }
+        delete nextTurnDiff[sessionId]
+        return { turnDiffBySession: nextTurnDiff } as Partial<T>
+      })
     },
 
     revertTurnCheckpoint: async (sessionId, turnId) => {
@@ -525,7 +582,7 @@ export function createWorkbenchSlice<T extends W3Slice & W3SliceHost>(
     clearDiffAnnotations: (sessionId) => set((s) => ({ pendingDiffAnnotationsBySession: { ...s.pendingDiffAnnotationsBySession, [sessionId]: [] } }) as Partial<T>),
 
     resetWorkbenchTransient: () => {
-      workbenchEpoch += 1; openFileSeq += 1; loadFilesSeqByKey.clear(); inFlightSaves.clear()
+      workbenchEpoch += 1; openFileSeq += 1; loadFilesSeqByKey.clear(); loadTurnDiffSeqBySession.clear(); inFlightSaves.clear()
       setExt({
         workspaceFilesErrorByKey: {}, workspaceTreeVersionByScope: {}, unknownSideEffectInspectReq: null,
         revertingHunkBySession: {}, pendingDiffAnnotationsBySession: {},
@@ -554,6 +611,9 @@ export function createWorkbenchSlice<T extends W3Slice & W3SliceHost>(
       }
       for (const k of [...loadFilesSeqByKey.keys()]) {
         if (k.startsWith(prefix)) loadFilesSeqByKey.delete(k)
+      }
+      for (const sid of affectedSet) {
+        loadTurnDiffSeqBySession.set(sid, (loadTurnDiffSeqBySession.get(sid) ?? 0) + 1)
       }
 
       setExt((s) => {

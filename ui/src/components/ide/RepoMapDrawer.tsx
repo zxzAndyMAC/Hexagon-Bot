@@ -186,7 +186,7 @@ export function RepoMapDrawer({
             data-repomap-total-tokens
             className="font-mono text-[11.5px] font-medium text-ink tabular-nums"
           >
-            {stats.totalTokens} / {stats.totalBudget} tok
+            {t('p2a.repoMapTotalTokens', { used: stats.totalTokens, budget: stats.totalBudget })}
           </span>
         </div>
 
@@ -194,7 +194,7 @@ export function RepoMapDrawer({
           <div className="flex items-center justify-between text-ink-2">
             <span>{t('p2a.repoMapStaticL1')}</span>
             <span className="font-mono tabular-nums" data-repomap-static-tokens>
-              {stats.staticTokens} / {stats.staticBudget}t
+              {t('p2a.repoMapSegmentTokens', { used: stats.staticTokens, budget: stats.staticBudget })}
             </span>
           </div>
           <div
@@ -214,7 +214,7 @@ export function RepoMapDrawer({
           <div className="flex items-center justify-between text-ink-2">
             <span>{t('p2a.repoMapDynamicL3')}</span>
             <span className="font-mono tabular-nums" data-repomap-dynamic-tokens>
-              {stats.dynamicTokens} / {stats.dynamicBudget}t
+              {t('p2a.repoMapSegmentTokens', { used: stats.dynamicTokens, budget: stats.dynamicBudget })}
             </span>
           </div>
           <div
@@ -259,7 +259,9 @@ export function RepoMapDrawer({
               <div className="min-w-0 flex-1">
                 <div className="flex items-center gap-1.5">
                   <Badge variant={row.segment === 'static_l1' ? 'info' : 'warn'} shape="sq">
-                    {row.segment === 'static_l1' ? 'L1' : 'L3'}
+                    {row.segment === 'static_l1'
+                      ? t('p2a.repoMapSegmentStaticTag')
+                      : t('p2a.repoMapSegmentDynamicTag')}
                   </Badge>
                   <span className="truncate font-mono text-[11.5px] font-medium text-ink">
                     {row.relPath}:{row.line}

@@ -75,7 +75,25 @@ export function AppShell({ children, macOverride }: { children: ReactNode; macOv
   const setUnifiedThreadsOpen = useAppStore((s) => s.setUnifiedThreadsOpen)
   const setDoctorModalOpen = useAppStore((s) => s.setDoctorModalOpen)
   const needsYouEntries = useAppStore((s) => s.needsYouEntries)
-  const needsYouCount = needsYouEntries.length
+  const askWizardsById = useAppStore((s) => s.askWizardsById)
+  const needsYouCount = useMemo(() => {
+    const seenKeys = new Set<string>()
+    let count = 0
+    for (const w of Object.values(askWizardsById)) {
+      const st = w.state ?? 'pending'
+      if (st !== 'pending' && st !== 'drafted' && st !== 'expired_to_needs_you') continue
+      const nyId = w.needs_you_item_id?.trim() || null
+      const wizId = w.wizard_id.trim()
+      if ((nyId && seenKeys.has(nyId)) || (wizId && seenKeys.has(wizId))) continue
+      if (nyId) seenKeys.add(nyId)
+      if (wizId) seenKeys.add(wizId)
+      count += 1
+    }
+    for (const entry of needsYouEntries) {
+      if (!seenKeys.has(entry.item_id.trim())) count += 1
+    }
+    return count
+  }, [askWizardsById, needsYouEntries])
   const sessions = useAppStore((s) => s.sessions)
   const snapshots = useAppStore((s) => s.snapshots)
   const hiringSession = useAppStore((s) => s.hiringSession)

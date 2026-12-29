@@ -3,7 +3,7 @@
 //   Segmented `预览 | 源码` + context controls (HTML Desktop/Mobile, CSV search, MD TOC) + 1-click Export.
 // - Supports all 5 offline self-contained artifact kinds: Markdown, CSV, SVG, Mermaid, HTML.
 // - Fallback notice (left 2px --orange bar) on syntax error, CSV corruption, or tripwire intercept.
-import { useCallback, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import {
   Download,
@@ -90,6 +90,12 @@ export function ArtifactPreviewPane() {
   const viewMode = useAppStore((s) => s.artifactViewMode)
   const fallbackNotice = useAppStore((s) => s.artifactFallbackNotice)
   const isWorkbenchResizing = useAppStore((s) => s.isWorkbenchResizing)
+  const sidecarOpen = useAppStore((s) => s.sidecarOpen)
+  const activeWorkbenchTabKind = useAppStore(
+    (s) =>
+      (s.workbenchTabs.find((tb) => tb.id === s.activeWorkbenchTabId) ?? s.workbenchTabs[0] ?? null)
+        ?.kind ?? null,
+  )
   const selectArtifact = useAppStore((s) => s.selectArtifact)
   const closeArtifactPreview = useAppStore((s) => s.closeArtifactPreview)
   const setArtifactViewMode = useAppStore((s) => s.setArtifactViewMode)
@@ -100,6 +106,19 @@ export function ArtifactPreviewPane() {
   const [htmlViewport, setHtmlViewport] = useState<'desktop' | 'mobile'>('desktop')
   const [csvSearch, setCsvSearch] = useState('')
   const [mdTocOpen, setMdTocOpen] = useState(false)
+  const [isDocumentHidden, setIsDocumentHidden] = useState<boolean>(
+    () => typeof document !== 'undefined' && document.hidden,
+  )
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return
+    const onVisibilityChange = () => setIsDocumentHidden(document.hidden)
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange)
+  }, [])
+
+  const isWorkbenchArtifactVisible =
+    sidecarOpen && activeWorkbenchTabKind === 'artifact' && !isDocumentHidden
 
   const activeArtifact =
     artifacts.find((a) => a.id === activeArtifactId) ?? artifacts[artifacts.length - 1] ?? null
@@ -447,6 +466,13 @@ export function ArtifactPreviewPane() {
               })
             }
           />
+        ) : !isWorkbenchArtifactVisible ? (
+          <div
+            data-slot="artifact-workbench-hibernated"
+            className="flex h-full flex-col items-center justify-center gap-1.5 bg-canvas/60 p-6 text-center text-[12px] text-ink-3"
+          >
+            <span>{t('artifacts.inlineIdlePausedHint')}</span>
+          </div>
         ) : (
           <ArtifactSandboxFrame
             key={activeArtifact.id}

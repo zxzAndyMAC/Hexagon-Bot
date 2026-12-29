@@ -35,7 +35,7 @@ export interface OpenArtifactInput {
   sourceLanguage?: string
 }
 
-export const ARTIFACTS_LRU_CAP = 4 as const
+export const ARTIFACTS_LRU_CAP = 2 as const
 
 export interface ArtifactsSlice {
   artifacts: ArtifactItem[]
@@ -48,6 +48,7 @@ export interface ArtifactsSlice {
   openArtifactPreview: (input: OpenArtifactInput) => ArtifactItem
   selectArtifact: (id: string) => void
   closeArtifactPreview: (id: string) => void
+  clearCachedArtifacts: () => void
   setArtifactViewMode: (mode: ArtifactViewMode) => void
   triggerArtifactFallback: (reason: string) => void
   clearArtifactFallbackNotice: () => void
@@ -156,6 +157,15 @@ export function createArtifactsSlice<T extends W3Slice & W3SliceHost>(
           artifactFallbackNotice: s.activeArtifactId === id ? null : s.artifactFallbackNotice,
         } as Partial<T>
       })
+    },
+
+    clearCachedArtifacts: () => {
+      const patch: Partial<ArtifactsSlice> = {
+        artifacts: [],
+        activeArtifactId: null,
+        artifactFallbackNotice: null,
+      }
+      set(patch as Partial<T>)
     },
 
     setArtifactViewMode: (mode) => {

@@ -2,7 +2,7 @@
 // Displays multi-facet filters (Running / NeedsYou / VerifyAlert / Failed / Workspace / Engine),
 // cursor pagination, and full keyboard navigation (ArrowUp / ArrowDown / Enter / Escape).
 // Strictly never hydrates message bodies (`INV-P2-11`).
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { AlertTriangle, BellDot, GitBranch, Layers, RefreshCw, X } from 'lucide-react'
 import type { ThreadStatusFacet } from '@hexagon/protocol-ts'
@@ -10,6 +10,8 @@ import { useAppStore } from '@/store'
 import { EMPTY_UNIFIED_THREADS, unifiedThreadsFilterKey } from '@/stores/workspaceWorkbenchSlice'
 import { bindingFor, isComposingEvent } from '@/keymap'
 import { readableWorkspaceName } from '@/lib/workspaceScope'
+import { isBackendReady, isDemoBackend, isDemoBackendId } from '@/components/ui/routeCascaderHelpers'
+import { isBackendDispatchReady } from '@/components/engines/enginesHelpers'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { IconButton } from '@/components/ui/icon-button'
@@ -29,6 +31,12 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+function isLegacyOfflineDemoName(title: string | null | undefined): boolean {
+  return Boolean(title && /^offline\s+demo$/i.test(title.trim()))
+}
 
 const STATUS_FACETS: Array<{ value: ThreadStatusFacet | 'all'; labelKey: string }> = [
   { value: 'all', labelKey: 'p2b.facetAll' },
@@ -92,40 +100,68 @@ export function UnifiedThreadsView() {
     }
   }
 
+  const hasReadyRealEngine = useMemo(
+    () =>
+      backends.some(
+        (b) =>
+          !isDemoBackend(b) &&
+          (isBackendDispatchReady(b) || isBackendReady(b) || b.ui_status.primary === 'ready'),
+      ),
+    [backends],
+  )
+
+  const backendNameById = useMemo(
+    () => new Map(backends.map((b) => [b.backend_id, b.display_name])),
+    [backends],
+  )
+  const resolveBackendLabel = useCallback(
+    (backendId: string | null | undefined): string | null => {
+      if (!backendId) return null
+      const known = backendNameById.get(backendId)?.trim()
+      if (known) return known
+      if (UUID_RE.test(backendId.trim())) return t('p2b.unknownEngine')
+      return backendId
+    },
+    [backendNameById, t],
+  )
+
   useEffect(() => {
     if (!open) {
       pendingFocusResultsRef.current = false
       return
     }
+    pendingFocusResultsRef.current = true
     void refreshUnifiedThreads({ append: false })
   }, [open, filter.statusFacet, filter.workspaceScopeId, filter.backendId, refreshUnifiedThreads])
+
+  const clampedIdx = rows.length > 0 ? Math.min(selectedIndex, rows.length - 1) : 0
 
   const focusResultsTarget = useCallback(() => {
     const box = listBoxRef.current
     if (!box) return
-    const firstRow = box.querySelector<HTMLButtonElement>('[data-unified-thread-row]')
-    if (!loading && loadedFilterKey === currentFilterKey && firstRow) {
-      firstRow.focus({ preventScroll: true })
+    const rowButtons = box.querySelectorAll<HTMLButtonElement>('[data-unified-thread-row]')
+    const targetRow = rowButtons[clampedIdx] ?? rowButtons[0]
+    if (!loading && loadedFilterKey === currentFilterKey && targetRow) {
+      targetRow.focus({ preventScroll: true })
       pendingFocusResultsRef.current = false
       return
     }
     box.focus({ preventScroll: true })
-  }, [loading, loadedFilterKey, currentFilterKey])
+  }, [loading, loadedFilterKey, currentFilterKey, clampedIdx])
 
   useEffect(() => {
     if (!open || !pendingFocusResultsRef.current) return
     if (loading || loadedFilterKey !== currentFilterKey) return
     const box = listBoxRef.current
-    const firstRow = box?.querySelector<HTMLButtonElement>('[data-unified-thread-row]')
-    if (firstRow) {
-      firstRow.focus({ preventScroll: true })
+    const rowButtons = box?.querySelectorAll<HTMLButtonElement>('[data-unified-thread-row]')
+    const targetRow = rowButtons?.[clampedIdx] ?? rowButtons?.[0]
+    if (targetRow) {
+      targetRow.focus({ preventScroll: true })
     } else {
       box?.focus({ preventScroll: true })
     }
     pendingFocusResultsRef.current = false
-  }, [open, loading, loadedFilterKey, currentFilterKey, rows.length])
-
-  const clampedIdx = rows.length > 0 ? Math.min(selectedIndex, rows.length - 1) : 0
+  }, [open, loading, loadedFilterKey, currentFilterKey, rows.length, clampedIdx])
 
   const openThread = async (sessionId: string) => {
     setOpen(false)
@@ -138,6 +174,11 @@ export function UnifiedThreadsView() {
       <DialogContent
         data-slot="unified-threads-view"
         className="flex h-[min(640px,84vh)] w-[min(760px,calc(100vw-32px))] flex-col overflow-hidden p-0"
+        onOpenAutoFocus={(e) => {
+          e.preventDefault()
+          pendingFocusResultsRef.current = true
+          focusResultsTarget()
+        }}
         onKeyDown={(e) => {
           if (e.defaultPrevented || isComposingEvent(e)) return
           if (workspaceSelectOpen || engineSelectOpen) return
@@ -318,6 +359,14 @@ export function UnifiedThreadsView() {
             <div className="flex flex-col gap-1.5">
               {rows.map((row, idx) => {
                 const selected = idx === clampedIdx
+                const backendLabel = resolveBackendLabel(row.backend_id)
+                const rawTitle = row.title?.trim() ?? ''
+                const rowHasRealBackend = Boolean(row.backend_id && !isDemoBackendId(row.backend_id))
+                const displayTitle =
+                  !rawTitle ||
+                  ((hasReadyRealEngine || rowHasRealBackend) && isLegacyOfflineDemoName(rawTitle))
+                    ? t('sidebar.newChat')
+                    : rawTitle
                 return (
                   <button
                     key={row.session_id}
@@ -325,8 +374,14 @@ export function UnifiedThreadsView() {
                     role="option"
                     aria-selected={selected}
                     data-unified-thread-row={row.session_id}
+                    data-thread-backend-id={row.backend_id ?? undefined}
                     data-selected={selected ? 'true' : 'false'}
-                    onMouseEnter={() => setSelectedIndex(idx)}
+                    onMouseEnter={(e) => {
+                      setSelectedIndex(idx)
+                      if (!workspaceSelectOpen && !engineSelectOpen) {
+                        e.currentTarget.focus({ preventScroll: true })
+                      }
+                    }}
                     onClick={() => void openThread(row.session_id)}
                     className={[
                       'hx-focus flex w-full cursor-pointer items-center justify-between gap-3 rounded-[var(--r-sm)] px-3 py-2 text-left transition-colors',
@@ -336,7 +391,7 @@ export function UnifiedThreadsView() {
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-2">
                         <span className="truncate text-[13px] font-medium text-ink">
-                          {row.title}
+                          {displayTitle}
                         </span>
                         <Badge variant={facetVariant(row.status_facet)}>
                           {t(`p2b.facet.${row.status_facet}`)}
@@ -354,7 +409,14 @@ export function UnifiedThreadsView() {
                             {row.worktree_branch}
                           </span>
                         )}
-                        {row.backend_id && <span className="font-mono">{row.backend_id}</span>}
+                        {backendLabel && (
+                          <span
+                            data-thread-backend-label
+                            data-thread-backend-id={row.backend_id ?? undefined}
+                          >
+                            {backendLabel}
+                          </span>
+                        )}
                         <span className="font-mono tabular-nums">
                           {t('p2b.epochBadge', { epoch: row.active_epoch_no ?? 1 })}
                         </span>

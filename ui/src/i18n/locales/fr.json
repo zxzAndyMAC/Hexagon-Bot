@@ -407,6 +407,7 @@
     "composeRemoveMember": "Retirer {{name}}",
     "composeDefaultMemberName": "Spécialiste {{n}}",
     "composeDefaultMemberSoul": "# {{name}}\n\nDécrivez le rôle, les limites et le style de collaboration de ce spécialiste.",
+    "composeOfflineTemplateRationale": "Modèle hors ligne · aucun modèle connecté",
     "renameAction": "Renommer",
     "renameLabel": "Nouveau nom affiché",
     "botDeletedToast": "Bot {{name}} supprimé",
@@ -1168,7 +1169,18 @@
     "nativePermissionDeniedTitle": "Action bloquée par les règles d'autorisation de l'espace de travail",
     "nativePermissionDeniedHint": "Vérifiez le mode d'autorisation actuel ou validez l'opération dans un dossier autorisé.",
     "browserFileUrlBlockedTitle": "Les URL locales file:// sont bloquées dans le navigateur intégré",
-    "browserFileUrlBlocked": "Pour des raisons de sécurité, le navigateur intégré bloque les chemins locaux file://. Servez la page sur http://127.0.0.1:<port> ou utilisez l’aperçu de l’espace de travail."
+    "browserFileUrlBlocked": "Pour des raisons de sécurité, le navigateur intégré bloque les chemins locaux file://. Servez la page sur http://127.0.0.1:<port> ou utilisez l’aperçu de l’espace de travail.",
+    "composeDraftIdMismatch": "Ce brouillon d’assemblage a changé ou expiré. Générez un nouveau brouillon et réessayez.",
+    "composeDraftIncomplete": "Le brouillon est encore en cours de génération ou incomplet. Attendez qu’il se termine avant de confirmer.",
+    "composeDraftKindGroupMismatch": "Le mode du brouillon ne correspond pas aux paramètres du groupe. Vérifiez les membres et les options du groupe, puis réessayez.",
+    "composeBotCountOutOfRange": "Un brouillon d’assemblage doit contenir entre 1 et 16 membres.",
+    "composeSingleBotExpected": "Un brouillon individuel doit contenir exactement 1 membre.",
+    "composeMissingTempBotId": "Un identifiant manque pour un membre du brouillon. Régénérez le brouillon et réessayez.",
+    "composeDuplicateTempBotId": "Deux membres du brouillon partagent le même identifiant. Supprimez le doublon ou régénérez le brouillon.",
+    "composeGroupMembersMismatch": "La liste des membres du groupe ne correspond pas aux membres de ce brouillon. Vérifiez la liste et réessayez.",
+    "composeLeadBotNotMember": "Le membre principal sélectionné doit appartenir au groupe. Choisissez un membre du groupe comme responsable et réessayez.",
+    "composeMissingFallbackSlots": "Au moins un membre du brouillon n’a aucune route de modèle configurée. Sélectionnez une route pour chaque membre et réessayez.",
+    "composeInvalidFallbackSlots": "Une ou plusieurs routes de modèle des membres sont invalides ou indisponibles. Choisissez une route valide et réessayez."
   },
   "attachments": {
     "clickPreviewIde": "Cliquer pour prévisualiser dans l’IDE",
@@ -1514,7 +1526,10 @@
     "searchPlaceholder": "Rechercher dans l'espace de travail…",
     "searchResultCount": "{{matches}} correspondances dans {{files}} fichiers",
     "searchTabTitle": "Recherche",
-    "searchTruncated": "Tronqué"
+    "searchTruncated": "Tronqué",
+    "aiStreamingBusyBanner": "L’IA génère activement une réponse dans cet espace de travail. Attendez qu’elle se mette en pause ou termine avant de créer, renommer ou enregistrer des fichiers.",
+    "aiStreamingBusyActionHint": "Suspendu pendant que l’IA génère une réponse dans cet espace de travail",
+    "aiStreamingBusySaveHint": "Impossible d’enregistrer pendant que l’IA génère une réponse dans cet espace de travail. Vos modifications non enregistrées sont conservées dans l’éditeur."
   },
   "keepAwake": {
     "title": "Empêcher la veille",
@@ -1935,7 +1950,8 @@
     "actionMcpInvoke": "Appeler l’outil MCP",
     "summaryNativeWorkspaceEdit": "Modification de fichier de l’espace de travail",
     "summaryNativeWorkspaceCommand": "Exécution de commande de l’espace de travail",
-    "summaryReusedSessionGrant": "Autorisation de session approuvée réutilisée"
+    "summaryReusedSessionGrant": "Autorisation de session approuvée réutilisée",
+    "noCommandOutput": "La commande n’a produit aucune sortie"
   },
   "shell": {
     "nativePromptWaiting": "En attente de confirmation système…",
@@ -2223,7 +2239,8 @@
     "inlineLightCanvas": "Fond clair",
     "inlineFollowTheme": "Suivre le thème",
     "inlineExpandFullView": "Ouvrir en grand ↗",
-    "inlineStreamingHint": "Aperçu disponible dès la fin"
+    "inlineStreamingHint": "Aperçu disponible dès la fin",
+    "inlineIdlePausedHint": "Aperçu mis en pause après inactivité pour économiser la mémoire"
   },
   "plan": {
     "statusPending": "En attente de revue",
@@ -2866,8 +2883,8 @@
   },
   "p2a": {
     "lspPopoverTitle": "Détails du symbole",
-    "tierL1Lsp": "L1 LSP",
-    "tierL0Lexer": "L0 Lexeur",
+    "tierL1Lsp": "Index sémantique",
+    "tierL0Lexer": "Index lexical",
     "lspWarm": "Actif",
     "lspDormant": "En veille",
     "lspLoadingHover": "Chargement des détails du symbole…",
@@ -2878,8 +2895,8 @@
     "referencesCount": "Références ({{count}})",
     "truncatedHint": "Tronqué",
     "repoMapTitle": "Carte du dépôt",
-    "repoMapStaticL1": "Préfixe statique L1",
-    "repoMapDynamicL3": "Tranche dynamique L3",
+    "repoMapStaticL1": "Symboles principaux statiques",
+    "repoMapDynamicL3": "Symboles du contexte actif",
     "repoMapLoading": "Construction de la carte du dépôt…",
     "repoMapEmpty": "Aucun symbole indexé pour le moment.",
     "verifyPulseTitle": "Impulsion de vérification",
@@ -2913,7 +2930,11 @@
     },
     "lspL0FallbackNotice": "Le serveur de langage externe est en veille ; recherche lexicale locale affichée.",
     "lspNoDefinitions": "Aucune définition trouvée à cette position.",
-    "lspNoReferences": "Aucune référence trouvée pour ce symbole."
+    "lspNoReferences": "Aucune référence trouvée pour ce symbole.",
+    "repoMapTotalTokens": "{{used}} / {{budget}} jetons",
+    "repoMapSegmentTokens": "{{used}} / {{budget}} jetons",
+    "repoMapSegmentStaticTag": "Statique",
+    "repoMapSegmentDynamicTag": "Dynamique"
   },
   "p2b": {
     "overlayToolbar": "Outils de superposition visuelle",
@@ -3074,7 +3095,9 @@
       "noActiveEpoch": "Ouvrez une page dans le navigateur intégré avant d’envoyer des annotations.",
       "waitingForScreenshotDigest": "En attente de la capture figée. Réessayez dans un instant.",
       "selectOrDrawRequired": "Sélectionnez au moins un élément ou tracez une annotation avant d’envoyer."
-    }
+    },
+    "doctorRefreshFailed": "Impossible d’actualiser l’état du moteur pour le moment. Veuillez réessayer dans quelques instants.",
+    "unknownEngine": "Moteur inconnu"
   },
   "p2c": {
     "secretProvidersTitle": "Fournisseurs de secrets externes",

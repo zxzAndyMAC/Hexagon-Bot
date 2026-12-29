@@ -16,6 +16,7 @@ import { EnginesUsageView } from './components/views/EnginesUsageView'
 import { HiringDrawer } from './components/hiring/HiringDrawer'
 import { InlineError } from './components/ui/inline-error'
 import { Button } from './components/ui/button'
+import { formatProtocolErrorMessage } from '@/lib/formatProtocolError'
 
 export function App({ autoBootstrap = true, macOverride }: { autoBootstrap?: boolean; macOverride?: boolean }) {
   const { t } = useTranslation()
@@ -161,15 +162,18 @@ export function App({ autoBootstrap = true, macOverride }: { autoBootstrap?: boo
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [macOverride])
 
+  const connectionErrorMessage = connectionError ? formatProtocolErrorMessage(connectionError) : ''
+  const hostAlertMessage = hostAlert ? formatProtocolErrorMessage(hostAlert.error) : ''
+
   return (
     <AppShell macOverride={macOverride}>
       <div role="status" aria-live="assertive" className="sr-only" data-host-alert-live>
-        {hostAlert?.error.message ?? ''}
+        {hostAlertMessage}
       </div>
       {connectionError && (
         <div className="shrink-0 px-6 pt-3">
           <InlineError
-            title={connectionError.message}
+            title={connectionErrorMessage}
             code={connectionError.code}
             details={connectionError.details}
             onRetry={() => void bootstrap()}
@@ -181,7 +185,7 @@ export function App({ autoBootstrap = true, macOverride }: { autoBootstrap?: boo
         <div className="shrink-0 px-6 pt-3">
           <InlineError
             data-slot="host-alert"
-            title={hostAlert.error.message}
+            title={hostAlertMessage}
             code={hostAlert.error.code}
             details={hostAlert.error.details}
             actions={

@@ -3,16 +3,17 @@
 import {
   MAX_GITHUB_AUTO_FIX_ATTEMPTS,
   MAX_GITHUB_CHECK_LOG_BYTES,
-  type GitHubQueryKind, type GitHubSummaryPage, type GitRemoteInfo, type HookApprovalRequestSummary,
-  type HookExecutionOutcome, type NeedsYouDecision, type NeedsYouEntry, type ProtocolError,
-  type SafeU64, type ScmAccountScope, type ScmHookActionKind, type ScmRequestPriority,
-  type SessionId, type WorkspaceScopeId, type WorktreeId, type WorktreeReclaimOutcome,
-  type WorktreeReclaimStage, type WorktreeSummary,
+  type GitHubQueryKind, type GitHubSummaryPage, type GitRemoteInfo, type GitWorkingStatus,
+  type HookApprovalRequestSummary, type HookExecutionOutcome, type NeedsYouDecision,
+  type NeedsYouEntry, type ProtocolError, type SafeU64, type ScmAccountScope,
+  type ScmHookActionKind, type ScmRequestPriority, type SessionId, type WorkspaceScopeId,
+  type WorktreeId, type WorktreeReclaimOutcome, type WorktreeReclaimStage, type WorktreeSummary,
 } from '@hexagon/protocol-ts'
 import i18n from '@/i18n'
 import { formatBranchSwitchError, formatProtocolErrorMessage } from '@/lib/formatProtocolError'
 import type { ToastTone } from '@/components/ui/sonner'
 import { normalizeProtocolError, type HexClient } from '@/transport'
+import type { GitSearchScopeBucket } from './gitSearchSlice'
 
 export interface GitHubPrWatchState {
   repository: string; prNumber: SafeU64; autoFixMaxAttempts: number; attemptsUsed: number
@@ -79,6 +80,14 @@ export interface WorktreeGitHubHostState extends WorktreeGitHubSlice {
   needsYouEntries: NeedsYouEntry[]
   resolveNeedsYou: (entry: NeedsYouEntry, decision: NeedsYouDecision, note?: string | null) => Promise<'resolved' | 'cancelled' | 'failed'>
   pushToast: (toast: { tone: ToastTone; text: string; code?: string }) => number
+  gitSearchByScope?: Record<string, GitSearchScopeBucket>
+  ideGitStatusByScope?: Record<WorkspaceScopeId, GitWorkingStatus | null>
+  refreshGitWorkingStatus?: (scopeId: WorkspaceScopeId) => Promise<unknown>
+  listGitBranches?: (scopeId: WorkspaceScopeId, limit?: number | null) => Promise<unknown>
+  loadGitCommitLog?: (
+    scopeId: WorkspaceScopeId,
+    opts?: { cursor?: string | null; limit?: number | null; append?: boolean },
+  ) => Promise<unknown>
 }
 
 export function checkLogCacheKey(repository: string, runId: SafeU64): string {
@@ -182,9 +191,31 @@ export function createWorktreeGitHubSlice<T extends WorktreeGitHubHostState>(
         const prevHeadOid = selectActiveWorktreeHeadOid(prevWorktrees)
         const nextWorktrees = prevWorktrees.map((w) => (w.worktree_id === worktreeId ? res.worktree : w))
         const nextHeadOid = selectActiveWorktreeHeadOid(nextWorktrees, res.worktree.branch_name)
-        set((s) => ({
-          worktreesByScope: { ...s.worktreesByScope, [workspaceScopeId]: nextWorktrees },
-        }) as Partial<T>)
+        set((s) => {
+          const patch: Partial<T> = {
+            worktreesByScope: { ...s.worktreesByScope, [workspaceScopeId]: nextWorktrees },
+          } as Partial<T>
+          if (res.worktree.kind === 'shared_checkout' && res.worktree.branch_name) {
+            const bucket = s.gitSearchByScope?.[workspaceScopeId]
+            if (bucket?.gitStatus) {
+              patch.gitSearchByScope = {
+                ...s.gitSearchByScope,
+                [workspaceScopeId]: {
+                  ...bucket,
+                  gitStatus: { ...bucket.gitStatus, branch: res.worktree.branch_name },
+                },
+              } as T['gitSearchByScope']
+            }
+            const ideStatus = s.ideGitStatusByScope?.[workspaceScopeId]
+            if (ideStatus) {
+              patch.ideGitStatusByScope = {
+                ...s.ideGitStatusByScope,
+                [workspaceScopeId]: { ...ideStatus, branch: res.worktree.branch_name },
+              } as T['ideGitStatusByScope']
+            }
+          }
+          return patch
+        })
         if (nextHeadOid && prevHeadOid && nextHeadOid !== prevHeadOid) {
           const remote = get().gitRemoteByScope[workspaceScopeId]
           const repoSlug = remote ? `${remote.owner}/${remote.repo}` : null
@@ -193,6 +224,12 @@ export function createWorktreeGitHubSlice<T extends WorktreeGitHubHostState>(
           set((s) => ({ githubHeadShaByScope: { ...s.githubHeadShaByScope, [workspaceScopeId]: nextHeadOid } }) as Partial<T>)
         }
         get().pushToast({ tone: 'ok', text: i18n.t('git.worktreeSwitchedToast', { branch: res.worktree.branch_name }) })
+        const host = get()
+        await Promise.allSettled([
+          host.refreshGitWorkingStatus?.(workspaceScopeId),
+          host.listGitBranches?.(workspaceScopeId),
+          host.loadGitCommitLog?.(workspaceScopeId, { limit: 15 }),
+        ])
         return res.worktree
       } catch (err) {
         if (get().client === client) {

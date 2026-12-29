@@ -82,7 +82,14 @@ const BRANCH_ALREADY_IN_WORKTREE_RE =
   /branch\s+is\s+already\s+checked\s+out\s+in\s+another\s+worktree|already\s+used\s+by\s+worktree|already\s+checked\s+out\s+at/i
 const BRANCH_NOT_FOUND_RE =
   /target\s+branch\s+does\s+not\s+exist|branch\s+[^\n]*does\s+not\s+exist|invalid\s+reference|pathspec\s+[^\n]*did\s+not\s+match/i
-const EXIT_CODE_RE = /exit(?:ed)?(?:\s+with)?(?:\s+(?:status|code))?\s*[:=]?\s*(-?\d+)/i
+const EXIT_CODE_RE =
+  /exit(?:ed)?(?:[\s_-]+with)?(?:[\s_-]+(?:status|code))?\s*[:=]?\s*(-?\d+)/i
+const EXIT_CODE_GLOBAL_RE =
+  /exit(?:ed)?(?:[\s_-]+with)?(?:[\s_-]+(?:status|code))?\s*[:=]?\s*-?\d+/gi
+const NATIVE_CMD_FAILED_RE = /native\s+command\s+failed(?:\s*\([^)]*\))?\s*[:：\-—]?\s*/gi
+const COMMAND_EXITED_WITH_RE = /\bcommand\b[^.\n]*?\bexited\s+with\b[^.\n]*\.?/gi
+const NO_OUTPUT_FROM_RE = /\bno\s+output\s+from\b[^.\n]*\.?/gi
+const ORPHAN_COMMAND_RE = /(?:^|[\s:：\-—])command\s*\.(?=\s|$)/gi
 const WORKSPACE_ACTION_FAILED_RE = /workspace\s+action\s+denied\s+or\s+failed/i
 const GROUP_DISPATCH_TO_RE = /^group\s+dispatch\s+to\s+(.+?)\.?$/i
 const FYI_NOTICE_RE = /^\[FYI\]\s*(?:\[([^\]]+)\]\s*)?(.+)$/is
@@ -183,6 +190,36 @@ export function localizeSystemNoticeMessage(
   return patrolMapped !== trimmed ? patrolMapped : rawMessage
 }
 
+const COMPOSE_VALIDATION_MESSAGE_KEYS: Readonly<Record<string, string>> = {
+  'draft id mismatch': 'errors.composeDraftIdMismatch',
+  'draft is incomplete': 'errors.composeDraftIncomplete',
+  'draft kind and group do not match': 'errors.composeDraftKindGroupMismatch',
+  'draft must contain 1 to 16 bots': 'errors.composeBotCountOutOfRange',
+  'bot draft must contain exactly one bot': 'errors.composeSingleBotExpected',
+  'missing temporary bot id': 'errors.composeMissingTempBotId',
+  'duplicate temporary bot id': 'errors.composeDuplicateTempBotId',
+  'group members must match draft bots': 'errors.composeGroupMembersMismatch',
+  'lead bot must be a group member': 'errors.composeLeadBotNotMember',
+  'missing fallback slots': 'errors.composeMissingFallbackSlots',
+  'invalid fallback slots': 'errors.composeInvalidFallbackSlots',
+}
+
+/** Returns true when `raw` is a bare wire/Rust enum name (e.g. `ValidationFailed`, `validation_failed`). */
+export function isBareProtocolEnumMessage(raw: string): boolean {
+  return BARE_ENUM_RE.test(raw.trim())
+}
+
+function matchComposeValidationMessage(error: ProtocolError): string | null {
+  if (error.code !== 'validation_failed') return null
+  const normalized = stripJsonRpcErrorCode(error.message ?? '')
+    .trim()
+    .replace(/[.。!！]+$/, '')
+    .replace(/\s+/g, ' ')
+    .toLowerCase()
+  const key = COMPOSE_VALIDATION_MESSAGE_KEYS[normalized]
+  return key ? i18n.t(key) : null
+}
+
 /** Maps backend `ExecVerifyError` diagnostics into clear idiomatic 7-locale messages. */
 export function matchExecVerifyErrorMessage(raw: string): string | null {
   const trimmed = raw.trim()
@@ -223,10 +260,24 @@ export function extractToolExitCode(raw?: string | null): number | null {
   return Number.isFinite(code) ? code : null
 }
 
+function stripCommandFailureBoilerplate(raw: string): string {
+  return raw
+    .replace(NATIVE_CMD_FAILED_RE, '')
+    .replace(COMMAND_EXITED_WITH_RE, '')
+    .replace(NO_OUTPUT_FROM_RE, '')
+    .replace(EXIT_CODE_GLOBAL_RE, '')
+    .replace(/\(\s*\)/g, '')
+    .replace(ORPHAN_COMMAND_RE, ' ')
+    .replace(/^\s*command\s*\.?\s*$/i, '')
+    .replace(/\s{2,}/g, ' ')
+    .replace(/^[:：\-—.,;\s]+|[:：\-—.,;\s]+$/g, '')
+    .trim()
+}
+
 /** Localizes tool receipt summary text, stripping raw JSON-RPC `-32xxx` codes and system/rejection strings. */
 export function localizeToolReceiptSummary(
   rawSummary: string,
-  opts?: { toolName?: string; failed?: boolean; approved?: boolean },
+  opts?: { toolName?: string; failed?: boolean; approved?: boolean; omitExitCodePrefix?: boolean },
 ): string {
   const cleaned = stripJsonRpcErrorCode(rawSummary)
   if (!cleaned) {
@@ -260,12 +311,21 @@ export function localizeToolReceiptSummary(
   if (WORKSPACE_ACTION_FAILED_RE.test(cleaned)) {
     return i18n.t('toolCard.commandExecutionFailed')
   }
-  if (opts?.failed && opts?.approved) {
+  if (opts?.failed) {
     const exitCode = extractToolExitCode(cleaned)
     if (exitCode !== null && exitCode !== 0) {
-      const strippedExit = cleaned.replace(EXIT_CODE_RE, '').replace(/^[:：\-—,\s]+|[:：\-—,\s]+$/g, '')
+      const strippedDetail = stripCommandFailureBoilerplate(cleaned)
+      if (opts.omitExitCodePrefix) {
+        return strippedDetail || i18n.t('toolCard.noCommandOutput')
+      }
       const prefix = i18n.t('toolCard.executionFailedExitCode', { code: exitCode })
-      return strippedExit ? `${prefix} — ${strippedExit}` : prefix
+      return strippedDetail
+        ? `${prefix} — ${strippedDetail}`
+        : `${prefix} — ${i18n.t('toolCard.noCommandOutput')}`
+    }
+    if (/\bno\s+output\s+from\b/i.test(cleaned) || /\bnative\s+command\s+failed\b/i.test(cleaned)) {
+      const strippedDetail = stripCommandFailureBoilerplate(cleaned)
+      return strippedDetail || i18n.t('toolCard.noCommandOutput')
     }
   }
   return cleaned
@@ -1132,6 +1192,11 @@ export function formatProtocolErrorMessage(error: ProtocolError): string {
   const execVerifyToast = matchExecVerifyErrorMessage(raw)
   if (execVerifyToast) {
     return execVerifyToast
+  }
+
+  const composeValidationMsg = matchComposeValidationMessage(error)
+  if (composeValidationMsg) {
+    return composeValidationMsg
   }
 
   switch (error.code) {

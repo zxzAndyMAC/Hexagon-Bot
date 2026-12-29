@@ -361,25 +361,25 @@ describe('INV-V38-D07 / D08: Inline HTML & SVG Interactive Preview', () => {
         />
       </div>,
     )
-    // Activate pre-1, pre-2, pre-3 (pool now full at 3/3)
-    for (const preId of ['pre-1', 'pre-2', 'pre-3']) {
+    // Activate pre-1, pre-2 (pool now full at 2/2)
+    for (const preId of ['pre-1', 'pre-2']) {
       const el = containerB.querySelector(`[data-inline-artifact-id="${preId}"]`)!
       await act(async () => {
         triggerIntersection(el, true)
       })
     }
     await flushMicrotasks()
-    expect(inlineArtifactPool.getActiveIds().sort()).toEqual(['pre-1', 'pre-2', 'pre-3'])
+    expect(inlineArtifactPool.getActiveIds().sort()).toEqual(['pre-1', 'pre-2'])
     revokedTokens.length = 0
 
-    // Intersect duplicate Source B probe -> must deduplicate without evicting any of pre-1/pre-2/pre-3
+    // Intersect duplicate Source B probe -> must deduplicate without evicting any of pre-1/pre-2
     const probe = containerB.querySelector('[data-slot="inline-artifact-probe"]')!
     expect(probe).not.toBeNull()
     await act(async () => {
       triggerIntersection(probe, true)
     })
     await flushMicrotasks()
-    expect(inlineArtifactPool.getActiveIds().sort()).toEqual(['pre-1', 'pre-2', 'pre-3'])
+    expect(inlineArtifactPool.getActiveIds().sort()).toEqual(['pre-1', 'pre-2'])
     expect(revokedTokens).toEqual([])
 
     // (c) Two identical fenced HTML blocks in the same message receive distinct deterministic pool IDs
@@ -453,8 +453,8 @@ describe('INV-V38-D07 / D08: Inline HTML & SVG Interactive Preview', () => {
     expect(svgCard.querySelector('[data-inline-svg-export-menu]')).toBeNull()
   })
 
-  it('enforces lazy viewport staging, MAX_ACTIVE_INLINE_FRAMES=3 LRU eviction with revokeArtifactPreview, promote, workbench expand & collapse release', async () => {
-    expect(MAX_ACTIVE_INLINE_FRAMES).toBe(3)
+  it('enforces lazy viewport staging, MAX_ACTIVE_INLINE_FRAMES=2 LRU eviction with revokeArtifactPreview, promote, workbench expand & immediate collapse release', async () => {
+    expect(MAX_ACTIVE_INLINE_FRAMES).toBe(2)
     const demo = new DemoTransport()
     let stageSeq = 0
     const stagedTokens: string[] = []
@@ -491,23 +491,23 @@ describe('INV-V38-D07 / D08: Inline HTML & SVG Interactive Preview', () => {
     expect(container.querySelectorAll('[data-slot="artifact-sandbox-iframe"]').length).toBe(0)
 
     const cards = Array.from(container.querySelectorAll('[data-slot="inline-artifact-card"]'))
-    // Enter viewport for c1, c2, c3 -> 3 active iframes
-    for (let i = 0; i < 3; i += 1) {
+    // Enter viewport for c1, c2 -> 2 active iframes
+    for (let i = 0; i < 2; i += 1) {
       await act(async () => {
         triggerIntersection(cards[i], true)
       })
     }
     await flushMicrotasks()
-    expect(inlineArtifactPool.getActiveIds().length).toBe(3)
-    expect(container.querySelectorAll('[data-slot="artifact-sandbox-iframe"]').length).toBe(3)
+    expect(inlineArtifactPool.getActiveIds().length).toBe(2)
+    expect(container.querySelectorAll('[data-slot="artifact-sandbox-iframe"]').length).toBe(2)
 
-    // Enter viewport for c4 -> evicts LRU c1, revokes c1 token, active remains strictly 3
+    // Enter viewport for c3 -> evicts LRU c1, revokes c1 token, active remains strictly 2
     await act(async () => {
-      triggerIntersection(cards[3], true)
+      triggerIntersection(cards[2], true)
     })
     await flushMicrotasks()
-    expect(inlineArtifactPool.getActiveIds().length).toBe(3)
-    expect(container.querySelectorAll('[data-slot="artifact-sandbox-iframe"]').length).toBe(3)
+    expect(inlineArtifactPool.getActiveIds().length).toBe(2)
+    expect(container.querySelectorAll('[data-slot="artifact-sandbox-iframe"]').length).toBe(2)
     expect(cards[0].getAttribute('data-inline-artifact-state')).toBe('hibernated')
     expect(revokedTokens).toContain('tok-1')
 
@@ -533,24 +533,22 @@ describe('INV-V38-D07 / D08: Inline HTML & SVG Interactive Preview', () => {
     expect(cards[2].querySelector('[data-slot="artifact-sandbox-iframe"]')).toBeNull()
     expect(revokedTokens).toContain('tok-3')
 
-    // Collapse c4 -> hides body wrap while keeping iframe alive (INV-V43-13 keep-alive across collapse)
+    // Activate c4 and collapse it -> immediately unmounts body & releases iframe at 0ms (D16.3)
+    await act(async () => {
+      triggerIntersection(cards[3], true)
+    })
+    await flushMicrotasks()
+    expect(cards[3].querySelector('[data-slot="artifact-sandbox-iframe"]')).not.toBeNull()
+
     const collapseBtn = cards[3].querySelector<HTMLButtonElement>('[data-inline-artifact-collapse]')!
     await act(async () => {
       collapseBtn.click()
     })
     await flushMicrotasks()
     expect(cards[3].getAttribute('data-inline-artifact-state')).toBe('collapsed')
-    expect(cards[3].querySelector('[data-inline-artifact-body-wrap]')?.classList.contains('hidden')).toBe(true)
-    expect(cards[3].querySelector('[data-slot="artifact-sandbox-iframe"]')).not.toBeNull()
-    expect(revokedTokens).not.toContain('tok-4')
-
-    // Explicit release (e.g. session switch) revokes c4 immediately
-    await act(async () => {
-      inlineArtifactPool.release('c4', 'idle')
-    })
-    await flushMicrotasks()
+    expect(cards[3].querySelector('[data-inline-artifact-body-wrap]')).toBeNull()
     expect(cards[3].querySelector('[data-slot="artifact-sandbox-iframe"]')).toBeNull()
-    expect(revokedTokens).toContain('tok-4')
+    expect(revokedTokens).toContain('tok-5')
   })
 
   it('enforces [140, 460] height bounds, 80ms debounce, 6px deadband, source height stability, and dark-mode bare SVG light canvas', async () => {
@@ -567,9 +565,9 @@ describe('INV-V38-D07 / D08: Inline HTML & SVG Interactive Preview', () => {
     vi.spyOn(artifactCsp, 'generateChannelToken').mockReturnValue(fixedChannel)
     document.documentElement.dataset.theme = 'dark'
 
-    const bareSvg = '<svg viewBox="0 0 100 100"><path d="M10 10 L90 90" stroke="#000"/></svg>'
+    const interactiveBareSvg = '<svg viewBox="0 0 100 100" onclick="void(0)"><path d="M10 10 L90 90" stroke="#000"/></svg>'
     const container = await mountNode(
-      <InlineArtifactPreviewCard id="svg-1" kind="svg" content={bareSvg} title="Diagram" />,
+      <InlineArtifactPreviewCard id="svg-1" kind="svg" content={interactiveBareSvg} title="Diagram" />,
     )
     const card = container.querySelector('[data-slot="inline-artifact-card"]')!
     await act(async () => {

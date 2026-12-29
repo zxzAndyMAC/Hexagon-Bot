@@ -6,6 +6,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Plus, X } from 'lucide-react'
 import { useAppStore } from '@/store'
+import { resolveBackendDisplayName } from '@/stores/enginesD61Slice'
 import { formatBytes } from '@/lib/formatBytes'
 import { formatProtocolErrorMessage } from '@/lib/formatProtocolError'
 import {
@@ -53,6 +54,7 @@ export function PtyDrawer() {
   const open = useAppStore((s) => s.ptyDrawerOpen)
   const setOpen = useAppStore((s) => s.setPtyDrawerOpen)
   const activeSessionId = useAppStore((s) => s.activeSessionId)
+  const backends = useAppStore((s) => s.backends)
   const activeCliLease = useAppStore((s) =>
     s.activeSessionId ? (s.cliLeaseBySession[s.activeSessionId] ?? null) : null,
   )
@@ -135,6 +137,7 @@ export function PtyDrawer() {
     let themeObs: MutationObserver | null = null
     let dataDisp: { dispose: () => void } | null = null
     let linkDisp: { dispose: () => void } | null = null
+    let removeFocusListeners: (() => void) | null = null
 
     void (async () => {
       try {
@@ -159,7 +162,7 @@ export function PtyDrawer() {
         }
         const instance = new Terminal({
           convertEol: true,
-          cursorBlink: true,
+          cursorBlink: false,
           fontFamily: 'var(--mono)',
           fontSize: 12,
           lineHeight: 1.45,
@@ -170,6 +173,37 @@ export function PtyDrawer() {
         instance.loadAddon(fitAddon)
         instance.open(xtermHostRef.current)
         fitAddon.fit()
+
+        const hostEl = xtermHostRef.current
+        const syncCursorBlink = () => {
+          if (disposed) return
+          const focused =
+            typeof document !== 'undefined' &&
+            !document.hidden &&
+            Boolean(hostEl && document.activeElement && hostEl.contains(document.activeElement))
+          instance.options.cursorBlink = focused
+        }
+        const onHostFocusIn = () => syncCursorBlink()
+        const onHostFocusOut = () => {
+          if (disposed) return
+          instance.options.cursorBlink = false
+        }
+        const onWindowBlur = () => {
+          if (disposed) return
+          instance.options.cursorBlink = false
+        }
+        const onVisibilityChange = () => syncCursorBlink()
+        hostEl.addEventListener('focusin', onHostFocusIn)
+        hostEl.addEventListener('focusout', onHostFocusOut)
+        if (typeof window !== 'undefined') window.addEventListener('blur', onWindowBlur)
+        if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibilityChange)
+        syncCursorBlink()
+        removeFocusListeners = () => {
+          hostEl.removeEventListener('focusin', onHostFocusIn)
+          hostEl.removeEventListener('focusout', onHostFocusOut)
+          if (typeof window !== 'undefined') window.removeEventListener('blur', onWindowBlur)
+          if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibilityChange)
+        }
 
         if (typeof MutationObserver !== 'undefined' && typeof document !== 'undefined') {
           themeObs = new MutationObserver(() => {
@@ -239,6 +273,8 @@ export function PtyDrawer() {
 
     return () => {
       disposed = true
+      removeFocusListeners?.()
+      removeFocusListeners = null
       resizeObs?.disconnect()
       themeObs?.disconnect()
       dataDisp?.dispose()
@@ -324,6 +360,11 @@ export function PtyDrawer() {
               {ptyTabs.map((tab) => {
                 const active = tab.id === activePtyTabId
                 const tabRunning = tab.session.state === 'running'
+                const tabDisplayTitle = resolveBackendDisplayName(
+                  tab.title,
+                  backends,
+                  t('p2b.unknownEngine'),
+                )
                 return (
                   <div
                     key={tab.id}
@@ -342,7 +383,7 @@ export function PtyDrawer() {
                       className="flex min-w-0 cursor-pointer items-center gap-1 truncate"
                     >
                       <Dot tone={tabRunning ? 'on' : 'off'} pulse={tabRunning} />
-                      <span className="truncate">{tab.title}</span>
+                      <span className="truncate">{tabDisplayTitle}</span>
                     </button>
                     <button
                       type="button"
@@ -453,7 +494,16 @@ export function PtyDrawer() {
                 <Dot tone="on" pulse={activeCliLeasePhase === 'cli_pty_owner'} />
                 {t('cliInterop.ptyOwnerBadge')}
               </Badge>
-              <span className="font-mono text-ink">{activeCliLease.backend_id}</span>
+              <span
+                className="font-mono text-ink"
+                data-pty-d61-backend-id={activeCliLease.backend_id}
+              >
+                {resolveBackendDisplayName(
+                  activeCliLease.backend_id,
+                  backends,
+                  t('p2b.unknownEngine'),
+                )}
+              </span>
               <Badge variant="line">
                 {activeCliLease.handoff_mode === 'shared_service_attach'
                   ? t('cliInterop.modeShared')

@@ -407,6 +407,7 @@
     "composeRemoveMember": "Remover {{name}}",
     "composeDefaultMemberName": "Especialista {{n}}",
     "composeDefaultMemberSoul": "# {{name}}\n\nDescreva o foco, as restrições e o estilo de colaboração deste especialista.",
+    "composeOfflineTemplateRationale": "Modelo offline · nenhum modelo conectado",
     "renameAction": "Renomear",
     "renameLabel": "Novo nome de exibição",
     "botDeletedToast": "Bot {{name}} excluído",
@@ -1168,7 +1169,18 @@
     "nativePermissionDeniedTitle": "Ação bloqueada pelas regras de permissão do espaço de trabalho",
     "nativePermissionDeniedHint": "Verifique o modo de permissão atual ou aprove a operação em uma pasta permitida.",
     "browserFileUrlBlockedTitle": "URLs locais file:// são bloqueadas no navegador integrado",
-    "browserFileUrlBlocked": "Por segurança, o navegador integrado não abre caminhos locais file://. Sirva a página em http://127.0.0.1:<port> ou abra na visualização do espaço de trabalho."
+    "browserFileUrlBlocked": "Por segurança, o navegador integrado não abre caminhos locais file://. Sirva a página em http://127.0.0.1:<port> ou abra na visualização do espaço de trabalho.",
+    "composeDraftIdMismatch": "Este rascunho de montagem mudou ou expirou. Gere um novo rascunho e tente novamente.",
+    "composeDraftIncomplete": "O rascunho ainda está sendo gerado ou está incompleto. Aguarde a conclusão antes de confirmar.",
+    "composeDraftKindGroupMismatch": "O modo do rascunho não corresponde às configurações do grupo. Revise os membros e opções do grupo e tente novamente.",
+    "composeBotCountOutOfRange": "Um rascunho de montagem deve conter entre 1 e 16 membros.",
+    "composeSingleBotExpected": "Um rascunho individual deve conter exatamente 1 membro.",
+    "composeMissingTempBotId": "Falta o identificador de um membro do rascunho. Gere o rascunho novamente e tente de novo.",
+    "composeDuplicateTempBotId": "Dois membros do rascunho compartilham o mesmo identificador. Remova o duplicado ou gere o rascunho novamente.",
+    "composeGroupMembersMismatch": "A lista de membros do grupo não corresponde aos membros deste rascunho. Revise a lista e tente novamente.",
+    "composeLeadBotNotMember": "O membro líder selecionado deve pertencer ao grupo. Escolha um membro atual do grupo como líder e tente novamente.",
+    "composeMissingFallbackSlots": "Pelo menos um membro do rascunho não tem rota de modelo configurada. Selecione uma rota para cada membro e tente novamente.",
+    "composeInvalidFallbackSlots": "Uma ou mais rotas de modelo dos membros são inválidas ou indisponíveis. Escolha uma rota válida e tente novamente."
   },
   "attachments": {
     "clickPreviewIde": "Clique para visualizar no IDE",
@@ -1514,7 +1526,10 @@
     "searchPlaceholder": "Pesquisar no espaço de trabalho…",
     "searchResultCount": "{{matches}} correspondências em {{files}} arquivos",
     "searchTabTitle": "Pesquisar",
-    "searchTruncated": "Truncado"
+    "searchTruncated": "Truncado",
+    "aiStreamingBusyBanner": "A IA está gerando saída neste espaço de trabalho. Aguarde pausar ou concluir antes de criar, renomear ou salvar arquivos.",
+    "aiStreamingBusyActionHint": "Pausado enquanto a IA gera saída neste espaço de trabalho",
+    "aiStreamingBusySaveHint": "Não é possível salvar enquanto a IA gera saída neste espaço de trabalho. Suas edições não salvas foram mantidas no editor."
   },
   "keepAwake": {
     "title": "Manter ativo",
@@ -1935,7 +1950,8 @@
     "actionMcpInvoke": "Chamar ferramenta MCP",
     "summaryNativeWorkspaceEdit": "Edição de arquivo do espaço de trabalho",
     "summaryNativeWorkspaceCommand": "Execução de comando do espaço de trabalho",
-    "summaryReusedSessionGrant": "Permissão de sessão aprovada reutilizada"
+    "summaryReusedSessionGrant": "Permissão de sessão aprovada reutilizada",
+    "noCommandOutput": "O comando não produziu saída"
   },
   "shell": {
     "nativePromptWaiting": "Aguardando confirmação do sistema…",
@@ -2223,7 +2239,8 @@
     "inlineLightCanvas": "Fundo claro",
     "inlineFollowTheme": "Seguir tema",
     "inlineExpandFullView": "Abrir visão completa ↗",
-    "inlineStreamingHint": "Prévia exibida ao concluir"
+    "inlineStreamingHint": "Prévia exibida ao concluir",
+    "inlineIdlePausedHint": "Pré-visualização pausada por inatividade para economizar memória"
   },
   "plan": {
     "statusPending": "Aguardando revisão",
@@ -2866,8 +2883,8 @@
   },
   "p2a": {
     "lspPopoverTitle": "Detalhes do símbolo",
-    "tierL1Lsp": "L1 LSP",
-    "tierL0Lexer": "L0 Léxico",
+    "tierL1Lsp": "Índice semântico",
+    "tierL0Lexer": "Índice léxico",
     "lspWarm": "Ativo",
     "lspDormant": "Em espera",
     "lspLoadingHover": "Carregando detalhes do símbolo…",
@@ -2878,8 +2895,8 @@
     "referencesCount": "Referências ({{count}})",
     "truncatedHint": "Truncado",
     "repoMapTitle": "Mapa do repositório",
-    "repoMapStaticL1": "Prefixo estático L1",
-    "repoMapDynamicL3": "Fatia dinâmica L3",
+    "repoMapStaticL1": "Símbolos principais estáticos",
+    "repoMapDynamicL3": "Símbolos do contexto ativo",
     "repoMapLoading": "Construindo mapa do repositório…",
     "repoMapEmpty": "Nenhum símbolo indexado ainda.",
     "verifyPulseTitle": "Pulso de verificação",
@@ -2913,7 +2930,11 @@
     },
     "lspL0FallbackNotice": "O servidor de linguagem externo está inativo; exibindo busca léxica local.",
     "lspNoDefinitions": "Nenhuma definição encontrada nesta posição.",
-    "lspNoReferences": "Nenhuma referência encontrada para este símbolo."
+    "lspNoReferences": "Nenhuma referência encontrada para este símbolo.",
+    "repoMapTotalTokens": "{{used}} / {{budget}} tokens",
+    "repoMapSegmentTokens": "{{used}} / {{budget}} tok",
+    "repoMapSegmentStaticTag": "Estático",
+    "repoMapSegmentDynamicTag": "Dinâmico"
   },
   "p2b": {
     "overlayToolbar": "Ferramentas de sobreposição visual",
@@ -3074,7 +3095,9 @@
       "noActiveEpoch": "Abra uma página no navegador integrado antes de enviar anotações.",
       "waitingForScreenshotDigest": "Aguardando a captura congelada terminar. Tente novamente em instantes.",
       "selectOrDrawRequired": "Selecione ao menos um elemento ou desenhe uma anotação antes de enviar."
-    }
+    },
+    "doctorRefreshFailed": "Não foi possível atualizar o status do mecanismo no momento. Tente novamente em instantes.",
+    "unknownEngine": "Mecanismo desconhecido"
   },
   "p2c": {
     "secretProvidersTitle": "Provedores externos de segredos",

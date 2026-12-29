@@ -77,7 +77,7 @@ describe('P2-A: Code Intelligence, RepoMap, VerifyPulse & ShadowPrecompact', () 
 
     expect(el.querySelector('[data-slot="lsp-symbol-hover-popover"]')).not.toBeNull()
     expect(el.textContent).toContain('resolveContextBudget')
-    expect(el.querySelector('[data-lsp-tier-badge]')?.textContent).toContain('L1 LSP')
+    expect(el.querySelector('[data-lsp-tier-badge]')?.textContent).toContain('Semantic Index')
     expect(el.querySelector('[data-lsp-state-badge]')?.textContent).toContain('Warm')
 
     await act(async () => {
@@ -91,7 +91,7 @@ describe('P2-A: Code Intelligence, RepoMap, VerifyPulse & ShadowPrecompact', () 
     await act(async () => {
       el.querySelector<HTMLButtonElement>('[data-lsp-def-item]')!.click()
     })
-    expect(onNavigate).toHaveBeenCalledWith('src/scheduler.ts', expect.any(Number))
+    expect(onNavigate).toHaveBeenCalledWith('src/scheduler.ts', expect.any(Number), expect.any(Number))
 
     // Enforce MAX_LIVE_LSPS = 2 LRU eviction when warming 3 distinct language instances
     await act(async () => {
@@ -122,9 +122,9 @@ describe('P2-A: Code Intelligence, RepoMap, VerifyPulse & ShadowPrecompact', () 
     )
 
     expect(el.querySelector('[data-slot="repo-map-drawer"]')).not.toBeNull()
-    expect(el.querySelector('[data-repomap-static-tokens]')?.textContent).toContain('420 / 600t')
-    expect(el.querySelector('[data-repomap-dynamic-tokens]')?.textContent).toContain('185 / 400t')
-    expect(el.querySelector('[data-repomap-total-tokens]')?.textContent).toContain('605 / 1024 tok')
+    expect(el.querySelector('[data-repomap-static-tokens]')?.textContent).toContain('420 / 600 tok')
+    expect(el.querySelector('[data-repomap-dynamic-tokens]')?.textContent).toContain('185 / 400 tok')
+    expect(el.querySelector('[data-repomap-total-tokens]')?.textContent).toContain('605 / 1024 tokens')
 
     await act(async () => {
       el.querySelector<HTMLButtonElement>('[data-repomap-entry="src/index.ts"]')!.click()

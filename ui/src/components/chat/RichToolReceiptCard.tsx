@@ -67,22 +67,23 @@ export function RichToolReceiptCard({
   const isApprovedThenFailed = isFailed && isApprovedResolution
   const isExecutionFailed = isFailed && !isUserRejected
   const isUnknown = receipt.status === 'outcome_unknown'
-  const failedExitCode = isApprovedThenFailed ? extractToolExitCode(receipt.summary) : null
+  const failedExitCode = isExecutionFailed ? extractToolExitCode(receipt.summary) : null
+  const hasNonZeroFailedExitCode = failedExitCode !== null && failedExitCode !== 0
 
   const statusText =
     receipt.status === 'committed'
       ? t('chat.toolStatusCommitted')
       : isUserRejected
         ? t('toolCard.rejected')
-        : isApprovedThenFailed
-          ? failedExitCode !== null && failedExitCode !== 0
+        : isExecutionFailed
+          ? hasNonZeroFailedExitCode
             ? t('toolCard.executionFailedExitCode', { code: failedExitCode })
-            : t('toolCard.executionFailed')
-          : isExecutionFailed
-            ? t('chat.toolStatusFailed')
-            : isUnknown
-              ? t('chat.toolStatusUnknown')
-              : t('chat.toolStatusRunning')
+            : isApprovedThenFailed
+              ? t('toolCard.executionFailed')
+              : t('chat.toolStatusFailed')
+          : isUnknown
+            ? t('chat.toolStatusUnknown')
+            : t('chat.toolStatusRunning')
 
   const isGenericApprovalSummary =
     !receipt.summary.trim() ||
@@ -116,6 +117,7 @@ export function RichToolReceiptCard({
     toolName: receipt.tool_name,
     failed: isFailed,
     approved: isApprovedResolution,
+    omitExitCodePrefix: hasNonZeroFailedExitCode,
   })
 
   const displayToolName = localizeToolActionName(receipt.tool_name)

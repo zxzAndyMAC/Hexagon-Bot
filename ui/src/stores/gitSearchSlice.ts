@@ -403,9 +403,63 @@ export function createGitSearchSlice<T extends GitSearchSliceHost>(
           gitStatusLoading: false,
           gitStatusError: null,
         }))
-        set((s) => ({
-          ideGitStatusByScope: { ...s.ideGitStatusByScope, [scopeId]: res.status },
-        }) as Partial<T>)
+        const nextBranch = res.status.branch ?? null
+        set((s) => {
+          const patch: Partial<T> = {
+            ideGitStatusByScope: { ...s.ideGitStatusByScope, [scopeId]: res.status },
+          } as Partial<T>
+          if (nextBranch !== null) {
+            let boundChanged = false
+            const nextBound = s.boundWorkspaces.map((ws) => {
+              if (
+                ws.kind === 'git_repo' &&
+                ws.scope_id === scopeId &&
+                (ws.branch ?? null) !== nextBranch
+              ) {
+                boundChanged = true
+                return { ...ws, branch: nextBranch }
+              }
+              return ws
+            })
+            if (boundChanged) patch.boundWorkspaces = nextBound
+
+            let sessionsChanged = false
+            const nextSessions = s.sessions.map((sess) => {
+              if (
+                sess.workspace.kind === 'git_repo' &&
+                sess.workspace.scope_id === scopeId &&
+                (sess.workspace.branch ?? null) !== nextBranch
+              ) {
+                sessionsChanged = true
+                return { ...sess, workspace: { ...sess.workspace, branch: nextBranch } }
+              }
+              return sess
+            })
+            if (sessionsChanged) patch.sessions = nextSessions
+
+            let snapsChanged = false
+            const nextSnaps: typeof s.snapshots = { ...s.snapshots }
+            for (const [sid, snap] of Object.entries(s.snapshots)) {
+              const ws = snap.summary.workspace
+              if (
+                ws.kind === 'git_repo' &&
+                ws.scope_id === scopeId &&
+                (ws.branch ?? null) !== nextBranch
+              ) {
+                snapsChanged = true
+                nextSnaps[sid] = {
+                  ...snap,
+                  summary: {
+                    ...snap.summary,
+                    workspace: { ...ws, branch: nextBranch },
+                  },
+                }
+              }
+            }
+            if (snapsChanged) patch.snapshots = nextSnaps
+          }
+          return patch
+        })
         return res.status
       } catch (err) {
         if (isCurrentSeq(key, seq, client)) {
