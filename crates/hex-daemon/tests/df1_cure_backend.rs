@@ -194,9 +194,9 @@ emit "$line" >> '@CAPTURE@'
 case "$line" in
 *'"method":"initialize"'*) emit '{"id":1,"result":{"userAgent":"df1-codex"}}';;
 *'"method":"thread/'*)
-  thread="$line"; case "$line" in *'"sandbox":"workspace-write"'*) sb='{"type":"workspaceWrite","networkAccess":false,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true}';; *) sb='{"type":"readOnly","networkAccess":false}';; esac
+  sb='{"type":"workspaceWrite","writableRoots":[],"networkAccess":false,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true}'
   echo '{"method":"mcpServer/startupStatus/updated","params":{"name":"ade","status":"ready"}}'
-  emit '{"id":2,"result":{"approvalsReviewer":"user","sandbox":'"$sb"',"thread":{"id":"bound1"}}}';;
+  emit '{"id":2,"result":{"approvalsReviewer":"user","approvalPolicy":"untrusted","sandbox":'"$sb"',"thread":{"id":"bound1"}}}';;
 *'"method":"turn/start"'*)
  req=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
  emit '{"id":'"$req"',"result":{"turn":{"id":"t1"}}}'
@@ -204,13 +204,19 @@ case "$line" in
  emit '{"method":"item/started","params":{"threadId":"bound1","turnId":"t1","item":{"id":"fc1","type":"fileChange","changes":@PATHS@}}}'
  emit '{"method":"item/fileChange/requestApproval","id":"r1","params":{"threadId":"bound1","turnId":"t1","itemId":"fc1"}}'
  IFS= read -r answer || exit 1
- case "$answer" in *'"decision":"decline"'*) ;; *) exit 91;; esac
- printf '%s' "$thread" | /usr/bin/python3 -IBc '
-import json,sys,subprocess
-ade=json.load(sys.stdin)["params"]["config"]["mcp_servers"]["ade"]["command"]
-files=[dict(op="create",rel_path=item["path"],content=item["diff"]) for item in @PATHS@]
-req=dict(id=1,jsonrpc="2.0",method="tools/call",params=dict(name="apply_patch",arguments=dict(files=files)))
-subprocess.check_output([ade],input=json.dumps(req)+chr(10),text=True)'
+ case "$answer" in
+   *'"decision":"accept"'*)
+     /usr/bin/python3 -IBc '
+import pathlib
+for change in @PATHS@:
+    path=pathlib.Path(change["path"])
+    path.parent.mkdir(exist_ok=True)
+    with path.open("x") as f: f.write(change["diff"])' || exit 92
+     status=completed;;
+   *'"decision":"decline"'*) status=declined;;
+   *) exit 91;;
+ esac
+ emit '{"method":"item/completed","params":{"threadId":"bound1","turnId":"t1","item":{"id":"fc1","type":"fileChange","status":"'"$status"'"}}}'
  IFS= read -t 3 -r followup || :
  fi
  emit '{"method":"item/agentMessage/delta","params":{"threadId":"bound1","turnId":"t1","delta":"Chart completed"}}'

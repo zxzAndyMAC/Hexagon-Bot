@@ -970,11 +970,16 @@ impl CoordinatorWaveState {
             halted: false,
         }
     }
+    fn queued(&self, id: &GroupTaskId, target: &BotId) -> bool {
+        self.batch
+            .iter()
+            .any(|p| &p.task == id && &p.bot == target && p.turn.is_none() && p.result.is_none())
+    }
     fn within_budget(&self, hops: u8) -> bool {
-        !self.halted
-            && self.batch.len() < MAX_PARALLEL_SPECIALISTS
-            && self.delegated < 16
-            && self.round < hops.saturating_mul(2).clamp(2, 8)
+        self.global_budget(hops) && self.batch.len() < MAX_PARALLEL_SPECIALISTS
+    }
+    fn global_budget(&self, hops: u8) -> bool {
+        !self.halted && self.delegated < 16 && self.round < hops.saturating_mul(2).clamp(2, 8)
     }
     pub(super) fn targets(&self) -> Vec<BotId> {
         if self.batch.iter().all(|p| p.result.is_some()) {
@@ -1116,6 +1121,29 @@ mod coordination_limits {
             job: None,
             halted: false,
         };
+        for i in 0..4 {
+            wave.batch.push(PendingDelegation {
+                bot: format!("bot-{i}").into(),
+                bot_rev: SafeU64::ZERO,
+                task: format!("job-{i}").into(),
+                instruction: "test".into(),
+                turn: None,
+                result: None,
+            });
+            wave.delegated += 1;
+        }
+        for i in 0..4 {
+            let task = GroupTaskId::from(format!("job-{i}"));
+            assert!(wave.queued(&task, &format!("bot-{i}").into()));
+            assert!(!wave.queued(&task, &"other".into()));
+        }
+        assert!(!wave.within_budget(2) && wave.global_budget(2));
+        assert!(!wave.halted && wave.targets().len() == 4);
+        wave.delegated = 16;
+        assert!(!wave.global_budget(2) && wave.queued(&"job-0".into(), &"bot-0".into()));
+        wave.delegated = 4;
+        wave.round = 4;
+        assert!(!wave.global_budget(2));
         let mut seed = 0x42_0016_u32;
         for _ in 0..4096 {
             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -1138,6 +1166,10 @@ mod coordination_limits {
                 3 => 6,
                 _ => 8,
             };
+            assert_eq!(
+                wave.global_budget(hops),
+                !wave.halted && wave.delegated <= 15 && wave.round < rounds
+            );
             assert_eq!(
                 wave.within_budget(hops),
                 !wave.halted && slots <= 3 && wave.delegated <= 15 && wave.round < rounds

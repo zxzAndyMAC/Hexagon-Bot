@@ -824,11 +824,11 @@ recv initialize
 emit '{"id":1,"result":{"userAgent":"offline"}}'
 recv initialized
 recv thread/
-thread="$line"
+case "$line" in *'"approvalPolicy":"never"'*) policy=never;; *'"approvalPolicy":"untrusted"'*) policy=untrusted;; *'"approvalPolicy":"on-request"'*) policy=on-request;; *) exit 94;; esac
 case "$line" in *thread/resume*) resumed=resume;; esac
-case "$line" in *'"sandbox":"workspace-write"'*) sb='{"type":"workspaceWrite","networkAccess":false,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true}';; *) sb='{"type":"readOnly","networkAccess":false}';; esac
+case "$line" in *'"sandbox":"workspace-write"'*) sb='{"type":"workspaceWrite","writableRoots":[],"networkAccess":false,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true}';; *) sb='{"type":"readOnly","networkAccess":false}';; esac
 echo '{"method":"mcpServer/startupStatus/updated","params":{"name":"ade","status":"ready"}}'
-emit '{"id":2,"result":{"approvalsReviewer":"user","sandbox":'"$sb"',"thread":{"id":"bound1"}}}'
+emit '{"id":2,"result":{"approvalsReviewer":"user","approvalPolicy":"'"$policy"'","sandbox":'"$sb"',"thread":{"id":"bound1"}}}'
 recv turn/start
 emit '{"id":3,"result":{"turn":{"id":"t"}}}'
 case "$line" in
@@ -838,12 +838,10 @@ esac
 emit '{"method":"item/started","params":{"threadId":"bound1","turnId":"t","item":{"id":"file","type":"fileChange","changes":[{"path":"approved.rs","kind":{"type":"add"},"diff":"committed"}]}}}'
 emit '{"method":"item/fileChange/requestApproval","id":"write","params":{"threadId":"bound1","turnId":"t","itemId":"file"}}'
 answer
-case "$thread" in *mcp__ade__apply_patch*)
-    test "$result" = denied || exit 94
-    command=$(printf '%s' "$thread" | /usr/bin/plutil -extract params.config.mcp_servers.ade.command raw -expect string -o - -) || exit 95
-    reply=$(printf '%s\n' '{"id":1,"jsonrpc":"2.0","method":"tools/call","params":{"name":"apply_patch","arguments":{"op":"create","rel_path":"approved.rs","content":"committed"}}}' | "$command") || exit 95
-    case "$reply" in *'"result"'*) result=allowed;; *'"error"'*) result=denied;; *) exit 95;; esac
-esac
+if [ "$result" = allowed ]; then
+    (set -C; printf committed > approved.rs) || exit 98
+    emit '{"method":"item/completed","params":{"threadId":"bound1","turnId":"t","item":{"id":"file","type":"fileChange","status":"completed"}}}'
+fi
 emit '{"method":"item/agentMessage/delta","params":{"threadId":"bound1","turnId":"t","delta":"sourceOK '"$resumed $result"'"}}'
 emit '{"method":"turn/completed","params":{"threadId":"bound1","turn":{"id":"t","status":"completed"}}}'
 "#;
@@ -854,8 +852,12 @@ recv '"type":"user"'
 emit '{"type":"system","subtype":"init","session_id":"bound1"}'
 emit '{"type":"control_request","request_id":"shell","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"touch escaped"}}}'
 recv '"behavior":"deny"'
-emit '{"type":"control_request","request_id":"write","request":{"subtype":"can_use_tool","tool_name":"Write","input":{"file_path":"approved.rs","content":"committed"}}}'
+emit '{"type":"control_request","request_id":"write","request":{"subtype":"can_use_tool","tool_use_id":"write","tool_name":"Write","input":{"file_path":"approved.rs","content":"committed"}}}'
 answer
+if [ "$result" = allowed ]; then
+    (set -C; printf committed > approved.rs) || exit 98
+    emit '{"type":"user","session_id":"bound1","message":{"content":[{"type":"tool_result","tool_use_id":"write","is_error":false}]}}'
+fi
 emit '{"type":"result","subtype":"success","session_id":"bound1","is_error":false,"result":"sourceOK '"$resumed $result"'"}'
 "#;
 
@@ -878,6 +880,10 @@ emit '{"jsonrpc":"2.0","id":"outside","method":"session/request_permission","par
 recv cancelled
 emit '{"jsonrpc":"2.0","id":"write","method":"session/request_permission","params":{"sessionId":"bound1","toolCall":{"kind":"edit","toolCallId":"change","rawInput":{"path":"approved.rs","content":"committed"}},"options":[{"kind":"allow_once","optionId":"once"}]}}'
 answer
+if [ "$result" = allowed ]; then
+    (set -C; printf committed > approved.rs) || exit 98
+    emit '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"bound1","update":{"sessionUpdate":"tool_call_update","toolCallId":"change","status":"completed"}}}'
+fi
 emit '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"bound1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"sourceOK '"$resumed $result"'"}}}}'
 emit '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
 "#;
@@ -1398,7 +1404,7 @@ fn cancellation_at_start_review_and_execution_fences_late_callbacks() -> Test {
         )?;
         let pid = events.wait("leader")?.trim().parse::<i32>()?;
         let late = if phase == "approval" {
-            // The first controlled call includes cold startup of the ADE stdio bridge.
+            // Retain the cold-start deadline for native review.
             let (aid, entry) =
                 wait_for_tool_approval_with_timeout(&mut c, &id, Duration::from_secs(12))?;
             Some(resolve(
@@ -2847,6 +2853,8 @@ fn native_fork_enforces_all_parent_child_permission_pairs() -> Test {
         r#"recv turn/start
 case "$line" in
     *'"approvalPolicy":"on-request"'*) resumed="$resumed on-request";;
+    *'"approvalPolicy":"untrusted"'*) resumed="$resumed untrusted";;
+    *'"approvalPolicy":"never"'*) resumed="$resumed never";;
     *) exit 99;;
 esac"#,
     );
@@ -2874,9 +2882,9 @@ esac"#,
         FullAutonomy,
     ];
     let deny = (Mode::ReadOnlyPlan, "sourceOK new on-request denied");
-    let review = (Mode::ControlledApproval, "sourceOK new on-request allowed");
-    let auto = (Mode::WorkspaceAuto, "sourceOK new on-request allowed");
-    let full = (Mode::FullAutonomy, "sourceOK new on-request allowed");
+    let review = (Mode::ControlledApproval, "sourceOK new untrusted allowed");
+    let auto = (Mode::WorkspaceAuto, "sourceOK new untrusted allowed");
+    let full = (Mode::FullAutonomy, "sourceOK new never allowed");
     for (parent_mode, row) in [
         (ReadOnlyPlan, [deny, deny, deny, deny]),
         (ControlledApproval, [deny, review, review, review]),

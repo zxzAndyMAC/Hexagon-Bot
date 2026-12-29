@@ -26,7 +26,7 @@ const MAX_SCAN_OUTPUT_BYTES: usize = 512 * 1024;
 /// Session-owned process identity registered from an active `RunRef`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OwnedProcessIdentity {
-    pub proc_id: ManagedProcessId,
+    pub proc_id: Option<ManagedProcessId>,
     pub run_ref_id: String,
     pub pid: u32,
     pub pgid: i32,
@@ -179,11 +179,38 @@ impl PortScanner {
         let observed = parse_lsof_listen_output(&raw);
         let observed_at_ms = now_ms()?;
         let mut out = Vec::new();
+        // script(1) creates another session; interactive shells also assign new job groups.
+        // Never use ancestry to confer a managed-process grant.
+        let tree = if owned.iter().any(|o| o.proc_id.is_none()) && !observed.is_empty() {
+            super::PtyChildren::snapshot()?
+        } else {
+            Default::default()
+        };
         for sock in observed {
             let pid_pgid = self.runner.pgid_of(sock.pid);
             let owner = owned
                 .iter()
-                .find(|o| o.pid == sock.pid || (o.pgid > 1 && pid_pgid == Some(o.pgid)));
+                .find(|o| o.pid == sock.pid || (o.pgid > 1 && pid_pgid == Some(o.pgid)))
+                .or_else(|| {
+                    let mut pid = i32::try_from(sock.pid).ok()?;
+                    if pid <= 1 || tree.is_empty() {
+                        return None;
+                    }
+                    let sid = nix::unistd::getsid(Some(Pid::from_raw(pid))).ok()?.as_raw();
+                    for _ in 0..8 {
+                        let parent = tree.get(&pid)?.0;
+                        if let Some(owner) = owned.iter().find(|o| {
+                            o.proc_id.is_none() && o.pgid > 1 && (o.pgid == sid || o.pgid == parent)
+                        }) {
+                            return Some(owner);
+                        }
+                        if parent <= 1 || parent == pid {
+                            break;
+                        }
+                        pid = parent;
+                    }
+                    None
+                });
             let Some(owner) = owner else {
                 continue;
             };
@@ -198,7 +225,7 @@ impl PortScanner {
                 host: sock.host,
                 protocol: sock.protocol,
                 session_id: session_id.clone(),
-                proc_id: Some(owner.proc_id.clone()),
+                proc_id: owner.proc_id.clone(),
                 run_ref_id: Some(owner.run_ref_id.clone()),
                 observed_at_ms,
             });

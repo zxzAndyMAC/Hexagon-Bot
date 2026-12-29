@@ -125,9 +125,12 @@ fn extract_zh_role_title(role: &str) -> String {
         .trim()
         .trim_start_matches("请")
         .trim_start_matches("帮我")
+        .trim_start_matches("我")
         .trim_start_matches("想")
+        .trim_start_matches("要")
         .trim_start_matches("找")
         .trim_start_matches("招聘")
+        .trim_start_matches("招")
         .trim_start_matches("新建")
         .trim_start_matches("一")
         .trim_start_matches(['个', '位', '名'])
@@ -157,9 +160,22 @@ pub(crate) fn local_candidate(
     }
     if is_zh_text(role) {
         let title = extract_zh_role_title(role);
+        let (domain, practice) = [
+            ("导游", "规划游览路线，标明集合点和疏散出口，按站讲解典故。"),
+            ("护士", "按护理规范核对身份，记录体征变化并交接异常情况。"),
+            ("校对", "对照原稿逐行核实人名、数字、标点和术语。"),
+            ("教师", "按学习目标设计例题，用课堂反馈调整练习。"),
+            ("厨师", "核对食材过敏原，安排备料顺序和出菜火候。"),
+            ("会计", "逐笔核对凭证、科目和账面余额，追踪差额。"),
+            ("测试", "按风险划分覆盖范围，复现缺陷并验证修复。"),
+            ("木工", "核对图纸和下料尺寸，按工序检查接合与收口。"),
+        ]
+        .into_iter()
+        .find(|(key, _)| title.contains(key))
+        .unwrap_or((&title, "先核对岗位范围和具体工作样例。"));
         let (specialty, method, voice) = [
             (
-                "交付统筹",
+                "实务",
                 "按工序安排分工，明确交接时间，逐项验收。",
                 "先列负责人和截止时间。",
             ),
@@ -213,6 +229,19 @@ pub(crate) fn local_candidate(
         if let Some(note) = note {
             style.push_str(&truncate_clean(note, 256, &SecretRedactor::new()));
         }
+        let focus = if tags.contains(&WrongDomainFocus) {
+            format!(
+                "重新聚焦{domain}，{}。",
+                truncate_clean(
+                    note.unwrap_or("先核实专业边界"),
+                    128,
+                    &SecretRedactor::new()
+                )
+            )
+        } else {
+            String::new()
+        };
+        let method = format!("{focus}{practice}{method}");
         let draft = CandidateDraftJson {
             display_name: Some(if ordinal == 1 {
                 format!("{title} 1")
@@ -356,7 +385,7 @@ fn local_reply(
             .as_ref()
             .map_or("", |p| p.style_markdown.as_str());
         return format!(
-            "我是{}。关于“{question}”，{focus}{}{next}{style}",
+            "当前为离线草稿模式，完整面试需在引擎中心配置 HTTP 模型。\n我是{}。关于“{question}”，{focus}{}{next}{style}",
             profile.display_name, profile.work_soul_summary
         );
     }
@@ -366,7 +395,7 @@ fn local_reply(
         "Here is my approach."
     };
     format!(
-        "Local interview · {}\n{intro} For “{question}” I would use this method. {}",
+        "Local interview · {}\nOffline draft. Configure an HTTP model in Engine Center for a full interview.\n{intro} For “{question}” I would use this method. {}",
         profile.display_name, profile.work_soul_summary
     )
 }
@@ -723,6 +752,36 @@ pub(crate) fn commit_swap_tx(
 #[cfg(test)]
 mod d78_prompt_tests {
     use super::*;
+
+    #[test]
+    fn inv_v47_tail_07_local_specialties() -> Result<()> {
+        assert_eq!(extract_zh_role_title("我想招一位灯会导游"), "灯会导游");
+        let mut methods = std::collections::HashSet::new();
+        for title in [
+            "灯会导游",
+            "护士",
+            "校对员",
+            "教师",
+            "厨师",
+            "会计",
+            "测试主管",
+            "木工领班",
+        ] {
+            let p = local_candidate(title, None, 1, &[], None)?;
+            assert!(!p.work_soul_summary.contains("交付统筹"));
+            assert!(methods.insert(p.work_soul_summary.replace(title, "")));
+            assert!(local_reply(&p, "介绍", false, 0).contains("离线"));
+            let next = local_candidate(
+                title,
+                None,
+                1,
+                &[CandidateRejectTag::WrongDomainFocus],
+                Some("重点复核"),
+            )?;
+            assert!(next.work_soul_summary.contains("重点复核"));
+        }
+        Ok(())
+    }
 
     #[test]
     fn inv_v46_eight_local_profiles() -> Result<()> {

@@ -576,11 +576,10 @@ while True:
         break
     if method=='initialize': send(id=rid,result=dict(userAgent='fixture') if codex else dict(protocolVersion=1,agentCapabilities=dict(loadSession=True)))
     if method in ('thread/start','thread/resume'):
-        ade=p['config']['mcp_servers']['ade']['command'] if 'mcp__ade__apply_patch' in p.get('developerInstructions','') else None
         log('policy '+p['approvalPolicy'])
         send(method='mcpServer/startupStatus/updated',params=dict(name='ade',status='ready'))
-        sb=dict(type='readOnly',networkAccess=False) if p['sandbox']=='read-only' else dict(type='workspaceWrite',networkAccess=False,excludeTmpdirEnvVar=True,excludeSlashTmp=True)
-        send(id=rid,result=dict(thread=dict(id='bound'),sandbox=sb,approvalsReviewer='user'))
+        sb=dict(type='readOnly',networkAccess=False) if p['sandbox']=='read-only' else dict(type='workspaceWrite',writableRoots=[],networkAccess=False,excludeTmpdirEnvVar=True,excludeSlashTmp=True)
+        send(id=rid,result=dict(thread=dict(id='bound'),sandbox=sb,approvalsReviewer='user',approvalPolicy=p['approvalPolicy']))
     if method in ('session/new','session/load'):
         send(id=rid,result=dict(sessionId='bound',modes=dict(currentModeId='plan',availableModes=['default','plan'])))
     if method=='session/set_mode':
@@ -624,18 +623,6 @@ else:
             item('started',dict(obj,id=key))
             send(method='item/'+obj['type']+'/requestApproval',id=key,params=dict(threadId='bound',turnId='t',itemId=key))
             ok=read()['result']['decision']=='accept'
-            if ade and op!='read' and not (cmd and path.startswith('git -C ') and path.endswith(' status --short')):
-                assert not ok
-                if cmd:
-                    params=dict(name='run_shell',arguments=raw)
-                else:
-                    files=[dict(rel_path=path,op='delete') if op=='delete' else dict(rel_path=path,op='create',content='ok')]
-                    if op=='move': files.insert(0,dict(rel_path='public.txt',op='delete'))
-                    params=dict(name='apply_patch',arguments=dict(files=files))
-                req=json.dumps(dict(id=n+1,jsonrpc='2.0',method='tools/call',params=params))
-                reply=json.loads(subprocess.check_output([ade],input=req+chr(10),text=True))
-                assert reply['id']==n+1
-                ok='result' in reply
             if os.path.exists(home+'/paired'):
                 send(method='item/'+obj['type']+'/requestApproval',id=key+'-part',params=dict(threadId='bound',turnId='t',itemId=key,approvalId='part'))
                 second=read()['result']['decision']=='accept'
@@ -645,7 +632,7 @@ else:
             send(method='session/request_permission',id=key,params=dict(sessionId='bound',toolCall=dict(kind=op,toolCallId=key,rawInput=raw),options=opts))
             ok=read()['result']['outcome'].get('optionId')=='yes'
         log(key+(' allow' if ok else ' deny'))
-        if ok and op=='edit' and (not codex or not ade): open(path,'w').write('ok')
+        if ok and op=='edit': open(path,'w').write('ok')
         if codex: item('completed',dict(obj,id=key,status='completed' if ok else 'declined'))
         elif ok and claude: send(type='user',session_id='bound',message=dict(content=[dict(type='tool_result',tool_use_id=key,content='ok')]))
         elif ok: update(sessionUpdate='tool_call_update',toolCallId=key,status='completed')
@@ -857,7 +844,7 @@ fn inv01_native_callbacks_protect_metadata_before_grants() -> Test {
                 assert!(db.query_row("SELECT EXISTS(SELECT 1 FROM wire_records WHERE kind='NativeMetadataReview' AND body LIKE '%unreviewed%')",[],|r| r.get::<_,bool>(0))?);
             }
             for i in 0..ops.len() {
-                let ok = i == 2 || (i < 2 && allowed);
+                let ok = (i == 2 && (name != "codex" || allowed)) || (i < 2 && allowed);
                 let expected = format!("k{i} {}", if ok { "allow" } else { "deny" });
                 assert!(
                     log.lines().any(|l| l == expected),
@@ -865,7 +852,15 @@ fn inv01_native_callbacks_protect_metadata_before_grants() -> Test {
                 );
             }
             if name == "codex" {
-                assert_eq!(log.matches("policy on-request").count(), 2);
+                assert_eq!(
+                    log.matches(match mode {
+                        FullAutonomy => "policy never",
+                        ReadOnlyPlan => "policy on-request",
+                        _ => "policy untrusted",
+                    })
+                    .count(),
+                    2
+                );
             }
             if name == "opencode" && mode == ReadOnlyPlan {
                 // The peer already reported plan. Do not switch it into a writable mode.
@@ -1344,13 +1339,13 @@ fn inv11_git_status_is_read_only_and_settled_writes_survive_empty_or_lost_termin
     f.select("codex")?;
     let home = f.home.path().to_owned();
     fs::create_dir(home.join("repo/nested"))?;
-    for phase in ["probe", "blank", "crash"] {
+    for phase in ["plan", "probe", "blank", "crash"] {
         let sid = f.session(false)?;
-        let read = phase == "probe";
-        let mode = if read {
-            SessionPermissionMode::ReadOnlyPlan
-        } else {
-            SessionPermissionMode::WorkspaceAuto
+        let read = matches!(phase, "probe" | "plan");
+        let mode = match phase {
+            "plan" => SessionPermissionMode::ReadOnlyPlan,
+            "probe" => SessionPermissionMode::ControlledApproval,
+            _ => SessionPermissionMode::WorkspaceAuto,
         };
         raise_autonomy_and_mode(&mut f.client, &sid, AutonomyTier::L3, mode)?;
         fs::write(home.join("answers"), "")?;
@@ -1369,19 +1364,39 @@ fn inv11_git_status_is_read_only_and_settled_writes_survive_empty_or_lost_termin
         cmd!(&mut f.client,{"op":"send_message","session_id":sid,"text":"Inspect","attachments":[],"mentions":[]})?;
         let snap = f.run(&sid, false)?.to_string();
         let log = fs::read_to_string(home.join("answers"))?;
-        assert!(log.contains("k0 allow"), "{log}");
+        if phase == "plan" {
+            for i in 0..4 {
+                assert!(log.contains(&format!("k{i} deny")), "{log}");
+            }
+        } else {
+            assert!(log.contains("k0 allow"), "{log}");
+        }
         if read {
             assert!(log.contains("k1 deny") && log.contains("k2 deny"));
-            assert!(log.contains("k3 allow"), "{log}");
+            assert_eq!(log.contains("k3 allow"), phase == "probe", "{log}");
         } else {
             assert_eq!(
                 fs::read_to_string(home.join(format!("repo/{phase}.txt")))?,
                 "ok"
             );
             assert!(
-                snap.contains(&format!("{phase}.txt")) && !snap.contains("backend_unavailable"),
+                snap.contains(&format!("{phase}.txt")) && snap.contains("\"status\":\"committed\""),
                 "{snap}"
             );
+            assert_eq!(
+                snap.contains("backend_unavailable"),
+                phase == "crash",
+                "{snap}"
+            );
+            assert!(
+                !snap.contains("stale_attempt_epoch")
+                    && !snap.contains("unknown_side_effect_in_flight")
+            );
+            if phase == "crash" {
+                assert!(
+                    snap.contains("Turn failed after modifying workspace files (1): crash.txt")
+                );
+            }
         }
         fs::remove_file(home.join(phase))?;
     }

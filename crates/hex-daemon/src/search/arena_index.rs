@@ -109,14 +109,25 @@ impl WorkspaceArena {
         let mut scored: Vec<(i32, u32, bool)> = Vec::new();
         if !q.is_empty() && q.is_ascii() {
             let qb: Vec<u8> = q.bytes().map(|b| b.to_ascii_lowercase()).collect();
-            let (qo, bytes, has_r) = (q.as_bytes(), self.buf.as_bytes(), !recent.is_empty());
+            let (qo, bytes) = (q.as_bytes(), self.buf.as_bytes());
+            let single = if recent.len() == 1 {
+                recent.iter().next().map(String::as_bytes)
+            } else {
+                None
+            };
             let mut pre = Vec::new();
             for (i, e) in self.entries.iter().enumerate() {
                 let (s, end) = (e.offset as usize, e.offset as usize + usize::from(e.len));
                 if let Some(sl) = bytes.get(s..end)
                     && let Some(fast) = fast_subseq_score(qo, &qb, sl, usize::from(e.basename_off))
                 {
-                    let hot = has_r && self.buf.get(s..end).is_some_and(|p| recent.contains(p));
+                    let hot = match single {
+                        Some(path) => sl == path,
+                        None => {
+                            !recent.is_empty()
+                                && self.buf.get(s..end).is_some_and(|p| recent.contains(p))
+                        }
+                    };
                     pre.push((fast + i32::from(hot) * 4_000, i as u32, hot));
                 }
             }
@@ -333,5 +344,40 @@ impl WorkspaceArenaCache {
     }
     pub fn reaper_active(&self) -> bool {
         self.inner.0.lock().is_ok_and(|s| s.1)
+    }
+}
+
+#[test]
+fn recent_paths_preserve_full_hash_ranking_and_highlights() {
+    let arena = WorkspaceArena::from_paths(
+        ["b/note.rs", "a/note.rs", "图/note.rs"]
+            .into_iter()
+            .map(str::to_owned)
+            .chain((0..180).map(|i| format!("dir{i:03}/item.rs"))),
+    );
+    let ties = arena.query("note", 2, &HashSet::new());
+    assert_eq!(ties.len(), 2);
+    assert_eq!(ties[0].score, ties[1].score);
+    assert_eq!(ties[0].rel_path, "a/note.rs");
+    assert_eq!(ties[1].rel_path, "b/note.rs");
+
+    for recent in [
+        HashSet::new(),
+        HashSet::from(["b/note.rs".to_owned()]),
+        HashSet::from(["B/note.rs".to_owned()]),
+        HashSet::from(["图/note.rs".to_owned()]),
+        HashSet::from(["dir179/item.rs".to_owned()]),
+        HashSet::from(["a/note.rs".to_owned(), "b/note.rs".to_owned()]),
+    ] {
+        // Absent entries force the original hash lookup without changing membership.
+        let mut reference = recent.clone();
+        reference.extend(["missing-a".to_owned(), "missing-b".to_owned()]);
+        for (query, limit) in [("note", 3), ("item", 1), ("rs", 50), ("图", 3), ("", 4)] {
+            let hits = arena.query(query, limit, &recent);
+            assert_eq!(hits, arena.query(query, limit, &reference));
+            for hit in hits {
+                assert_eq!(hit.in_active_turn, recent.contains(&hit.rel_path));
+            }
+        }
     }
 }

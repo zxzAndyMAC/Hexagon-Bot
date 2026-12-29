@@ -464,44 +464,40 @@ fn db_approval_call_id(home: &Path, approval_id: &ToolApprovalId) -> Test<String
     Ok(call_id)
 }
 
-const ADE: &str = r#"ade() {
-  /usr/bin/python3 -IBc '
-import json,subprocess,sys
-ade=json.load(open(sys.argv[1]))["params"]["config"]["mcp_servers"]["ade"]["command"]
-name,value=sys.argv[2:]
-args=dict(command=value) if name=="run_shell" else json.loads(value)
-req=dict(id=7,jsonrpc="2.0",method="tools/call",params=dict(name=name,arguments=args))
-res=json.loads(subprocess.check_output([ade],input=json.dumps(req)+chr(10),text=True))
-assert res["id"]==7
-print("acc" if "result" in res else "dec")
-' "$HOME/codex_thread_start.json" "$@"
-}
-"#;
-
-// Exercise every command through the real host broker and executor, including all denials.
+// Only the native peer executes approved test commands.
 fn run_matrix(home: &Path, cases: impl serde::Serialize) -> Test<&'static str> {
     fs::write(home.join("matrix.json"), serde_json::to_vec(&cases)?)?;
-    Ok(r#"  res=$(/usr/bin/python3 -IBu - <<'PYTHON'
-import json,pathlib,subprocess
+    Ok(r#"  /usr/bin/python3 -IBu -c '
+import json,os,pathlib,subprocess,sys
 home=pathlib.Path.home()
-server=json.loads((home/"codex_thread_start.json").read_text())["params"]["config"]["mcp_servers"]["ade"]
-with subprocess.Popen([server["command"]],stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True) as bridge:
-    for i,(name,command) in enumerate(json.loads((home/"matrix.json").read_text())):
-        params=dict(name="run_shell",arguments=dict(command=command))
-        print(json.dumps(dict(jsonrpc="2.0",id=i+1,method="tools/call",params=params)),file=bridge.stdin,flush=True)
-        reply=json.loads(bridge.stdout.readline())
-        assert reply["id"]==i+1 and ("result" in reply) != ("error" in reply)
-        if "result" in reply:
-            assert reply["result"]["isError"] is False
-            outcome="ok"
-        else:
-            assert reply["error"]["code"]==-32003
-            outcome="err"
-        print(name+"="+outcome+",",end="")
-    bridge.stdin.close()
-PYTHON
-) || exit 97
-  emit '{"method":"item/agentMessage/delta","params":{"threadId":"bound1","turnId":"'"$tid"'","delta":"'"$res"'"}}'
+ctx=dict(threadId="bound1",turnId=sys.argv[1])
+def emit(method, **params):
+    rid=params.pop("rid",None)
+    print(json.dumps(dict(method=method,params=dict(ctx,**params),**({} if rid is None else dict(id=rid)))))
+results=[]
+for i,(name,command) in enumerate(json.loads((home/"matrix.json").read_text())):
+    key="cmd-"+str(i)
+    item=dict(id=key,type="commandExecution",command=command,cwd=os.getcwd(),commandActions=[dict(type="unknown")])
+    emit("item/started",item=item)
+    emit("item/commandExecution/requestApproval",itemId=key,rid=key)
+    reply=json.loads(sys.stdin.readline())
+    assert reply["id"]==key and "error" not in reply
+    decision=reply["result"]["decision"]
+    assert decision in ("accept","decline")
+    outcome="err"
+    if decision=="accept":
+        assert (name.startswith("p") and name != "post") or name in ("good","tee_ok","loop9b_ok","loop9b_blank","set_c","clobber_ok","multi_set","semi_zone2","and_zone2")
+        run=subprocess.run(["/bin/sh","-c",command],stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
+        item.update(exitCode=run.returncode,status="failed" if run.returncode else "completed")
+        with (home/"native-exits.jsonl").open("a") as audit:
+            print(json.dumps([key,command,run.returncode,run.stdout]),file=audit)
+        if run.returncode==0: outcome="ok"
+    else:
+        item["status"]="declined"
+    emit("item/completed",item=item)
+    results.append(name+"="+outcome+",")
+emit("item/agentMessage/delta",delta="".join(results))
+' "$tid" || exit 97
 "#)
 }
 
@@ -527,12 +523,11 @@ ans() {{
 recv initialize
 emit '{{"id":1,"result":{{"userAgent":"d70-codex"}}}}'
 recv initialized
-{ADE}
 recv thread/
 printf '%s\n' "$line" > "$HOME/codex_thread_start.json"
-case "$line" in *'"sandbox":"workspace-write"'*) sb='{{"type":"workspaceWrite","networkAccess":false,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true}}';; *) sb='{{"type":"readOnly","networkAccess":false}}';; esac
+sb='{{"type":"workspaceWrite","writableRoots":[],"networkAccess":false,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true}}'
 echo '{{"method":"mcpServer/startupStatus/updated","params":{{"name":"ade","status":"ready"}}}}'
-emit '{{"id":2,"result":{{"approvalsReviewer":"user","sandbox":'"$sb"',"thread":{{"id":"bound1"}}}}}}'
+emit '{{"id":2,"result":{{"approvalsReviewer":"user","approvalPolicy":"untrusted","sandbox":'"$sb"',"thread":{{"id":"bound1"}}}}}}'
 turn_n=0
 while IFS= read -r line; do
   case "$line" in *'"method":"turn/start"'*) ;; *) continue;; esac
@@ -796,8 +791,10 @@ fn check_seed_and_codex_isolation(http: bool) -> Test {
         r#"
   emit '{"method":"item/started","params":{"threadId":"bound1","turnId":"'"$tid"'","item":{"id":"fc1","type":"fileChange","changes":[{"path":"slot.txt","kind":{"type":"add"},"diff":"slot-ok\n"}]}}}'
   emit '{"method":"item/fileChange/requestApproval","id":"r1","params":{"threadId":"bound1","turnId":"'"$tid"'","itemId":"fc1"}}'
-  test "$(ans)" = dec || exit 94
-  a1=$(ade apply_patch '{"op":"create","rel_path":"slot.txt","content":"slot-ok\n"}')
+  a1=$(ans) || exit 94
+  test "$a1" = acc || exit 95
+  (set -C; printf 'slot-ok\n' > slot.txt) || exit 96
+  emit '{"method":"item/completed","params":{"threadId":"bound1","turnId":"'"$tid"'","item":{"id":"fc1","type":"fileChange","status":"completed"}}}'
   emit '{"method":"item/agentMessage/delta","params":{"threadId":"bound1","turnId":"'"$tid"'","delta":"slot='"$a1"'"}}'
 "#,
     );
@@ -907,7 +904,8 @@ fn check_seed_and_codex_isolation(http: bool) -> Test {
     assert!(args.contains("mcp_servers.\"my spaced\".enabled=false"));
     let start_frame: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(home.join("codex_thread_start.json"))?)?;
-    assert_eq!(start_frame["params"]["sandbox"], "read-only");
+    assert_eq!(start_frame["params"]["sandbox"], "workspace-write");
+    assert_eq!(start_frame["params"]["approvalPolicy"], "untrusted");
     assert_eq!(start_frame["params"]["approvalsReviewer"], "user");
     let config = &start_frame["params"]["config"];
     let path = Path::new(
@@ -919,7 +917,12 @@ fn check_seed_and_codex_isolation(http: bool) -> Test {
     assert!(path.starts_with(home.join(".local/bin")));
     assert_eq!(
         *config,
-        serde_json::json!({"mcp_servers":{"ade":{"command":path,"args":[],"enabled":true,"default_tools_approval_mode":"approve","tool_timeout_sec":1800}}})
+        serde_json::json!({
+            "mcp_servers":{"ade":{"command":path,"args":[],"enabled":true,
+                "default_tools_approval_mode":"approve","tool_timeout_sec":1800}},
+            "sandbox_workspace_write":{"writable_roots":[repo.canonicalize()?],"network_access":false,
+                "exclude_tmpdir_env_var":true,"exclude_slash_tmp":true}
+        })
     );
     d.stop()
 }
@@ -1092,11 +1095,11 @@ fn d70_r4_r5_r6_zero_write_error_no_false_unknown_and_true_unknown_emits_card() 
       emit '{{"method":"item/agentMessage/delta","params":{{"threadId":"bound1","turnId":"'"$tid"'","delta":"recovered-cleanly"}}}}'
       ;;
     *TRUE_UNKNOWN*)
-      emit '{{"method":"item/started","params":{{"threadId":"bound1","turnId":"'"$tid"'","item":{{"id":"fc1","type":"fileChange","changes":[{{"path":"partial.txt","kind":{{"type":"add"}},"diff":"partial\n"}}]}} }}}}'
-      emit '{{"method":"item/fileChange/requestApproval","id":"r1","params":{{"threadId":"bound1","turnId":"'"$tid"'","itemId":"fc1"}}}}'
-      test "$(ans)" = dec || exit 94
-      ade run_shell "printf partial > partial.txt && sleep 5" >/dev/null &
-      while [ ! -s partial.txt ]; do sleep 0.02; done
+      emit '{{"method":"item/started","params":{{"threadId":"bound1","turnId":"'"$tid"'","item":{{"id":"partial","type":"commandExecution","command":"printf partial > partial.txt"}}}}}}'
+      emit '{{"method":"item/commandExecution/requestApproval","id":"r1","params":{{"threadId":"bound1","turnId":"'"$tid"'","itemId":"partial"}}}}'
+      test "$(ans)" = acc || exit 94
+      printf partial > partial.txt || exit 95
+      # Crash before sending any terminal event.
       exit 42
       ;;
   esac
@@ -1755,9 +1758,9 @@ recv initialize
 emit '{{"id":1,"result":{{"userAgent":"d72-codex"}}}}'
 recv initialized
 recv thread/
-case "$line" in *'"sandbox":"workspace-write"'*) sb='{{"type":"workspaceWrite","networkAccess":false,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true}}';; *) sb='{{"type":"readOnly","networkAccess":false}}';; esac
+sb='{{"type":"workspaceWrite","writableRoots":[],"networkAccess":false,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true}}'
 echo '{{"method":"mcpServer/startupStatus/updated","params":{{"name":"ade","status":"ready"}}}}'
-emit '{{"id":2,"result":{{"approvalsReviewer":"user","sandbox":'"$sb"',"thread":{{"id":"bound-d72"}}}}}}'
+emit '{{"id":2,"result":{{"approvalsReviewer":"user","approvalPolicy":"untrusted","sandbox":'"$sb"',"thread":{{"id":"bound-d72"}}}}}}'
 turn_n=0
 while IFS= read -r line; do
   case "$line" in *'"method":"turn/start"'*) ;; *) continue;; esac
@@ -1870,8 +1873,7 @@ done
     d.stop()
 }
 
-// The controlled ADE bridge returns the same RPC error for denial and shell failure.
-// Only the ordered host events retain both the approval identity and the shell exit.
+// Match host approvals to terminal events by call ID, then verify actual peer exits.
 fn approved_shell_runs(
     home: &Path,
     sid: &SessionId,
@@ -1913,8 +1915,18 @@ fn approved_shell_runs(
         {
             assert_eq!(approvals.get(runs.len()), Some(approval_id));
             assert!(pending.replace(receipt.call_id).is_none());
-        } else if receipt.tool_name == "run_shell" {
+        } else if receipt.tool_name == "native_command"
+            && receipt.digest.is_none()
+            && matches!(
+                receipt.status,
+                ToolExecutionStatus::Committed | ToolExecutionStatus::Failed
+            )
+        {
             assert_eq!(pending.take().as_ref(), Some(&receipt.call_id));
+            let Some(ToolReceiptPayload::Approval { approval_id, .. }) = &receipt.payload else {
+                return Err("missing terminal approval identity".into());
+            };
+            assert_eq!(approvals.get(runs.len()), Some(approval_id));
             runs.push(receipt);
         }
     }
@@ -2172,26 +2184,20 @@ test \"$(tail -n 1 pelican-smoke.html)\" = '</html>' && rg -q '<svg ' pelican-sm
     let runs = approved_shell_runs(&home, &sid, &turn, &seen)?;
     assert_eq!(runs.len(), positives.len());
     let mut expected = String::new();
-    for ((id, cmd), run) in positives.into_iter().zip(runs) {
-        let Some(ToolReceiptPayload::Bash {
-            command,
-            exit_code,
-            stdout_tail,
-            ..
-        }) = run.payload
-        else {
-            return Err(format!("case {id} missing shell receipt").into());
-        };
-        // The executor retains at most the first 256 bytes of the command.
-        assert_eq!(command, &cmd[..cmd.floor_char_boundary(256)], "case {id}");
+    let log = fs::read_to_string(home.join("native-exits.jsonl"))?;
+    assert_eq!(log.lines().count(), positives.len());
+    for (index, (((id, cmd), run), row)) in
+        positives.into_iter().zip(runs).zip(log.lines()).enumerate()
+    {
+        let (key, command, exit_code, output): (String, String, i32, String) =
+            serde_json::from_str(row)?;
+        assert_eq!(key, format!("cmd-{index}"));
+        assert_eq!(command, cmd, "case {id}");
         let outcome = match (run.status, exit_code) {
-            (ToolExecutionStatus::Committed, Some(0)) => "ok",
-            (ToolExecutionStatus::Failed, Some(127)) => {
-                let output = stdout_tail
-                    .as_deref()
-                    .and_then(|s| s.strip_prefix("[exit_code: 127]\n"))
-                    .ok_or("missing shell diagnostic")?
-                    .trim();
+            (ToolExecutionStatus::Committed, 0) => "ok",
+            (ToolExecutionStatus::Failed, 127) => {
+                assert!(run.summary.contains("127"));
+                let output = output.trim();
                 if command.ends_with("wc -c < i4.html && rg -q '</svg>' i4.html 2>/dev/null") {
                     // stderr is suppressed. Verify wc ran and rg is absent from the executor PATH.
                     assert_eq!(
@@ -2541,12 +2547,11 @@ ans() {{
 recv initialize
 emit '{{"id":1,"result":{{"userAgent":"d74-codex"}}}}'
 recv initialized
-{ADE}
 recv thread/
 printf '%s\n' "$line" > "$HOME/codex_thread_start.json"
-case "$line" in *'"sandbox":"workspace-write"'*) sb='{{"type":"workspaceWrite","networkAccess":false,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true}}';; *) sb='{{"type":"readOnly","networkAccess":false}}';; esac
+sb='{{"type":"workspaceWrite","writableRoots":[],"networkAccess":false,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true}}'
 echo '{{"method":"mcpServer/startupStatus/updated","params":{{"name":"ade","status":"ready"}}}}'
-emit '{{"id":2,"result":{{"approvalsReviewer":"user","sandbox":'"$sb"',"thread":{{"id":"bound-d74-b"}}}}}}'
+emit '{{"id":2,"result":{{"approvalsReviewer":"user","approvalPolicy":"untrusted","sandbox":'"$sb"',"thread":{{"id":"bound-d74-b"}}}}}}'
 turn_n=0
 while IFS= read -r line; do
   case "$line" in *'"method":"turn/start"'*) ;; *) continue;; esac
@@ -2557,8 +2562,10 @@ while IFS= read -r line; do
   cmd="cat > d74-loop-b.html <<'EOF'\n<html>ok</html>\nEOF"
   emit '{{"method":"item/started","params":{{"threadId":"bound-d74-b","turnId":"'"$tid"'","item":{{"id":"c1","type":"commandExecution","command":"'"$cmd"'","cwd":"'"$PWD"'"}}}}}}'
   emit '{{"method":"item/commandExecution/requestApproval","id":"appr-'"$turn_n"'","params":{{"threadId":"bound-d74-b","turnId":"'"$tid"'","itemId":"c1","command":"'"$cmd"'","cwd":"'"$PWD"'"}}}}'
-  test "$(ans)" = dec || exit 94
-  a=$(ade run_shell "$(printf '%b' "$cmd")")
+  a=$(ans) || exit 94
+  test "$a" = acc || exit 95
+  /bin/sh -c "$(printf '%b' "$cmd")" || exit 96
+  emit '{{"method":"item/completed","params":{{"threadId":"bound-d74-b","turnId":"'"$tid"'","item":{{"id":"c1","type":"commandExecution","status":"completed","exitCode":0}}}}}}'
   emit '{{"method":"item/agentMessage/delta","params":{{"threadId":"bound-d74-b","turnId":"'"$tid"'","delta":"commit-'"$a"'"}}}}'
   emit '{{"method":"turn/completed","params":{{"threadId":"bound-d74-b","turn":{{"id":"'"$tid"'","status":"completed"}}}}}}'
 done

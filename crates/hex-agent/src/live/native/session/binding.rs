@@ -92,18 +92,13 @@ impl NativeBinding {
             {
                 return Err(Denied);
             }
-            match self.protocol {
-                NativeProtocol::CodexAppServer | NativeProtocol::LegacyCodex => {
-                    cmd.env("CODEX_HOME", path);
-                }
-                NativeProtocol::ClaudeStream => {
-                    cmd.env("CLAUDE_CONFIG_DIR", path);
-                }
-                NativeProtocol::GeminiAcp => {
-                    cmd.env("GEMINI_CLI_HOME", path);
-                }
+            let key = match self.protocol {
+                NativeProtocol::CodexAppServer | NativeProtocol::LegacyCodex => "CODEX_HOME",
+                NativeProtocol::ClaudeStream => "CLAUDE_CONFIG_DIR",
+                NativeProtocol::GeminiAcp => "GEMINI_CLI_HOME",
                 _ => return Err(Denied),
-            }
+            };
+            cmd.env(key, path);
         }
         Ok(())
     }
@@ -205,24 +200,6 @@ impl NativeBinding {
         }
         Ok(())
     }
-    pub(in crate::live::native) fn codex_sandbox(&self) -> Value {
-        if self.mode() <= Mode::ControlledApproval {
-            json!({"type":"readOnly","networkAccess":false})
-        } else {
-            let roots: Vec<_> = std::iter::once(&self.root)
-                .chain(
-                    self.linked_roots
-                        .iter()
-                        .filter(|r| !r.read_only)
-                        .map(|r| &r.root),
-                )
-                .collect();
-            json!({
-                "type":"workspaceWrite","writableRoots":roots,
-                "networkAccess":false,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true
-            })
-        }
-    }
 }
 
 fn same_root(actual: &Value, expected: &Path) -> bool {
@@ -231,98 +208,86 @@ fn same_root(actual: &Value, expected: &Path) -> bool {
     })
 }
 
-fn obj_all(v: &Value, f: impl Fn(&str, &Value) -> bool) -> bool {
-    v.is_null()
-        || v.as_object()
-            .is_some_and(|m| m.iter().all(|(k, x)| f(k, x)))
-}
-
-pub(in crate::live::native) fn has_additional_permissions(v: &Value) -> bool {
-    let ea = |x: &Value| x.is_null() || x.as_array().is_some_and(Vec::is_empty);
-    !obj_all(v, |k, x| match k {
-        "fileSystem" => obj_all(x, |fk, fv| match fk {
-            "read" | "write" | "entries" => ea(fv),
-            "globScanMaxDepth" => fv.is_null(),
-            _ => false,
-        }),
-        "network" => obj_all(x, |nk, nv| nk == "enabled" && (nv.is_null() || nv == false)),
-        _ => false,
-    })
-}
-
-pub(in crate::live::native) fn is_readonly_command_actions(params: &Value, item: &Value) -> bool {
-    let (pa, ia) = (&params["commandActions"], &item["commandActions"]);
-    if !(pa.is_null() || pa.is_array()) || !(ia.is_null() || ia.is_array()) {
-        return false;
+impl NativeBinding {
+    /// The only extensible permission here is a bounded set of explicit read paths.
+    pub fn permission_reads(v: &Value) -> Option<&[Value]> {
+        let empty = |x: &Value| x.is_null() || x.as_array().is_some_and(Vec::is_empty);
+        let keys = |x: &Value, names: &[&str]| {
+            x.is_null()
+                || x.as_object()
+                    .is_some_and(|m| m.keys().all(|k| names.contains(&k.as_str())))
+        };
+        let fs = &v["fileSystem"];
+        let net = &v["network"];
+        if !keys(v, &["fileSystem", "network"])
+            || !keys(net, &["enabled"])
+            || !(net["enabled"].is_null() || net["enabled"] == false)
+            || !keys(fs, &["read", "write", "entries", "globScanMaxDepth"])
+            || !empty(&fs["write"])
+            || !empty(&fs["entries"])
+            || !fs["globScanMaxDepth"].is_null()
+        {
+            return None;
+        }
+        if fs["read"].is_null() {
+            return Some(&[]);
+        }
+        let paths = fs["read"].as_array()?;
+        (paths.len() <= 64 && paths.iter().all(Value::is_string)).then_some(paths.as_slice())
     }
-    if pa.as_array().is_some_and(Vec::is_empty) {
-        return false;
-    }
-    let sub = !params["approvalId"].is_null() && params["approvalId"].as_str() != Some("");
-    let pc = params["command"].as_str().filter(|s| !s.is_empty());
-    let ic = item["command"].as_str().filter(|s| !s.is_empty());
-    if pc
-        .or(ic)
-        .is_some_and(crate::live::native::gemini::status_probe)
-        && (pc.is_none() || ic.is_none() || pc == ic)
-    {
-        return true;
-    }
-    if sub && pa.is_null() && pc.is_some() && pc != ic {
-        return false;
-    }
-    let mut non_empty = 0usize;
-    let ok = [pa, ia]
-        .into_iter()
-        .filter_map(|v| v.as_array().filter(|a| !a.is_empty()))
-        .all(|arr| {
-            non_empty += 1;
-            arr.iter()
-                .all(|a| matches!(a["type"].as_str(), Some("read" | "listFiles" | "search")))
-        });
-    ok && non_empty > 0
 }
 
 impl NativeBinding {
-    pub(in crate::live::native) fn verify_codex_thread(
-        &self,
-        result: &Value,
-        expected_approval: &Value,
-    ) -> Result<()> {
-        if self.workspace_bound
-            && (result["approvalsReviewer"] != "user" || !result["sandbox"].is_object())
-            || result.get("cwd").is_some_and(|v| !same_root(v, &self.root))
-            || result
-                .get("approvalPolicy")
-                .is_some_and(|v| v != expected_approval)
-        {
-            return Err(Stale);
+    pub fn readonly_actions(params: &Value, item: &Value) -> bool {
+        // This is only a lower bound. The host must prove every shell segment and path.
+        let old = &item["command"];
+        let new = &params["command"];
+        if !old.is_null() && !new.is_null() && old != new && params["commandActions"].is_null() {
+            return false;
         }
-        if let Some(policy) = result.get("sandbox") {
-            let expected = self.codex_sandbox();
-            for key in [
+        [item, params].iter().all(|v| {
+            let actions = &v["commandActions"];
+            actions.is_null()
+                || actions.as_array().is_some_and(|a| {
+                    !a.is_empty()
+                        && a.iter().all(|x| {
+                            matches!(x["type"].as_str(), Some("read" | "listFiles" | "search"))
+                        })
+                })
+        })
+    }
+
+    pub(in crate::live::native) fn verify_codex_thread(&self, result: &Value) -> Result<()> {
+        let policy = &result["sandbox"];
+        let expected = self.codex_turn_sandbox();
+        let failure = AgentError::Incompatible;
+        if result["approvalsReviewer"] != "user"
+            || result.get("cwd").is_some_and(|v| !same_root(v, &self.root))
+            || result["approvalPolicy"] != self.codex_approval()
+            || [
                 "type",
                 "networkAccess",
                 "excludeTmpdirEnvVar",
                 "excludeSlashTmp",
-            ] {
-                if policy[key] != expected[key] {
-                    return Err(Stale);
-                }
+            ]
+            .iter()
+            .any(|key| policy[*key] != expected[*key])
+        {
+            return Err(failure);
+        }
+        if self.codex_writable() {
+            // current() has pinned canonical, distinct roots. Reject aliases and duplicates.
+            let roots = policy["writableRoots"].as_array().ok_or(failure)?;
+            let linked = expected["writableRoots"].as_array().ok_or(failure)?;
+            if roots.len() != linked.len() || linked.iter().any(|root| !roots.contains(root)) {
+                return Err(failure);
             }
-            let allowed = expected["writableRoots"].as_array();
-            if !policy["writableRoots"].is_null() {
-                for root in policy["writableRoots"].as_array().ok_or(Stale)? {
-                    let roots = allowed.ok_or(Stale)?;
-                    if !roots
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .any(|p| same_root(root, Path::new(p)))
-                    {
-                        return Err(Stale);
-                    }
-                }
-            }
+        } else if !policy["writableRoots"].is_null()
+            && !policy["writableRoots"]
+                .as_array()
+                .is_some_and(Vec::is_empty)
+        {
+            return Err(failure);
         }
         Ok(())
     }
@@ -468,8 +433,11 @@ impl<H: NativeHost> Run<'_, H> {
                 })
                 && p["mode"] == "form"
                 && (p["environmentId"].is_null() || acp_identifier(&p["environmentId"]).is_ok())
-                && obj_all(schema, |k, _| {
-                    matches!(k, "type" | "properties" | "$schema" | "required")
+                && schema.as_object().is_some_and(|m| {
+                    m.keys().all(|key| {
+                        let k = key.as_str();
+                        matches!(k, "type" | "properties" | "$schema" | "required")
+                    })
                 })
                 && schema["type"] == "object"
                 && schema["properties"] == json!({})
@@ -516,68 +484,47 @@ impl<H: NativeHost> Run<'_, H> {
                     && self.guard().inspect(s).is_ok()
             })
             .unwrap_or("tool");
-        let paths = call["locations"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|p| p["path"].as_str());
-        for raw in call["rawInput"]
-            .as_object()
-            .into_iter()
-            .flat_map(|m| {
-                m.iter().filter_map(|(k, v)| {
-                    matches!(
-                        k.as_str(),
-                        "path"
-                            | "file"
-                            | "FilePath"
-                            | "Path"
-                            | "file_path"
-                            | "filePath"
-                            | "TargetFile"
-                            | "targetFile"
-                            | "AbsolutePath"
-                            | "absolutePath"
-                            | "SearchPath"
-                            | "DirectoryPath"
-                            | "Cwd"
-                            | "cwd"
-                    )
-                    .then_some(v)
-                })
-            })
-            .filter_map(Value::as_str)
-            .chain(paths)
-        {
-            let path = Path::new(raw);
-            if self
-                .binding()
-                .linked_roots
-                .iter()
-                .any(|r| r.read_only && path.starts_with(&r.root))
-            {
-                return PolicyDenied {
-                    reason: "Read-only linked workspace",
-                };
-            }
-            let rel = path.strip_prefix(&self.binding().root).unwrap_or(path);
-            if !rel.is_absolute()
-                && raw.len() <= 256
-                && !raw.chars().any(char::is_whitespace)
-                && rel.iter().filter_map(|s| s.to_str()).any(|s| {
-                    s.eq_ignore_ascii_case(".git")
-                        || s.eq_ignore_ascii_case(".hexagon")
-                        || s.to_ascii_lowercase().starts_with(".env")
-                })
-                && self.guard().inspect(raw).is_ok()
-            {
-                return ProtectedPathDenied {
-                    rel_path: rel.to_string_lossy().into_owned(),
-                };
-            }
-        }
-        SchemaRejected {
+        self.path_reason(call).unwrap_or_else(|| SchemaRejected {
             tool_name: name.into(),
+        })
+    }
+
+    fn path_reason(&self, value: &Value) -> Option<AcpRejectionReason> {
+        use AcpRejectionReason::*;
+        match value {
+            Value::Array(xs) => xs.iter().find_map(|x| self.path_reason(x)),
+            Value::Object(obj) => obj.iter().find_map(|(key, x)| {
+                let target = NativeBinding::PATH_KEYS
+                    .split_ascii_whitespace()
+                    .chain([
+                        "cwd",
+                        "Cwd",
+                        "movePath",
+                        "move_path",
+                        "source",
+                        "destination",
+                    ])
+                    .any(|k| k == key);
+                if let Some(path) = x.as_str().filter(|_| target) {
+                    if path.split(['/', '\\']).any(protected_segment) {
+                        return Some(ProtectedPathDenied {
+                            rel_path: "[redacted]".into(),
+                        });
+                    }
+                    if self
+                        .binding()
+                        .linked_roots
+                        .iter()
+                        .any(|r| r.read_only && Path::new(path).starts_with(&r.root))
+                    {
+                        return Some(PolicyDenied {
+                            reason: "Read-only linked workspace",
+                        });
+                    }
+                }
+                self.path_reason(x)
+            }),
+            _ => None,
         }
     }
 
@@ -587,7 +534,15 @@ impl<H: NativeHost> Run<'_, H> {
         request: &Value,
         floor: Risk,
     ) -> Result<Option<Risk>> {
-        self.permit_checked(id, request, floor, &mut None).await
+        let mut reason = None;
+        let result = self.permit_checked(id, request, floor, &mut reason).await?;
+        if result.is_none() {
+            self.host()
+                .on_acp_rejection(&reason.unwrap_or(AcpRejectionReason::PolicyDenied {
+                    reason: "Unverified native action",
+                }))?;
+        }
+        Ok(result)
     }
 
     pub(in crate::live::native) async fn permit_checked(
@@ -609,22 +564,60 @@ impl<H: NativeHost> Run<'_, H> {
             *reason = Some(AcpRejectionReason::ReadOnlyPlanDenied);
             return Ok(None);
         }
+        if self.binding().protocol == NativeProtocol::ClaudeStream
+            && floor != Risk::ReadOnlyProbe
+            && let Some(key) = request.get("tool_use_id")
+            && (acp_identifier(key).is_err()
+                || key
+                    .as_str()
+                    .is_some_and(|k| self.in_flight_direct_effects.contains(k)))
+        {
+            *reason = Some(AcpRejectionReason::PolicyDenied {
+                reason: "Uncorrelated tool result",
+            });
+            return Ok(None);
+        }
         let host = self.host();
-        let (classified, hook) = match host.classify(request) {
+        let (classified, hook) = match host.classify_for_review(request, reason) {
             Ok(v) => v,
-            Err(Denied) if request["toolCall"]["kind"] == "execute" => {
-                *reason = Some(command_rejection(&request["toolCall"]["rawInput"]));
+            Err(AgentError::InvalidFrame) => {
+                *reason = Some(AcpRejectionReason::SchemaRejected {
+                    tool_name: "native".into(),
+                });
+                return Ok(None);
+            }
+            Err(Denied) if matches!(reason, Some(AcpRejectionReason::CommandPolicyDenied)) => {
+                let input = if request["toolCall"].is_object() {
+                    &request["toolCall"]["rawInput"]
+                } else if request["item"].is_object() {
+                    &request["item"]
+                } else {
+                    &request["input"]
+                };
+                *reason = Some(command_rejection(input));
+                return Ok(None);
+            }
+            Err(Denied) => {
+                *reason = Some(self.path_reason(request).unwrap_or(
+                    AcpRejectionReason::PolicyDenied {
+                        reason: "Workspace permission boundary",
+                    },
+                ));
                 return Ok(None);
             }
             Err(_) => return Ok(None),
         };
-        let risk = floor.max(classified);
-        // A native Codex approval can lift its OS sandbox. Only the ADE host may execute L1 mutations.
-        if (mode == Mode::ReadOnlyPlan
-            || (mode == Mode::ControlledApproval
-                && self.binding().protocol == NativeProtocol::CodexAppServer))
-            && (hook || risk != Risk::ReadOnlyProbe)
+        if self.binding().protocol == NativeProtocol::CodexAppServer
+            && floor == Risk::CommandExec
+            && classified == Risk::ReadOnlyProbe
         {
+            *reason = Some(AcpRejectionReason::PolicyDenied {
+                reason: "Conflicting command scope",
+            });
+            return Ok(None);
+        }
+        let risk = floor.max(classified);
+        if mode == Mode::ReadOnlyPlan && (hook || risk != Risk::ReadOnlyProbe) {
             *reason = Some(AcpRejectionReason::ReadOnlyPlanDenied);
             return Ok(None);
         }
@@ -664,8 +657,10 @@ impl<H: NativeHost> Run<'_, H> {
         host.consume(receipt)?;
         self.check()?;
         if self.binding().protocol == NativeProtocol::ClaudeStream && risk != Risk::ReadOnlyProbe {
-            self.in_flight_direct_effects
-                .insert(format!("claude:{}:{id}", self.turn));
+            let key = request["tool_use_id"]
+                .as_str()
+                .map_or_else(|| format!("untracked/{}:{id}", self.turn), str::to_owned);
+            self.in_flight_direct_effects.insert(key);
         }
         Ok(Some(risk))
     }
@@ -713,28 +708,27 @@ impl CodexRetry {
     }
 }
 
+fn protected_segment(part: &str) -> bool {
+    hex_core::is_builtin_high_risk_segment(part)
+        || matches!(
+            part.to_ascii_lowercase().as_str(),
+            ".git" | ".hexagon" | ".mcp.json" | ".ssh"
+        )
+        || part
+            .get(..4)
+            .is_some_and(|s| s.eq_ignore_ascii_case(".env"))
+}
+
 // Diagnostics only, after the host has denied the parsed command. Never echo a shell word.
 fn command_rejection(input: &Value) -> AcpRejectionReason {
-    let protected = [
-        "command",
-        "cmd",
-        "CommandLine",
-        "commandLine",
-        "command_line",
-        "cwd",
-        "Cwd",
-    ]
-    .into_iter()
-    .filter_map(|key| input[key].as_str())
-    .any(|text| {
-        text.split(|c: char| c.is_whitespace() || "/\\='\"<>;|&".contains(c))
-            .any(|part| {
-                hex_core::is_builtin_high_risk_segment(part)
-                    || part
-                        .get(..4)
-                        .is_some_and(|s| s.eq_ignore_ascii_case(".env"))
-            })
-    });
+    let protected = NativeBinding::COMMAND_KEYS
+        .split_ascii_whitespace()
+        .chain(["cwd", "Cwd"])
+        .filter_map(|key| input[key].as_str())
+        .any(|text| {
+            text.split(|c: char| c.is_whitespace() || "/\\='\"<>;|&".contains(c))
+                .any(protected_segment)
+        });
     if protected {
         AcpRejectionReason::ProtectedPathDenied {
             rel_path: "[redacted]".into(),
@@ -768,5 +762,117 @@ fn inv_v46_retry_resets_only_for_matching_progress() {
         assert!(state.deadline.is_some() && state.attempts == 1);
         state.observe(&frame, method, "t", "active");
         assert!(state.deadline.is_none() && state.attempts == 0);
+    }
+}
+
+#[test]
+fn inv_perm_02_a2_thread_echo_is_binding() {
+    let mut binding = NativeBinding {
+        linked_roots: vec![LinkedNativeRoot {
+            alias: "docs".into(),
+            root: "/linked".into(),
+            identity: (1, 3),
+            read_only: true,
+        }],
+        account_home_override: None,
+        subject: BotId::from_uuid(hex_core::UuidV7::from_parts(3, 0, [3; 8])),
+        session: SessionId::from_uuid(hex_core::UuidV7::from_parts(4, 0, [4; 8])),
+        generation: 1,
+        root: "/primary".into(),
+        identity: (1, 2),
+        private_home: "/private".into(),
+        protocol: NativeProtocol::CodexAppServer,
+        binary: sha256(b"fixture"),
+        requested: Mode::ControlledApproval,
+        ancestor: Mode::FullAutonomy,
+        organization: Mode::FullAutonomy,
+        capability: Mode::FullAutonomy,
+        workspace_bound: true,
+        expires: Instant::now() + Duration::from_secs(30),
+        ade: None,
+    };
+    for (mode, policy, kind) in [
+        (Mode::ReadOnlyPlan, "on-request", "readOnly"),
+        (Mode::ControlledApproval, "untrusted", "workspaceWrite"),
+        (Mode::WorkspaceAuto, "untrusted", "workspaceWrite"),
+        (Mode::FullAutonomy, "never", "workspaceWrite"),
+    ] {
+        binding.requested = mode;
+        let expected = json!(policy);
+        assert_eq!(binding.codex_approval(), policy);
+        let mut echo = json!({"approvalPolicy":policy,"approvalsReviewer":"user",
+            "sandbox":binding.codex_turn_sandbox()});
+        if kind == "workspaceWrite" {
+            assert_eq!(
+                binding.codex_sandbox()["writableRoots"],
+                json!(["/primary"])
+            );
+            assert_eq!(echo["sandbox"]["writableRoots"], json!([]));
+            let mut missing = echo.clone();
+            if let Some(obj) = missing["sandbox"].as_object_mut() {
+                obj.remove("writableRoots");
+            }
+            assert!(binding.verify_codex_thread(&missing).is_err());
+            let mut downgraded = echo.clone();
+            downgraded["approvalPolicy"] = json!("on-request");
+            assert!(binding.verify_codex_thread(&downgraded).is_err());
+            let mut linked = binding.clone();
+            for root in ["/rw-a", "/rw-b"] {
+                linked.linked_roots.push(LinkedNativeRoot {
+                    alias: root[1..].into(),
+                    root: root.into(),
+                    identity: (1, 4),
+                    read_only: false,
+                });
+            }
+            let launch = linked.codex_thread_params();
+            assert_eq!(launch["approvalPolicy"], expected);
+            assert_eq!(launch["approvalsReviewer"], "user");
+            assert_eq!(launch["sandbox"], "workspace-write");
+            assert_eq!(
+                launch["config"]["sandbox_workspace_write"],
+                json!({
+                    "writable_roots":["/primary","/rw-a","/rw-b"],
+                    "network_access":false,"exclude_tmpdir_env_var":true,"exclude_slash_tmp":true
+                })
+            );
+            assert_eq!(
+                linked.codex_turn_sandbox()["writableRoots"],
+                json!(["/rw-a", "/rw-b"])
+            );
+            let mut reply = echo.clone();
+            for invalid in [
+                json!([]),
+                json!(["/rw-a"]),
+                json!(["/rw-a", "/rw-a"]),
+                json!(["/linked", "/rw-b"]),
+                json!(["/rw-a", "/rw-b", "/primary"]),
+                json!(["/rw-a", "/rw-b", "/outside"]),
+                json!(["/rw-a", "/rw-b/."]),
+            ] {
+                reply["sandbox"]["writableRoots"] = invalid;
+                assert!(linked.verify_codex_thread(&reply).is_err());
+            }
+            reply["sandbox"]["writableRoots"] = json!(["/rw-b", "/rw-a"]);
+            assert!(linked.verify_codex_thread(&reply).is_ok());
+        }
+        assert_eq!(echo["sandbox"]["type"], kind);
+        assert!(binding.verify_codex_thread(&echo).is_ok());
+        for field in ["approvalPolicy", "approvalsReviewer"] {
+            let mut bad = echo.clone();
+            if let Some(map) = bad.as_object_mut() {
+                map.remove(field);
+            }
+            assert!(binding.verify_codex_thread(&bad).is_err());
+            bad[field] = json!("other");
+            assert!(binding.verify_codex_thread(&bad).is_err());
+        }
+        for key in ["networkAccess", "excludeTmpdirEnvVar", "excludeSlashTmp"] {
+            let mut bad = echo.clone();
+            bad["sandbox"][key] = json!(key == "networkAccess");
+            assert!(binding.verify_codex_thread(&bad).is_err());
+        }
+        echo["sandbox"]["writableRoots"] = json!(["/primary", "/linked"]);
+        assert!(binding.verify_codex_thread(&echo).is_err());
     }
 }

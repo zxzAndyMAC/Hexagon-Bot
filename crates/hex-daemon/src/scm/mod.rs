@@ -64,6 +64,20 @@ fn command(path: &Path) -> Command {
         .current_dir(path);
     cmd
 }
+fn switch_error(stderr: &[u8]) -> Error {
+    let stderr = String::from_utf8_lossy(stderr);
+    if stderr.contains("already used by worktree") || stderr.contains("already checked out at") {
+        Error::Public(
+            hex_protocol::ErrorCode::Conflict,
+            "Branch is already checked out in another worktree.",
+        )
+    } else if stderr.contains("invalid reference") || stderr.contains("did not match any") {
+        Error::Rpc(hex_protocol::ErrorCode::NotFound)
+    } else {
+        Error::Stale
+    }
+}
+
 fn git(path: &Path, args: &[&str]) -> Result<String> {
     let mut cmd = command(path);
     // hooksPath alone cannot suppress configuration-based hooks. Deny
@@ -102,14 +116,7 @@ fn git(path: &Path, args: &[&str]) -> Result<String> {
         .output()?;
     if !out.status.success() {
         if args.first() == Some(&"switch") {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            return Err(
-                if stderr.contains("invalid reference") || stderr.contains("did not match any") {
-                    Error::Rpc(hex_protocol::ErrorCode::NotFound)
-                } else {
-                    Error::Stale
-                },
-            );
+            return Err(switch_error(&out.stderr));
         }
         return Err(Error::Denied);
     }

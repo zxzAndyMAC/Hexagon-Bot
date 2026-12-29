@@ -139,6 +139,34 @@ pub(crate) struct Acp {
     pub(crate) steer: crate::live::acp_steer::AcpSteerState,
 }
 impl Acp {
+    // Persistent native turns consume only text and terminal events. Settlement
+    // has already inspected tool result IDs and exit codes before this call.
+    pub(crate) fn receive_native(
+        &mut self,
+        v: &Value,
+        harness: &mut harness::Harness,
+        guard: &SecretRedactor,
+    ) -> Result<(Vec<Payload>, Option<Outbound>)> {
+        if v["jsonrpc"] == "2.0"
+            && self.phase == Phase::Prompt
+            && v.get("id").is_none()
+            && v["method"] == "session/update"
+            && v["params"]["sessionId"].as_str() == self.session.as_deref()
+        {
+            let update = &v["params"]["update"];
+            match update["sessionUpdate"].as_str() {
+                Some("agent_thought_chunk" | "tool_call" | "tool_call_update" | "usage_update") => {
+                    return Ok((vec![], None));
+                }
+                Some("agent_message_chunk") if update["content"]["type"] != "text" => {
+                    return Err(InvalidFrame);
+                }
+                _ => {}
+            }
+        }
+        self.receive(v, "", harness, guard)
+    }
+
     pub fn receive(
         &mut self,
         v: &Value,
@@ -505,4 +533,41 @@ impl AgentDriver for DirectLlmBackend {
             Some(Outbound::Http(req)),
         )
     }
+}
+
+#[test]
+fn inv_v46_sec3_only_ignored_updates_degrade() -> Result<()> {
+    let mut wire = Acp {
+        cwd: ".".into(),
+        phase: Phase::Prompt,
+        id: 3,
+        session: Some("s".into()),
+        steer: crate::live::acp_steer::AcpSteerState::new(4),
+    };
+    let mut h = harness::Harness::default();
+    let guard = SecretRedactor::new();
+    let mut send =
+        |update: Value| {
+            wire.receive_native(&json!({
+        "jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":update}
+    }), &mut h, &guard)
+        };
+    for update in [
+        json!({"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"测".repeat(24000)}}),
+        json!({"sessionUpdate":"tool_call_update","locations":[{"path":null}]}),
+        json!({"sessionUpdate":"usage_update","used":null}),
+    ] {
+        assert!(send(update)?.0.is_empty());
+    }
+    assert!(
+        send(json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":null}}))
+            .is_err()
+    );
+    assert_eq!(
+        send(json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ok"}}))?
+            .0
+            .len(),
+        1
+    );
+    Ok(())
 }

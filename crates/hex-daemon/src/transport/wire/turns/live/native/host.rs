@@ -494,7 +494,6 @@ impl NativeHost for NativeRun {
         if turn != 1
             || self.binding()? != *binding
             || !self.active.swap(false, Ordering::AcqRel)
-            || self.controlled_lock.try_lock().is_err()
             || self.pending.lock().map_err(|_| Denied)?.is_some()
         {
             return Err(Denied);
@@ -506,37 +505,20 @@ impl NativeHost for NativeRun {
     }
 
     fn classify(&self, request: &Value) -> agent::Result<(Risk, bool)> {
-        if [&request["tool_name"], &request["toolCall"]["name"]]
-            .iter()
-            .any(|v| v.as_str().is_some_and(|s| s.starts_with("mcp__")))
-            && !self.binding.ade.as_ref().is_some_and(|(p, h)| {
-                crate::mcp::ade_server::is_verified_session_control_launcher(p, h)
-            })
-        {
-            return Err(Denied);
-        }
-        let Some(root) = &self.root else {
-            if self.binding.ade.as_ref().is_some_and(|(p, h)| {
-                crate::mcp::ade_server::is_verified_session_control_launcher(p, h)
-            }) && let Some(op) =
-                approval_parse::parse_unbound_session_control_mcp(request, &self.redactor)
-                    .map_err(|_| Denied)?
-            {
-                return Ok((op.risk(), false));
+        self.classify_for_review(request, &mut None)
+    }
+
+    fn classify_for_review(
+        &self,
+        request: &Value,
+        reason: &mut Option<agent::live::AcpRejectionReason>,
+    ) -> agent::Result<(Risk, bool)> {
+        let op = self.operation(request).map_err(|error| match error {
+            Error::Public(ErrorCode::PolicyHardRefusal, "CommandPolicyDenied") => {
+                *reason = Some(agent::live::AcpRejectionReason::CommandPolicyDenied);
+                Denied
             }
-            return Err(Denied);
-        };
-        let op = Operation::parse_bound(
-            request,
-            root,
-            &self.redactor,
-            self.route.live_probe().is_some_and(|p| p.direct()),
-            self.policy.allow_shell,
-            Some(&self.binding),
-        )
-        .map_err(|error| match error {
-            Error::Public(ErrorCode::PolicyHardRefusal, "CommandPolicyDenied") => Denied,
-            _ if request["toolCall"]["kind"] == "execute" => agent::AgentError::InvalidFrame,
+            Error::Invalid => agent::AgentError::InvalidFrame,
             _ => Denied,
         })?;
         Ok((op.risk(), op.is_push_or_hook()))
@@ -561,26 +543,10 @@ impl NativeHost for NativeRun {
         // Evidence is advisory. Failed revalidation leaves all Shadow paths visible.
         if approved.is_ok()
             && matches!(call.risk, Risk::WorkspaceWrite | Risk::DestructiveMutation)
-            && let Some(root) = &self.root
-            && let Ok(op) = Operation::parse_bound(
-                request,
-                root,
-                &self.redactor,
-                self.route.live_probe().is_some_and(|p| p.direct()),
-                self.policy.allow_shell,
-                Some(&self.binding),
-            )
+            && let Ok(Operation::DirectWrite(paths, ..)) = self.operation(request)
             && let Ok(mut writes) = self.write_paths.lock()
         {
-            match op {
-                Operation::Write(path, ..) => {
-                    writes.insert(call.digest.to_hex(), vec![path]);
-                }
-                Operation::DirectWrite(paths, ..) => {
-                    writes.insert(call.digest.to_hex(), paths);
-                }
-                _ => {}
-            }
+            writes.insert(call.digest.to_hex(), paths);
         }
         Ok(approved)
     }
@@ -617,12 +583,12 @@ impl NativeHost for NativeRun {
         self.tools_confirmed.store(true, Ordering::Release);
     }
     fn set_unresolved_direct_effects(&self, unresolved: bool) {
-        // Dropping the native pipe cancels the same token as ADE. Latch an in-flight
-        // host effect before cancellation can unwind it and clear host_executing.
-        self.unresolved_direct_effect.fetch_or(
-            unresolved || self.host_executing.load(Ordering::Acquire),
-            Ordering::AcqRel,
-        );
+        self.unresolved_direct_effect
+            .fetch_or(unresolved, Ordering::AcqRel);
+    }
+
+    fn on_driver_error(&self, err: agent::AgentError) {
+        let _ = self.driver_error.set(err);
     }
 
     fn on_tool_result(&self, key: &str, failed: bool) -> agent::Result<()> {
@@ -710,9 +676,6 @@ impl NativeHost for NativeRun {
 
     fn finish(&self, _: &NativeBinding, exit: Option<GroupExit>, unresolved: bool) {
         self.active.store(false, Ordering::Release);
-        if self.host_executing.load(Ordering::Acquire) {
-            self.unresolved_direct_effect.store(true, Ordering::Release);
-        }
         self.guard.trigger();
         self.approvals.cancel_turn(&self.lane.active.turn_id);
         let active = self.lane.active.clone();

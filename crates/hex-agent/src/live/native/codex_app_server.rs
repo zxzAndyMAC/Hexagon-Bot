@@ -1,6 +1,5 @@
-use super::session::binding::{has_additional_permissions, is_readonly_command_actions};
 use super::{session::*, *};
-use hex_core::{SessionPermissionMode as Mode, ToolRiskClass as Risk};
+use hex_core::ToolRiskClass as Risk;
 use serde_json::json;
 
 pub(super) fn configure(command: &mut Command, selection: &[String]) {
@@ -17,16 +16,6 @@ pub(super) fn configure(command: &mut Command, selection: &[String]) {
             .args(options);
     } else {
         command.args(selection);
-    }
-}
-
-pub(super) fn configure_workspace_write(command: &mut Command) {
-    for setting in [
-        "exclude_tmpdir_env_var=true",
-        "exclude_slash_tmp=true",
-        "network_access=false",
-    ] {
-        command.args(["--config", &format!("sandbox_workspace_write.{setting}")]);
     }
 }
 
@@ -80,13 +69,6 @@ pub(super) fn service_error(error: &Value) -> AgentError {
     }
 }
 
-fn approval(binding: &NativeBinding) -> Value {
-    match binding.mode() {
-        Mode::ReadOnlyPlan if !binding.workspace_bound => json!("never"),
-        _ => json!("on-request"),
-    }
-}
-
 fn input(text: &str) -> Value {
     json!([{"type":"text","text":text,"text_elements":[]}])
 }
@@ -114,16 +96,35 @@ impl<H: NativeHost> Run<'_, H> {
             self.tool_observed = true;
             self.host().ade_not_ready(AgentError::Incompatible);
         }
-        if completed && let Some(key) = item["id"].as_str() {
+        if completed
+            && v.get("id").is_none()
+            && let Some(key) = item["id"].as_str()
+        {
             let status = item["status"].as_str();
-            let exit = item["exitCode"].as_i64().unwrap_or(0);
-            if self.in_flight_direct_effects.remove(key) && status == Some("completed") && exit == 0
-            {
-                self.host().on_direct_effect_settled(key);
-            }
-            if matches!(status, Some("completed" | "failed")) {
-                self.host()
-                    .on_tool_result(key, status == Some("failed") || exit != 0)?;
+            let exit = item["exitCode"].as_i64();
+            if matches!(status, Some("completed" | "failed" | "declined")) {
+                let failed = status != Some("completed")
+                    || !item["error"].is_null()
+                    || exit.is_some_and(|n| n != 0);
+                if !failed
+                    && self.in_flight_direct_effects.contains(key)
+                    && !(item["type"] == "fileChange"
+                        || item["type"] == "commandExecution" && exit == Some(0))
+                {
+                    return Err(AgentError::InvalidFrame);
+                }
+                if self.in_flight_direct_effects.remove(key) {
+                    if failed {
+                        let detail = exit.map_or_else(
+                            || "Native action failed".to_owned(),
+                            |code| format!("Native command failed (exit_code={code})"),
+                        );
+                        self.host().on_failed_effect(key, &detail)?;
+                    } else {
+                        self.host().on_direct_effect_settled(key);
+                    }
+                }
+                self.host().on_tool_result(key, failed)?;
             }
         }
         Ok(())
@@ -150,23 +151,10 @@ impl<H: NativeHost> Run<'_, H> {
         self.send(json!({"method":"initialized","params":{}}))
             .await?;
         let binding = self.binding();
-        let mode = binding.mode();
-        let expected_approval = approval(binding);
-        let readonly = mode <= Mode::ControlledApproval;
-        let mut params = json!({
-            "cwd":binding.root, "approvalPolicy":expected_approval,
-            "sandbox":if readonly {"read-only"} else {"workspace-write"}
-        });
-        if !readonly {
-            params["config"]["sandbox_workspace_write"] = json!({
-                "exclude_tmpdir_env_var":true,"exclude_slash_tmp":true,"network_access":false
-            });
-        }
+        let readonly = !binding.codex_writable();
+        let mut params = binding.codex_thread_params();
         if let Some((path, _)) = &binding.ade {
             params["config"]["mcp_servers"] = json!({"ade":{"command":path,"args":[],"enabled":true,"default_tools_approval_mode":"approve","tool_timeout_sec":1800}});
-        }
-        if binding.workspace_bound {
-            params["approvalsReviewer"] = json!("user");
         }
         let method = if let Some(id) = resume {
             // Resume retains the pinned thread instructions. Only the safety envelope is renewed.
@@ -178,14 +166,13 @@ impl<H: NativeHost> Run<'_, H> {
                 .as_ref()
                 .and_then(|p| p.system_instructions.as_deref());
             if binding.workspace_bound {
-                let controlled = if mode == Mode::ControlledApproval {
-                    " Browse and read workspace files directly in the read-only sandbox. Submit edits through mcp__ade__apply_patch and commands through mcp__ade__run_shell for host approval."
-                } else {
-                    ""
-                };
+                let links: Vec<_> = binding.linked_roots.iter().map(|link| json!({
+                    "alias":link.alias, "root":link.root, "read_only":link.read_only || readonly
+                })).collect();
                 params["developerInstructions"] = json!(format!(
-                    "{}\nNever modify .hexagon/** metadata except through explicit host approval for a workspace skill.{controlled}",
-                    sys.unwrap_or_default()
+                    "{}\nRead linked_roots directly. Never write read_only roots. Use native apply_patch for edits. Never modify .hexagon/** metadata except through explicit host approval for a workspace skill. linked_roots={}",
+                    sys.unwrap_or_default(),
+                    json!(links)
                 ));
             } else if let Some(sys) = sys {
                 params["developerInstructions"] = json!(sys);
@@ -195,13 +182,17 @@ impl<H: NativeHost> Run<'_, H> {
         let rpc = self.request(method, params).await?;
         // Startup may race the thread response. Keep only the last ADE status.
         let mut startup = None;
-        let result = self.codex_response(rpc, Some(&mut startup)).await?;
+        let result = match self.codex_response(rpc, Some(&mut startup)).await {
+            Err(Denied) if self.binding().codex_approval() == "untrusted" => {
+                return Err(AgentError::Incompatible);
+            }
+            reply => reply?,
+        };
         let id = identifier(&result["thread"]["id"])?;
         if resume.is_some_and(|old| old != id) {
             return Err(Stale);
         }
-        self.binding()
-            .verify_codex_thread(&result, &expected_approval)?;
+        self.binding().verify_codex_thread(&result)?;
         self.id = id.into();
         if self.binding().ade.is_some() {
             tokio::time::timeout(Duration::from_millis(3000), self.await_ade(startup))
@@ -215,11 +206,9 @@ impl<H: NativeHost> Run<'_, H> {
     pub(super) async fn codex_turn(&mut self, turn: &mut NativeTurn) -> Result<()> {
         let mut params = json!({
             "threadId":self.id, "cwd":self.binding().root,"input":input(&turn.prompt),
-            "approvalPolicy":approval(self.binding()),"sandboxPolicy":self.binding().codex_sandbox()
+            "approvalPolicy":self.binding().codex_approval(),"sandboxPolicy":self.binding().codex_turn_sandbox(),
+            "approvalsReviewer":"user"
         });
-        if self.binding().workspace_bound {
-            params["approvalsReviewer"] = json!("user");
-        }
         turn.append_images(&mut params["input"], NativeProtocol::CodexAppServer, true)?;
         let rpc = self.request("turn/start", params).await?;
         let mut startup = None;
@@ -291,6 +280,13 @@ impl<H: NativeHost> Run<'_, H> {
                     self.send(json!({"id":id,"result":result})).await?;
                     continue;
                 }
+                if method == "item/permissions/requestApproval" {
+                    self.check()?;
+                    let permissions = self.read_permissions(&v, active)?;
+                    self.send(json!({"id":id,"result":{"permissions":permissions,"scope":"turn"}}))
+                        .await?;
+                    continue;
+                }
                 let is_cmd = match method {
                     "item/commandExecution/requestApproval" => true,
                     "item/fileChange/requestApproval" => false,
@@ -305,7 +301,10 @@ impl<H: NativeHost> Run<'_, H> {
                 let item = p["itemId"].as_str().and_then(|key| items.get(key).cloned());
                 let approved_risk = if let Some(item) = item {
                     let no_escalation = p["grantRoot"].is_null()
-                        && !has_additional_permissions(&p["additionalPermissions"])
+                        && self
+                            .binding()
+                            .scoped_reads(&p["additionalPermissions"])
+                            .is_some()
                         && p["networkApprovalContext"].is_null();
                     let type_ok = if is_cmd {
                         item["type"].as_str() == Some("commandExecution")
@@ -315,35 +314,38 @@ impl<H: NativeHost> Run<'_, H> {
                     };
                     let floor = if !is_cmd {
                         Risk::WorkspaceWrite
-                    } else if no_escalation && is_readonly_command_actions(p, &item) {
+                    } else if no_escalation && NativeBinding::readonly_actions(p, &item) {
                         Risk::ReadOnlyProbe
                     } else {
                         Risk::CommandExec
                     };
-                    if p["threadId"] == self.id && p["turnId"] == active && no_escalation && type_ok
+                    if p["threadId"] == self.id
+                        && p["turnId"] == active
+                        && no_escalation
+                        && type_ok
+                        && self.binding().codex_writable()
                     {
                         self.permit_with_risk(id, &json!({"item":item,"request":v}), floor)
                             .await?
                     } else {
+                        self.host()
+                            .on_acp_rejection(&AcpRejectionReason::PolicyDenied {
+                                reason: "Invalid scope, escalation or read-only mode",
+                            })?;
                         None
                     }
                 } else {
+                    self.host()
+                        .on_acp_rejection(&AcpRejectionReason::SchemaRejected {
+                            tool_name: "Missing Codex item".into(),
+                        })?;
                     None
                 };
-                if let Some(risk) = approved_risk
-                    && risk != Risk::ReadOnlyProbe
-                {
-                    let key = p["itemId"].as_str().filter(|s| !s.is_empty()).map_or_else(
-                        || format!("__untracked_codex_{}_{}", self.turn, self.seen.len()),
-                        str::to_owned,
-                    );
-                    self.in_flight_direct_effects.insert(key);
+                if approved_risk.is_some_and(|r| r != Risk::ReadOnlyProbe) {
+                    let key = identifier(&p["itemId"])?;
+                    self.in_flight_direct_effects.insert(key.to_owned());
                 }
-                let decision = if approved_risk.is_some() {
-                    "accept"
-                } else {
-                    "decline"
-                };
+                let decision = approved_risk.map_or("decline", |_| "accept");
                 self.send(json!({"id":id,"result":{"decision":decision}}))
                     .await?;
             } else if method == "item/started" {
@@ -372,7 +374,6 @@ impl<H: NativeHost> Run<'_, H> {
                     msg_boundary |= p["item"]["type"] == "agentMessage" && !self.text.is_empty();
                     if let Some(key) = p["item"]["id"].as_str() {
                         let _ = items.remove(key);
-                        self.in_flight_direct_effects.remove(key);
                     }
                 }
             } else if method == "item/agentMessage/delta" {

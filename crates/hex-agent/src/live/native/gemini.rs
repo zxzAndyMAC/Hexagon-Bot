@@ -65,26 +65,9 @@ use crate::wire::{Acp, Phase};
 use hex_core::{SessionPermissionMode, ToolRiskClass};
 use serde_json::json;
 
-pub(super) fn status_probe(cmd: &str) -> bool {
-    let args: Vec<_> = cmd.split_ascii_whitespace().collect();
-    matches!(
-        args.as_slice(),
-        ["git" | "/usr/bin/git", "status", "--short" | "-s"]
-            | ["git" | "/usr/bin/git", "-C", _, "status", "--short" | "-s"]
-    ) && cmd
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b" ./_-".contains(&b))
-}
-
 pub(super) fn configure(command: &mut Command, binding: &NativeBinding) -> Result<Option<Policy>> {
     if binding.protocol == NativeProtocol::GeminiAcp {
-        command.args([
-            "--acp",
-            "--approval-mode",
-            "default",
-            "--extensions",
-            "none",
-        ]);
+        command.args(session::engine_policy::GEMINI_ARGS);
         if !binding.workspace_bound {
             return Ok(Some(Policy::attach_in(
                 command,
@@ -94,7 +77,7 @@ pub(super) fn configure(command: &mut Command, binding: &NativeBinding) -> Resul
         }
     } else {
         command.arg("acp");
-        if binding.mode() == SessionPermissionMode::ReadOnlyPlan {
+        if binding.acp_sandbox() {
             command.arg("--sandbox");
         }
         command.args(["--log-file", "/dev/null"]);
@@ -146,18 +129,12 @@ fn v45_completed_nonzero_is_failure() {
     }
 }
 
-const MAX_ACP_CALLS: usize = 2048;
-
-#[derive(PartialEq)]
-enum AcpCall {
-    Pending,
-    Retired,
-}
+pub(super) const MAX_ACP_CALLS: usize = 2048;
 
 pub(super) struct PersistentAcp {
     pub(super) image: bool,
     wire: Acp,
-    used_calls: HashMap<String, AcpCall>,
+    used_calls: HashMap<String, bool>,
     prompt: Value,
     meta_append_supported: bool,
     resumed: bool,
@@ -170,7 +147,8 @@ fn acp_option<'a>(options: &'a [Value], kind: &str) -> Option<&'a str> {
         .filter_map(|o| acp_identifier(&o["optionId"]).ok());
     let id = ids.next()?;
     // An ID shared with any other option could select a persistent grant or denial.
-    (ids.next().is_none() && options.iter().filter(|o| o["optionId"] == id).count() == 1)
+    ((kind == "allow_once" || ids.next().is_none())
+        && options.iter().filter(|o| o["optionId"] == id).count() == 1)
         .then_some(id)
 }
 
@@ -187,67 +165,12 @@ pub(super) fn valid_mode_ack(result: &Value, mode: &str) -> bool {
 const NO_ARTIFACTS: &str = "Read only. Do not create files, including implementation_plan.md or other artifacts in $HOME, <appDataDir>/brain/ or outside the workspace. Present plans directly in your reply. Never link file:// paths outside the workspace.";
 impl NativeBinding {
     fn agy_plan(&self) -> bool {
-        self.workspace_bound
-            && self.protocol == NativeProtocol::AgyAcp
-            && self.mode() == SessionPermissionMode::ReadOnlyPlan
-    }
-
-    pub(super) fn acp_floor(&self, call: &Value) -> ToolRiskClass {
-        match call["kind"].as_str() {
-            Some("read" | "search") => ToolRiskClass::ReadOnlyProbe,
-            Some("edit" | "move") => ToolRiskClass::WorkspaceWrite,
-            Some("execute")
-                if [
-                    "command",
-                    "cmd",
-                    "CommandLine",
-                    "commandLine",
-                    "command_line",
-                ]
-                .iter()
-                .any(|k| call["rawInput"][*k].as_str().is_some_and(status_probe)) =>
-            {
-                ToolRiskClass::ReadOnlyProbe
-            }
-            Some("execute") => ToolRiskClass::CommandExec,
-            Some("delete") => ToolRiskClass::DestructiveMutation,
-            Some("other" | "mcp") if call["name"].as_str().is_some_and(|n| self.ade_control(n)) => {
-                ToolRiskClass::ReadOnlyProbe
-            }
-            _ => ToolRiskClass::ExternalSideEffect,
-        }
-    }
-    pub(super) fn acp_writable(&self, call: &Value, floor: ToolRiskClass) -> bool {
-        let locations = call["locations"].as_array().map_or(&[][..], Vec::as_slice);
-        if call["kind"] == "edit" {
-            let mut targets = [
-                "file_path",
-                "path",
-                "Path",
-                "FilePath",
-                "filePath",
-                "file",
-                "TargetFile",
-                "targetFile",
-                "target_file",
-                "absolutePath",
-                "absolute_path",
-                "AbsolutePath",
-                "directory",
-                "Directory",
-            ]
-            .iter()
-            .filter_map(|k| call["rawInput"].get(k))
-            .filter(|v| !v.is_null())
-            .chain(locations.iter().map(|l| &l["path"]))
-            .peekable();
-            (targets.peek().is_some() || self.may_mutate(floor, None))
-                && targets.all(|target| self.may_mutate(floor, target.as_str()))
-        } else {
-            self.may_mutate(floor, None)
-        }
+        self.protocol == NativeProtocol::AgyAcp && self.acp_sandbox()
     }
 }
+
+#[path = "acp_core.rs"]
+mod acp_core;
 
 impl<H: NativeHost> Run<'_, H> {
     async fn handshake_response(&mut self, id: u64) -> Result<Value> {
@@ -259,6 +182,11 @@ impl<H: NativeHost> Run<'_, H> {
             if v.get("method").is_none() {
                 if v["id"] != id {
                     return Err(Stale);
+                }
+                if self.binding().protocol == NativeProtocol::OpenCodeAcp
+                    && opencode_acp::inspect_auth_required(&v, self.guard()).is_some()
+                {
+                    return Err(Unavailable);
                 }
                 return Ok(v);
             }
@@ -293,7 +221,11 @@ impl<H: NativeHost> Run<'_, H> {
         if wire.session.as_deref() != resume {
             return Err(Stale);
         }
-        self.send(frame(init)?).await?;
+        let mut init = frame(init)?;
+        if self.binding().protocol == NativeProtocol::OpenCodeAcp {
+            opencode_acp::augment_initialize_for_opencode(&mut init)?;
+        }
+        self.send(init).await?;
         let result = self.handshake_response(1).await?;
         let image = result["result"]["agentCapabilities"]["promptCapabilities"]["image"] == true;
         let supports_meta_append =
@@ -334,8 +266,10 @@ impl<H: NativeHost> Run<'_, H> {
         }
         self.id = identifier(&json!(wire.session))?.to_owned();
         let r = &result["result"];
-        if self.binding().protocol == NativeProtocol::AgyAcp
-            && let Some(model) = acp_model
+        if matches!(
+            self.binding().protocol,
+            NativeProtocol::AgyAcp | NativeProtocol::OpenCodeAcp
+        ) && let Some(model) = acp_model
             && model != "default"
             && r.get("models").is_some()
             && r["models"]["currentModelId"] != model
@@ -345,7 +279,7 @@ impl<H: NativeHost> Run<'_, H> {
             self.check_setting(id, None).await?;
         }
         // Agy plan mode grants access to a private artifact directory outside the workspace.
-        let mode = "default";
+        let mode = self.binding().acp_mode();
         let needs_switch = r["modes"]["currentModeId"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -382,300 +316,6 @@ impl<H: NativeHost> Run<'_, H> {
         }
         Ok(())
     }
-    // RPC IDs identify requests. ACP updates correlate only by session and
-    // toolCallId, so a terminal ID must stay retired even on failure or reordering.
-    fn settle_acp_update(
-        &mut self,
-        v: &Value,
-        used: &mut HashMap<String, AcpCall>,
-    ) -> Result<bool> {
-        let p = &v["params"];
-        let update = &p["update"];
-        if v["jsonrpc"] != "2.0"
-            || v["method"] != "session/update"
-            || p["sessionId"] != self.id
-            || update["sessionUpdate"] != "tool_call_update"
-        {
-            return Ok(false);
-        }
-        let Some(status @ ("completed" | "failed" | "cancelled")) = update["status"].as_str()
-        else {
-            return Ok(false);
-        };
-        let Ok(cid) = acp_identifier(&update["toolCallId"]) else {
-            return Ok(false);
-        };
-        if used.len() >= MAX_ACP_CALLS && !used.contains_key(cid) {
-            return Err(Denied);
-        }
-        if used.insert(cid.to_owned(), AcpCall::Retired) == Some(AcpCall::Pending) {
-            let direct = self.in_flight_direct_effects.remove(cid);
-            let error = acp_failure(update, self.guard());
-            let completed = direct && status == "completed" && error.is_none();
-            if direct && let Some(summary) = &error {
-                self.host().on_failed_effect(cid, summary)?;
-            }
-            // As in Codex, settle the keyed write before the generic post hook consumes it.
-            if completed {
-                self.host().on_direct_effect_settled(cid);
-            }
-            if status != "cancelled" {
-                self.host().on_tool_result(cid, error.is_some())?;
-            }
-            return Ok(completed);
-        }
-        Ok(false)
-    }
-    async fn acp_permission(
-        &mut self,
-        v: &Value,
-        rejected_tool: &mut Option<AcpRejectionReason>,
-        used: &mut HashMap<String, AcpCall>,
-    ) -> Result<()> {
-        let p = &v["params"];
-        let call = &p["toolCall"];
-        let id = &v["id"];
-        let floor = self.binding().acp_floor(call);
-        let options = p["options"].as_array().map_or(&[][..], Vec::as_slice);
-        let location_only = (floor == ToolRiskClass::ReadOnlyProbe
-            || (call["kind"] == "edit"
-                && call["content"].as_array().is_some_and(|parts| {
-                    parts
-                        .iter()
-                        .any(|p| p["type"] == "diff" && p["newText"].is_string())
-                })))
-            && call["rawInput"].is_null()
-            && call["locations"].as_array().is_some_and(|locations| {
-                !locations.is_empty()
-                    && locations
-                        .iter()
-                        .all(|l| l["path"].as_str().is_some_and(|s| !s.is_empty()))
-            });
-        let writable = self.binding().acp_writable(call, floor);
-        *rejected_tool = None;
-        let selected = if p["sessionId"] == self.id
-            && let Ok(cid) = acp_identifier(&call["toolCallId"])
-            // Reusing a pending ID makes any later completion ambiguous.
-            && (used.len() < MAX_ACP_CALLS || used.contains_key(cid))
-            && used.insert(cid.to_owned(), AcpCall::Retired).is_none()
-            && (call["rawInput"].is_object() || location_only)
-            && writable
-            && let Some(allow) = acp_option(options, "allow_once")
-            && let Some(risk) = self.permit_checked(id,p,floor,rejected_tool).await?
-        {
-            used.insert(cid.to_owned(), AcpCall::Pending);
-            if risk != ToolRiskClass::ReadOnlyProbe {
-                self.in_flight_direct_effects.insert(cid.to_owned());
-            }
-            Some(allow)
-        } else if self.check().is_ok() {
-            self.host()
-                .on_acp_rejection(rejected_tool.get_or_insert_with(|| self.rejection(call)))?;
-            acp_option(options, "reject_once")
-        } else {
-            None
-        };
-        let outcome = match selected {
-            Some(option) => json!({"outcome":"selected","optionId":option}),
-            None => json!({"outcome":"cancelled"}),
-        };
-        self.send(json!({"jsonrpc":"2.0","id":id,"result":{"outcome":outcome}}))
-            .await
-    }
-
-    fn settle_rejected_acp(
-        &mut self,
-        wire: &mut Acp,
-        separate: &mut bool,
-        approved_effects_completed: u32,
-        reason: &AcpRejectionReason,
-    ) -> Result<()> {
-        // With committed receipts, an empty summary is more honest than a blanket rejection.
-        if approved_effects_completed == 0 && self.text.trim().is_empty() {
-            self.push_delta(&Value::String(reason.message()), separate)?;
-        }
-        wire.steer.expire_pending_into_settled();
-        self.steering.extend(wire.steer.drain_settled());
-        Ok(())
-    }
-
-    pub(super) async fn acp_turn(
-        &mut self,
-        turn: &mut NativeTurn,
-        state: &mut PersistentAcp,
-    ) -> Result<()> {
-        let wire = &mut state.wire;
-        // wire::Acp owns one prompt slot (id 3). Translate the external IDs so
-        // delayed replies can never complete another prompt on this process.
-        let id = if self.sequence == 0 {
-            3
-        } else {
-            wire.steer.reserve_id()?
-        };
-        self.sequence = id;
-        let mut prompt = state.prompt.clone();
-        prompt["id"] = json!(id);
-        let text = if !state.resumed
-            && !state.meta_append_supported
-            && self.turn == 1
-            && let Some(payload) = &self.prompt_payload
-            && payload.system_instructions.is_some()
-        {
-            payload.format_turn1_fallback(&turn.prompt)
-        } else {
-            turn.prompt.clone()
-        };
-        prompt["params"]["prompt"][0]["text"] =
-            if self.binding().agy_plan() && (!state.meta_append_supported || state.resumed) {
-                json!(format!("{NO_ARTIFACTS}\n{text}"))
-            } else {
-                json!(text)
-            };
-        turn.append_images(
-            &mut prompt["params"]["prompt"],
-            self.binding().protocol,
-            state.image,
-        )?;
-        self.send(prompt).await?;
-        let mut harness = crate::harness::Harness::default();
-        let mut listen = wire.steer.capability() == SteerCapability::OverlappingPrompt;
-        let mut deadline = None;
-        let mut separate = false;
-        let mut rejected_tool = None;
-        let mut approved_effects_completed = 0u32;
-        loop {
-            let mut v = tokio::select! {
-                biased;
-                () = async {
-                    if let Some(t) = deadline {
-                        tokio::time::sleep_until(t).await;
-                    }
-                }, if deadline.is_some() => {
-                    wire.steer.expire_pending_into_settled();
-                    self.steering.extend(wire.steer.drain_settled());
-                    deadline = None;
-                    continue;
-                }
-                next = turn.steer.recv(), if listen && !wire.steer.has_pending() => {
-                    let Some(s) = next else {
-                        listen = false;
-                        continue;
-                    };
-                    if self.steering.len() >= 64 || s.steer_id.len() > 256 || s.text.len() > 65536 {
-                        return Err(Denied);
-                    }
-                    let out = wire.steer.start_steer(&self.id, s.steer_id, &s.text, self.guard())?;
-                    self.send(frame(out)?).await?;
-                    deadline = Some(tokio::time::Instant::now() + Duration::from_millis(ACP_STEER_GRACE_MS));
-                    continue;
-                }
-                incoming = self.pipe.read() => incoming?,
-            };
-            if v["jsonrpc"] != "2.0" {
-                return Err(AgentError::Incompatible);
-            }
-            self.tool_observed |= v["method"] == "session/request_permission"
-                || matches!(
-                    v["params"]["update"]["sessionUpdate"].as_str(),
-                    Some("tool_call" | "tool_call_update")
-                );
-            if self.settle_acp_update(&v, &mut state.used_calls)? {
-                approved_effects_completed += 1;
-            }
-            if let Err(err) = self.check() {
-                if self.binding_ok().is_ok() {
-                    for _ in 0..64 {
-                        let Ok(Ok(rem)) =
-                            tokio::time::timeout(Duration::from_millis(50), self.pipe.read()).await
-                        else {
-                            break;
-                        };
-                        self.settle_acp_update(&rem, &mut state.used_calls)?;
-                    }
-                }
-                return Err(err);
-            }
-            if v["method"] == "session/request_permission" && v.get("id").is_some() {
-                if !self.text.is_empty() {
-                    separate = true;
-                }
-                self.acp_permission(&v, &mut rejected_tool, &mut state.used_calls)
-                    .await?;
-                continue;
-            }
-            if v["method"] == "session/update" {
-                let update_kind = v["params"]["update"]["sessionUpdate"].as_str();
-                if update_kind != Some("agent_message_chunk") && !self.text.is_empty() {
-                    separate = true;
-                }
-            }
-            if v.get("method").is_none() {
-                if v["id"] == id {
-                    if v.get("error").is_some() && rejected_tool.is_some() && self.check().is_ok() {
-                        return self.settle_rejected_acp(
-                            wire,
-                            &mut separate,
-                            approved_effects_completed,
-                            rejected_tool.as_ref().ok_or(Denied)?,
-                        );
-                    }
-                    v["id"] = json!(3);
-                } else if wire.steer.handle_response(&v) {
-                    self.steering.extend(wire.steer.drain_settled());
-                    if !wire.steer.has_pending() {
-                        deadline = None;
-                    }
-                    continue;
-                } else {
-                    return Err(Stale);
-                }
-            }
-            let (events, next) = wire.receive(&v, "", &mut harness, self.guard())?;
-            if let Some(out) = next {
-                self.send(frame(out)?).await?;
-            }
-            for event in events {
-                match event {
-                    Payload::Delta(_, text) => {
-                        self.push_delta(&Value::String(text), &mut separate)?;
-                    }
-                    Payload::Terminal(Stop::Completed) => {
-                        if self.text.trim().is_empty()
-                            && rejected_tool.is_some()
-                            && self.check().is_ok()
-                        {
-                            return self.settle_rejected_acp(
-                                wire,
-                                &mut separate,
-                                approved_effects_completed,
-                                rejected_tool.as_ref().ok_or(Denied)?,
-                            );
-                        }
-                        self.steering.extend(wire.steer.drain_settled());
-                        return Ok(());
-                    }
-                    Payload::Terminal(Stop::Truncated) if !self.text.is_empty() => {
-                        wire.steer.expire_pending_into_settled();
-                        self.steering.extend(wire.steer.drain_settled());
-                        return Ok(());
-                    }
-                    Payload::Terminal(Stop::Cancelled | Stop::Refused)
-                        if rejected_tool.is_some() && self.check().is_ok() =>
-                    {
-                        return self.settle_rejected_acp(
-                            wire,
-                            &mut separate,
-                            approved_effects_completed,
-                            rejected_tool.as_ref().ok_or(Denied)?,
-                        );
-                    }
-                    Payload::Terminal(Stop::Failed(signal)) => return self.failed_signal(&signal),
-                    Payload::Terminal(_) => return Err(Denied),
-                    _ => {}
-                }
-            }
-        }
-    }
 }
 
 #[test]
@@ -698,4 +338,13 @@ fn d84_reject_once_requires_a_unique_unambiguous_option() {
         assert_eq!(acp_option(&options, "reject_once"), None);
     }
     assert_eq!(acp_option(&[always, reject], "reject_once"), Some("no"));
+}
+
+#[test]
+fn inv_perm_06_select_first_unique_once() {
+    let options = [
+        json!({"kind":"allow_once","optionId":"once:first"}),
+        json!({"kind":"allow_once","optionId":"once:second"}),
+    ];
+    assert_eq!(acp_option(&options, "allow_once"), Some("once:first"));
 }

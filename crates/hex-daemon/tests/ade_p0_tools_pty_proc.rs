@@ -710,7 +710,7 @@ python  99999 user   23u  IPv4 0x1236      0t0  TCP 127.0.0.1:5173 (LISTEN)
     let scanner = Arc::new(PortScanner::new(runner.clone(), Duration::from_secs(2)));
     let sid = SessionId::new("sess-sf-1");
     let owned = Arc::new(vec![OwnedProcessIdentity {
-        proc_id: ManagedProcessId::new("proc-sf-1"),
+        proc_id: Some(ManagedProcessId::new("proc-sf-1")),
         run_ref_id: "run-sf-1".to_owned(),
         pid: 42421,
         pgid: 42421,

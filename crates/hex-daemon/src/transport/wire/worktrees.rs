@@ -11,6 +11,22 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+pub(super) fn check_branch(name: &str) -> Result<()> {
+    core::validate_git_branch_name(name).map_err(|_| Error::Invalid)?;
+    hex_core::SecretRedactor::new()
+        .inspect(name)
+        .map_err(|_| Error::Rpc(ErrorCode::SecretRedactionBlocked))
+}
+
+pub(super) fn branch_error(err: Error) -> Error {
+    match err {
+        Error::Rpc(ErrorCode::NotFound) => {
+            Error::Public(ErrorCode::NotFound, "Target branch does not exist.")
+        }
+        other => other,
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Trees {
     pools: Mutex<HashMap<WorkspaceScopeId, crate::p2::worktree_pool::WorktreePool>>,
@@ -42,7 +58,7 @@ impl Tree {
     fn summary(&self, git: &Worktrees<'_>) -> Result<WorktreeSummary> {
         let spec = self.checkout.spec();
         let (head, branch_name, active_turn_count) = git.inspect(&self.checkout)?;
-        clean(&branch_name)?;
+        check_branch(&branch_name)?;
         let kind = match spec.kind() {
             core::CheckoutKind::ManagedWorktree => CheckoutKind::ManagedWorktree,
             core::CheckoutKind::SharedCheckout => CheckoutKind::SharedCheckout,
@@ -146,7 +162,7 @@ impl Kernel {
                 .cache_tree(*checkout, owner, account_scope)?
                 .summary(git),
             ManagedChild::Metadata { id, head, branch } => {
-                clean(&branch)?;
+                check_branch(&branch)?;
                 Ok(WorktreeSummary {
                     worktree_id: id.into(),
                     workspace_scope_id: owner.scope.clone().ok_or(Error::Denied)?,
@@ -207,7 +223,7 @@ impl Kernel {
                 base_ref,
                 account_scope,
             } => {
-                clean(&branch_name)?;
+                check_branch(&branch_name)?;
                 if let Some(a) = &account_scope {
                     clean(&a.host)?;
                     clean(&a.account_id)?;
@@ -258,12 +274,13 @@ impl Kernel {
                 worktree_id,
                 branch_name,
             } => {
-                clean(&branch_name)?;
+                check_branch(&branch_name)?;
                 let tree = self.access(s, &worktree_id)?;
                 {
                     let phase = tree.quiescing.try_lock().map_err(|_| Error::Stale)?;
                     require(phase.is_none())?;
-                    git.switch(&tree.checkout, &branch_name)?;
+                    git.switch(&tree.checkout, &branch_name)
+                        .map_err(branch_error)?;
                 }
                 Ok(A::WorktreeSwitched {
                     worktree: tree.summary(&git)?,
@@ -956,4 +973,18 @@ impl Kernel {
             _ => Err(Error::Invalid),
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn inv_v47_tail_10_branch_validation() {
+    assert!(check_branch("qa46-not-present").is_ok());
+    assert!(matches!(
+        check_branch("sk-abcdefghijklmnopqrstuvwxyz0123456789"),
+        Err(Error::Rpc(ErrorCode::SecretRedactionBlocked))
+    ));
+    assert!(matches!(
+        branch_error(Error::Rpc(ErrorCode::NotFound)),
+        Error::Public(ErrorCode::NotFound, "Target branch does not exist.")
+    ));
 }

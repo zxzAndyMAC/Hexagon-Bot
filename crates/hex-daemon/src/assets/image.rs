@@ -341,3 +341,49 @@ impl Decoded {
         Err(Error::Invalid)
     }
 }
+
+impl Sips {
+    pub(crate) fn edit_png(
+        png: &[u8],
+        edit: impl FnOnce(&mut [u8], u32, u32) -> Result<()>,
+    ) -> Result<Vec<u8>> {
+        const CAP: u64 = 5 * 1024 * 1024;
+        let (w, h) = dimensions(png)?;
+        if png.len() as u64 > CAP || w == 0 || h == 0 || w.saturating_mul(h) > 4_000_000 {
+            return Err(Error::Invalid);
+        }
+        let img = Decoded::open(png, AttachmentPurpose::ComposerAttachment)?;
+        if (img.width, img.height) != (w, h) {
+            return Err(Error::Invalid);
+        }
+        img.run(&["-s", "format", "bmp", "decoded.png", "-o", "canvas.bmp"])?;
+        let mut bmp = Vec::new();
+        img.output("canvas.bmp")?
+            .take(16_004_097)
+            .read_to_end(&mut bmp)?;
+        edit(&mut bmp, w, h)?;
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(O_NOFOLLOW)
+            .open(img.dir.path().join("marked.bmp"))?
+            .write_all(&bmp)?;
+        img.run(&["-s", "format", "png", "marked.bmp", "-o", "marked.png"])?;
+        let output = img.png("marked.png", CAP)?;
+        if dimensions(&output)? != (w, h) {
+            return Err(Error::Invalid);
+        }
+        Ok(output)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_frame() -> Result<String> {
+        let pixel = super::chunks::decode_base64(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+        )?;
+        let img = Decoded::open(&pixel, AttachmentPurpose::ComposerAttachment)?;
+        img.run(&["-z", "1200", "1600", "decoded.png", "-o", "page.png"])?;
+        super::chunks::base64(&img.png("page.png", 5 * 1024 * 1024)?)
+    }
+}

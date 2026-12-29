@@ -1831,22 +1831,22 @@ fn r2_p0_1_trial_boot_handoff_commits_and_mid_trial_crash_rolls_back() -> TestRe
     // (a) Happy-path new binary booting with TrialPrepared { handoff_pending: true } commits!
     let tmp_ok = tempfile::tempdir()?;
     let run_ok = tmp_ok.path().join("run");
-    prepare_handoff_restart_on_disk(&run_ok, &[0x61u8; 32], "0.1.0", "2.0.0")?;
+    prepare_handoff_restart_on_disk(&run_ok, &[0x61u8; 32], "4.7.0", "5.0.0")?;
     let pre_state: Value = serde_json::from_slice(&fs::read(run_ok.join("upgrade-state.json"))?)?;
     assert_eq!(pre_state["phase"], "TrialPrepared");
-    assert_eq!(pre_state["candidate_ver"], "2.0.0");
+    assert_eq!(pre_state["candidate_ver"], "5.0.0");
     assert_eq!(pre_state["handoff_pending"], true);
     let snap_count_before = fs::read_dir(tmp_ok.path().join("snapshots"))?.count();
     assert_eq!(snap_count_before, 1);
 
     let store_new =
-        hex_daemon::upgrade::open_for_version(&run_ok, &hex_daemon::upgrade::System, "2.0.0")?;
+        hex_daemon::upgrade::open_for_version(&run_ok, &hex_daemon::upgrade::System, "5.0.0")?;
     let post_state: Value = serde_json::from_slice(&fs::read(run_ok.join("upgrade-state.json"))?)?;
     assert_eq!(
         post_state["phase"], "Committed",
         "matching candidate version must commit instead of rolling back"
     );
-    assert_eq!(post_state["active_ver"], "2.0.0");
+    assert_eq!(post_state["active_ver"], "5.0.0");
     let snap_count_after = fs::read_dir(tmp_ok.path().join("snapshots"))?.count();
     assert_eq!(
         snap_count_after, 1,
@@ -1882,14 +1882,14 @@ fn r2_p0_1_trial_boot_handoff_commits_and_mid_trial_crash_rolls_back() -> TestRe
 
     let tmp_crash = tempfile::tempdir()?;
     let run_crash = tmp_crash.path().join("run");
-    prepare_handoff_restart_on_disk(&run_crash, &[0x62u8; 32], "0.1.0", "2.1.0")?;
+    prepare_handoff_restart_on_disk(&run_crash, &[0x62u8; 32], "4.7.0", "5.1.0")?;
     let saw_flipped = Arc::new(AtomicBool::new(false));
     let obs = CrashAtMigrated {
         run_dir: run_crash.clone(),
         saw_flipped_false: saw_flipped.clone(),
     };
     let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        hex_daemon::upgrade::open_for_version(&run_crash, &obs, "2.1.0")
+        hex_daemon::upgrade::open_for_version(&run_crash, &obs, "5.1.0")
     }));
     assert!(crashed.is_err(), "observer must trigger mid-trial crash");
     assert!(
@@ -1902,9 +1902,9 @@ fn r2_p0_1_trial_boot_handoff_commits_and_mid_trial_crash_rolls_back() -> TestRe
     assert_eq!(mid_state["phase"], "TrialPrepared");
     assert!(!mid_state["handoff_pending"].as_bool().unwrap_or(false));
 
-    // Next boot of 2.1.0 sees handoff_pending == false -> automatically restores & writes RolledBack!
+    // Next boot of 5.1.0 sees handoff_pending == false -> automatically restores & writes RolledBack!
     let next_boot =
-        hex_daemon::upgrade::open_for_version(&run_crash, &hex_daemon::upgrade::System, "2.1.0");
+        hex_daemon::upgrade::open_for_version(&run_crash, &hex_daemon::upgrade::System, "5.1.0");
     assert!(
         matches!(next_boot, Err(hex_daemon::Error::Stopped)),
         "post-crash boot must restore and return Error::Stopped"
@@ -1912,19 +1912,19 @@ fn r2_p0_1_trial_boot_handoff_commits_and_mid_trial_crash_rolls_back() -> TestRe
     let rb_state: Value = serde_json::from_slice(&fs::read(run_crash.join("upgrade-state.json"))?)?;
     assert_eq!(rb_state["phase"], "Idle");
     assert_eq!(rb_state["last_outcome"]["outcome"], "RolledBack");
-    assert_eq!(rb_state["last_outcome"]["failed_target_ver"], "2.1.0");
+    assert_eq!(rb_state["last_outcome"]["failed_target_ver"], "5.1.0");
 
-    // (c) Old binary version booting with TrialPrepared { candidate_ver: "2.2.0", handoff_pending: true }
+    // (c) Old binary version booting with TrialPrepared { candidate_ver: "5.2.0", handoff_pending: true }
     //     mismatches candidate_ver -> restores & returns Error::Stopped!
     let tmp_old = tempfile::tempdir()?;
     let run_old = tmp_old.path().join("run");
-    prepare_handoff_restart_on_disk(&run_old, &[0x63u8; 32], "0.1.0", "2.2.0")?;
+    prepare_handoff_restart_on_disk(&run_old, &[0x63u8; 32], "4.7.0", "5.2.0")?;
     let old_boot =
-        hex_daemon::upgrade::open_for_version(&run_old, &hex_daemon::upgrade::System, "0.1.0");
+        hex_daemon::upgrade::open_for_version(&run_old, &hex_daemon::upgrade::System, "4.7.0");
     assert!(matches!(old_boot, Err(hex_daemon::Error::Stopped)));
     let old_rb: Value = serde_json::from_slice(&fs::read(run_old.join("upgrade-state.json"))?)?;
     assert_eq!(old_rb["last_outcome"]["outcome"], "RolledBack");
-    assert_eq!(old_rb["last_outcome"]["failed_target_ver"], "2.2.0");
+    assert_eq!(old_rb["last_outcome"]["failed_target_ver"], "5.2.0");
     Ok(())
 }
 

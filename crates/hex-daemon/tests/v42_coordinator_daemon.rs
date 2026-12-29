@@ -1630,18 +1630,17 @@ for line in sys.stdin:
     if method=="initialize":send(id=v["id"],result=dict(userAgent="fixture"))
     elif method=="thread/start":
         p=v["params"]
-        writable=p["sandbox"]=="workspace-write"
-        config=p.get("config",{})
-        policy=dict(type="readOnly",networkAccess=False)
-        if writable:
-            sw=config["sandbox_workspace_write"]
-            assert sw["network_access"] is False
-            policy.update(type="workspaceWrite",excludeTmpdirEnvVar=sw["exclude_tmpdir_env_var"],excludeSlashTmp=sw["exclude_slash_tmp"],writableRoots=[os.getcwd().replace("/private/tmp/","/tmp/")])
+        assert p["sandbox"]=="workspace-write" and p["approvalPolicy"]=="untrusted"
+        sw=p["config"]["sandbox_workspace_write"]
+        assert sw["network_access"] is False and sw["writable_roots"]==[os.getcwd()]
+        assert sw["exclude_tmpdir_env_var"] is True and sw["exclude_slash_tmp"] is True
+        policy=dict(type="workspaceWrite",networkAccess=False,excludeTmpdirEnvVar=True,excludeSlashTmp=True,writableRoots=[])
         assert p["approvalsReviewer"]=="user"
         send(method="mcpServer/startupStatus/updated",params=dict(name="ade",status="ready"))
-        send(id=v["id"],result=dict(thread=dict(id="bound"),approvalsReviewer="user",sandbox=policy,approvalPolicy=p["approvalPolicy"],cwd=os.getcwd()))
+        send(id=v["id"],result=dict(thread=dict(id="bound"),approvalsReviewer="user",sandbox=policy,approvalPolicy="untrusted",cwd=os.getcwd().replace("/private/tmp/","/tmp/")))
     elif method=="turn/start":
         p=v["params"]
+        assert p["approvalPolicy"]=="untrusted" and p["approvalsReviewer"]=="user" and p["sandboxPolicy"]==policy
         assert "additionalContext" not in p
         text=p["input"][0]["text"]
         assert '<untrusted_context label="attached_file:SKILL.md">' in text and 'd'*204 in text

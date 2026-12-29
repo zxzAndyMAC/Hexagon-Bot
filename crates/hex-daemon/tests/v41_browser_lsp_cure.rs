@@ -278,7 +278,10 @@ fn real_chrome_pipe_wire_loopback_and_cleanup() -> Test {
     assert!(page.hits.load(Ordering::Acquire) > 0);
     retired(public);
     let dev = isolated(&home)?;
-    assert!(rpc(c, "command", open.clone()).is_err());
+    let attached = rpc(c, "command", open.clone())?;
+    assert_eq!(attached["session_id"], sid);
+    assert_eq!(attached["state"], "ready");
+    assert_eq!(isolated(&home)?, dev);
     let status = rpc(
         c,
         "query",

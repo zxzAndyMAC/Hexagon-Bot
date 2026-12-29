@@ -85,7 +85,7 @@ pub(in crate::transport) struct Browser {
     // Registration/commit is serialized with cancellation. Never wait for
     // verification, a CDP command or a cleanup receipt under this lock.
     launch: Arc<Launch>,
-    slot: Mutex<Slot>,
+    slot: SlotLock,
     // Isolated dev-egress session pool (separate from legacy public browser).
     pub(super) dev_sessions: DevSessions,
     // The UI concurrently reads status-driven chunks, summary and diagnostics.
@@ -323,6 +323,51 @@ impl Drop for Verifying {
 }
 
 #[derive(Default)]
+struct SlotLock {
+    inner: Mutex<Slot>,
+    queue: Mutex<()>,
+    available: Condvar,
+}
+
+// Field order releases the slot before signalling waiters.
+struct SlotGuard<'a> {
+    guard: std::sync::MutexGuard<'a, Slot>,
+    _wake: WakeSlot<'a>,
+}
+struct WakeSlot<'a>(&'a SlotLock);
+impl Drop for WakeSlot<'_> {
+    fn drop(&mut self) {
+        let _guard = self.0.queue.lock().unwrap_or_else(|p| p.into_inner());
+        self.0.available.notify_all();
+    }
+}
+impl std::ops::Deref for SlotGuard<'_> {
+    type Target = Slot;
+    fn deref(&self) -> &Slot {
+        &self.guard
+    }
+}
+impl std::ops::DerefMut for SlotGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Slot {
+        &mut self.guard
+    }
+}
+impl SlotLock {
+    fn lock(&self) -> Result<SlotGuard<'_>> {
+        Ok(SlotGuard {
+            guard: self.inner.lock().map_err(|_| Error::Stopped)?,
+            _wake: WakeSlot(self),
+        })
+    }
+    fn try_lock(&self) -> Result<SlotGuard<'_>> {
+        Ok(SlotGuard {
+            guard: self.inner.try_lock().map_err(|_| Error::Stale)?,
+            _wake: WakeSlot(self),
+        })
+    }
+}
+
+#[derive(Default)]
 struct Slot {
     root: Option<std::path::PathBuf>,
     verification: Option<std::thread::JoinHandle<Option<br::BrowserDriver>>>,
@@ -331,6 +376,23 @@ struct Slot {
     quarantined: bool,
 }
 impl Slot {
+    fn reconcile_quarantine(&mut self) -> Result<()> {
+        if self.quarantined {
+            if !self
+                .driver
+                .as_ref()
+                .is_some_and(|driver| driver.wait_for_cleanup().is_ok())
+            {
+                return Err(Error::Public(
+                    ErrorCode::BrowserUnavailable,
+                    "Previous browser process cleanup is still in progress; retry shortly.",
+                ));
+            }
+            self.quarantined = false;
+        }
+        Ok(())
+    }
+
     // Called only by the generation that owned (and returned from)
     // driver.open, or the single live owner. A cancelled pre-verification
     // attempt has no worker to drain and retains its verifier for reuse.
@@ -466,9 +528,32 @@ impl Browser {
         );
         Ok(())
     }
-    fn command_slot(&self) -> Result<std::sync::MutexGuard<'_, Slot>> {
-        let _reads = self.readers.lock().map_err(|_| Error::Stopped)?;
-        self.slot.try_lock().map_err(|_| Error::Stale)
+    fn command_slot(&self) -> Result<SlotGuard<'_>> {
+        let end = Instant::now() + Duration::from_millis(300);
+        let mut wait = self.slot.queue.lock().map_err(|_| Error::Stopped)?;
+        loop {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(Error::Stale);
+            }
+            match self.slot.inner.try_lock() {
+                Ok(slot) => {
+                    return Ok(SlotGuard {
+                        guard: slot,
+                        _wake: WakeSlot(&self.slot),
+                    });
+                }
+                Err(std::sync::TryLockError::Poisoned(_)) => return Err(Error::Stopped),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    wait = self
+                        .slot
+                        .available
+                        .wait_timeout(wait, left)
+                        .map_err(|_| Error::Stopped)?
+                        .0;
+                }
+            }
+        }
     }
     fn publish_cleanup(&self, owner: &Owner, cleanup: Cleanup) -> Result<()> {
         let state = if cleanup == Cleanup::Confirmed {
@@ -650,14 +735,30 @@ impl Kernel {
         s: &Session,
         id: &SessionId,
     ) -> Result<Option<VisualDelivery>> {
-        let browser = &self.resources.browser;
-        let sessions = browser.dev_sessions.lock().map_err(|_| Error::Stopped)?;
-        let Some(active) = sessions.get(id) else {
+        self.resources
+            .browser
+            .pending_visual(id, || self.browser_owner(s, id))
+    }
+}
+
+impl Browser {
+    fn pending_visual(
+        &self,
+        id: &SessionId,
+        owner_now: impl Fn() -> Result<Owner>,
+    ) -> Result<Option<VisualDelivery>> {
+        let slot = self.slot.lock()?;
+        let sessions = self.dev_sessions.lock().map_err(|_| Error::Stopped)?;
+        let Some(active) = sessions
+            .get(id)
+            .or(slot.active.as_ref().filter(|a| &a.id == id))
+        else {
             return Ok(None);
         };
         let Some(delivery) = &active.visual.pending else {
             return Ok(None);
         };
+        require(&active.id == id && active.owner == owner_now()?)?;
         let mut pending = delivery.try_lock().map_err(|_| Error::Stale)?;
         let Some((shot, _)) = pending.as_ref() else {
             return Ok(None);
@@ -672,10 +773,13 @@ impl Kernel {
         let (owner, ticket) = (active.owner.clone(), delivery.clone());
         drop(pending);
         drop(sessions);
-        require(owner == self.browser_owner(s, id)?)?;
+        drop(slot);
+        require(owner == owner_now()?)?;
         Ok(Some(ticket))
     }
+}
 
+impl Kernel {
     pub(super) fn browser_status(
         &self,
         s: &Session,
@@ -829,24 +933,69 @@ impl Kernel {
         let mut state = launch.state.lock().map_err(|_| Error::Stopped)?;
         require(!state.stopping && state.opening.is_none())?;
         let mut shared = browser.command_slot()?;
-        require(
-            shared.active.is_none()
-                && !shared.quarantined
-                && browser
-                    .dev_sessions
-                    .lock()
-                    .map_err(|_| Error::Stopped)?
-                    .is_empty(),
-        )?;
         check_viewport(requested)?;
+        require(self.browser_owner(s, &id)? == owner)?;
+        shared.reconcile_quarantine()?;
+        let mut sessions = browser.dev_sessions.lock().map_err(|_| Error::Stopped)?;
+        require(self.browser_owner(s, &id)? == owner)?;
+        let conflict = || {
+            Error::Public(
+                ErrorCode::Conflict,
+                "Built-in browser is currently in use by another session.",
+            )
+        };
+        if let Some(active) = sessions.get(&id).or(shared.active.as_ref())
+            && active.id == id
+            && active.owner == owner
+            && active.engine.check_ready(&core(&id)?).is_ok()
+        {
+            self.store
+                .claim_browser_request(self.epoch, &id, request, "open_requested")?;
+            browser.publish(
+                &owner,
+                State::Ready,
+                active.summary(),
+                active.engine.is_screencast_active(),
+                None,
+                None,
+            )?;
+            self.changes.notify();
+            return Ok(A::BrowserSessionOpened {
+                session_id: id,
+                state: State::Ready,
+                viewport: active.viewport,
+            });
+        }
+        if sessions.values().any(|a| {
+            a.owner.app != owner.app
+                || (a.human_origin.is_none() && (a.id != id || a.owner != owner))
+        }) || shared
+            .active
+            .as_ref()
+            .is_some_and(|a| a.owner.app != owner.app)
+        {
+            return Err(conflict());
+        }
         let (mut resize, delivery) =
             self.store
                 .prepare_browser_open(self.epoch, &id, request, requested, || {
+                    require(self.browser_owner(s, &id)? == owner)?;
+                    for (_, entry) in sessions.drain() {
+                        if browser.retire_dev(entry) != Cleanup::Confirmed {
+                            shared.quarantined = true;
+                            return Err(Error::OutcomeUnknown);
+                        }
+                    }
+                    if shared.active.is_some() && browser.close(&mut shared)? != Cleanup::Confirmed
+                    {
+                        return Err(Error::OutcomeUnknown);
+                    }
                     let token = cancel.clone();
                     let delivery = Delivery::arm(move || token.cancel())?;
                     browser.publish(&owner, State::Opening, None, false, None, None)?;
                     Ok(delivery)
                 })?;
+        drop(sessions);
         state.opening = Some(Opening {
             generation,
             owner: owner.clone(),
@@ -966,6 +1115,7 @@ impl Kernel {
                 browser.cancel_opening(state, deadline)?
             } else {
                 let mut slot = browser.command_slot()?;
+                require(self.browser_owner(s, &id)? == owner)?;
                 drop(state);
                 let mut sessions = browser.dev_sessions.lock().map_err(|_| Error::Stopped)?;
                 let a = sessions
@@ -995,6 +1145,7 @@ impl Kernel {
         }
         let mut slot = browser.command_slot()?;
         let mut sessions = browser.dev_sessions.lock().map_err(|_| Error::Stopped)?;
+        require(self.browser_owner(s, &id)? == owner)?;
         let a = sessions
             .get(&id)
             .or(slot.active.as_ref())
@@ -1013,6 +1164,20 @@ impl Kernel {
             check_viewport(*viewport)?;
         }
         a.engine.check_ready(&core(&id)?).map_err(map)?;
+        if let C::NavigateBrowser {
+            action: BrowserNavigationAction::Navigate { url },
+            ..
+        } = &c
+            && url
+                .trim_start()
+                .get(..7)
+                .is_some_and(|s| s.eq_ignore_ascii_case("file://"))
+        {
+            return Err(Error::Public(
+                ErrorCode::ValidationFailed,
+                "file:// URLs are blocked in the built-in browser for security; serve the page over http://127.0.0.1:<port>.",
+            ));
+        }
         if let C::NavigateBrowser {
             action: BrowserNavigationAction::Navigate { url },
             ..
@@ -1532,7 +1697,32 @@ impl Kernel {
                     .slot
                     .lock()
                     .map_err(|_| Error::Stopped)?;
-                require(!slot.quarantined && slot.active.is_none())?;
+                slot.reconcile_quarantine()?;
+                let app = self
+                    .gate
+                    .application(self.resources.principal.get().ok_or(Error::Denied)?)?;
+                if self
+                    .resources
+                    .browser
+                    .dev_sessions
+                    .lock()
+                    .map_err(|_| Error::Stopped)?
+                    .values()
+                    .any(|a| a.id != *session_id && a.human_origin.is_none())
+                {
+                    return Err(Error::Public(
+                        ErrorCode::Conflict,
+                        "Built-in browser is currently in use by another session.",
+                    ));
+                }
+                if slot.active.as_ref().is_some_and(|a| a.owner.app != app) {
+                    return Err(Error::Denied);
+                }
+                if slot.active.is_some()
+                    && self.resources.browser.close(&mut slot)? != Cleanup::Confirmed
+                {
+                    return Err(Error::OutcomeUnknown);
+                }
                 slot.driver(&self.host.dev_browser_control_ports)?
             };
             driver
@@ -2167,4 +2357,93 @@ fn inv_v46_static_page_resume_publishes_without_damage() -> Result<()> {
     }
     assert!(started.elapsed() < Duration::from_millis(200));
     Ok(())
+}
+
+#[test]
+fn inv_v46_sec4b_command_wait_is_bounded() -> Result<()> {
+    let browser = Browser::default();
+    let held = browser.command_slot()?;
+    let start = Instant::now();
+    assert!(matches!(browser.command_slot(), Err(Error::Stale)));
+    assert!((Duration::from_millis(285)..Duration::from_millis(450)).contains(&start.elapsed()));
+    drop(held);
+    std::thread::scope(|scope| {
+        let held = browser.command_slot()?;
+        let next = scope.spawn(|| browser.command_slot().map(drop));
+        std::thread::sleep(Duration::from_millis(20));
+        drop(held);
+        next.join().map_err(|_| Error::Stopped)?
+    })
+}
+
+#[cfg(test)]
+pub(super) fn check_visual_sources(
+    id: SessionId,
+    engine: br::BrowserSession,
+    visual: p2::visual_workspace::Visual,
+) -> Result<(br::BrowserSession, p2::visual_workspace::Visual)> {
+    let browser = Browser::default();
+    let owner = Owner {
+        app: Uuid::now_v7(),
+        session: Some(id.clone()),
+        scope: None,
+        generation: None,
+    };
+    let wrong = Owner {
+        app: Uuid::now_v7(),
+        ..owner.clone()
+    };
+    let ticket = visual.pending.clone().ok_or(Error::Invalid)?;
+    let mut entry = Active {
+        owner: owner.clone(),
+        id: id.clone(),
+        engine,
+        visual,
+        viewport: BrowserViewport::default(),
+        human_origin: None,
+    };
+    for dev in [true, false] {
+        if dev {
+            browser
+                .dev_sessions
+                .lock()
+                .map_err(|_| Error::Stopped)?
+                .insert(id.clone(), entry);
+        } else {
+            browser.slot.lock()?.active = Some(entry);
+        }
+        assert!(browser.pending_visual(&id, || Ok(wrong.clone())).is_err());
+        assert!(
+            browser
+                .pending_visual(&SessionId::new(fresh()), || Ok(owner.clone()))?
+                .is_none()
+        );
+        let actual = browser
+            .pending_visual(&id, || Ok(owner.clone()))?
+            .ok_or(Error::Invalid)?;
+        assert!(Arc::ptr_eq(&ticket, &actual));
+        entry = if dev {
+            browser
+                .dev_sessions
+                .lock()
+                .map_err(|_| Error::Stopped)?
+                .remove(&id)
+        } else {
+            browser.slot.lock()?.active.take()
+        }
+        .ok_or(Error::Invalid)?;
+    }
+    Ok((entry.engine, entry.visual))
+}
+
+#[test]
+fn inv_v46_sec4_quarantine_needs_cleanup_evidence() {
+    let mut slot = Slot::default();
+    assert!(slot.reconcile_quarantine().is_ok());
+    slot.quarantined = true;
+    assert!(matches!(
+        slot.reconcile_quarantine(),
+        Err(Error::Public(ErrorCode::BrowserUnavailable, _))
+    ));
+    assert!(slot.quarantined);
 }

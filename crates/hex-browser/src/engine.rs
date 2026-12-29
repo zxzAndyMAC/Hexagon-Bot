@@ -31,7 +31,6 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -253,18 +252,44 @@ impl BrowserSession {
             .register_origin(origin)
     }
 
+    fn send_navigation(&mut self, url: &str) -> Result<(u64, String, Value)> {
+        let (ep, main) = {
+            let events = self.link.shared.events()?;
+            (events.epoch, events.main.clone().ok_or(Error::StaleFrame)?)
+        };
+        self.navigate_at(url, ep, main)
+    }
+
+    fn navigate_at(
+        &mut self,
+        url: &str,
+        mut ep: u64,
+        main: String,
+    ) -> Result<(u64, String, Value)> {
+        let params = json!({"url":url,"frameId":main});
+        // Only Pump's epoch guard can return StaleFrame, before sending any bytes.
+        let reply = match self.write("Page.navigate", params.clone(), Some(ep)) {
+            Err(Error::StaleFrame) => {
+                let events = self.link.shared.events()?;
+                if !(events.resize_epoch == Some(ep)
+                    && !events.navigating
+                    && events.main.as_ref() == Some(&main))
+                {
+                    return Err(Error::StaleFrame);
+                }
+                ep = events.epoch;
+                drop(events);
+                self.write("Page.navigate", params, Some(ep))?
+            }
+            other => other?,
+        };
+        Ok((ep, main, reply))
+    }
+
     pub fn navigate_dev(&mut self, url: &str) -> Result<()> {
         self.link.check()?;
         self.validate_dev_url(DevHop::Navigation, url)?;
-        let (ep, main) = {
-            let ev = self.link.shared.events()?;
-            (ev.epoch, ev.main.clone().ok_or(Error::StaleFrame)?)
-        };
-        let res = self.write(
-            "Page.navigate",
-            json!({"url": url, "frameId": main}),
-            Some(ep),
-        )?;
+        let (ep, main, res) = self.send_navigation(url)?;
         if res.get("errorText").is_some() {
             return Err(Error::Denied);
         }
@@ -404,19 +429,7 @@ impl BrowserSession {
             return self.navigate_dev(url);
         }
         let url = self.browser_destination(url)?;
-        let epoch = self.link.shared.events()?.epoch;
-        let main = self
-            .link
-            .shared
-            .events()?
-            .main
-            .clone()
-            .ok_or(Error::StaleFrame)?;
-        let result = self.write(
-            "Page.navigate",
-            json!({"url":url.as_str(),"frameId":main}),
-            Some(epoch),
-        )?;
+        let (epoch, main, result) = self.send_navigation(url.as_str())?;
         if result["frameId"] != main
             || result.get("errorText").is_some()
             || result["isDownload"] == true
@@ -479,9 +492,26 @@ impl BrowserSession {
     fn wait_navigation(&mut self, prior: u64, navigation: Navigation<'_>) -> Result<()> {
         let end = Instant::now() + ACTION;
         while Instant::now() < end && self.link.check().is_ok() {
-            let expected = match self.link.shared.events() {
-                Ok(events) => navigation.ready(&events, prior).then_some(events.committed),
-                Err(_) => break,
+            let expected = {
+                let shared = &self.link.shared;
+                let Ok(mut events) = shared.events() else {
+                    break;
+                };
+                if !events.dead && !navigation.ready(&events, prior) {
+                    events.waiting_for_navigation = true;
+                    shared.wake();
+                }
+                let left = end.saturating_duration_since(Instant::now());
+                let Ok((mut events, _)) = shared.events_cv.wait_timeout_while(events, left, |ev| {
+                    !ev.dead && !navigation.ready(ev, prior)
+                }) else {
+                    break;
+                };
+                events.waiting_for_navigation = false;
+                if events.dead || Instant::now() >= end {
+                    break;
+                }
+                navigation.ready(&events, prior).then_some(events.committed)
             };
             if let Some(epoch) = expected {
                 let Ok(doc) = self.document() else {
@@ -500,7 +530,6 @@ impl BrowserSession {
                 }
                 break;
             }
-            thread::sleep(Duration::from_millis(4));
         }
         self.unknown()
     }
@@ -768,4 +797,43 @@ fn field(value: &Value) -> Result<&str> {
         .as_str()
         .filter(|s| !s.is_empty())
         .ok_or(Error::Protocol)
+}
+
+#[test]
+fn inv_v46_sec4b_resize_retries_only_unsent_navigation() -> Result<()> {
+    use crate::tests::{Mode, open};
+    for (resize, navigating, changed) in [
+        (true, false, false),
+        (false, false, false),
+        (true, true, false),
+        (true, false, true),
+    ] {
+        let (mut browser, trace) = open(Mode::Normal)?;
+        browser.set_viewport(Viewport::default())?;
+        let (old, main) = {
+            let mut events = browser.link.shared.events()?;
+            let old = events.epoch;
+            let main = events.main.clone().ok_or(Error::Protocol)?;
+            events.epoch += 1;
+            events.resize_epoch = resize.then_some(old);
+            events.navigating = navigating;
+            if changed {
+                events.main = Some("replaced".into());
+            }
+            (old, main)
+        };
+        let result = browser.navigate_at("https://example.test/page", old, main);
+        let retry = resize && !navigating && !changed;
+        if retry {
+            result?;
+        } else {
+            assert!(matches!(result, Err(Error::StaleFrame)));
+        }
+        let sent = trace.methods.lock().map_err(|_| Error::Protocol)?;
+        assert_eq!(
+            sent.iter().filter(|s| *s == "Page.navigate").count(),
+            usize::from(retry)
+        );
+    }
+    Ok(())
 }

@@ -728,6 +728,32 @@ impl Kernel {
             _ => self.store.db.call(move |db| notes::query(db, q)),
         }
     }
+    fn accept_inline(
+        &self,
+        session_id: SessionId,
+        text: String,
+        user_entry_seq: SafeU64,
+    ) -> Result<A> {
+        let sid = session_id.clone();
+        self.store.db.write(move |db| {
+            // Classification may have yielded to a newer draft in another window.
+            let current: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM session_drafts WHERE session_id=? AND text=?)",
+                rusqlite::params![sid.as_str(), text],
+                |row| row.get(0),
+            )?;
+            if current {
+                drafts::retire_draft(db, &sid, &[], None, now()?.get())?;
+            }
+            Ok(())
+        })?;
+        Ok(A::MessageAccepted {
+            session_id,
+            user_entry_seq,
+            dispatched_turn_ids: vec![],
+        })
+    }
+
     fn command(&self, s: &Session, c: C) -> Result<A> {
         match c {
             C::CreateGroupTask { .. }
@@ -861,12 +887,11 @@ impl Kernel {
                         return turns::input::command_with_attempt(self, s, c, attempt);
                     }
                     context::epoch_intent::FrontDoorOutcome::SuggestedConfirm { user_seq } => {
-                        if let C::SendMessage { session_id, .. } = c {
-                            return Ok(A::MessageAccepted {
-                                session_id,
-                                user_entry_seq: user_seq,
-                                dispatched_turn_ids: vec![],
-                            });
+                        if let C::SendMessage {
+                            session_id, text, ..
+                        } = c
+                        {
+                            return self.accept_inline(session_id, text, user_seq);
                         }
                     }
                     context::epoch_intent::FrontDoorOutcome::HandledInline {
@@ -905,12 +930,11 @@ impl Kernel {
                                 },
                             );
                         }
-                        if let C::SendMessage { session_id, .. } = c {
-                            return Ok(A::MessageAccepted {
-                                session_id,
-                                user_entry_seq: user_seq,
-                                dispatched_turn_ids: vec![],
-                            });
+                        if let C::SendMessage {
+                            session_id, text, ..
+                        } = c
+                        {
+                            return self.accept_inline(session_id, text, user_seq);
                         }
                     }
                 }

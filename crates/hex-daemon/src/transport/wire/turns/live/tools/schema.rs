@@ -470,14 +470,14 @@ pub(in crate::transport::wire) fn group_tools() -> Vec<ToolDefinition> {
             json!([]),
         ),
         (
-            "Lead only. Create and dispatch to owner by default. Include an instruction.",
+            "Lead only. Create and delegate to owner by default. Include an instruction. With delegate=true the task automatically becomes in_progress and wakes the specialist at turn end. Do not repeat group_delegate_bot. End the turn at four assignments or batch_full.",
             json!({
                 "title":s,"done_means":s,"priority":priority,"owner_bot_id":s,"delegate":{"type":"boolean"},"instruction":s,"linked_rel_paths":paths
             }),
             json!(["title"]),
         ),
         (
-            "Lead only. Assign an existing task for work or verification.",
+            "Lead only. Assign an existing task once. Queued tasks start automatically at turn end. End the turn at four.",
             json!({
                 "task_id":s,"target_bot_id":s,"instruction":s,"rev":rev
             }),

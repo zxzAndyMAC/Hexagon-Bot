@@ -18,7 +18,10 @@ use std::{
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+const VERSION: &str = match option_env!("HEX_APP_VERSION") {
+    Some(version) => version,
+    None => "4.7.0",
+};
 const TRIAL_TIMEOUT_MS: u64 = 30_000;
 const FILES: [&str; 3] = ["main.sqlite", "main.sqlite-wal", "main.sqlite-shm"];
 
@@ -165,6 +168,9 @@ struct Entry {
 }
 type Group = std::collections::BTreeMap<String, Entry>;
 fn group(dir: &Path, copy: Option<&Path>) -> Result<Group> {
+    copy_group(dir, copy, true)
+}
+fn copy_group(dir: &Path, copy: Option<&Path>, durable: bool) -> Result<Group> {
     let mut files = Group::new();
     for name in FILES {
         let Some(mut src) = checked(&dir.join(name))? else {
@@ -193,7 +199,7 @@ fn group(dir: &Path, copy: Option<&Path>) -> Result<Group> {
                 f.write_all(&buf[..n])?
             }
         }
-        if let Some(f) = out {
+        if durable && let Some(f) = out {
             f.sync_all()?
         }
         let digest = ContentDigest::from_bytes(
@@ -393,6 +399,10 @@ fn needs_schema(db: &Connection) -> Result<bool> {
     if resume::old_outbox(db)? {
         return Ok(true);
     }
+    let tables = db
+        .prepare("SELECT name FROM sqlite_master WHERE type='table'")?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
     for table in [
         "workspace_bindings",
         "workspace_paths",
@@ -475,7 +485,7 @@ fn needs_schema(db: &Connection) -> Result<bool> {
         "workspace_sets",
         "account_profiles",
     ] {
-        if !db.table_exists(None, table)? {
+        if !tables.contains(table) {
             return Ok(true);
         }
     }
@@ -709,7 +719,7 @@ pub(crate) fn locked_for_version(
         let tmp;
         let conn = if wal || shm {
             tmp = scratch(db)?;
-            group(db, Some(tmp.path()))?;
+            copy_group(db, Some(tmp.path()), false)?;
             Connection::open_with_flags(
                 tmp.path().join(FILES[0]),
                 OpenFlags::SQLITE_OPEN_READ_ONLY,

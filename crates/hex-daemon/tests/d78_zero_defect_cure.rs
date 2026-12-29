@@ -1258,26 +1258,25 @@ while IFS= read -r line; do
     *'"method":"thread/start"'*)
       rid=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
       ade=$(printf '%s' "$line" | /usr/bin/python3 -IBc 'import json,sys;print(json.load(sys.stdin)["params"]["config"]["mcp_servers"]["ade"]["command"])')
-      case "$line" in *'"sandbox":"workspace-write"'*) sb='{"type":"workspaceWrite","networkAccess":false,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true}';; *) sb='{"type":"readOnly","networkAccess":false}';; esac
+      test -x "$ade" || exit 96
+      sb='{"type":"workspaceWrite","writableRoots":[],"networkAccess":false,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true}'
       echo '{"method":"mcpServer/startupStatus/updated","params":{"name":"ade","status":"ready"}}'
-      emit '{"id":'"$rid"',"result":{"approvalsReviewer":"user","sandbox":'"$sb"',"thread":{"id":"th-set"}}}'
+      emit '{"id":'"$rid"',"result":{"approvalsReviewer":"user","approvalPolicy":"untrusted","sandbox":'"$sb"',"thread":{"id":"th-set"}}}'
       ;;
     *'"method":"turn/start"'*)
       rid=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
       emit '{"id":'"$rid"',"result":{"turn":{"id":"tu-set"}}}'
       emit '{"method":"item/started","params":{"threadId":"th-set","turnId":"tu-set","item":{"id":"fc-ok","type":"fileChange","changes":[{"path":"codex_settled.txt","kind":{"type":"add"},"diff":"+codex\n"}]}}}'
       emit '{"id":101,"method":"item/fileChange/requestApproval","params":{"threadId":"th-set","turnId":"tu-set","itemId":"fc-ok"}}'
-      test "$(ans)" = deny || exit 91
-      # A real host command emits the initial commit and the matching native settlement.
-      response=$(emit '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_shell","arguments":{"command":"echo codex > codex_settled.txt"}}}' | "$ade")
-      case "$response" in *'"result"'*) ;; *) exit 92;; esac
+      test "$(ans)" = allow || exit 91
+      (set -C; printf 'codex\n' > codex_settled.txt) || exit 92
       emit '{"method":"item/completed","params":{"threadId":"th-set","turnId":"tu-set","item":{"id":"fc-ok","type":"fileChange","status":"completed"}}}'
-      emit '{"method":"item/started","params":{"threadId":"th-set","turnId":"tu-set","item":{"id":"fc-fail","type":"fileChange","changes":[{"path":"codex_failed.txt","kind":{"type":"add"},"diff":"+no\n"}]}}}'
+      emit '{"method":"item/started","params":{"threadId":"th-set","turnId":"tu-set","item":{"id":"fc-fail","type":"fileChange","changes":[{"path":"codex_failed.txt","kind":{"type":"update"},"diff":"-before\n+no\n"}]}}}'
       emit '{"id":102,"method":"item/fileChange/requestApproval","params":{"threadId":"th-set","turnId":"tu-set","itemId":"fc-fail"}}'
-      test "$(ans)" = deny || exit 93
-      # Missing preimage fails inside the executor after human approval.
-      response=$(emit '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"apply_patch","arguments":{"op":"modify","rel_path":"codex_failed.txt","hunks":[{"old_lines":["before"],"new_lines":["after"]}]}}}' | "$ade")
-      case "$response" in *'"error"'*) ;; *) exit 94;; esac
+      test "$(ans)" = allow || exit 93
+      # A missing preimage fails before a modification can commit.
+      if grep -qx before codex_failed.txt 2>/dev/null; then exit 94; fi
+      test ! -e codex_failed.txt || exit 95
       emit '{"method":"item/completed","params":{"threadId":"th-set","turnId":"tu-set","item":{"id":"fc-fail","type":"fileChange","status":"failed"}}}'
       emit '{"method":"item/agentMessage/delta","params":{"threadId":"th-set","turnId":"tu-set","itemId":"m1","delta":"codex-done"}}'
       emit '{"method":"turn/completed","params":{"threadId":"th-set","turn":{"id":"tu-set","status":"completed"}}}'

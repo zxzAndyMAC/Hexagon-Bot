@@ -12,6 +12,8 @@ use std::{collections::HashSet, process::Child, time::Instant};
 use tokio::sync::mpsc;
 
 pub(super) mod binding;
+#[path = "engine_policy.rs"]
+pub(super) mod engine_policy;
 pub use binding::{LinkedNativeRoot, NativeBinding, NativeProtocol};
 
 #[derive(Clone, PartialEq, Eq)]
@@ -83,6 +85,13 @@ pub trait NativeHost: Sync {
     }
     fn quiesce(&self, binding: &NativeBinding, turn: u64) -> Result<()>;
     fn classify(&self, request: &Value) -> Result<(Risk, bool)>;
+    fn classify_for_review(
+        &self,
+        request: &Value,
+        _reason: &mut Option<AcpRejectionReason>,
+    ) -> Result<(Risk, bool)> {
+        self.classify(request)
+    }
     fn review(
         &self,
         call: &NativeCall,
@@ -108,6 +117,7 @@ pub trait NativeHost: Sync {
     }
     fn consume(&self, receipt: NativeReceipt) -> Result<()>;
     fn finish(&self, binding: &NativeBinding, exit: Option<GroupExit>, unresolved: bool);
+    fn on_driver_error(&self, _err: AgentError) {}
     fn on_tool_observed(&self) {}
     fn revoke_output(&self) {}
     fn ade_not_ready(&self, _: AgentError) {}
@@ -209,7 +219,7 @@ impl<'a, H: NativeHost> Run<'a, H> {
     }
     pub fn check(&self) -> Result<()> {
         self.binding_ok()?;
-        alive(self.pipe.leader()).then_some(()).ok_or(Stale)
+        alive(self.pipe.leader()).then_some(()).ok_or(Unavailable)
     }
     pub fn guard(&self) -> &SecretRedactor {
         self.lease.host.redactor()
@@ -222,11 +232,10 @@ impl<'a, H: NativeHost> Run<'a, H> {
         mut turns: mpsc::Receiver<NativeTurn>,
     ) -> Result<()> {
         use NativeProtocol::*;
-        let (protocol, mut acp, mut oc) = (self.binding().protocol, None, None);
+        let (protocol, mut acp) = (self.binding().protocol, None);
         match protocol {
             CodexAppServer => self.codex_open(resume).await?,
-            GeminiAcp | AgyAcp => acp = Some(self.acp_open(resume, acp_model).await?),
-            OpenCodeAcp => oc = Some(self.opencode_open(resume, acp_model).await?),
+            GeminiAcp | AgyAcp | OpenCodeAcp => acp = Some(self.acp_open(resume, acp_model).await?),
             ClaudeStream | LegacyCodex => {}
         }
         while let Some(mut turn) = turns.recv().await {
@@ -239,8 +248,7 @@ impl<'a, H: NativeHost> Run<'a, H> {
                 return Err(Denied);
             }
             turn.check_images(match protocol {
-                GeminiAcp | AgyAcp => acp.as_ref().is_some_and(|s| s.image),
-                OpenCodeAcp => oc.as_ref().is_some_and(|s| s.image),
+                GeminiAcp | AgyAcp | OpenCodeAcp => acp.as_ref().is_some_and(|s| s.image),
                 CodexAppServer | ClaudeStream => true,
                 LegacyCodex => false,
             })?;
@@ -255,12 +263,8 @@ impl<'a, H: NativeHost> Run<'a, H> {
             match protocol {
                 CodexAppServer => self.codex_turn(&mut turn).await?,
                 ClaudeStream => self.claude_turn(&turn).await?,
-                GeminiAcp | AgyAcp => {
+                GeminiAcp | AgyAcp | OpenCodeAcp => {
                     self.acp_turn(&mut turn, acp.as_mut().ok_or(Denied)?)
-                        .await?
-                }
-                OpenCodeAcp => {
-                    self.opencode_turn(&mut turn, oc.as_mut().ok_or(Denied)?)
                         .await?
                 }
                 LegacyCodex => self.exec_turn(&turn.prompt).await?,
@@ -353,8 +357,8 @@ impl Installation {
             trust::verify_path(home, path, *digest, None)?;
         }
         let (mut cmd, _policy) = self.persistent_command(home, &binding, resume)?;
-        if binding.protocol == CodexAppServer && binding.mode() > Mode::ControlledApproval {
-            super::codex_app_server::configure_workspace_write(&mut cmd);
+        if binding.protocol == CodexAppServer && binding.codex_writable() {
+            engine_policy::configure_workspace_write(&mut cmd);
         }
         cmd.env("HOME", home).env("TMPDIR", private);
         binding.account_env(&mut cmd)?;
@@ -397,7 +401,10 @@ impl Installation {
             err = async {
                 loop {
                     tokio::time::sleep(Duration::from_millis(50)).await;
-                    if scope.current(host, &cancel).is_err() || !alive(pid) {
+                    if !alive(pid) {
+                        break Unavailable;
+                    }
+                    if scope.current(host, &cancel).is_err() {
                         break Stale;
                     }
                 }
@@ -412,6 +419,9 @@ impl Installation {
         }
         if run.tool_observed {
             host.on_tool_observed();
+        }
+        if let Err(err) = &result {
+            host.on_driver_error(*err);
         }
         let unresolved = run.lease.unresolved;
         host.set_unresolved_direct_effects(!run.in_flight_direct_effects.is_empty());

@@ -151,8 +151,14 @@ fn inv_tos_04_only_controlled_environment() {
 
 #[test]
 fn inv_tos_05_codex_explicit_sandbox_and_no_escalation() {
-    let src = include_str!("../../hex-agent/src/live/native/codex_app_server.rs");
-    assert!(!src.contains(concat!("\"un", "trusted\"")));
+    let src = [
+        include_str!("../../hex-agent/src/live/native/codex_app_server.rs"),
+        include_str!("../../hex-agent/src/live/native/engine_policy.rs"),
+    ]
+    .join("\n");
+    assert!(src.contains("self.mode() > Mode::ReadOnlyPlan"));
+    assert!(src.contains("Mode::FullAutonomy") && src.contains("\"untrusted\""));
+    assert!(!src.contains("acceptForSession") && !src.contains("acceptWithExecpolicyAmendment"));
     for property in [
         "on-request",
         "never",
@@ -301,13 +307,27 @@ fn inv_tos_09_manifest_minimum_and_verified_unbound_control() -> Test {
         .split_once("async fn review(")
         .ok_or("review")?
         .0;
-    for clause in [
-        "is_verified_session_control_launcher",
-        "parse_unbound_session_control_mcp",
-        "Err(Denied)",
-    ] {
-        assert!(classify.contains(clause));
-    }
+    assert!(classify.contains("self.classify_for_review(request, &mut None)"));
+    assert!(classify.contains("self.operation(request).map_err"));
+    assert!(classify.contains("_ => Denied"));
+    let operation = include_str!("../src/transport/wire/turns/live/native/approval.rs")
+        .split_once("fn operation(")
+        .ok_or("operation")?
+        .1
+        .split_once("fn check_hook(")
+        .ok_or("hook")?
+        .0;
+    let (binding, unbound) = operation
+        .split_once("let Some(root) = &self.root else {")
+        .ok_or("root")?;
+    assert!(binding.contains("if mcp || self.root.is_none()"));
+    assert!(binding.contains("require(self.binding.ade.as_ref().is_some_and"));
+    assert!(binding.contains("is_verified_session_control_launcher(p, h)"));
+    let fallback = unbound.split_once("};").ok_or("fallback")?.0;
+    assert!(fallback.contains(
+        "return approval_parse::parse_unbound_session_control_mcp(request, &self.redactor)?"
+    ));
+    assert!(fallback.contains(".ok_or(Error::Denied)"));
     Ok(())
 }
 

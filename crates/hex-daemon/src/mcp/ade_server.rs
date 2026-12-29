@@ -46,11 +46,7 @@ pub struct AdeMcpSessionBinding {
 pub(crate) type ApproveMcp =
     Arc<dyn Fn(&str, bool, CoreMode, &AtomicBool) -> Result<()> + Send + Sync>;
 
-pub(crate) type ControlledExecutor =
-    Arc<dyn Fn(&str, &Value, &AtomicBool) -> Result<String> + Send + Sync>;
-
 pub struct AdeMcpServer {
-    controlled: Option<(Vec<hex_agent::ToolDefinition>, ControlledExecutor)>,
     pub(super) observed: Arc<AtomicBool>,
     group_coord: Option<GroupCoordBinding>,
     ask: Option<AskBinding>,
@@ -101,19 +97,7 @@ impl AdeMcpServer {
         binding: AdeMcpSessionBinding,
         bot: BotId,
         approve: ApproveMcp,
-        controlled: Option<(Vec<hex_agent::ToolDefinition>, ControlledExecutor)>,
     ) -> Result<Self> {
-        if let Some(controlled) = controlled {
-            // Never expose proc_start or external servers as alternative command channels.
-            let mut server =
-                Self::new_session_control(store, binding.session_id.clone(), Some(bot))?;
-            let (binding, root) = binding.verify(&server.store)?;
-            server.work_root = Some(root);
-            server.binding = binding;
-            server.surface = AdeToolSurface::ControlledCodexWorkspace;
-            server.controlled = Some(controlled);
-            return Ok(server);
-        }
         let route = binding.external(&store, Some(bot.clone()))?;
         if store.external_rows(&route)?.is_empty() {
             return Err(Error::Denied);
@@ -148,7 +132,6 @@ impl AdeMcpServer {
         Ok(Self {
             group_coord,
             surface: AdeToolSurface::SessionControlOnly,
-            controlled: None,
             observed: Arc::default(),
             external: None,
             ask: AskBinding::capture(&store, &session_id, bot_id.as_ref()),
@@ -208,13 +191,6 @@ impl AdeMcpServer {
             "tools/list" => {
                 let mut tools =
                     super::exposure::ade_tools(self.surface, &self.store, self.external.as_ref());
-                if let Some((definitions, _)) = &self.controlled {
-                    tools.extend(
-                        definitions
-                            .iter()
-                            .map(|t| json!({"name":t.name,"inputSchema":t.schema})),
-                    );
-                }
                 if self.coordinator(&params).is_some() {
                     tools.extend(GroupCoordBinding::definitions());
                 }
@@ -288,11 +264,8 @@ impl AdeMcpServer {
             return self.format_tool_result(id, ask.call(&self.store, &self.revoked, args));
         }
         if self.surface == AdeToolSurface::SessionControlOnly
-            || (matches!(
-                self.surface,
-                AdeToolSurface::FullWorkspaceWithExternalMcp
-                    | AdeToolSurface::ControlledCodexWorkspace
-            ) && SESSION_CONTROL_MCP_TOOLS.contains(&name))
+            || (matches!(self.surface, AdeToolSurface::FullWorkspaceWithExternalMcp)
+                && SESSION_CONTROL_MCP_TOOLS.contains(&name))
         {
             let out = super::dispatch_session_control_mcp(
                 &self.store,
@@ -302,14 +275,6 @@ impl AdeMcpServer {
                 &args,
             );
             return self.format_tool_result(id, out);
-        }
-        if let Some((definitions, execute)) = &self.controlled {
-            if !definitions.iter().any(|t| t.name == name) || self.is_revoked() {
-                return rpc_err(id, -32003, "Workspace tool unavailable");
-            }
-            let result = execute(name, &args, &self.revoked)
-                .map_err(|_| (-32003, "Workspace action denied or failed".to_owned()));
-            return self.format_tool_result(id, result);
         }
         let external = self.external.is_some() && super::exposure::is_mcp_meta_tool(name);
         if !external && !ADE_MCP_TOOLS.contains(&name) {

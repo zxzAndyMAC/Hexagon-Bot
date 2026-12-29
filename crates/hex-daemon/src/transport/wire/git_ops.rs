@@ -237,6 +237,10 @@ pub(super) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
         });
     }
     let (sid, sc, idle, checkout) = cmd_envelope(&c)?;
+    let switching = matches!(c, C::SwitchGitBranch { .. });
+    if let C::SwitchGitBranch { branch_name, .. } | C::CreateGitBranch { branch_name, .. } = &c {
+        worktrees::check_branch(branch_name)?;
+    }
     let index_only = matches!(
         c,
         C::StageGitPaths { .. } | C::UnstageGitPaths { .. } | C::ApplyGitHunkIndex { .. }
@@ -332,7 +336,14 @@ pub(super) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
             hooks.as_ref(),
             busy,
             now()?,
-        )?
+        )
+        .map_err(|e| {
+            if switching {
+                worktrees::branch_error(e)
+            } else {
+                e
+            }
+        })?
     };
     drop(lease);
     k.changes.notify();

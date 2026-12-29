@@ -614,7 +614,7 @@ read -r _init
 echo '{{"id":1,"result":{{}}}}'
 read -r _inited
 read -r _thread
-echo '{{"id":2,"result":{{"approvalsReviewer":"user","sandbox":{{"type":"readOnly","networkAccess":false}},"thread":{{"id":"th-d65"}}}}}}'
+echo '{{"id":2,"result":{{"approvalsReviewer":"user","approvalPolicy":"on-request","sandbox":{{"type":"readOnly","networkAccess":false}},"thread":{{"id":"th-d65"}}}}}}'
 read -r _turn
 echo '{{"id":3,"result":{{"turn":{{"id":"tu-d65"}}}}}}'
 echo '{{"method":"error","params":{{"threadId":"th-d65","turnId":"tu-d65","willRetry":true}}}}'

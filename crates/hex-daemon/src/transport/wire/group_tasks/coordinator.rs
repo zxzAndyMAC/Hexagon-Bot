@@ -181,7 +181,21 @@ impl Binding {
                     && w.group == self.group
                     && w.generation == self.root.as_ref().map(|r| r.0.clone()),
             )?;
-            if !w.within_budget(g.policy.max_bot_hops) {
+            if let Some(id) = &args.task_id {
+                let task = load_task(db, id)?;
+                require(
+                    !create
+                        && task.group_id == self.group
+                        && task.session_id.as_ref() == Some(&self.session)
+                        && !task.status.is_closed(),
+                )?;
+                if w.queued(id, target) {
+                    require(task.owner_bot_id.as_ref() == Some(target))?;
+                    return Ok(json!({"task_id":id,"delegated":true,"already_queued":true,
+                        "dispatch_state":"queued_for_turn_end"}));
+                }
+            }
+            if !w.global_budget(g.policy.max_bot_hops) {
                 let turn = turns::active(db, &self.session)?
                     .into_iter()
                     .find(|t| t.turn_id == self.turn)
@@ -195,6 +209,10 @@ impl Binding {
                 w.halted = true;
                 w.save(db)?;
                 return Ok(json!({"status":"needs_you"}));
+            }
+            if !w.within_budget(g.policy.max_bot_hops) {
+                return Ok(json!({"status":"batch_full","queued_count":w.batch.len(),
+                    "dispatch_state":"queued_for_turn_end"}));
             }
             require(
                 !w.batch
@@ -289,7 +307,11 @@ impl Binding {
             w.delegated += 1;
             w.save(db)?;
         }
-        Ok(json!({"task_id":task.task_id,"rev":task.rev,"status":task.status,"delegated":delegate}))
+        let mut reply = json!({"task_id":task.task_id,"rev":task.rev,"status":task.status,"delegated":delegate});
+        if delegate {
+            reply["dispatch_state"] = json!("queued_for_turn_end");
+        }
+        Ok(reply)
     }
 }
 
