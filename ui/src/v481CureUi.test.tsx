@@ -1,32 +1,39 @@
-// V481-LISTBOTS-UI Regression Suite (INV-V48-SEC1-01..03, INV-V48-SEC1-07, INV-V48-SEC2-03..04, INV-V48-SEC3-06..08)
+// V481-LISTBOTS-UI Regression Suite (INV-V48-SEC1-01..03, INV-V48-SEC1-07, INV-V48-SEC2-03..04, INV-V48-SEC3-06..08, INV-V48-SEC4-05..07)
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
-import type {
-  ActiveRunEntry,
-  AgentBackendStatus,
-  AskWizardView,
-  AssemblyDraft,
-  Bot,
-  CommandRequest,
-  CommandResponse,
-  Group,
-  NeedsYouEntry,
-  ProtocolError,
-  QueryRequest,
-  QueryResponse,
-  SoulPolishResult,
-  TimelineEntry,
-  UnifiedThreadRow,
+import {
+  assertValidDiffAnnotation,
+  type ActiveRunEntry,
+  type AgentBackendStatus,
+  type AskWizardView,
+  type AssemblyDraft,
+  type Bot,
+  type BrowserStatusEvent,
+  type CommandRequest,
+  type CommandResponse,
+  type Group,
+  type NeedsYouEntry,
+  type ProtocolError,
+  type QueryRequest,
+  type QueryResponse,
+  type SoulPolishResult,
+  type TimelineEntry,
+  type TurnDiffSnapshot,
+  type UnifiedThreadRow,
 } from '@hexagon/protocol-ts'
 import { BotIdentitySoulTab } from '@/components/bots/BotIdentitySoulTab'
 import { ComposeAssembleBar } from '@/components/bots/ComposeAssembleBar'
 import { AppShell } from '@/components/shell/AppShell'
+import { RightWorkbench } from '@/components/shell/RightWorkbench'
 import { ChatView } from '@/components/views/ChatView'
+import { DiffWorkbenchPane } from '@/components/views/DiffWorkbenchPane'
 import { NeedsYouView } from '@/components/views/NeedsYouView'
 import { UnifiedThreadsView } from '@/components/views/UnifiedThreadsView'
 import { TooltipProvider } from '@/components/ui/tooltip'
+import { DEFAULT_BROWSER_VIEWPORT } from '@/lib/browserViewport'
 import { formatProtocolErrorMessage } from '@/lib/formatProtocolError'
+import { validateDiffAnnotationRef } from '@/stores/workbenchSlice'
 import { DemoTransport, ProtocolErrorException } from '@/transport'
 import { useAppStore } from '@/store'
 import enLocale from '@/i18n/locales/en.json'
@@ -180,8 +187,17 @@ afterEach(async () => {
     unifiedThreads: [],
     unifiedThreadsLoadedFilterKey: null,
     unifiedThreadsFilter: { statusFacet: null, workspaceScopeId: null, backendId: null },
+    sidecarOpen: false,
+    workbenchTabs: [{ id: 'wb-browser', kind: 'browser' }],
+    activeWorkbenchTabId: 'wb-browser',
+    turnDiffBySession: {},
+    pendingDiffAnnotationsBySession: {},
+    liveTurns: {},
+    liveTurnsBySession: {},
   })
   useAppStore.getState().resetAskCollabState()
+  useAppStore.getState().resetWorkbenchTransient()
+  vi.useRealTimers()
   vi.restoreAllMocks()
 })
 
@@ -1498,5 +1514,728 @@ describe('V481-LISTBOTS-UI §3 (U1–U3): Cross-session NeedsYou wizards, turn_f
         useAppStore.setState({ selectSession: origSelectSession })
       })
     }
+  })
+})
+
+function makeTwoHunkChineseDiff(sessionId: string, turnId: string): TurnDiffSnapshot {
+  return {
+    session_id: sessionId,
+    turn_id: turnId,
+    checkpoint_available: true,
+    total_added_lines: 2,
+    total_removed_lines: 0,
+    generated_at_ms: Date.now(),
+    files: [
+      {
+        relative_path: '天空.txt',
+        added_lines: 2,
+        removed_lines: 0,
+        binary: false,
+        current_sha256: 'a'.repeat(64),
+        hunks: [
+          {
+            hunk_id: `${turnId}:天空.txt:0`,
+            header: '@@ -0,0 +1,1 @@',
+            lines: [{ kind: 'added', old_line: null, new_line: 1, text: '第一行：蓝天' }],
+          },
+          {
+            hunk_id: `${turnId}:天空.txt:1`,
+            header: '@@ -0,0 +5,1 @@',
+            lines: [{ kind: 'added', old_line: null, new_line: 5, text: '第二行：白云' }],
+          },
+        ],
+      },
+    ],
+  }
+}
+
+describe('V481-LISTBOTS-UI §4: Turn diff auto-refresh, localized workbench errors, UTF-8 hunk_id, and silent hidden browser self-heal', () => {
+  it('INV-V48-SEC4-05: turn_completed & isLiveTurnRunning/head_seq auto-refresh 2-hunk diff without manual refresh, stale out-of-order responses are ignored, running conflict & empty not_found emit 0 toasts, and non-silent notifyErr localizes', async () => {
+    const demo = await setupDemoStore()
+    await i18n.changeLanguage('zh-CN')
+    const sid = useAppStore.getState().activeSessionId!
+    const snap = useAppStore.getState().snapshots[sid]!
+    const turnId = 'turn-sec4-05'
+
+    const bareConflictErr = () =>
+      new ProtocolErrorException({
+        code: 'conflict',
+        message: 'Conflict',
+        retryable: false,
+        recovery_action: { kind: 'none' },
+      })
+    const bareNotFoundErr = () =>
+      new ProtocolErrorException({
+        code: 'not_found',
+        message: 'NotFound',
+        retryable: false,
+        recovery_action: { kind: 'none' },
+      })
+
+    let diffMode: 'conflict' | 'not_found' | 'two_hunks' = 'conflict'
+    let getTurnDiffCalls = 0
+    let currentHeadSeq = snap.head_seq
+    const origQuery = demo.query.bind(demo)
+    const querySpy = vi.spyOn(demo, 'query').mockImplementation(async (req: QueryRequest): Promise<QueryResponse> => {
+      if (req.op === 'get_turn_diff') {
+        getTurnDiffCalls += 1
+        if (diffMode === 'conflict') throw bareConflictErr()
+        if (diffMode === 'not_found') throw bareNotFoundErr()
+        return { op: 'turn_diff', diff: makeTwoHunkChineseDiff(sid, turnId) }
+      }
+      if (req.op === 'load_session') {
+        return {
+          op: 'session_loaded',
+          snapshot: {
+            ...snap,
+            head_seq: currentHeadSeq,
+            entries: [
+              ...snap.entries,
+              {
+                seq: currentHeadSeq,
+                session_id: sid,
+                timestamp_ms: Date.now(),
+                kind: {
+                  kind: 'assistant_message',
+                  turn_id: turnId,
+                  attempt_epoch: 1,
+                  bot_id: 'bot-architect',
+                  backend_id: 'backend-codex',
+                  model_id: 'gpt-5-codex',
+                  text: '已写入 天空.txt。',
+                  tool_receipts: [],
+                },
+              },
+            ],
+          },
+        }
+      }
+      return origQuery(req)
+    })
+
+    // 1. Running conflict emits ZERO toasts (even on non-silent call).
+    useAppStore.setState({
+      toasts: [],
+      liveTurns: {
+        [sid]: {
+          session_id: sid,
+          turn_id: turnId,
+          attempt_epoch: 1,
+          bot_id: 'bot-architect',
+          backend_id: 'backend-codex',
+          model_id: 'gpt-5-codex',
+          reasoning: '',
+          reasoning_elapsed_ms: 0,
+          live_tok_per_sec: null,
+          tool_receipts: [],
+          text: '写入中…',
+          last_seq: snap.head_seq,
+          status: 'streaming',
+          error: null,
+        },
+      },
+      liveTurnsBySession: {
+        [sid]: {
+          [turnId]: {
+            session_id: sid,
+            turn_id: turnId,
+            attempt_epoch: 1,
+            bot_id: 'bot-architect',
+            backend_id: 'backend-codex',
+            model_id: 'gpt-5-codex',
+            reasoning: '',
+            reasoning_elapsed_ms: 0,
+            live_tok_per_sec: null,
+            tool_receipts: [],
+            text: '写入中…',
+            last_seq: snap.head_seq,
+            status: 'streaming',
+            error: null,
+          },
+        },
+      },
+    })
+    expect(await useAppStore.getState().loadTurnDiff(sid, null)).toBeNull()
+    expect(useAppStore.getState().toasts.filter((t) => t.tone === 'err')).toHaveLength(0)
+
+    // 2. Empty session not_found silently normalizes to empty diff with ZERO toasts.
+    diffMode = 'not_found'
+    const normalizedEmpty = await useAppStore.getState().loadTurnDiff(sid, null)
+    expect(normalizedEmpty).not.toBeNull()
+    expect(normalizedEmpty?.files).toEqual([])
+    expect(normalizedEmpty?.total_added_lines).toBe(0)
+    expect(useAppStore.getState().toasts.filter((t) => t.tone === 'err')).toHaveLength(0)
+
+    // 3. Idle non-silent conflict & notifyErr route through formatProtocolErrorMessage (never bare English "Conflict" / "NotFound").
+    diffMode = 'conflict'
+    useAppStore.setState({ liveTurns: {}, liveTurnsBySession: {}, toasts: [] })
+    await useAppStore.getState().loadTurnDiff(sid, null)
+    const conflictToasts = useAppStore.getState().toasts.filter((t) => t.tone === 'err')
+    expect(conflictToasts).toHaveLength(1)
+    expect(conflictToasts[0].text).toBe(zhCnLocale.errors.conflict)
+    expect(conflictToasts[0].text).not.toBe('Conflict')
+
+    const origCmd = demo.command.bind(demo)
+    vi.spyOn(demo, 'command').mockImplementation(async (req: CommandRequest): Promise<CommandResponse> => {
+      if (req.op === 'revert_turn_checkpoint') throw bareNotFoundErr()
+      return origCmd(req)
+    })
+    useAppStore.setState({ toasts: [] })
+    expect(await useAppStore.getState().revertTurnCheckpoint(sid, turnId)).toBe(false)
+    const notFoundToasts = useAppStore.getState().toasts.filter((t) => t.tone === 'err')
+    expect(notFoundToasts).toHaveLength(1)
+    expect(notFoundToasts[0].text).toBe(zhCnLocale.errors.notFound)
+    expect(notFoundToasts[0].text).not.toBe('NotFound')
+
+    // 4. Monotonic per-session sequencing: stale out-of-order response NEVER overwrites newer snapshot.
+    const olderDeferred = createDeferred<QueryResponse>()
+    const newerDeferred = createDeferred<QueryResponse>()
+    let seqCall = 0
+    querySpy.mockImplementation(async (req: QueryRequest): Promise<QueryResponse> => {
+      if (req.op === 'get_turn_diff') {
+        seqCall += 1
+        return seqCall === 1 ? olderDeferred.promise : newerDeferred.promise
+      }
+      return origQuery(req)
+    })
+    const pOld = useAppStore.getState().loadTurnDiff(sid, null, { silent: true })
+    const pNew = useAppStore.getState().loadTurnDiff(sid, null, { silent: true })
+    newerDeferred.resolve({ op: 'turn_diff', diff: makeTwoHunkChineseDiff(sid, 'turn-newer') })
+    await pNew
+    expect(useAppStore.getState().turnDiffBySession[sid]?.turn_id).toBe('turn-newer')
+
+    olderDeferred.resolve({
+      op: 'turn_diff',
+      diff: {
+        session_id: sid,
+        turn_id: 'turn-older',
+        checkpoint_available: false,
+        total_added_lines: 0,
+        total_removed_lines: 0,
+        files: [],
+        generated_at_ms: Date.now(),
+      },
+    })
+    expect(await pOld).toBeNull()
+    expect(useAppStore.getState().turnDiffBySession[sid]?.turn_id).toBe('turn-newer')
+    expect(useAppStore.getState().turnDiffBySession[sid]?.files[0].hunks).toHaveLength(2)
+
+    // 5. DiffWorkbenchPane + turn_completed auto-refresh populates 2 hunks without clicking manual refresh.
+    diffMode = 'conflict'
+    getTurnDiffCalls = 0
+    querySpy.mockImplementation(async (req: QueryRequest): Promise<QueryResponse> => {
+      if (req.op === 'get_turn_diff') {
+        getTurnDiffCalls += 1
+        if (diffMode === 'conflict') throw bareConflictErr()
+        return { op: 'turn_diff', diff: makeTwoHunkChineseDiff(sid, turnId) }
+      }
+      if (req.op === 'load_session') {
+        return {
+          op: 'session_loaded',
+          snapshot: {
+            ...snap,
+            head_seq: currentHeadSeq,
+            entries: [
+              ...snap.entries,
+              {
+                seq: currentHeadSeq,
+                session_id: sid,
+                timestamp_ms: Date.now(),
+                kind: {
+                  kind: 'assistant_message',
+                  turn_id: turnId,
+                  attempt_epoch: 1,
+                  bot_id: 'bot-architect',
+                  backend_id: 'backend-codex',
+                  model_id: 'gpt-5-codex',
+                  text: '已写入 天空.txt。',
+                  tool_receipts: [],
+                },
+              },
+            ],
+          },
+        }
+      }
+      return origQuery(req)
+    })
+
+    useAppStore.setState({
+      toasts: [],
+      turnDiffBySession: {},
+      sidecarOpen: true,
+      workbenchTabs: [{ id: 'wb-diff', kind: 'diff' }],
+      activeWorkbenchTabId: 'wb-diff',
+      liveTurns: {
+        [sid]: {
+          session_id: sid,
+          turn_id: turnId,
+          attempt_epoch: 1,
+          bot_id: 'bot-architect',
+          backend_id: 'backend-codex',
+          model_id: 'gpt-5-codex',
+          reasoning: '',
+          reasoning_elapsed_ms: 0,
+          live_tok_per_sec: null,
+          tool_receipts: [],
+          text: '流式收尾中…',
+          last_seq: snap.head_seq,
+          status: 'streaming',
+          error: null,
+        },
+      },
+      liveTurnsBySession: {
+        [sid]: {
+          [turnId]: {
+            session_id: sid,
+            turn_id: turnId,
+            attempt_epoch: 1,
+            bot_id: 'bot-architect',
+            backend_id: 'backend-codex',
+            model_id: 'gpt-5-codex',
+            reasoning: '',
+            reasoning_elapsed_ms: 0,
+            live_tok_per_sec: null,
+            tool_receipts: [],
+            text: '流式收尾中…',
+            last_seq: snap.head_seq,
+            status: 'streaming',
+            error: null,
+          },
+        },
+      },
+    })
+
+    host = document.createElement('div')
+    document.body.appendChild(host)
+    root = createRoot(host)
+    await act(async () => {
+      root!.render(
+        <TooltipProvider delayDuration={0}>
+          <DiffWorkbenchPane />
+        </TooltipProvider>,
+      )
+    })
+    await flushUiTicks()
+
+    // Initial mount hit running conflict -> empty pane, ZERO error toasts.
+    expect(host.querySelectorAll('[data-diff-hunk]')).toHaveLength(0)
+    expect(useAppStore.getState().toasts.filter((t) => t.tone === 'err')).toHaveLength(0)
+
+    // Turn completes -> turn_completed + snapshot head_seq advance + liveTurn cleared auto-refreshes 2 hunks!
+    diffMode = 'two_hunks'
+    currentHeadSeq = snap.head_seq + 1
+    await act(async () => {
+      useAppStore.getState().applyStreamDelta({
+        kind: 'turn_completed',
+        session_id: sid,
+        turn_id: turnId,
+        bot_id: 'bot-architect',
+        attempt_epoch: 1,
+        seq: currentHeadSeq,
+        committed_seq: currentHeadSeq,
+        active_generation_ms: 120,
+        output_tokens: 18,
+        live_tok_per_sec: null,
+      })
+    })
+    await flushUiTicks(8)
+
+    expect(host.querySelector('[data-diff-hunk="天空.txt:0"]')).not.toBeNull()
+    expect(host.querySelector('[data-diff-hunk="天空.txt:1"]')).not.toBeNull()
+    expect(useAppStore.getState().toasts.filter((t) => t.tone === 'err')).toHaveLength(0)
+
+    // Also verify direct isLiveTurnRunning true -> false transition (without head_seq change) and head_seq advance trigger silent reload.
+    const callsBeforeRunningDrop = getTurnDiffCalls
+    await act(async () => {
+      useAppStore.setState({
+        liveTurns: {
+          [sid]: {
+            session_id: sid,
+            turn_id: 'turn-direct',
+            attempt_epoch: 1,
+            bot_id: 'bot-architect',
+            backend_id: 'backend-codex',
+            model_id: 'gpt-5-codex',
+            reasoning: '',
+            reasoning_elapsed_ms: 0,
+            live_tok_per_sec: null,
+            tool_receipts: [],
+            text: '',
+            last_seq: currentHeadSeq,
+            status: 'streaming',
+            error: null,
+          },
+        },
+      })
+    })
+    await flushUiTicks()
+    // Starting a turn does not trigger a spurious diff query.
+    expect(getTurnDiffCalls).toBe(callsBeforeRunningDrop)
+
+    await act(async () => {
+      useAppStore.setState({ liveTurns: {} })
+    })
+    await flushUiTicks()
+    expect(getTurnDiffCalls).toBeGreaterThan(callsBeforeRunningDrop)
+
+    const callsBeforeHeadAdvance = getTurnDiffCalls
+    await act(async () => {
+      useAppStore.setState((s) => ({
+        snapshots: {
+          ...s.snapshots,
+          [sid]: { ...s.snapshots[sid], head_seq: currentHeadSeq + 2 },
+        },
+      }))
+    })
+    await flushUiTicks()
+    expect(getTurnDiffCalls).toBeGreaterThan(callsBeforeHeadAdvance)
+
+    // When Diff pane is closed on turn_completed, stale cached diff is invalidated cleanly without querying get_turn_diff.
+    await act(async () => {
+      root?.unmount()
+    })
+    root = null
+    const callsBeforeClosedComplete = getTurnDiffCalls
+    useAppStore.setState({ sidecarOpen: false })
+    expect(useAppStore.getState().turnDiffBySession[sid]).toBeDefined()
+    currentHeadSeq += 3
+    await act(async () => {
+      useAppStore.getState().applyStreamDelta({
+        kind: 'turn_completed',
+        session_id: sid,
+        turn_id: 'turn-closed-pane',
+        bot_id: 'bot-architect',
+        attempt_epoch: 1,
+        seq: currentHeadSeq,
+        committed_seq: currentHeadSeq,
+        active_generation_ms: 90,
+        output_tokens: 12,
+        live_tok_per_sec: null,
+      })
+    })
+    await flushUiTicks(6)
+    expect(getTurnDiffCalls).toBe(callsBeforeClosedComplete)
+    expect(useAppStore.getState().turnDiffBySession[sid]).toBeUndefined()
+  })
+
+  it('INV-V48-SEC4-06: hidden RightWorkbench Diff tab gates openBrowserSession, initial about:blank skips redundant setBrowserScreencastActive(false), and scheduleEmptyFrameSelfHeal skips while inFlightInitialCapture/hidden and never pops Conflict toast', async () => {
+    const demo = await setupDemoStore()
+    await i18n.changeLanguage('zh-CN')
+    const sid = useAppStore.getState().activeSessionId!
+
+    let openCalls = 0
+    let screencastCalls = 0
+    let captureCalls = 0
+    let captureMode: 'deferred' | 'conflict' = 'deferred'
+    const initialCaptureDeferred = createDeferred<CommandResponse>()
+    let emitBrowserStatus: ((ev: BrowserStatusEvent) => void) | null = null
+
+    const origQuery = demo.query.bind(demo)
+    vi.spyOn(demo, 'query').mockImplementation(async (req: QueryRequest): Promise<QueryResponse> => {
+      if (req.op === 'get_browser_frame_summary') {
+        return { op: 'browser_frame_summary', session_id: sid, state: 'ready', frame: null }
+      }
+      if (req.op === 'get_browser_diagnostics') {
+        return {
+          op: 'browser_diagnostics',
+          diagnostics: {
+            session_id: sid,
+            console: [],
+            network: [],
+            console_capacity: 128,
+            network_capacity: 128,
+          },
+        }
+      }
+      if (req.op === 'get_turn_diff') {
+        return { op: 'turn_diff', diff: makeTwoHunkChineseDiff(sid, 'turn-sec4-06') }
+      }
+      return origQuery(req)
+    })
+
+    const origCommand = demo.command.bind(demo)
+    vi.spyOn(demo, 'command').mockImplementation(async (req: CommandRequest): Promise<CommandResponse> => {
+      const raw = req as unknown as { op: string }
+      if (raw.op === 'open_browser_session') {
+        openCalls += 1
+        return { op: 'browser_session_opened', session_id: sid, state: 'ready', viewport: DEFAULT_BROWSER_VIEWPORT }
+      }
+      if (raw.op === 'close_browser_session') {
+        return { op: 'browser_session_closed', session_id: sid, state: 'closed', cleanup: 'confirmed' }
+      }
+      if (raw.op === 'set_browser_screencast') {
+        screencastCalls += 1
+        return { op: 'browser_screencast_updated', session_id: sid, active: false } as unknown as CommandResponse
+      }
+      if (raw.op === 'capture_browser_frame') {
+        captureCalls += 1
+        if (captureMode === 'deferred') return initialCaptureDeferred.promise
+        throw new ProtocolErrorException({
+          code: 'conflict',
+          message: 'Conflict',
+          retryable: true,
+          recovery_action: { kind: 'none' },
+        })
+      }
+      return origCommand(req)
+    })
+
+    const origSubscribe = demo.subscribe.bind(demo)
+    let subSeq = 0
+    vi.spyOn(demo, 'subscribe').mockImplementation(async (channel, listener, opts) => {
+      if (channel.kind === 'browser_status') {
+        emitBrowserStatus = (event: BrowserStatusEvent) => {
+          subSeq += 1
+          listener.onEvent({ channel: 'browser_status', event }, subSeq)
+        }
+        return {
+          subscriptionId: 'sub-browser-sec4-06',
+          topic: channel,
+          getCurrentSubscriptionId: () => 'sub-browser-sec4-06',
+          getLastSeq: () => subSeq,
+          unsubscribe: async () => {
+            emitBrowserStatus = null
+          },
+        }
+      }
+      return origSubscribe(channel, listener, opts)
+    })
+
+    vi.useFakeTimers()
+    try {
+      // 1. Opening RightWorkbench directly into Diff (Browser tab present in keepalive with isVisible={false})
+      // causes ZERO openBrowserSession, ZERO setBrowserScreencastActive, ZERO capture, ZERO error toast.
+      useAppStore.setState({
+        toasts: [],
+        sidecarOpen: true,
+        workbenchTabs: [
+          { id: 'wb-browser', kind: 'browser' },
+          { id: 'wb-diff', kind: 'diff' },
+        ],
+        activeWorkbenchTabId: 'wb-diff',
+      })
+
+      host = document.createElement('div')
+      document.body.appendChild(host)
+      root = createRoot(host)
+      await act(async () => {
+        root!.render(
+          <TooltipProvider delayDuration={0}>
+            <RightWorkbench />
+          </TooltipProvider>,
+        )
+      })
+      await flushUiTicks()
+
+      expect(openCalls).toBe(0)
+      expect(screencastCalls).toBe(0)
+      expect(captureCalls).toBe(0)
+      expect(useAppStore.getState().browserSurfaceVisible).toBe(false)
+      expect(useAppStore.getState().toasts.filter((t) => t.tone === 'err')).toHaveLength(0)
+
+      // 2. Switching to Browser opens session once; initial capture is in-flight (`inFlightInitialCapture !== null`)
+      // and at initial about:blank -> 0 redundant setBrowserScreencastActive(false) AND empty browser_status
+      // does NOT fire scheduleEmptyFrameSelfHeal while inFlightInitialCapture is active.
+      await act(async () => {
+        useAppStore.getState().activateWorkbenchTab('wb-browser')
+      })
+      await flushUiTicks(6)
+
+      expect(openCalls).toBe(1)
+      expect(captureCalls).toBe(1)
+      expect(screencastCalls).toBe(0)
+      expect(useAppStore.getState().browserSurfaceVisible).toBe(true)
+
+      await act(async () => {
+        emitBrowserStatus?.({
+          session_id: sid,
+          state: 'ready',
+          cleanup: null,
+          latest_frame: null,
+          updated_at_ms: Date.now(),
+        })
+        await vi.advanceTimersByTimeAsync(400)
+      })
+      expect(captureCalls).toBe(1)
+      expect(useAppStore.getState().toasts.filter((t) => t.tone === 'err')).toHaveLength(0)
+
+      // 3. Immediately switching back to Diff (`isVisible={false}`) keeps 0 redundant screencast(false) calls;
+      // after initial capture settles without a frame, emitting empty browser_status while hidden does NOT
+      // schedule self-heal and produces ZERO error toasts on Diff.
+      await act(async () => {
+        useAppStore.getState().activateWorkbenchTab('wb-diff')
+      })
+      await flushUiTicks()
+      expect(useAppStore.getState().browserSurfaceVisible).toBe(false)
+      expect(screencastCalls).toBe(0)
+
+      captureMode = 'conflict'
+      await act(async () => {
+        initialCaptureDeferred.reject(
+          new ProtocolErrorException({
+            code: 'conflict',
+            message: 'Conflict',
+            retryable: true,
+            recovery_action: { kind: 'none' },
+          }),
+        )
+        await Promise.resolve()
+      })
+      await flushUiTicks()
+
+      await act(async () => {
+        emitBrowserStatus?.({
+          session_id: sid,
+          state: 'ready',
+          cleanup: null,
+          latest_frame: null,
+          updated_at_ms: Date.now(),
+        })
+        await vi.advanceTimersByTimeAsync(400)
+      })
+      expect(captureCalls).toBe(1)
+      expect(screencastCalls).toBe(0)
+      expect(useAppStore.getState().toasts.filter((t) => t.tone === 'err')).toHaveLength(0)
+
+      // 4. Even when visible and idle (`inFlightInitialCapture === null`), self-heal runs silently
+      // (`toastOnErr = false`) so a backend Conflict NEVER pops a toast.
+      await act(async () => {
+        useAppStore.getState().activateWorkbenchTab('wb-browser')
+      })
+      await flushUiTicks()
+      expect(useAppStore.getState().browserSurfaceVisible).toBe(true)
+
+      await act(async () => {
+        emitBrowserStatus?.({
+          session_id: sid,
+          state: 'ready',
+          cleanup: null,
+          latest_frame: null,
+          updated_at_ms: Date.now(),
+        })
+        await vi.advanceTimersByTimeAsync(350)
+      })
+      await flushUiTicks()
+      expect(captureCalls).toBe(2)
+      expect(useAppStore.getState().toasts.filter((t) => t.tone === 'err')).toHaveLength(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('INV-V48-SEC4-07: @diff-comment and SAFE_HUNK_ID_RE preserve valid UTF-8 Chinese hunk_ids while rejecting control, whitespace, BiDi/zero-width, and unsafe delimiter characters', async () => {
+    const demo = await setupDemoStore()
+    const sid = useAppStore.getState().activeSessionId!
+
+    // Valid UTF-8 Chinese & nested path hunk_ids are preserved verbatim and pass protocol-ts runtime validation.
+    const validHunkIds = [
+      'turn-1:天空.txt:0',
+      '0195a1b2-c3d4:src/目录/天空_v4.8-报告.txt:1',
+      'hunk-1',
+    ]
+    for (const hunkId of validHunkIds) {
+      const res = validateDiffAnnotationRef(
+        {
+          rel_path: '天空.txt',
+          hunk_id: hunkId,
+          side: 'new',
+          start_line: 1,
+          end_line: 1,
+          comment: '请核对中文文件名块',
+        },
+        0,
+      )
+      expect(res.ok, hunkId).toBe(true)
+      if (res.ok) {
+        expect(res.normalized.hunk_id).toBe(hunkId)
+        expect(() => assertValidDiffAnnotation(res.normalized)).not.toThrow()
+      }
+    }
+
+    // Control chars, NUL, whitespace, BiDi/zero-width, unsafe delimiters/injections, and >128B are rejected (stripped).
+    const invalidHunkIds = [
+      'turn-1:天空.txt:0\n',
+      'turn-1:天空.txt:0\r',
+      'turn-1:\t天空.txt:0',
+      'turn-1:天空.txt\u0000:0',
+      'turn-1:\u001b[31m天空.txt:0',
+      'turn-1:天空 .txt:0',
+      'turn-1:天空\u3000.txt:0',
+      'turn-1:\u202E天空.txt:0',
+      'turn-1:\u2066天空.txt:0',
+      'turn-1:天空\u200B.txt:0',
+      'turn-1:\uFEFF天空.txt:0',
+      'turn-1:<script>:0',
+      'turn-1:a\\b:0',
+      'turn-1:a"b:0',
+      "turn-1:a'b:0",
+      'turn-1:`id`:0',
+      'turn-1:$(whoami):0',
+      'turn-1:a|b:0',
+      'turn-1:a;b:0',
+      `turn-1:${'天'.repeat(45)}.txt:0`,
+    ]
+    for (const badId of invalidHunkIds) {
+      const res = validateDiffAnnotationRef(
+        {
+          rel_path: '天空.txt',
+          hunk_id: badId,
+          side: 'new',
+          start_line: 1,
+          end_line: 1,
+          comment: 'Sanitization check',
+        },
+        0,
+      )
+      expect(res.ok, badId).toBe(true)
+      if (res.ok) {
+        expect(res.normalized.hunk_id, badId).toBeUndefined()
+      }
+    }
+
+    // End-to-end @diff-comment submission inside DiffWorkbenchPane preserves Chinese hunk_id `turn-1:天空.txt:0`.
+    const origQuery = demo.query.bind(demo)
+    vi.spyOn(demo, 'query').mockImplementation(async (req: QueryRequest): Promise<QueryResponse> => {
+      if (req.op === 'get_turn_diff') {
+        return { op: 'turn_diff', diff: makeTwoHunkChineseDiff(sid, 'turn-1') }
+      }
+      return origQuery(req)
+    })
+
+    host = document.createElement('div')
+    document.body.appendChild(host)
+    root = createRoot(host)
+    await act(async () => {
+      root!.render(
+        <TooltipProvider delayDuration={0}>
+          <DiffWorkbenchPane />
+        </TooltipProvider>,
+      )
+    })
+    await flushUiTicks()
+
+    const addCommentBtn = host.querySelector<HTMLButtonElement>('[data-diff-line-comment-btn="天空.txt:new:1"]')!
+    expect(addCommentBtn).not.toBeNull()
+    await act(async () => {
+      addCommentBtn.click()
+    })
+
+    const textarea = host.querySelector<HTMLTextAreaElement>('[data-diff-comment-input]')!
+    expect(textarea).not.toBeNull()
+    await act(async () => {
+      setNativeInputValue(textarea, '第一行需要补充标点')
+    })
+
+    const submitBtn = host.querySelector<HTMLButtonElement>('[data-diff-comment-submit]')!
+    await act(async () => {
+      submitBtn.click()
+    })
+
+    const annotations = useAppStore.getState().pendingDiffAnnotationsBySession[sid] ?? []
+    expect(annotations).toHaveLength(1)
+    expect(annotations[0].ref.rel_path).toBe('天空.txt')
+    expect(annotations[0].ref.hunk_id).toBe('turn-1:天空.txt:0')
+    expect(annotations[0].ref.comment).toBe('第一行需要补充标点')
+    expect(() => assertValidDiffAnnotation(annotations[0].ref)).not.toThrow()
   })
 })

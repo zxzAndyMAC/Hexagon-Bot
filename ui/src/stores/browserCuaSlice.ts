@@ -132,7 +132,7 @@ async function computeChunksSha256Hex(chunks: readonly Uint8Array[], totalBytes:
 }
 
 export interface BrowserCuaSlice {
-  sidecarTab: 'browser' | 'git' | 'ide'; browserAnnotateMode: boolean; browserDevToolsOpen: boolean; browserUrl: string
+  sidecarTab: 'browser' | 'git' | 'ide'; browserAnnotateMode: boolean; browserDevToolsOpen: boolean; browserUrl: string; browserSurfaceVisible: boolean
   browserSessionId: SessionId | null; browserAttemptGen: number; browserNavigatedInGen: number | null; browserClosingPending: boolean; browserLifecycle: BrowserSessionLifecycleState
   browserScreencastActive: boolean | null; browserFreezePending: boolean
   browserFrame: BrowserFrameSummary | null; browserFrameBlobUrl: string | null; browserFrameLoading: boolean
@@ -146,6 +146,7 @@ export interface BrowserCuaSlice {
   setSidecarTab: (tab: 'browser' | 'git' | 'ide') => void
   setBrowserNavigationNotice: (notice: string | null) => void
   clearBrowserNavigationNotice: () => void
+  setBrowserSurfaceVisible: (visible: boolean) => void
   openBrowserSession: (
     sessionId: SessionId,
     viewport?: BrowserViewport | null,
@@ -156,7 +157,7 @@ export interface BrowserCuaSlice {
   freezeBrowserForAnnotation: (sessionId: SessionId) => Promise<BrowserFrameSummary | null>
   fetchBrowserFrameBlob: (sessionId: SessionId, frame: BrowserFrameSummary) => Promise<string | null>
   navigateBrowser: (sessionId: SessionId, action: BrowserNavigationAction) => Promise<boolean>
-  captureBrowserFrame: (sessionId: SessionId) => Promise<BrowserFrameSummary | null>
+  captureBrowserFrame: (sessionId: SessionId, options?: { silent?: boolean }) => Promise<BrowserFrameSummary | null>
   refreshBrowserDiagnostics: (sessionId: SessionId) => Promise<void>
   annotateBrowserElement: (sessionId: SessionId, frameId: FrameId, point: ImagePoint, userNote: string) => Promise<BrowserAnnotationDraft | null>
   dispatchBrowserInput: (sessionId: SessionId, action: BrowserInputActionCompat) => Promise<boolean>
@@ -223,6 +224,7 @@ export function createBrowserCuaSlice<T extends BrowserCuaHostState>(
   }
 
   const scheduleEmptyFrameSelfHeal = (sessionId: SessionId, openGen: number, client: HexClient) => {
+    if (!get().browserSurfaceVisible || inFlightInitialCapture !== null) return
     const entry = emptyFrameSelfHealByGen.get(openGen) ?? { count: 0, lastAtMs: 0, timer: null }
     if (entry.count >= EMPTY_FRAME_SELF_HEAL_MAX_RETRIES || entry.timer !== null) return
     const elapsed = entry.lastAtMs > 0 ? Date.now() - entry.lastAtMs : EMPTY_FRAME_SELF_HEAL_COOLDOWN_MS
@@ -231,6 +233,7 @@ export function createBrowserCuaSlice<T extends BrowserCuaHostState>(
       entry.timer = null
       if (openGen !== browserOpenGen || get().client !== client) return
       const cur = get()
+      if (!cur.browserSurfaceVisible || inFlightInitialCapture !== null) return
       if (cur.browserLifecycle !== 'ready' || cur.browserSessionId !== sessionId) return
       if (activeNavigationCount > 0 || currentBrowserAttempt?.skipInitialCapture) return
       if (cur.browserFrame || cur.browserFrameBlobUrl) return
@@ -238,7 +241,7 @@ export function createBrowserCuaSlice<T extends BrowserCuaHostState>(
       entry.count += 1
       entry.lastAtMs = Date.now()
       emptyFrameSelfHealByGen.set(openGen, entry)
-      void get().captureBrowserFrame(sessionId)
+      void get().captureBrowserFrame(sessionId, { silent: true })
     }, waitMs)
     emptyFrameSelfHealByGen.set(openGen, entry)
   }
@@ -281,6 +284,7 @@ export function createBrowserCuaSlice<T extends BrowserCuaHostState>(
     openUrlInFlight = null
     unconfirmedBrowserCleanupBySession.clear()
     clearEmptyFrameSelfHealTimers()
+    set({ browserSurfaceVisible: true } as Partial<T>)
     invalidateBrowserSurface({ clearFrame: true, clearOpenError: true, bumpOpenGen: true, bumpResetSeq: true })
   }
 
@@ -413,7 +417,7 @@ export function createBrowserCuaSlice<T extends BrowserCuaHostState>(
 
   const slice: BrowserCuaSlice = {
     sidecarTab: 'browser', browserAnnotateMode: false, browserDevToolsOpen: false,
-    browserUrl: 'http://localhost:1420/demo-app', browserSessionId: null, browserAttemptGen: 0, browserNavigatedInGen: null,
+    browserUrl: 'http://localhost:1420/demo-app', browserSurfaceVisible: true, browserSessionId: null, browserAttemptGen: 0, browserNavigatedInGen: null,
     browserClosingPending: false, browserLifecycle: 'closed', browserScreencastActive: null, browserFreezePending: false, browserFrame: null,
     browserFrameBlobUrl: null, browserFrameLoading: false, browserFrameError: null,
     browserLastOpenError: null, browserNavigationNotice: null, browserFrameResetSeq: 0, browserDiagnostics: null, browserLastDraft: null,
@@ -426,6 +430,12 @@ export function createBrowserCuaSlice<T extends BrowserCuaHostState>(
     setSidecarTab: (sidecarTab) => set({ sidecarTab } as Partial<T>),
     setBrowserNavigationNotice: (browserNavigationNotice) => set({ browserNavigationNotice } as Partial<T>),
     clearBrowserNavigationNotice: () => set({ browserNavigationNotice: null } as Partial<T>),
+    setBrowserSurfaceVisible: (visible) => {
+      if (!visible) clearEmptyFrameSelfHealTimers()
+      if (get().browserSurfaceVisible !== visible) {
+        set({ browserSurfaceVisible: visible } as Partial<T>)
+      }
+    },
 
     openBrowserSession: async (sessionId, viewport = null, options) => {
       if (!sessionId?.trim()) return
@@ -889,14 +899,19 @@ export function createBrowserCuaSlice<T extends BrowserCuaHostState>(
       }
     },
 
-    captureBrowserFrame: (sessionId) =>
-      runReadyOp(sessionId, null, async (client, openGen) => {
-        const res = await client.command({ op: 'capture_browser_frame', session_id: sessionId })
-        if (openGen !== browserOpenGen || get().client !== client || res.op !== 'browser_frame_captured') return null
-        set({ browserFrame: res.frame } as Partial<T>)
-        if (res.frame.png_byte_len > 0 && get().browserLifecycle === 'ready') void get().fetchBrowserFrameBlob(sessionId, res.frame)
-        return res.frame
-      }),
+    captureBrowserFrame: (sessionId, options) =>
+      runReadyOp(
+        sessionId,
+        null,
+        async (client, openGen) => {
+          const res = await client.command({ op: 'capture_browser_frame', session_id: sessionId })
+          if (openGen !== browserOpenGen || get().client !== client || res.op !== 'browser_frame_captured') return null
+          set({ browserFrame: res.frame } as Partial<T>)
+          if (res.frame.png_byte_len > 0 && get().browserLifecycle === 'ready') void get().fetchBrowserFrameBlob(sessionId, res.frame)
+          return res.frame
+        },
+        !options?.silent,
+      ),
 
     refreshBrowserDiagnostics: async (sessionId) => {
       await runReadyOp(sessionId, undefined, async (client, openGen) => {

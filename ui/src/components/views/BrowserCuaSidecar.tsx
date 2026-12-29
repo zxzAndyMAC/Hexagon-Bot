@@ -177,6 +177,7 @@ export function BrowserCuaSidecar({ isVisible = true }: { isVisible?: boolean } 
   const browserNavigationNotice = useAppStore((s) => s.browserNavigationNotice)
   const setBrowserNavigationNotice = useAppStore((s) => s.setBrowserNavigationNotice)
   const clearBrowserNavigationNotice = useAppStore((s) => s.clearBrowserNavigationNotice)
+  const setBrowserSurfaceVisible = useAppStore((s) => s.setBrowserSurfaceVisible)
   const browserFrameResetSeq = useAppStore((s) => s.browserFrameResetSeq)
   const browserDiagnostics = useAppStore((s) => s.browserDiagnostics)
   const syncVisualDocumentEpoch = useAppStore((s) => s.syncVisualDocumentEpoch)
@@ -240,8 +241,16 @@ export function BrowserCuaSidecar({ isVisible = true }: { isVisible?: boolean } 
   const prevAnnotateModeRef = useRef(false)
   const lastScreencastKeyRef = useRef<string | null>(null)
   const releasedWhileHiddenRef = useRef(false)
+  const openedSessionRef = useRef<{ sessionId: string; gen: number } | null>(null)
 
   useEffect(() => registerBrowserFrameSurface(), [registerBrowserFrameSurface])
+
+  useEffect(() => {
+    setBrowserSurfaceVisible(isVisible)
+    return () => {
+      setBrowserSurfaceVisible(false)
+    }
+  }, [isVisible, setBrowserSurfaceVisible])
 
   useEffect(() => {
     if (typeof document === 'undefined') return
@@ -290,22 +299,43 @@ export function BrowserCuaSidecar({ isVisible = true }: { isVisible?: boolean } 
     fetchBrowserFrameBlob,
   ])
 
-  // Lifecycle invariant (W2-QA-FIX-UI B1):
+  // Lifecycle invariant (W2-QA-FIX-UI B1 + V481 §4):
   // - NEVER fabricate a fake session ID ('sess-browser-default' is banned by daemon UUIDv7 validation).
-  // - When activeSessionId is null, pause ALL browser subscriptions/RPCs and close any prior session.
-  // - When activeSessionId is valid, open with clamped 1280x750@2x (3,840,000 <= 4,000,000 px) and
-  //   ALWAYS close_browser_session on unmount or session switch.
+  // - Gate initial openBrowserSession on `isVisible` so opening directly into Diff (or switching
+  //   away immediately) never races a hidden browser cold-launch.
+  // - Preserve keepalive session when toggling `isVisible` false, and ALWAYS close_browser_session
+  //   on unmount, activeSessionId switch, or activeSessionId -> null.
   useEffect(() => {
-    if (!activeSessionId) {
-      void closeBrowserSession()
+    if (!activeSessionId || !isVisible) return
+    const cur = useAppStore.getState()
+    if (
+      cur.browserSessionId === activeSessionId &&
+      (cur.browserLifecycle === 'opening' || cur.browserLifecycle === 'ready')
+    ) {
+      openedSessionRef.current = { sessionId: activeSessionId, gen: cur.browserAttemptGen }
       return
     }
     void openBrowserSession(activeSessionId, DEFAULT_BROWSER_VIEWPORT)
-    const mountedGen = useAppStore.getState().browserAttemptGen
-    return () => {
-      void closeBrowserSession(activeSessionId, mountedGen)
+    openedSessionRef.current = {
+      sessionId: activeSessionId,
+      gen: useAppStore.getState().browserAttemptGen,
     }
-  }, [activeSessionId, openBrowserSession, closeBrowserSession])
+  }, [activeSessionId, isVisible, openBrowserSession])
+
+  useEffect(() => {
+    if (!activeSessionId) {
+      openedSessionRef.current = null
+      void closeBrowserSession()
+      return
+    }
+    return () => {
+      const opened = openedSessionRef.current
+      if (opened && opened.sessionId === activeSessionId) {
+        openedSessionRef.current = null
+        void closeBrowserSession(activeSessionId, opened.gen)
+      }
+    }
+  }, [activeSessionId, closeBrowserSession])
 
   // Clear local overlay pins & pending annotation drafts whenever navigation, reopen, close,
   // or session switch invalidates the previous frame surface.
@@ -668,6 +698,14 @@ export function BrowserCuaSidecar({ isVisible = true }: { isVisible?: boolean } 
     }
     const syncKey = `${activeSessionId}:${browserAttemptGen}:${shouldStreamLive ? '1' : '0'}`
     if (lastScreencastKeyRef.current === syncKey) return
+    if (
+      !shouldStreamLive &&
+      ((isInitialAboutBlankLanding && browserScreencastActive !== true) ||
+        browserScreencastActive === false)
+    ) {
+      lastScreencastKeyRef.current = syncKey
+      return
+    }
     let cancelled = false
     let retryTimer: ReturnType<typeof setTimeout> | null = null
     const runSync = async (allowRetry: boolean) => {
@@ -689,7 +727,15 @@ export function BrowserCuaSidecar({ isVisible = true }: { isVisible?: boolean } 
       cancelled = true
       if (retryTimer !== null) clearTimeout(retryTimer)
     }
-  }, [isReady, activeSessionId, browserAttemptGen, shouldStreamLive, setBrowserScreencastActive])
+  }, [
+    isReady,
+    activeSessionId,
+    browserAttemptGen,
+    shouldStreamLive,
+    isInitialAboutBlankLanding,
+    browserScreencastActive,
+    setBrowserScreencastActive,
+  ])
 
   const lifecycleMeta = lifecycleBadgeMeta(
     browserLifecycle,

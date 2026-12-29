@@ -374,7 +374,7 @@ function pruneInvalidOverrides(
   return changed ? next : overrides
 }
 
-export interface AppState extends ThemeSlice, Omit<W3Slice, 'reviewProposedPlan'>, ComposerQueueV45Extensions, MediaAssetsV47Extensions, BrowserCuaSlice, WorktreeGitHubSlice, AdeP0Slice, WorkbenchIdeExtensions, IdeWorkspaceSlice, GitSearchSlice, SessionEpochSlice, McpHooksSlice, AskCollabSlice, EnginesD61Slice, CodeIntelPulseSlice, VisualOverlaySlice, WorkspaceWorkbenchSlice, AccountsSecretsSlice {
+export interface AppState extends ThemeSlice, Omit<W3Slice, 'reviewProposedPlan' | 'loadTurnDiff'>, ComposerQueueV45Extensions, MediaAssetsV47Extensions, BrowserCuaSlice, WorktreeGitHubSlice, AdeP0Slice, WorkbenchIdeExtensions, IdeWorkspaceSlice, GitSearchSlice, SessionEpochSlice, McpHooksSlice, AskCollabSlice, EnginesD61Slice, CodeIntelPulseSlice, VisualOverlaySlice, WorkspaceWorkbenchSlice, AccountsSecretsSlice {
   // Transport & connection readiness (no undefined events; probed via protocol_info)
   client: HexClient
   connected: boolean
@@ -988,7 +988,7 @@ export const useAppStore = create<AppState>((set, get) => {
     ...(createW3Slice(
       (partial) => set(partial),
       () => get(),
-    ) as W3Slice & WorkbenchIdeExtensions & ComposerQueueV45Extensions & MediaAssetsV47Extensions),
+    ) as Omit<W3Slice, 'loadTurnDiff'> & WorkbenchIdeExtensions & ComposerQueueV45Extensions & MediaAssetsV47Extensions),
     ...browserCua.slice,
     ...worktreeGitHub,
     ...adeP0,
@@ -2964,6 +2964,13 @@ export const useAppStore = create<AppState>((set, get) => {
             const { remainingCount, waveHadFailure } = get().noteWaveTurnSettled(sessionId, delta.turn_id, 'completed')
             if (!blockedByInFlightDispatch && remainingCount === 0 && !waveHadFailure) {
               get().reconcileSessionQueueAfterSnapshot(sessionId, latestSnap ?? get().snapshots[sessionId] ?? null, { autoDrain: true })
+            }
+            const st = get()
+            const activeWbTab = st.workbenchTabs.find((tb) => tb.id === st.activeWorkbenchTabId) ?? st.workbenchTabs[0]
+            if (st.sidecarOpen && activeWbTab?.kind === 'diff' && st.activeSessionId === sessionId) {
+              void st.loadTurnDiff(sessionId, undefined, { silent: true })
+            } else {
+              st.invalidateTurnDiff(sessionId)
             }
           })
         break
