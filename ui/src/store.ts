@@ -328,6 +328,41 @@ function isOverrideValidForSession(
   return false
 }
 
+function mergeBotsById(base: Bot[], incoming: Bot[]): Bot[] {
+  if (incoming.length === 0) return base
+  const byId = new Map<BotId, Bot>()
+  for (const bot of incoming) byId.set(bot.bot_id, bot)
+  const merged: Bot[] = []
+  const seen = new Set<BotId>()
+  for (const bot of base) {
+    if (seen.has(bot.bot_id)) continue
+    seen.add(bot.bot_id)
+    merged.push(byId.get(bot.bot_id) ?? bot)
+  }
+  for (const bot of byId.values()) {
+    if (!seen.has(bot.bot_id)) {
+      seen.add(bot.bot_id)
+      merged.push(bot)
+    }
+  }
+  return merged
+}
+
+function mergeGroupById(base: Group[], incoming: Group | null | undefined): Group[] {
+  if (!incoming) return base
+  const exists = base.some((g) => g.group_id === incoming.group_id)
+  return exists ? base.map((g) => (g.group_id === incoming.group_id ? incoming : g)) : [...base, incoming]
+}
+
+function mergeSessionById(
+  base: SessionSummary[],
+  incoming: SessionSummary | null | undefined,
+): SessionSummary[] {
+  if (!incoming) return base
+  const exists = base.some((s) => s.session_id === incoming.session_id)
+  return exists ? base.map((s) => (s.session_id === incoming.session_id ? incoming : s)) : [incoming, ...base]
+}
+
 /**
  * Prunes any per-session engine override whose (backend_id, model_id) slot is no longer an active
  * enabled slot in the session's governing FallbackChain(s). Pure reorders preserve valid overrides;
@@ -3158,29 +3193,48 @@ export const useAppStore = create<AppState>((set, get) => {
           start_session: startSession,
         },
       })
+      if (get().client !== client) return
       if (res.op === 'compose_draft_confirmed') {
         if (subRegistry.draftSub) {
           await subRegistry.draftSub.unsubscribe().catch(() => {})
           subRegistry.draftSub = null
           subRegistry.draftSubDraftId = null
         }
-        const [botsRes, groupsRes, chainsRes, sessRes] = await Promise.all([
-          client.query({ op: 'list_bots' }),
-          client.query({ op: 'list_groups' }),
-          client.query({ op: 'list_fallback_chains' }),
-          client.query({ op: 'list_sessions', search: null, limit: 100 }),
-        ])
-        set({
+        if (get().client !== client) return
+        set((s) => ({
           composeDraft: null,
           composeDraftId: null,
           composeLoading: false,
           composeCancelling: false,
           composeCancelled: false,
-          bots: botsRes.op === 'bot_list' ? botsRes.bots : get().bots,
-          groups: groupsRes.op === 'group_list' ? groupsRes.groups : get().groups,
-          fallbackChains: chainsRes.op === 'fallback_chain_list' ? chainsRes.chains : get().fallbackChains,
-          sessions: sessRes.op === 'session_list' ? sessRes.sessions : get().sessions,
-        })
+          composeError: null,
+          bots: mergeBotsById(s.bots, res.created_bots),
+          groups: mergeGroupById(s.groups, res.created_group),
+          sessions: mergeSessionById(s.sessions, res.started_session),
+        }))
+        const [botsRes, groupsRes, chainsRes, sessRes] = await Promise.all([
+          client.query({ op: 'list_bots' }).catch(() => null),
+          client.query({ op: 'list_groups' }).catch(() => null),
+          client.query({ op: 'list_fallback_chains' }).catch(() => null),
+          client.query({ op: 'list_sessions', search: null, limit: 100 }).catch(() => null),
+        ])
+        if (get().client !== client) return
+        set((s) => ({
+          bots:
+            botsRes && botsRes.op === 'bot_list'
+              ? mergeBotsById(botsRes.bots, res.created_bots)
+              : mergeBotsById(s.bots, res.created_bots),
+          groups:
+            groupsRes && groupsRes.op === 'group_list'
+              ? mergeGroupById(groupsRes.groups, res.created_group)
+              : mergeGroupById(s.groups, res.created_group),
+          fallbackChains:
+            chainsRes && chainsRes.op === 'fallback_chain_list' ? chainsRes.chains : s.fallbackChains,
+          sessions:
+            sessRes && sessRes.op === 'session_list'
+              ? mergeSessionById(sessRes.sessions, res.started_session)
+              : mergeSessionById(s.sessions, res.started_session),
+        }))
         if (res.started_session) {
           set({ activeView: 'chat' })
           await get().selectSession(res.started_session.session_id)
@@ -3191,7 +3245,9 @@ export const useAppStore = create<AppState>((set, get) => {
         }
       }
     } catch (err) {
-      set({ composeError: normalizeProtocolError(err) })
+      if (get().client === client) {
+        set({ composeError: normalizeProtocolError(err) })
+      }
     }
   },
 
@@ -3200,43 +3256,71 @@ export const useAppStore = create<AppState>((set, get) => {
     const bot = bots.find((b) => b.bot_id === botId)
     if (!bot) return false
     try {
-      if (displayName.trim() && displayName.trim() !== bot.display_name) {
-        await client.command({
-          op: 'upsert_bot',
-          bot_id: bot.bot_id,
-          display_name: displayName.trim(),
-          color_token: bot.color_token,
-          soul_markdown: markdown,
-          fallback_chain_id: bot.fallback_chain_id,
-          tool_permissions: bot.tool_permissions,
+      const trimmedName = displayName.trim()
+      const res =
+        trimmedName && trimmedName !== bot.display_name
+          ? await client.command({
+              op: 'upsert_bot',
+              bot_id: bot.bot_id,
+              display_name: trimmedName,
+              color_token: bot.color_token,
+              soul_markdown: markdown,
+              fallback_chain_id: bot.fallback_chain_id,
+              tool_permissions: bot.tool_permissions,
+            })
+          : await client.command({
+              op: 'update_bot_soul',
+              bot_id: bot.bot_id,
+              expected_soul_rev: bot.soul.soul_rev,
+              markdown,
+            })
+      if (get().client !== client) return false
+      if (res.op === 'bot_saved') {
+        set((s) => {
+          const nextBots = mergeBotsById(s.bots, [res.bot])
+          return {
+            bots: nextBots,
+            soulPolishPreview: null,
+            overrideBackendBySession: pruneInvalidOverrides(
+              s.overrideBackendBySession,
+              s.sessions,
+              s.snapshots,
+              nextBots,
+              s.groups,
+              s.fallbackChains,
+            ),
+          }
         })
-      } else {
-        await client.command({
-          op: 'update_bot_soul',
-          bot_id: bot.bot_id,
-          expected_soul_rev: bot.soul.soul_rev,
-          markdown,
+        return true
+      }
+      if (res.op === 'bot_soul_updated') {
+        set((s) => {
+          const nextBots = s.bots.map((b) =>
+            b.bot_id === res.bot_id
+              ? { ...b, soul: res.soul, updated_at_ms: res.soul.updated_at_ms }
+              : b,
+          )
+          return {
+            bots: nextBots,
+            soulPolishPreview: null,
+            overrideBackendBySession: pruneInvalidOverrides(
+              s.overrideBackendBySession,
+              s.sessions,
+              s.snapshots,
+              nextBots,
+              s.groups,
+              s.fallbackChains,
+            ),
+          }
         })
+        return true
       }
-      const botsRes = await client.query({ op: 'list_bots' })
-      if (botsRes.op === 'bot_list') {
-        set((s) => ({
-          bots: botsRes.bots,
-          soulPolishPreview: null,
-          overrideBackendBySession: pruneInvalidOverrides(
-            s.overrideBackendBySession,
-            s.sessions,
-            s.snapshots,
-            botsRes.bots,
-            s.groups,
-            s.fallbackChains,
-          ),
-        }))
-      }
-      return true
+      return false
     } catch (err) {
-      const error = normalizeProtocolError(err)
-      pushErrorToast(error)
+      if (get().client === client) {
+        const error = normalizeProtocolError(err)
+        pushErrorToast(error)
+      }
       return false
     }
   },

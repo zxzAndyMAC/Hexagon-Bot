@@ -1,0 +1,538 @@
+// V481-LISTBOTS-UI Regression Suite (INV-V48-SEC1-01..03 + confirmComposeDraft resilience)
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { act } from 'react'
+import { createRoot, type Root } from 'react-dom/client'
+import type {
+  AssemblyDraft,
+  Bot,
+  CommandRequest,
+  CommandResponse,
+  Group,
+  QueryRequest,
+  QueryResponse,
+  SoulPolishResult,
+} from '@hexagon/protocol-ts'
+import { BotIdentitySoulTab } from '@/components/bots/BotIdentitySoulTab'
+import { TooltipProvider } from '@/components/ui/tooltip'
+import { DemoTransport, ProtocolErrorException } from '@/transport'
+import { useAppStore } from '@/store'
+import '@/i18n'
+import i18n from '@/i18n'
+
+;(globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true
+
+let root: Root | null = null
+let host: HTMLElement | null = null
+
+function makeInvalidFrameError(): ProtocolErrorException {
+  return new ProtocolErrorException({
+    code: 'invalid_frame',
+    message: 'frame length exceeds MAX_FRAME (65536 bytes)',
+    retryable: false,
+    recovery_action: { kind: 'none' },
+  })
+}
+
+function createDeferred<T>() {
+  let resolve!: (value: T | PromiseLike<T>) => void
+  let reject!: (reason?: unknown) => void
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
+async function setupDemoStore() {
+  await i18n.changeLanguage('en')
+  const demo = new DemoTransport({ streamDelayMs: 0 })
+  await useAppStore.getState().setClient(demo)
+  await useAppStore.getState().bootstrap()
+  return demo
+}
+
+function makePolishPreview(botId: string, baseSoulRev: number): SoulPolishResult {
+  return {
+    bot_id: botId,
+    base_soul_rev: baseSoulRev,
+    proposed_markdown: '# Polished Soul',
+    diff_preview: '+ # Polished Soul',
+    estimated_tokens_before: 12,
+    estimated_tokens_after: 10,
+  }
+}
+
+function makeComposeDraft(draftId: string): AssemblyDraft {
+  return {
+    draft_id: draftId,
+    kind: 'group',
+    bots: [
+      {
+        temp_id: 'tmp-bot-a',
+        display_name: 'Tianheng Architect',
+        color_token: 'c2',
+        soul_markdown: '# Tianheng Architect\nDirect receipt merge verification.',
+        recommended_slots: [
+          {
+            backend_id: 'backend-codex',
+            model_id: 'gpt-5-codex',
+            effort: 'medium',
+            permission_profile: null,
+            health: { kind: 'ready' },
+          },
+        ],
+        tool_permissions: { kind: 'standard_workspace' },
+      },
+      {
+        temp_id: 'tmp-bot-b',
+        display_name: 'Tiansuan Reviewer',
+        color_token: 'c4',
+        soul_markdown: '# Tiansuan Reviewer\nVerifies catalog frame budgets.',
+        recommended_slots: [
+          {
+            backend_id: 'backend-codex',
+            model_id: 'gpt-5-codex',
+            effort: 'medium',
+            permission_profile: null,
+            health: { kind: 'ready' },
+          },
+        ],
+        tool_permissions: { kind: 'standard_workspace' },
+      },
+    ],
+    group: {
+      display_name: 'V481 Cure Squad',
+      color_token: 'c3',
+      policy: {
+        routing_mode: { kind: 'smart_route', max_active_bots: 2 },
+        max_bot_hops: 3,
+      },
+      member_temp_ids: ['tmp-bot-a', 'tmp-bot-b'],
+    },
+    rationale: 'Verify confirmComposeDraft resilience under oversized catalog.',
+    ready_backend_count: 1,
+    complete: true,
+  }
+}
+
+function setNativeInputValue(el: HTMLInputElement | HTMLTextAreaElement, value: string) {
+  const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype
+  const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set
+  setter?.call(el, value)
+  el.dispatchEvent(new Event('input', { bubbles: true }))
+}
+
+beforeEach(() => {
+  localStorage.clear()
+})
+
+afterEach(async () => {
+  if (root) {
+    await act(async () => {
+      root?.unmount()
+    })
+    root = null
+  }
+  host?.remove()
+  host = null
+  document.body.innerHTML = ''
+  await useAppStore.getState().disposeTransport()
+  useAppStore.setState({
+    toasts: [],
+    soulPolishPreview: null,
+    composeDraft: null,
+    composeDraftId: null,
+    composeLoading: false,
+    composeCancelling: false,
+    composeCancelled: false,
+    composeError: null,
+    overrideBackendBySession: {},
+    selectedBotId: null,
+    selectedGroupId: null,
+  })
+  vi.restoreAllMocks()
+})
+
+describe('V481-LISTBOTS-UI: Direct receipt consumption & refresh resilience', () => {
+  it('INV-V48-SEC1-01: saveBotIdentityAndSoul (upsert_bot) consumes BotSaved directly with 0 list_bots calls even when list_bots rejects invalid_frame', async () => {
+    const demo = await setupDemoStore()
+    const created = await useAppStore.getState().createManualBot('Temp Role 48')
+    expect(created).not.toBeNull()
+    const bot = created!
+    expect(bot.soul.soul_rev).toBe(1)
+
+    const sessionForBot = useAppStore.getState().sessions[0]
+    expect(sessionForBot).toBeDefined()
+
+    useAppStore.setState({
+      soulPolishPreview: makePolishPreview(bot.bot_id, bot.soul.soul_rev),
+      overrideBackendBySession: {
+        [sessionForBot.session_id]: { backend_id: 'backend-invalid-removed', model_id: 'model-invalid' },
+      },
+      toasts: [],
+    })
+
+    let listBotsCalls = 0
+    const origQuery = demo.query.bind(demo)
+    vi.spyOn(demo, 'query').mockImplementation((req: QueryRequest): Promise<QueryResponse> => {
+      if (req.op === 'list_bots') {
+        listBotsCalls += 1
+        return Promise.reject(makeInvalidFrameError())
+      }
+      return origQuery(req)
+    })
+
+    const origCommand = demo.command.bind(demo)
+    const sentOps: string[] = []
+    vi.spyOn(demo, 'command').mockImplementation((req: CommandRequest): Promise<CommandResponse> => {
+      sentOps.push(req.op)
+      return origCommand(req)
+    })
+
+    const ok = await useAppStore
+      .getState()
+      .saveBotIdentityAndSoul(bot.bot_id, 'Tianheng 48', '# Tianheng 48\nStrict first-principles soul.')
+
+    expect(ok).toBe(true)
+    expect(sentOps).toEqual(['upsert_bot'])
+    expect(listBotsCalls).toBe(0)
+
+    const state = useAppStore.getState()
+    const updated = state.bots.find((b) => b.bot_id === bot.bot_id)
+    expect(updated).toBeDefined()
+    expect(updated?.display_name).toBe('Tianheng 48')
+    expect(updated?.soul.markdown).toBe('# Tianheng 48\nStrict first-principles soul.')
+    expect(updated?.soul.soul_rev).toBe(2)
+    expect(state.soulPolishPreview).toBeNull()
+    expect(state.overrideBackendBySession[sessionForBot.session_id]).toBeUndefined()
+    expect(state.toasts.filter((t) => t.tone === 'err')).toHaveLength(0)
+
+    // Also verify BotIdentitySoulTab reflects rev upgrade and clears unsaved badge with 0 list_bots calls.
+    host = document.createElement('div')
+    document.body.appendChild(host)
+    root = createRoot(host)
+
+    const renderTab = async () => {
+      const currentBot = useAppStore.getState().bots.find((b) => b.bot_id === bot.bot_id)!
+      await act(async () => {
+        root!.render(
+          <TooltipProvider delayDuration={0}>
+            <BotIdentitySoulTab bot={currentBot} />
+          </TooltipProvider>,
+        )
+      })
+    }
+
+    await renderTab()
+    const nameInput = host.querySelector<HTMLInputElement>('input')!
+    expect(nameInput.value).toBe('Tianheng 48')
+
+    await act(async () => {
+      setNativeInputValue(nameInput, 'Tiansuan 48')
+    })
+    expect(host.textContent).toContain(i18n.t('common.unsaved'))
+
+    const saveBtn = Array.from(host.querySelectorAll<HTMLButtonElement>('button')).find(
+      (btn) => btn.textContent?.trim() === i18n.t('bots.saveSoul'),
+    )!
+    expect(saveBtn.disabled).toBe(false)
+
+    await act(async () => {
+      saveBtn.click()
+      await Promise.resolve()
+    })
+    await renderTab()
+
+    expect(listBotsCalls).toBe(0)
+    const afterUiSave = useAppStore.getState().bots.find((b) => b.bot_id === bot.bot_id)!
+    expect(afterUiSave.display_name).toBe('Tiansuan 48')
+    expect(afterUiSave.soul.soul_rev).toBe(3)
+    expect(host.textContent).not.toContain(i18n.t('common.unsaved'))
+  })
+
+  it('INV-V48-SEC1-01b: saveBotIdentityAndSoul appends BotSaved receipt if bot was absent from local list', async () => {
+    const demo = await setupDemoStore()
+    const created = await useAppStore.getState().createManualBot('Append Check Bot')
+    const bot = created!
+
+    const deferred = createDeferred<CommandResponse>()
+    const origCommand = demo.command.bind(demo)
+    vi.spyOn(demo, 'command').mockImplementation(async (req: CommandRequest) => {
+      if (req.op === 'upsert_bot') {
+        const realRes = await origCommand(req)
+        deferred.resolve(realRes)
+        return deferred.promise
+      }
+      return origCommand(req)
+    })
+
+    // Remove the bot locally right after starting save (same client) to verify append-if-absent path.
+    const savePromise = useAppStore
+      .getState()
+      .saveBotIdentityAndSoul(bot.bot_id, 'Append Check Bot Renamed', '# Restored')
+    useAppStore.setState((s) => ({ bots: s.bots.filter((b) => b.bot_id !== bot.bot_id) }))
+
+    const ok = await savePromise
+    expect(ok).toBe(true)
+    const restored = useAppStore.getState().bots.filter((b) => b.bot_id === bot.bot_id)
+    expect(restored).toHaveLength(1)
+    expect(restored[0].display_name).toBe('Append Check Bot Renamed')
+    expect(restored[0].soul.soul_rev).toBe(2)
+  })
+
+  it('INV-V48-SEC1-02: saveBotIdentityAndSoul (update_bot_soul) consumes BotSoulUpdated directly with 0 list_bots calls even when list_bots rejects invalid_frame', async () => {
+    const demo = await setupDemoStore()
+    const created = await useAppStore.getState().createManualBot('Soul Only Bot')
+    expect(created).not.toBeNull()
+    const bot = created!
+    const prevUpdatedAt = bot.updated_at_ms
+
+    useAppStore.setState({
+      soulPolishPreview: makePolishPreview(bot.bot_id, bot.soul.soul_rev),
+      toasts: [],
+    })
+
+    let listBotsCalls = 0
+    const origQuery = demo.query.bind(demo)
+    vi.spyOn(demo, 'query').mockImplementation((req: QueryRequest): Promise<QueryResponse> => {
+      if (req.op === 'list_bots') {
+        listBotsCalls += 1
+        return Promise.reject(makeInvalidFrameError())
+      }
+      return origQuery(req)
+    })
+
+    const sentOps: string[] = []
+    const expectedTimestamp = prevUpdatedAt + 5_000
+    const origCommand = demo.command.bind(demo)
+    vi.spyOn(demo, 'command').mockImplementation(async (req: CommandRequest): Promise<CommandResponse> => {
+      sentOps.push(req.op)
+      const res = await origCommand(req)
+      if (res.op === 'bot_soul_updated') {
+        return {
+          ...res,
+          soul: {
+            ...res.soul,
+            updated_at_ms: expectedTimestamp,
+          },
+        }
+      }
+      return res
+    })
+
+    const ok = await useAppStore
+      .getState()
+      .saveBotIdentityAndSoul(bot.bot_id, bot.display_name, '# Updated Soul Only\nNo rename needed.')
+
+    expect(ok).toBe(true)
+    expect(sentOps).toEqual(['update_bot_soul'])
+    expect(listBotsCalls).toBe(0)
+
+    const state = useAppStore.getState()
+    const updated = state.bots.find((b) => b.bot_id === bot.bot_id)
+    expect(updated).toBeDefined()
+    expect(updated?.display_name).toBe('Soul Only Bot')
+    expect(updated?.soul.markdown).toBe('# Updated Soul Only\nNo rename needed.')
+    expect(updated?.soul.soul_rev).toBe(2)
+    expect(updated?.soul.updated_at_ms).toBe(expectedTimestamp)
+    expect(updated?.updated_at_ms).toBe(expectedTimestamp)
+    expect(state.soulPolishPreview).toBeNull()
+    expect(state.toasts.filter((t) => t.tone === 'err')).toHaveLength(0)
+  })
+
+  it('INV-V48-SEC1-03: client-switch generation guard prevents stale in-flight saveBotIdentityAndSoul and confirmComposeDraft from mutating new client state', async () => {
+    // Part A: saveBotIdentityAndSoul (both upsert_bot and update_bot_soul)
+    const clientA = await setupDemoStore()
+    const botA = (await useAppStore.getState().createManualBot('ClientA Bot'))!
+
+    const deferredUpsert = createDeferred<CommandResponse>()
+    vi.spyOn(clientA, 'command').mockImplementation((req: CommandRequest) => {
+      if (req.op === 'upsert_bot') return deferredUpsert.promise
+      return Promise.reject(new Error(`unexpected command ${req.op}`))
+    })
+
+    const upsertPromise = useAppStore
+      .getState()
+      .saveBotIdentityAndSoul(botA.bot_id, 'ClientA Renamed', '# Stale Upsert')
+
+    const clientB = new DemoTransport({ streamDelayMs: 0 })
+    await useAppStore.getState().setClient(clientB)
+    await useAppStore.getState().bootstrap()
+    const clientBPreview = makePolishPreview(useAppStore.getState().bots[0].bot_id, 1)
+    useAppStore.setState({ soulPolishPreview: clientBPreview })
+    const clientBBotIdsBefore = useAppStore.getState().bots.map((b) => b.bot_id)
+
+    const staleSavedBot: Bot = {
+      ...botA,
+      display_name: 'ClientA Renamed',
+      soul: { ...botA.soul, markdown: '# Stale Upsert', soul_rev: 2, updated_at_ms: botA.updated_at_ms + 100 },
+      updated_at_ms: botA.updated_at_ms + 100,
+    }
+    deferredUpsert.resolve({ op: 'bot_saved', bot: staleSavedBot })
+
+    expect(await upsertPromise).toBe(false)
+    expect(useAppStore.getState().bots.map((b) => b.bot_id)).toEqual(clientBBotIdsBefore)
+    expect(useAppStore.getState().bots.find((b) => b.bot_id === botA.bot_id)).toBeUndefined()
+    expect(useAppStore.getState().soulPolishPreview).toEqual(clientBPreview)
+
+    // Part B: saveBotIdentityAndSoul (update_bot_soul)
+    const botB = (await useAppStore.getState().createManualBot('ClientB Soul Bot'))!
+    const deferredSoul = createDeferred<CommandResponse>()
+    vi.spyOn(clientB, 'command').mockImplementation((req: CommandRequest) => {
+      if (req.op === 'update_bot_soul') return deferredSoul.promise
+      return Promise.reject(new Error(`unexpected command ${req.op}`))
+    })
+
+    const soulPromise = useAppStore
+      .getState()
+      .saveBotIdentityAndSoul(botB.bot_id, botB.display_name, '# Stale Soul')
+
+    const clientC = new DemoTransport({ streamDelayMs: 0 })
+    await useAppStore.getState().setClient(clientC)
+    await useAppStore.getState().bootstrap()
+    const clientCPreview = makePolishPreview(useAppStore.getState().bots[0].bot_id, 1)
+    useAppStore.setState({ soulPolishPreview: clientCPreview })
+    const clientCBotsSnapshot = useAppStore.getState().bots.map((b) => ({
+      id: b.bot_id,
+      rev: b.soul.soul_rev,
+    }))
+
+    deferredSoul.resolve({
+      op: 'bot_soul_updated',
+      bot_id: botB.bot_id,
+      soul: { ...botB.soul, markdown: '# Stale Soul', soul_rev: 2, updated_at_ms: botB.updated_at_ms + 200 },
+    })
+
+    expect(await soulPromise).toBe(false)
+    expect(useAppStore.getState().bots.map((b) => ({ id: b.bot_id, rev: b.soul.soul_rev }))).toEqual(
+      clientCBotsSnapshot,
+    )
+    expect(useAppStore.getState().soulPolishPreview).toEqual(clientCPreview)
+
+    // Part C: confirmComposeDraft in-flight during command AND during optional follow-up refresh
+    const draft = makeComposeDraft('draft-guard-1')
+    useAppStore.setState({ composeDraft: draft, composeDraftId: draft.draft_id })
+
+    const deferredConfirm = createDeferred<CommandResponse>()
+    vi.spyOn(clientC, 'command').mockImplementation((req: CommandRequest) => {
+      if (req.op === 'confirm_compose_draft') return deferredConfirm.promise
+      return Promise.reject(new Error(`unexpected command ${req.op}`))
+    })
+
+    const confirmPromise = useAppStore.getState().confirmComposeDraft(false)
+
+    const clientD = new DemoTransport({ streamDelayMs: 0 })
+    await useAppStore.getState().setClient(clientD)
+    await useAppStore.getState().bootstrap()
+    const clientDBotIds = useAppStore.getState().bots.map((b) => b.bot_id)
+    const clientDGroupIds = useAppStore.getState().groups.map((g) => g.group_id)
+
+    const staleCreatedBot: Bot = {
+      ...botA,
+      bot_id: 'bot-stale-compose',
+      display_name: 'Stale Compose Bot',
+    }
+    const staleCreatedGroup: Group = {
+      group_id: 'group-stale-compose',
+      display_name: 'Stale Compose Group',
+      color_token: 'c1',
+      member_bot_ids: [staleCreatedBot.bot_id],
+      policy: { routing_mode: { kind: 'mention_only' }, max_bot_hops: 2 },
+      created_at_ms: 1000,
+      updated_at_ms: 1000,
+    }
+    deferredConfirm.resolve({
+      op: 'compose_draft_confirmed',
+      created_bots: [staleCreatedBot],
+      created_group: staleCreatedGroup,
+      started_session: null,
+    })
+
+    await confirmPromise
+    expect(useAppStore.getState().bots.map((b) => b.bot_id)).toEqual(clientDBotIds)
+    expect(useAppStore.getState().groups.map((g) => g.group_id)).toEqual(clientDGroupIds)
+    expect(useAppStore.getState().selectedGroupId).toBeNull()
+
+    // Part D: confirmComposeDraft client switch while optional list_bots refresh is in flight
+    const draft2 = makeComposeDraft('draft-guard-2')
+    useAppStore.setState({ composeDraft: draft2, composeDraftId: draft2.draft_id })
+    const deferredListBots = createDeferred<QueryResponse>()
+    const origClientDQuery = clientD.query.bind(clientD)
+    vi.spyOn(clientD, 'query').mockImplementation((req: QueryRequest) => {
+      if (req.op === 'list_bots') return deferredListBots.promise
+      return origClientDQuery(req)
+    })
+
+    const confirmRefreshPromise = useAppStore.getState().confirmComposeDraft(false)
+    // Wait until confirm_compose_draft finishes and enters the optional refresh await.
+    await vi.waitFor(() => {
+      expect(useAppStore.getState().composeDraft).toBeNull()
+    })
+
+    const clientE = new DemoTransport({ streamDelayMs: 0 })
+    await useAppStore.getState().setClient(clientE)
+    await useAppStore.getState().bootstrap()
+    const clientEBotIds = useAppStore.getState().bots.map((b) => b.bot_id)
+    const clientEGroupIds = useAppStore.getState().groups.map((g) => g.group_id)
+
+    deferredListBots.resolve({ op: 'bot_list', bots: [staleCreatedBot] })
+    await confirmRefreshPromise
+
+    expect(useAppStore.getState().bots.map((b) => b.bot_id)).toEqual(clientEBotIds)
+    expect(useAppStore.getState().groups.map((g) => g.group_id)).toEqual(clientEGroupIds)
+    expect(useAppStore.getState().selectedGroupId).toBeNull()
+  })
+
+  it('confirmComposeDraft merges created_bots and created_group cleanly even when list_bots and list_groups fail with invalid_frame', async () => {
+    const demo = await setupDemoStore()
+    const draft = makeComposeDraft('draft-resilience-1')
+    const initialBotIds = new Set(useAppStore.getState().bots.map((b) => b.bot_id))
+    const initialGroupIds = new Set(useAppStore.getState().groups.map((g) => g.group_id))
+
+    useAppStore.setState({
+      composeDraft: draft,
+      composeDraftId: draft.draft_id,
+      composeLoading: false,
+      composeError: null,
+    })
+
+    const rejectedOps: string[] = []
+    const origQuery = demo.query.bind(demo)
+    vi.spyOn(demo, 'query').mockImplementation((req: QueryRequest): Promise<QueryResponse> => {
+      if (
+        req.op === 'list_bots' ||
+        req.op === 'list_groups' ||
+        req.op === 'list_fallback_chains' ||
+        req.op === 'list_sessions'
+      ) {
+        rejectedOps.push(req.op)
+        return Promise.reject(makeInvalidFrameError())
+      }
+      return origQuery(req)
+    })
+
+    await useAppStore.getState().confirmComposeDraft(false)
+
+    expect(rejectedOps).toEqual(
+      expect.arrayContaining(['list_bots', 'list_groups', 'list_fallback_chains', 'list_sessions']),
+    )
+
+    const state = useAppStore.getState()
+    expect(state.composeError).toBeNull()
+    expect(state.composeDraft).toBeNull()
+    expect(state.composeDraftId).toBeNull()
+    expect(state.composeLoading).toBe(false)
+
+    const newBots = state.bots.filter((b) => !initialBotIds.has(b.bot_id))
+    expect(newBots.map((b) => b.display_name)).toEqual(['Tianheng Architect', 'Tiansuan Reviewer'])
+    // Deduplication check: all bot_ids are unique
+    expect(new Set(state.bots.map((b) => b.bot_id)).size).toBe(state.bots.length)
+
+    const newGroups = state.groups.filter((g) => !initialGroupIds.has(g.group_id))
+    expect(newGroups).toHaveLength(1)
+    expect(newGroups[0].display_name).toBe('V481 Cure Squad')
+    expect(new Set(state.groups.map((g) => g.group_id)).size).toBe(state.groups.length)
+    expect(state.selectedGroupId).toBe(newGroups[0].group_id)
+    expect(state.selectedBotId).toBeNull()
+  })
+})
