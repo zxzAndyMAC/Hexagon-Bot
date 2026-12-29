@@ -1654,14 +1654,17 @@ impl AdeMcpLauncherGuard {
             ade_server::AdeMcpServer::new_session_control(store, session_id, bot_id)?,
             direct_home,
             None,
+            None,
         )
     }
     pub(crate) fn bind(
         mut server: ade_server::AdeMcpServer,
         direct_home: &std::path::Path,
         notify: Option<crate::transport::wire::ask_wizard::Notify>,
+        lease: Option<crate::platform::probe_cache::InferenceLease>,
     ) -> Result<Self> {
         server.notify = notify;
+        server.lease = lease;
         use crate::platform::secure_temp_dir::{
             MAX_COLLISION_RETRIES, SecureTempDir, format_dir_name, lstat_entry, random_bytes,
         };

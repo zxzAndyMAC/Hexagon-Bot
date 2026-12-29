@@ -137,8 +137,11 @@ pub(crate) fn notify_workers() {
     }
 }
 pub fn invalidate_cache() {
-    EPOCH.fetch_add(1, Ordering::AcqRel);
+    bump_epoch_quiet();
     notify_workers();
+}
+pub(crate) fn bump_epoch_quiet() {
+    EPOCH.fetch_add(1, Ordering::AcqRel);
 }
 pub fn cache_epoch() -> u64 {
     EPOCH.load(Ordering::Acquire)

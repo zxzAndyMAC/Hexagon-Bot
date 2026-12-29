@@ -208,7 +208,7 @@ impl Kernel {
     ) -> Result<R> {
         let (all, _) = self.discover_commands(s, workspace_scope_id, bot_id)?;
         let commands = all.into_iter().map(|d| d.entry).collect();
-        Ok(R::SlashCommandCatalog { commands })
+        fit_frame_vec(commands, |commands| R::SlashCommandCatalog { commands })
     }
 
     pub(super) fn expand_slash_command(

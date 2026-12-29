@@ -24,17 +24,26 @@ pub(crate) fn workspace_skill_reader(cmd: &str) -> bool {
     let Some(segs) = shell_lex::lex_static_bucket_tokens(cmd) else {
         return false;
     };
-    let [s] = segs.as_slice() else { return false };
-    let [path] = s.args.as_slice() else {
-        return false;
-    };
     !cmd.contains(['<', '>'])
-        && s.env_assigns.is_empty()
-        && matches!(
-            shell_risk::std_bin(&s.command),
-            "cat" | "head" | "tail" | "wc" | "nl"
-        )
-        && skill_operand(path)
+        && !segs.is_empty()
+        && segs.iter().enumerate().all(|(i, s)| {
+            let bin = shell_risk::std_bin(&s.command);
+            s.after_pipe == (i > 0)
+            && s.env_assigns.is_empty()
+            && s.redirects.is_empty()
+            && matches!(
+                bin,
+                "cat" | "head" | "tail" | "wc" | "nl" | "sed" | "rg" | "grep"
+            )
+            && !(bin == "rg" && s.args.iter().any(|a| a == "--files"))
+            && shell_risk::inspection_paths(s).is_some_and(|paths| {
+                if i == 0 {
+                    matches!(paths.as_slice(), [p] if !p.starts_with("././") && skill_operand(p))
+                } else {
+                    paths.is_empty()
+                }
+            })
+        })
 }
 
 pub(in crate::transport::wire::turns::live) fn skill_operand(path: &str) -> bool {
@@ -516,6 +525,8 @@ fn is_dangerous_bucket_env(assign: &str) -> bool {
     matches!(
         n.as_str(),
         "PATH"
+            | "MAKEFLAGS"
+            | "GNUMAKEFLAGS"
             | "IFS"
             | "ENV"
             | "BASH_ENV"
@@ -542,15 +553,22 @@ fn is_dangerous_bucket_env(assign: &str) -> bool {
 }
 
 fn attached_read_option(bin: &str, arg: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if matches!(bin, "head" | "tail") && arg.strip_prefix('-').is_some_and(digits) {
+        return true;
+    }
     let Some((flag, value)) = arg.split_at_checked(2) else {
         return false;
     };
     if value.is_empty() {
         return false;
     }
-    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     match (bin, flag) {
-        ("head" | "tail", "-n" | "-c") => digits(value.trim_start_matches(['+', '-'])),
+        ("head" | "tail", "-n" | "-c") => digits(value.strip_prefix(['+', '-']).unwrap_or(value)),
+        ("head" | "tail", _) => arg
+            .strip_prefix("--lines=")
+            .or_else(|| arg.strip_prefix("--bytes="))
+            .is_some_and(|v| digits(v.strip_prefix(['+', '-']).unwrap_or(v))),
         ("uniq", "-f" | "-s" | "-w") | ("shasum", "-a") | ("diff", "-U") => digits(value),
         ("sort", "-k") => value.split([',', '.']).all(digits),
         ("cut", "-f" | "-c" | "-b") => value
@@ -599,20 +617,104 @@ pub(super) fn unsafe_inspection_options(seg: &shell_lex::StaticBucketCommand) ->
     shell_risk::inspection_paths(&command).is_none()
 }
 
+fn requires_command_review(head: &str, args: &[String]) -> bool {
+    let has = |list: &str| {
+        args.iter()
+            .any(|a| list.split_ascii_whitespace().any(|v| a == v))
+    };
+    let option = |flag: &str| {
+        args.iter()
+            .any(|a| a == flag || a.strip_prefix(flag).is_some_and(|v| v.starts_with('=')))
+    };
+    let short = |flag: char| {
+        args.iter().any(|a| {
+            a.strip_prefix('-')
+                .is_some_and(|v| !v.starts_with('-') && v.contains(flag))
+        })
+    };
+    match head {
+        "make" | "gmake" => {
+            short('E')
+                || option("--eval")
+                || args.iter().any(|a| {
+                    let key = a
+                        .split_once('=')
+                        .map(|(k, _)| k.trim_end_matches([':', '+', '?', '!']).trim());
+                    matches!(key, Some("SHELL" | "MAKE" | "MAKEFLAGS" | "GNUMAKEFLAGS"))
+                        || matches!(a.as_str(), "SHELL" | "MAKE" | "MAKEFLAGS" | "GNUMAKEFLAGS")
+                        || a.starts_with("install")
+                        || a == "uninstall"
+                })
+        }
+        "cargo" => has("publish install uninstall login logout owner yank"),
+        "npm" | "pnpm" | "yarn" | "bun" => {
+            has("publish unpublish install login logout adduser token global")
+                || short('g')
+                || option("--global")
+                || option("--location")
+                || option("--eval")
+        }
+        "npx" => short('c') || option("--call"),
+        "go" => has("install") || option("-exec") || option("--exec"),
+        "swift" => args.iter().any(|a| {
+            a.strip_prefix("--configuration=")
+                .is_some_and(|v| !matches!(v, "debug" | "release"))
+        }),
+        "uv" => has("publish") || has("tool") && has("install"),
+        "mvn" => args
+            .iter()
+            .any(|a| a.split(':').any(|p| p.starts_with("deploy"))),
+        "gradle" => args
+            .iter()
+            .any(|a| a.split(':').any(|p| p.starts_with("publish"))),
+        "just" => option("--evaluate"),
+        h if h.starts_with("python") => args.iter().enumerate().any(|(i, a)| {
+            a.strip_prefix('-')
+                .is_some_and(|v| !v.starts_with('-') && v.contains('m'))
+                && (a != "-m"
+                    || !matches!(
+                        args.get(i + 1).map(String::as_str),
+                        Some(
+                            "pytest"
+                                | "unittest"
+                                | "doctest"
+                                | "mypy"
+                                | "ruff"
+                                | "flake8"
+                                | "black"
+                                | "isort"
+                                | "py_compile"
+                                | "compileall"
+                                | "json.tool"
+                        )
+                    ))
+        }),
+        _ => false,
+    }
+}
+
+pub(super) fn go_package_pattern(c: &shell_lex::StaticBucketCommand) -> bool {
+    shell_risk::std_bin(&c.command) == "go"
+        && matches!(c.args.first().map(String::as_str), Some("test" | "vet"))
+        && c.args.iter().any(|a| a == "./...")
+}
+
 fn is_allowed_bucket_commands(cmds: &[shell_lex::StaticBucketCommand]) -> bool {
     const DENIED_HEADS: &str = ". source nc ncat netcat ssh scp sftp socat telnet ftp rsync curl wget http httpie dig nslookup host ping \
 sh bash zsh dash ksh fish csh tcsh eval exec env xargs nohup sudo su doas osascript command builtin time nice timeout gtimeout chroot stdbuf caffeinate awk gawk nawk mawk";
     let any_out_redir = cmds.iter().any(|c| c.has_output_redir);
     !cmds.is_empty()
         && cmds.iter().all(|c| {
+            let h = shell_risk::std_bin(&c.command).to_ascii_lowercase();
             if unsafe_inspection_options(c)
                 || c.env_assigns.iter().any(|e| is_dangerous_bucket_env(e))
-                || c.command.is_empty()
-                || c.command.contains(['/', '\\'])
+                || h.is_empty()
+                || h.contains(['/', '\\'])
+                || requires_command_review(&h, &c.args)
+                || c.args.iter().any(|a| a.contains("./...")) && !go_package_pattern(c)
             {
                 return false;
             }
-            let h = c.command.to_ascii_lowercase();
             if DENIED_HEADS.split(' ').any(|b| b == h) {
                 return false;
             }
@@ -641,11 +743,21 @@ sh bash zsh dash ksh fish csh tcsh eval exec env xargs nohup sudo su doas osascr
                     || c.has_input_redir
                     || any_out_redir
                     || c.args.iter().any(|a| a == "-")
-                    || !c.args.iter().any(|a| !a.is_empty() && !a.starts_with('-'))
+                    || !(c.args.iter().any(|a| !a.is_empty() && !a.starts_with('-'))
+                        || h == "node" && c.args.as_slice() == ["--test"])
                 {
                     return false;
                 }
-                return c.args.iter().all(|a| {
+                return c.args.iter().enumerate().all(|(i, a)| {
+                    if h == "swift" && matches!(a.as_str(), "-c" | "--configuration") {
+                        return matches!(
+                            c.args.first().map(String::as_str),
+                            Some("test" | "build")
+                        ) && matches!(
+                            c.args.get(i + 1).map(String::as_str),
+                            Some("debug" | "release")
+                        );
+                    }
                     let bad_sf = a
                         .strip_prefix('-')
                         .filter(|f| !f.starts_with('-') && !f.is_empty())
@@ -689,13 +801,20 @@ pub(super) fn check_shell_candidate(
 ) -> bool {
     if is_protected_workspace_metadata_path(c)
         || c.chars().any(char::is_control)
-        || c.contains("..")
+        || c.split(['/', '\\']).any(|part| part == "..")
         || c.starts_with('~')
     {
         return false;
     }
     if c == "/dev/null" {
         return true;
+    }
+    // A real dot entry, including a dangling symlink, is never a package wildcard.
+    if c == "./..." && kind == shell_lex::ShellTokenKind::Arg {
+        return base
+            .join("...")
+            .symlink_metadata()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
     }
     if kind == shell_lex::ShellTokenKind::RedirectTarget {
         let p = std::path::Path::new(c);
@@ -708,7 +827,7 @@ pub(super) fn check_shell_candidate(
     }
     if c.starts_with('/') {
         return (kind == shell_lex::ShellTokenKind::Command
-            && (c.starts_with("/bin/") || c.starts_with("/usr/bin/")))
+            && !shell_risk::std_bin(c).contains('/'))
             || valid_shell_path(c, canon, sh, true);
     }
     if c.strip_prefix('$').is_some_and(|s| {
@@ -746,6 +865,7 @@ pub(super) fn check_shell_candidate(
 pub(crate) fn is_safe_workspace_shell_for_bucket(
     root: &files::Root,
     native_check: Option<&dyn Fn() -> bool>,
+    allow_login_wrapper: bool,
     secret: &[u8],
     core_mode: CoreMode,
     cmd: &str,
@@ -754,23 +874,11 @@ pub(crate) fn is_safe_workspace_shell_for_bucket(
     is_push_or_hook: bool,
     guardian_denied: bool,
 ) -> bool {
-    let triage = hex_core::triage_tool_action(
-        guardian::to_guardian_mode(approval::from_core_mode(core_mode)),
-        TOOL_RUN_SHELL,
-        cmd,
-        true,
-        false,
-    );
     if risk != Risk::CommandExec
         || is_push_or_hook
         || guardian_denied
         || cmd.contains('\0')
         || shell_risk::has_sensitive_shell(cmd)
-        || matches!(
-            triage,
-            hex_core::GuardianTriageDecision::HardEscalate(..)
-                | hex_core::GuardianTriageDecision::HardDeny(..)
-        )
         || redactor_with_canary(secret)
             .inspect_workspace_source(cmd)
             .is_err()
@@ -778,14 +886,38 @@ pub(crate) fn is_safe_workspace_shell_for_bucket(
         return false;
     }
     let unwrapped = shell_lex::unwrap_single_login_shell(cmd);
+    if !allow_login_wrapper && !matches!(unwrapped, shell_lex::UnwrappedShell::Direct(_)) {
+        return false;
+    }
     let Some((hdr, docs)) = unwrapped
         .as_str()
         .and_then(shell_lex::strip_quoted_heredocs)
     else {
         return false;
     };
-    if shell_risk::has_sensitive_shell(&hdr) {
+    if shell_risk::has_sensitive_shell(&hdr)
+        || redactor_with_canary(secret)
+            .inspect_workspace_source(&hdr)
+            .is_err()
+    {
         return false;
+    }
+    use hex_core::GuardianTriageDecision::{HardDeny, HardEscalate};
+    match hex_core::triage_tool_action(
+        guardian::to_guardian_mode(approval::from_core_mode(core_mode)),
+        TOOL_RUN_SHELL,
+        &hdr,
+        true,
+        false,
+    ) {
+        HardEscalate(hex_core::GuardianRiskClass::OutOfWorkspace, _)
+            if native_check.is_some()
+                && !hdr.contains('~')
+                && !cmd.contains('~')
+                && !cmd.to_ascii_lowercase().contains("/etc/")
+                && !hdr.to_ascii_lowercase().contains("/etc/") => {}
+        HardEscalate(..) | HardDeny(..) => return false,
+        _ => {}
     }
     // Native multiroot approval and commit share the same pinned cwd and operand checks.
     if let Some(check) = native_check {
@@ -1745,6 +1877,7 @@ pub(super) fn dispatch_coding_tool(
                 && is_safe_workspace_shell_for_bucket(
                     ctx.root,
                     None,
+                    false,
                     ctx.secret,
                     core_mode,
                     &parsed.command,

@@ -807,7 +807,7 @@ pub(super) fn active_all(db: &Connection) -> Result<Vec<(SessionId, TurnSummary)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ScopeTurnActivity {
     Idle,
-    PausedOrReadOnly,
+    PausedForApproval,
     ActivelyMutating,
 }
 
@@ -819,7 +819,7 @@ impl ScopeTurnActivity {
                 ErrorCode::Conflict,
                 "Git operation blocked by an active turn. Resolve or stop the turn first.",
             )),
-            Self::PausedOrReadOnly => Ok(()),
+            Self::PausedForApproval => Ok(()),
             Self::ActivelyMutating => Err(Error::Public(
                 ErrorCode::Conflict,
                 "Workspace busy. Wait for the bot to pause or finish before retrying.",
@@ -854,17 +854,6 @@ pub(super) fn scope_activity(db: &Connection, sc: &WorkspaceScopeId) -> Result<S
             if matches!(turn.state, TurnState::PausedUnknownSideEffect) {
                 return Ok(ActivelyMutating);
             }
-            let bot = Bot::get(db, &turn.bot_id)?;
-            let read_only = session.permission_mode == SessionPermissionMode::ReadOnlyPlan
-                || matches!(
-                    bot.tool_permissions,
-                    ToolPermissionProfile::ReadOnly
-                        | ToolPermissionProfile::Custom {
-                            allow_write: false,
-                            allow_shell: false,
-                            ..
-                        }
-                );
             let pending = "SELECT EXISTS(SELECT 1 FROM tool_approvals WHERE session=?1
                 AND resolution IS NULL AND json_extract(body,'$.turn.turn_id')=?2
                 AND json_extract(body,'$.turn.attempt_epoch')=?3 AND json_extract(body,'$.turn.bot_id')=?4)";
@@ -874,10 +863,10 @@ pub(super) fn scope_activity(db: &Connection, sc: &WorkspaceScopeId) -> Result<S
                 i64::try_from(turn.attempt_epoch.get()).map_err(|_| Error::Invalid)?,
                 turn.bot_id.as_str()
             ];
-            if !read_only && !db.query_row(pending, ticket, |r| r.get::<_, bool>(0))? {
+            if !db.query_row(pending, ticket, |r| r.get::<_, bool>(0))? {
                 return Ok(ActivelyMutating);
             }
-            state = PausedOrReadOnly;
+            state = PausedForApproval;
         }
         if session.is_running && !matched {
             return Ok(ActivelyMutating);
@@ -1213,8 +1202,11 @@ impl Active {
         Ok(())
     }
     fn finish(&self, db: &Connection) -> Result<SessionSummary> {
+        self.finish_with_status(db, false)
+    }
+    fn finish_with_status(&self, db: &Connection, failed: bool) -> Result<SessionSummary> {
         if self.online {
-            live::journal::finish(db, self)?;
+            live::journal::finish(db, self, failed)?;
             admission::release(db, &admission::owner_key(&self.turn_id, false))?;
         }
         usage::stop(db, &self.turn_id)?;
@@ -1407,7 +1399,7 @@ impl Lane {
         &mut self,
         db: &Connection,
         code: ErrorCode,
-        custom_message: Option<String>,
+        custom_message: Option<live::FailureNotice>,
     ) -> Result<()> {
         use rusqlite::OptionalExtension;
         let t = &self.active.summary;
@@ -1434,14 +1426,23 @@ impl Lane {
         );
         let redactor = core::SecretRedactor::new();
         let details = details.map(|v| redactor.redact_for_diagnostic(&v));
+        let cause = custom_message.as_ref().and_then(|notice| notice.cause);
         let resolved_msg = custom_message
+            .map(|notice| notice.message)
             .filter(|m| !m.trim().is_empty())
             .map(|m| redactor.redact_for_diagnostic(&m))
             .unwrap_or_else(|| message.to_owned());
         let mut error = ProtocolError::new(code, resolved_msg.clone());
         error.recovery_action = recovery_action;
         error.details = details.clone();
-        let mut s = self.active.finish(db)?;
+        if let Some(cause) = cause {
+            let diagnostic = error.details.get_or_insert_with(String::new);
+            if !diagnostic.is_empty() {
+                diagnostic.push(' ');
+            }
+            diagnostic.push_str(&format!("[cause={}]", cause.token()));
+        }
+        let mut s = self.active.finish_with_status(db, true)?;
         CoordinatorWaveState::finish(db, &s.session_id, t, &resolved_msg, true)?;
         let notice_msg = if matches!(s.target, SessionTarget::GroupChat { .. }) {
             let raw_name = Bot::get(db, &t.bot_id)

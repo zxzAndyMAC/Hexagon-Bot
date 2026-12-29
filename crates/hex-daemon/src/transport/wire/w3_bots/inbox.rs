@@ -256,6 +256,10 @@ pub(in crate::transport::wire) fn answered_questions(
 }
 
 pub(super) fn entries(db: &Connection, resolved: bool) -> Result<Vec<NeedsYouEntry>> {
+    collect_entries(db, resolved, false)
+}
+
+fn collect_entries(db: &Connection, resolved: bool, for_query: bool) -> Result<Vec<NeedsYouEntry>> {
     let mut items = turns::approval::entries(db, resolved)?;
     let sql = if resolved {
         "SELECT body FROM wire_records WHERE kind='needs_you_entries'
@@ -270,11 +274,36 @@ pub(super) fn entries(db: &Connection, resolved: bool) -> Result<Vec<NeedsYouEnt
     while let Some(row) = rows.next()? {
         let q: Question = decode(row.get(0)?)?;
         if q.visible(db)? {
-            bytes += json(&q.entry)?.len() + 1;
+            if !for_query {
+                bytes += json(&q.entry)?.len() + 1;
+            }
             items.push(q.entry);
             // Include the first non-fitting entry so capacity checks fail closed.
             if bytes > LIST_BYTES {
                 break;
+            }
+        }
+    }
+    if !resolved && db.table_exists(None, "ask_wizards")? {
+        let mut pending = db.prepare(
+            "SELECT wizard_id,workspace_scope_id FROM ask_wizards
+             WHERE state IN ('pending','drafted') AND NOT EXISTS(
+                 SELECT 1 FROM wire_records WHERE kind='needs_you_entries' AND id=wizard_id)
+             ORDER BY rowid",
+        )?;
+        let mut rows = pending.query([])?;
+        while let Some(row) = rows.next()? {
+            let id = UuidV7::new(row.get::<_, String>(0)?);
+            if let Some(w) = Wizard::visible(db, &id)? {
+                let scope = row.get::<_, Option<String>>(1)?.map(WorkspaceScopeId::new);
+                let entry = Wizard::entry(&w, scope)?;
+                if !for_query {
+                    bytes += json(&entry)?.len() + 1;
+                }
+                items.push(entry);
+                if bytes > LIST_BYTES {
+                    break;
+                }
             }
         }
     }
@@ -305,13 +334,24 @@ pub(super) fn list(
     s: &Session,
     scope: Option<WorkspaceScopeId>,
     resolved: bool,
+) -> Result<R> {
+    let items = assemble(k, s, scope, resolved, true)?;
+    fit_frame_vec(items, |entries| R::NeedsYouList { entries })
+}
+
+fn assemble(
+    k: &Kernel,
+    s: &Session,
+    scope: Option<WorkspaceScopeId>,
+    resolved: bool,
+    for_query: bool,
 ) -> Result<Vec<NeedsYouEntry>> {
     let hooks = k.pending_hooks(s)?;
     k.store.db.call(move |db| {
         if let Some(id) = &scope {
             workspace::generation(db, id)?;
         }
-        let mut items = entries(db, resolved)?;
+        let mut items = collect_entries(db, resolved, for_query)?;
         for (id, summary) in hooks {
             items.push(NeedsYouEntry {
                 item_id: summary.plan_id.as_str().into(),
@@ -332,7 +372,11 @@ pub(super) fn list(
                 detail: Detail::HookApproval { summary },
             });
         }
-        overflow::project(db, &mut items, resolved)?;
+        // Deferred alerts enter only when the front fits. An overfull front must
+        // still be scoped and sorted before selecting its visible query rows.
+        if !for_query || json(&items)?.len() <= LIST_BYTES {
+            overflow::project(db, &mut items, resolved)?;
+        }
         if scope.is_some() {
             items.retain(|i| i.workspace_scope_id == scope);
         }
@@ -349,7 +393,7 @@ pub(in crate::transport) fn needs_entry(
     s: &Session,
     id: &NeedsYouEntryId,
 ) -> Result<NeedsYouEntry> {
-    list(k, s, None, false)?
+    assemble(k, s, None, false, false)?
         .into_iter()
         .find(|e| &e.item_id == id)
         .ok_or(Error::Denied)
@@ -514,7 +558,14 @@ pub(in crate::transport::wire) fn refresh_pending(db: &Connection, id: &SessionI
         "SELECT EXISTS(SELECT 1 FROM tool_approvals WHERE session=? AND resolution IS NULL)",
         [id.as_str()],
         |r| r.get::<_, bool>(0),
-    )? || overflow::pending(db, id)?;
+    )? || overflow::pending(db, id)?
+        || (db.table_exists(None, "ask_wizards")?
+            && db.prepare_cached(
+                "SELECT 1 FROM ask_wizards WHERE session_id=?1 AND state IN ('pending','drafted')
+                 AND (generation IS NULL OR generation IN
+                     (SELECT generation FROM workspace_sessions JOIN workspace_bindings USING(generation)
+                      WHERE id=?1 AND scope=workspace_scope_id))",
+            )?.exists([id.as_str()])?);
     session.save(db)
 }
 
@@ -528,7 +579,7 @@ pub(in crate::transport::wire) fn check_inbox(db: &Connection) -> Result<()> {
 
 // Keep wizard persistence and the durable inbox projection on the same writer.
 use AskWizardState as State;
-use ask_wizard::{Input as WizardInput, Wizard};
+use ask_wizard::{Input as WizardInput, Poll, Wizard};
 use rusqlite::{OptionalExtension, params};
 
 fn wizard_owner(
@@ -604,11 +655,10 @@ fn validate_questions(
     hex_core::AskWizard::new(id.as_str(), core, start, timeout).map_err(|_| Error::Invalid)
 }
 
+type StoredWizard = (AskWizardView, Option<WorkspaceScopeId>, Option<String>);
+
 impl Wizard {
-    pub(in crate::transport::wire) fn get(
-        db: &Connection,
-        id: &UuidV7,
-    ) -> Result<Option<AskWizardView>> {
+    fn stored(db: &Connection, id: &UuidV7) -> Result<Option<StoredWizard>> {
         let row=db.query_row("SELECT json_object('wizard_id',wizard_id,'session_id',session_id,'turn_id',turn_id,
             'bot_id',bot_id,'state',state,'questions',json(questions_json),'draft_answers',json(draft_answers_json),
             'created_at_ms',created_at_ms,'expires_at_ms',expires_at_ms,'updated_at_ms',updated_at_ms,
@@ -617,9 +667,22 @@ impl Wizard {
         let Some((raw, scope, generation)) = row else {
             return Ok(None);
         };
-        let w: AskWizardView = decode(raw)?;
+        Ok(Some((
+            decode(raw)?,
+            scope.map(WorkspaceScopeId::new),
+            generation,
+        )))
+    }
+
+    pub(in crate::transport::wire) fn get(
+        db: &Connection,
+        id: &UuidV7,
+    ) -> Result<Option<AskWizardView>> {
+        let Some((w, scope, generation)) = Self::stored(db, id)? else {
+            return Ok(None);
+        };
         let live = wizard_owner(db, &w.session_id, w.bot_id.as_ref().ok_or(Error::Denied)?)?;
-        if live != (scope.map(WorkspaceScopeId::new), generation) {
+        if live != (scope, generation) {
             return Err(Error::Denied);
         }
         Ok(Some(w))
@@ -667,6 +730,7 @@ impl Wizard {
             (None, None) => {}
             _ => return Err(Error::Invalid),
         }
+        refresh_pending(db, &w.session_id)?;
         Ok((w, true))
     }
 
@@ -692,7 +756,10 @@ impl Wizard {
         Ok(())
     }
 
-    fn persist(db: &Connection, w: &mut AskWizardView) -> Result<()> {
+    pub(in crate::transport::wire) fn persist(
+        db: &Connection,
+        w: &mut AskWizardView,
+    ) -> Result<()> {
         w.updated_at_ms = now()?;
         let state = serde_json::to_value(w.state).map_err(|_| Error::Invalid)?;
         require(db.execute("UPDATE ask_wizards SET state=?,draft_answers_json=?,needs_you_item_id=?,updated_at_ms=?
@@ -713,6 +780,8 @@ impl Wizard {
                         && Some(bot_id) == w.bot_id.as_ref()),
                 )?;
                 q.answer(db, Decision::Dismiss)?;
+            } else {
+                refresh_pending(db, &w.session_id)?;
             }
         }
         let session_id = w.session_id.clone();
@@ -734,16 +803,11 @@ impl Wizard {
         Ok(())
     }
 
-    fn expire(db: &Connection, w: &mut AskWizardView) -> Result<()> {
-        if w.state.is_terminal() {
-            return Ok(());
-        }
+    fn entry(w: &AskWizardView, scope: Option<WorkspaceScopeId>) -> Result<NeedsYouEntry> {
         let bot = w.bot_id.clone().ok_or(Error::Denied)?;
-        let (scope, generation) = wizard_owner(db, &w.session_id, &bot)?;
-        let item_id = NeedsYouEntryId::new(w.wizard_id.as_str());
         let prompt = w.questions.first().ok_or(Error::Invalid)?.prompt.clone();
-        let entry = NeedsYouEntry {
-            item_id: item_id.clone(),
+        Ok(NeedsYouEntry {
+            item_id: NeedsYouEntryId::new(w.wizard_id.as_str()),
             title: "WaitingForHuman".into(),
             summary: prompt.clone(),
             severity: NeedsYouSeverity::Medium,
@@ -752,26 +816,39 @@ impl Wizard {
             detail: Detail::BotQuestion {
                 session_id: w.session_id.clone(),
                 turn_id: Some(w.turn_id.clone()),
-                bot_id: bot.clone(),
+                bot_id: bot,
                 question: prompt,
                 options: vec![],
                 allow_multiple: false,
             },
             requires_host_approval_receipt: false,
             rev: SafeU64::from_u32(1),
-            created_at_ms: now()?,
-        };
+            created_at_ms: w.created_at_ms,
+        })
+    }
+
+    fn expire(
+        db: &Connection,
+        w: &mut AskWizardView,
+        scope: Option<WorkspaceScopeId>,
+        generation: Option<String>,
+    ) -> Result<()> {
+        if w.state.is_terminal() {
+            return Ok(());
+        }
+        let bot = w.bot_id.as_ref().ok_or(Error::Denied)?;
+        let entry = Self::entry(w, scope)?;
+        w.needs_you_item_id = Some(entry.item_id.clone());
         Question {
             entry,
             generation,
             answer: None,
-            soul_rev: Some(Bot::get(db, &bot)?.soul.soul_rev),
+            soul_rev: Bot::find(db, bot)?.map(|b| b.soul.soul_rev),
             queued: None,
             halt_group: None,
         }
         .save(db)?;
         w.state = State::ExpiredToNeedsYou;
-        w.needs_you_item_id = Some(item_id);
         Self::persist(db, w)?;
         // The question was admitted before the wait. Never roll back its durable
         // handoff on a full frame. overflow::project exposes the bounded prefix
@@ -786,20 +863,7 @@ impl Wizard {
             .query_map([], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for id in ids {
-            let key = UuidV7::new(id);
-            match Self::get(db, &key) {
-                Ok(Some(mut w)) => Self::expire(db, &mut w)?,
-                Err(Error::Denied | Error::Stale | Error::Rpc(ErrorCode::NotFound)) => {
-                    // A deleted session or revoked workspace must not brick restart or regain access.
-                    db.execute(
-                        "UPDATE ask_wizards SET state='cancelled' WHERE wizard_id=?",
-                        [key.as_str()],
-                    )?;
-                    group_tasks::withdraw_wizard(db, &key)?;
-                }
-                Err(e) => return Err(e),
-                Ok(None) => return Err(Error::Stale),
-            }
+            Self::poll(db, &UuidV7::new(id), Poll::Retired)?;
         }
         Ok(())
     }
@@ -807,15 +871,47 @@ impl Wizard {
     pub(in crate::transport::wire) fn poll(
         db: &Connection,
         id: &UuidV7,
-        stop: bool,
+        poll: Poll,
     ) -> Result<(Option<String>, bool)> {
-        let mut w = Self::get(db, id)?.ok_or(Error::Stale)?;
-        if stop && !matches!(w.state, State::Submitted | State::Cancelled) {
-            w.state = State::Cancelled;
-            Self::persist(db, &mut w)?;
-        } else if now()? >= w.expires_at_ms {
-            Self::expire(db, &mut w)?;
+        let (mut w, scope, generation) = Self::stored(db, id)?.ok_or(Error::Stale)?;
+        let bot = w.bot_id.as_ref().ok_or(Error::Denied)?;
+        // Retire under the original generation, never under a replacement binding.
+        match wizard_owner(db, &w.session_id, bot) {
+            Ok(owner) if owner.0 == scope && owner.1 == generation => {}
+            Ok(_) | Err(Error::Denied | Error::Stale | Error::Rpc(ErrorCode::NotFound)) => {
+                if !w.state.is_terminal() && SessionSummary::find(db, &w.session_id)?.is_some() {
+                    Self::expire(db, &mut w, scope, generation)?;
+                    db.execute(
+                        "UPDATE wire_records SET body=json_set(body,'$.halt_group',NULL)
+                         WHERE kind='needs_you_entries' AND id=?",
+                        [id.as_str()],
+                    )?;
+                    group_tasks::withdraw_wizard(db, id)?;
+                    refresh_pending(db, &w.session_id)?;
+                }
+                return Ok((None, true));
+            }
+            Err(e) => return Err(e),
         }
+        if !w.state.is_terminal() {
+            match poll {
+                Poll::UserCancelled => {
+                    w.state = State::Cancelled;
+                    Self::persist(db, &mut w)?;
+                }
+                Poll::Retired if ask_wizard::defer_stop(&w)? => return Ok((None, true)),
+                Poll::Waiting if now()? < w.expires_at_ms => {}
+                _ => Self::expire(db, &mut w, scope, generation)?,
+            }
+        }
+        Ok((Self::reply(db, &w)?, w.state.is_terminal()))
+    }
+
+    pub(in crate::transport::wire) fn reply(
+        db: &Connection,
+        w: &AskWizardView,
+    ) -> Result<Option<String>> {
+        let id = &w.wizard_id;
         let text = match w.state {
             State::Submitted => {
                 let bubble = db
@@ -847,7 +943,7 @@ impl Wizard {
                 .inspect(text)
                 .map_err(|_| Error::Denied)?;
         }
-        Ok((text, w.state.is_terminal()))
+        Ok(text)
     }
 
     pub(in crate::transport::wire) fn finish_bubble(
@@ -870,6 +966,17 @@ impl Wizard {
     }
 
     pub(in crate::transport::wire) fn update(db: &Connection, c: C) -> Result<(A, bool)> {
+        let (mut wizard, changed) = Self::prepare(db, c)?;
+        if changed {
+            Self::persist(db, &mut wizard)?;
+        }
+        Ok((A::AskWizardUpdated { wizard }, changed))
+    }
+
+    pub(in crate::transport::wire) fn prepare(
+        db: &Connection,
+        c: C,
+    ) -> Result<(Box<AskWizardView>, bool)> {
         let (id, answers, state) = match c {
             C::SaveAskWizardDraft { wizard_id, answers } => (wizard_id, answers, State::Drafted),
             C::SubmitAskWizard { wizard_id, answers } => (wizard_id, answers, State::Submitted),
@@ -878,7 +985,9 @@ impl Wizard {
         };
         let mut w = Self::get(db, &id)?.ok_or(Error::Denied)?;
         if now()? >= w.expires_at_ms && state != State::Cancelled {
-            Self::expire(db, &mut w)?;
+            let (scope, generation) =
+                wizard_owner(db, &w.session_id, w.bot_id.as_ref().ok_or(Error::Denied)?)?;
+            Self::expire(db, &mut w, scope, generation)?;
         }
         // Expiry closes chat drafts. NeedsYou owns the persisted handoff until settlement.
         require(state != State::Drafted || !w.state.is_terminal())?;
@@ -957,13 +1066,39 @@ impl Wizard {
                 require(w.needs_you_item_id.is_some())?;
             }
             w.state = state;
-            Self::persist(db, &mut w)?;
         }
-        Ok((
-            A::AskWizardUpdated {
-                wizard: Box::new(w),
+        Ok((Box::new(w), !settled))
+    }
+
+    pub(in crate::transport::wire) fn settle_resume(
+        db: &Connection,
+        expected: &AskWizardView,
+    ) -> Result<(A, bool)> {
+        let (mut wizard, changed) = Self::prepare(
+            db,
+            C::SubmitAskWizard {
+                wizard_id: expected.wizard_id.clone(),
+                answers: expected.draft_answers.clone(),
             },
-            !settled,
-        ))
+        )?;
+        if changed {
+            require(*wizard == *expected)?;
+            let bot = wizard.bot_id.as_ref().ok_or(Error::Denied)?;
+            let parse = |id: &str| uuid::Uuid::try_parse(id).map_err(|_| Error::Denied);
+            require(
+                db.prepare("SELECT 1 FROM turns WHERE id=? AND session_id=? AND bot_id=?")?
+                    .exists(params![
+                        parse(wizard.turn_id.as_str())?,
+                        parse(wizard.session_id.as_str())?,
+                        parse(bot.as_str())?,
+                    ])?,
+            )?;
+            if let Some(id) = &wizard.needs_you_item_id {
+                let q = Question::get(db, id)?;
+                require(q.soul_rev == Some(Bot::get(db, bot)?.soul.soul_rev))?;
+            }
+            Self::persist(db, &mut wizard)?;
+        }
+        Ok((A::AskWizardUpdated { wizard }, changed))
     }
 }

@@ -290,7 +290,10 @@ fn lexical(
         &policy.shield,
         |w, l, c, _| {
             let r = range(w, l, c);
-            if l == pos.line && (c..r.end.character).contains(&pos.character) {
+            if l == pos.line
+                && ((c..r.end.character).contains(&pos.character)
+                    || (target.is_none() && pos.character == r.end.character))
+            {
                 target = Some((w.to_owned(), r));
             }
         },

@@ -145,13 +145,21 @@ pub(in crate::transport::wire::turns) fn synced(
     )?;
     Ok(())
 }
-pub(in crate::transport::wire::turns) fn finish(db: &Connection, a: &Active) -> Result<()> {
+pub(in crate::transport::wire::turns) fn finish(
+    db: &Connection,
+    a: &Active,
+    failed: bool,
+) -> Result<()> {
     let turn = id(&a.turn_id)?;
     db.execute("UPDATE live_grants SET phase='closed' WHERE turn=? AND phase IN ('reserved','claimed','dispatched','draining')",[a.turn_id.as_str()])?;
     require(
         db.execute(
-            "UPDATE turns SET status='closed' WHERE id=? AND status='live' AND attempt_epoch=?",
-            params![turn, a.summary.attempt_epoch.get() as i64],
+            "UPDATE turns SET status=? WHERE id=? AND status='live' AND attempt_epoch=?",
+            params![
+                if failed { "failed" } else { "closed" },
+                turn,
+                a.summary.attempt_epoch.get() as i64
+            ],
         )? == 1,
     )?;
     db.execute(

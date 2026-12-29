@@ -105,6 +105,7 @@ struct NativeRun {
     active: Arc<AtomicBool>,
     tools_confirmed: AtomicBool,
     driver_error: std::sync::OnceLock<agent::AgentError>,
+    acp_diagnostic: std::sync::OnceLock<agent::live::AcpDiagnostic>,
     effect_dispatched: AtomicBool,
     unresolved_direct_effect: AtomicBool,
     group_confirmed: AtomicBool,
@@ -204,10 +205,11 @@ fn preserve_native_failure_state(
     active: &Active,
     through: SafeU64,
     visible: &project::VisibleOutput,
-    paths: &[String],
-    writes: &WritePaths,
+    changes: (&[String], &WritePaths),
     revoked: bool,
-) -> Result<Option<String>> {
+    cause: Option<agent::live::AcpDiagnostic>,
+) -> Result<Option<FailureNotice>> {
+    let (paths, writes) = changes;
     let turn = &active.turn_id;
     let mut receipts = emitted_tool_receipts_for_turn(db, &active.session_id, turn)?;
     receipts.extend(tools::approval_broker::settled_receipts_for_turn(
@@ -276,7 +278,7 @@ fn preserve_native_failure_state(
     };
     // Reuse the terminal projection to subtract persisted text and avoid re-emitting ToolEvents.
     recover_failure_projection(db, active, through, extra, None, visible)?;
-    Ok(notice)
+    Ok(notice.map(|message| FailureNotice { message, cause }))
 }
 
 impl Host {
@@ -477,7 +479,13 @@ impl Host {
                     bot.clone(),
                     approval,
                 ) {
-                    return AdeMcpLauncherGuard::bind(server, home, Some(notify)).ok();
+                    return AdeMcpLauncherGuard::bind(
+                        server,
+                        home,
+                        Some(notify),
+                        Some(channel.clone()),
+                    )
+                    .ok();
                 }
             }
             if !controlled
@@ -493,8 +501,13 @@ impl Host {
                 Some(bot),
             )
             .ok()?;
-            crate::mcp::ade_server::SessionControlLauncherGuard::bind(server, home, Some(notify))
-                .ok()
+            crate::mcp::ade_server::SessionControlLauncherGuard::bind(
+                server,
+                home,
+                Some(notify),
+                Some(channel.clone()),
+            )
+            .ok()
         });
         if coord.is_some() && launcher.is_none() {
             return Err(Error::Rpc(ErrorCode::Unsupported));
@@ -603,6 +616,7 @@ impl Host {
             generation: u128::from_be_bytes(*self.run.as_bytes()),
             tools_confirmed: AtomicBool::new(false),
             driver_error: std::sync::OnceLock::new(),
+            acp_diagnostic: std::sync::OnceLock::new(),
             effect_dispatched: AtomicBool::new(false),
             unresolved_direct_effect: AtomicBool::new(false),
             group_confirmed: AtomicBool::new(false),
@@ -734,6 +748,12 @@ impl Host {
                     self.token.revoke_output();
                 }
                 let no_output = self.output.is_empty() && !self.token.output_revoked();
+                // A successful truncation is not the cause of a subsequent host failure.
+                let cause = bridge
+                    .driver_error
+                    .get()
+                    .and_then(|_| bridge.acp_diagnostic.get())
+                    .copied();
                 let visible = self.take_visible_output();
                 let (notice, has_receipts) = self.rt.store.db.write(move |db| {
                     checkpoint.settle(db, None)?;
@@ -743,9 +763,9 @@ impl Host {
                         &current,
                         through,
                         &visible,
-                        &paths,
-                        &writes,
+                        (&paths, &writes),
                         revoked_without_effect,
+                        cause,
                     )?;
                     let has_receipts =
                         !emitted_tool_receipts_for_turn(db, &active.session_id, &active.turn_id)?

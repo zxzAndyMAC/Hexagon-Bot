@@ -519,6 +519,7 @@ fn code(e: Error) -> ErrorCode {
         Error::Stale => ErrorCode::Conflict,
         Error::Denied => ErrorCode::Unauthorized,
         Error::OutcomeUnknown => ErrorCode::UnknownSideEffectInFlight,
+        Error::Timeout => ErrorCode::BackendUnavailable,
         Error::KeychainUnavailable | Error::Exhausted => ErrorCode::BackendUnavailable,
         _ => ErrorCode::Internal,
     }
@@ -548,10 +549,10 @@ impl Kernel {
             Q::ListManagedProcesses { .. }
             | Q::ReadManagedProcessLog { .. }
             | Q::ListManagedPorts { .. } => self.terminal_query(s, q),
-            Q::ListProjects { .. }
-            | Q::ListConnectors
-            | Q::ListNeedsYou { .. }
-            | Q::ListLookAroundSuggestions { .. } => w3_bots::query(self, s, q),
+            Q::ListProjects { .. } | Q::ListConnectors | Q::ListNeedsYou { .. } => {
+                w3_bots::query(self, s, q)
+            }
+            Q::ListLookAroundSuggestions { .. } => self.suggestion_list(s, q),
             Q::ListActiveRuns => {
                 let (runs, snapshot_at_ms) = self.changes.active_runs(self)?;
                 Ok(R::ActiveRunList {
@@ -559,7 +560,8 @@ impl Kernel {
                     snapshot_at_ms,
                 })
             }
-            Q::ListBots | Q::GetBot { .. } => {
+            Q::ListBots => catalog::list_bots(self, s),
+            Q::GetBot { .. } => {
                 let mut result = self.store.db.call(move |db| catalog::query(db, q))?;
                 w3_bots::project_bots(self, s, &mut result)?;
                 Ok(result)
@@ -597,8 +599,10 @@ impl Kernel {
             Q::ListSkills {
                 workspace_scope_id,
                 bot_id,
-            } => self.list_skills(s, workspace_scope_id, bot_id),
-            Q::ListWorktrees { workspace_scope_id } => self.worktree_list(s, workspace_scope_id),
+            } => self.skill_catalog(s, workspace_scope_id, bot_id, true),
+            Q::ListWorktrees { workspace_scope_id } => {
+                self.worktree_response(s, workspace_scope_id)
+            }
             Q::GetUpgradeStatus => Ok(R::UpgradeStatus {
                 status: self.app_update_status()?,
             }),
@@ -625,18 +629,19 @@ impl Kernel {
             Q::ListRecoveryCheckpoints { include_terminal } => self
                 .store
                 .db
-                .call(move |db| recovery::list(db, include_terminal)),
-            Q::ListBoundWorkspaces => Ok(R::BoundWorkspaces {
-                workspaces: self.store.db.call(|db| workspace::list(db))?,
-            }),
+                .call(move |db| recovery::list_response(db, include_terminal)),
+            Q::ListBoundWorkspaces => {
+                let rows = self.store.db.call(|db| workspace::list(db))?;
+                fit_frame_vec(rows, |workspaces| R::BoundWorkspaces { workspaces })
+            }
             Q::GetUsageReport { window, dimension } => Ok(R::UsageReport {
                 report: Box::new(self.usage(window, dimension)?),
             }),
             Q::ExportUsageReport { window, format } => Ok(R::UsageExport {
                 export: self.export_usage(window, format)?,
             }),
-            Q::ListBackends { kind_filter } => Ok(R::BackendList {
-                backends: self
+            Q::ListBackends { kind_filter } => {
+                let backends = self
                     .backends(true)?
                     .into_iter()
                     .filter(|b| kind_filter.is_none_or(|k| b.kind == k))
@@ -644,11 +649,18 @@ impl Kernel {
                         self.project_reference(runtime, &mut b);
                         b
                     })
-                    .collect(),
-            }),
-            Q::CuaGlobalSnapshot => Ok(R::CuaGlobalSnapshot {
-                snapshot: self.cua.global(self.epoch)?.1,
-            }),
+                    .collect();
+                fit_frame_vec(backends, |backends| R::BackendList { backends })
+            }
+            Q::CuaGlobalSnapshot => {
+                let snapshot = self.cua.global(self.epoch)?.1;
+                fit_frame_vec(snapshot.active_runs, |active_runs| R::CuaGlobalSnapshot {
+                    snapshot: CuaGlobalSnapshot {
+                        active_runs,
+                        ..snapshot
+                    },
+                })
+            }
             Q::GetCuaRun { session_id } => Ok(R::CuaRun {
                 run: self
                     .cua
@@ -658,38 +670,55 @@ impl Kernel {
                     .into_iter()
                     .find(|r| r.session_id == session_id),
             }),
-            Q::DebugLogStatus => Ok(R::DebugLogStatus {
-                status: self.logs.status()?,
-            }),
+            Q::DebugLogStatus => {
+                let status = self.logs.status()?;
+                fit_frame_vec(status.workspaces, |workspaces| R::DebugLogStatus {
+                    status: DebugLogStatus {
+                        workspaces,
+                        ..status
+                    },
+                })
+            }
             Q::ProtocolInfo => Ok(R::ProtocolInfo {
                 info: ProtocolVersionInfo::for_instance(self.epoch),
                 host: ExecutionHostId::local(),
             }),
-            Q::ListSessions { .. } | Q::LoadSession { .. } => {
-                if let Q::LoadSession { session_id, .. } = &q {
-                    context::refresh_mcp(self, s, session_id)?;
-                    context::refresh_instructions(self, s, session_id)?;
-                }
+            Q::ListSessions {
+                search,
+                limit,
+                include_archived,
+            } => {
+                let runs = self.cua.global(self.epoch)?.1.active_runs;
+                self.store
+                    .db
+                    .call(move |db| sessions::list(db, search, limit, include_archived, &runs))
+            }
+            Q::LoadSession {
+                ref session_id,
+                since_seq,
+                ..
+            } => {
+                context::refresh_mcp(self, s, session_id)?;
+                context::refresh_instructions(self, s, session_id)?;
                 let mut result = self.store.db.call(move |db| notes::query(db, q))?;
                 let runs = self.cua.global(self.epoch)?.1.active_runs;
-                let project = |s: &mut SessionSummary| {
-                    let run = runs.iter().find(|r| r.session_id == s.session_id);
-                    s.active_cua_state = run.map(|r| r.state);
-                    run.cloned()
+                let R::SessionLoaded { snapshot } = &mut result else {
+                    return Err(Error::Invalid);
                 };
-                match &mut result {
-                    R::SessionList { sessions } => {
-                        for s in sessions {
-                            project(s);
-                        }
+                let run = runs
+                    .into_iter()
+                    .find(|r| r.session_id == snapshot.summary.session_id);
+                snapshot.summary.active_cua_state = run.as_ref().map(|r| r.state);
+                snapshot.active_cua = run;
+                if !snapshot.summary.is_running {
+                    self.turns.wake_outbox();
+                }
+                if since_seq.is_none() && !snapshot.proposed_plans.is_empty() {
+                    let plans = std::mem::take(&mut snapshot.proposed_plans);
+                    let kept = FrameBudget::for_list(&result)?.take_vec(plans)?;
+                    if let R::SessionLoaded { snapshot } = &mut result {
+                        snapshot.proposed_plans = kept;
                     }
-                    R::SessionLoaded { snapshot } => {
-                        snapshot.active_cua = project(&mut snapshot.summary);
-                        if !snapshot.summary.is_running {
-                            self.turns.wake_outbox();
-                        }
-                    }
-                    _ => return Err(Error::Invalid),
                 }
                 Ok(result)
             }
@@ -1065,20 +1094,28 @@ impl Kernel {
             } => {
                 // Step 1 (< 1ms, 0 DB lock): immediately abort HTTP socket / child PGID
                 // and trigger this turn's teardown subtree without disrupting sibling turns.
+                let cancel_ts = now()?.get();
+                let owner = ask_wizard::begin_cancel(session_id, turn_id)?;
                 self.turns.preempt_turn(session_id, turn_id);
                 self.turns.signal_cancel(session_id, turn_id);
                 let _ = self
                     .turns
-                    .on_urgent_fyi(w3_bots::coalesce::GroupNoticeKind::CancelTurn, now()?.get());
+                    .on_urgent_fyi(w3_bots::coalesce::GroupNoticeKind::CancelTurn, cancel_ts);
                 let cancel_sid = session_id.as_str().to_owned();
-                let cancel_ts = now()?.get();
                 self.store.db.try_post(move |db| {
                     let _ = turns::outbox::cancel_session_jobs(db, &cancel_sid, cancel_ts);
                 });
-                self.providers
-                    .stop_turn(&self.store, session_id.clone(), turn_id.clone())?;
                 let cancel_session_id = session_id.clone();
-                let ack = self.turns.command(c)?;
+                let result = self
+                    .providers
+                    .stop_turn(&self.store, session_id.clone(), turn_id.clone())
+                    .and_then(|_| self.turns.command(c));
+                ask_wizard::finish_cancel(
+                    &self.store,
+                    owner,
+                    matches!(result, Ok(A::TurnCancelAck { .. })),
+                )?;
+                let ack = result?;
                 // Gate session-wide managed-process & upload teardown on accepted cancel of the
                 // target active turn (`INV-ADE-06, 09`): invalid/finished TurnId is a zero-teardown no-op.
                 if matches!(ack, A::TurnCancelAck { .. }) {

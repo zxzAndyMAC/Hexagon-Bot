@@ -190,6 +190,17 @@ pub(super) fn list(db: &Connection, terminal: bool) -> Result<R> {
     Ok(R::RecoveryCheckpointList { queue: q })
 }
 
+// Group-task admission still needs the full queue and the counts cover every row.
+pub(super) fn list_response(db: &Connection, terminal: bool) -> Result<R> {
+    let R::RecoveryCheckpointList { mut queue } = list(db, terminal)? else {
+        return Err(Error::Invalid);
+    };
+    let entries = std::mem::take(&mut queue.entries);
+    fit_frame_vec(entries, |entries| R::RecoveryCheckpointList {
+        queue: RecoveryQueueSnapshot { entries, ..queue },
+    })
+}
+
 use crate::store;
 use RecoveryHumanDecision as Decision;
 use rusqlite::{OptionalExtension, params};

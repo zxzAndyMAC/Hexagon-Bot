@@ -138,7 +138,7 @@ pub(super) fn query(k: &Kernel, s: &Session, q: Q) -> Result<R> {
     let Q::ListExternalMcpServers { workspace_scope_id } = q else {
         return Err(Error::Invalid);
     };
-    let workspace_approvals = workspace_scope_id
+    let workspace_approvals: Vec<_> = workspace_scope_id
         .clone()
         .map(|scope| discover(k, scope))
         .transpose()?
@@ -153,9 +153,9 @@ pub(super) fn query(k: &Kernel, s: &Session, q: Q) -> Result<R> {
                 .collect(),
         )
     })?;
-    Ok(R::ExternalMcpServerList {
+    fit_frame_vec(servers, |servers| R::ExternalMcpServerList {
         servers,
-        workspace_approvals,
+        workspace_approvals: workspace_approvals.clone(),
     })
 }
 

@@ -94,27 +94,11 @@ impl<H: NativeHost> Run<'_, H> {
             .await
     }
 
-    fn settle_rejected_acp(
-        &mut self,
-        wire: &mut Acp,
-        separate: &mut bool,
-        approved_effects_completed: u32,
-        reason: &AcpRejectionReason,
-    ) -> Result<()> {
-        // With committed receipts, an empty summary is more honest than a blanket rejection.
-        if approved_effects_completed == 0 && self.text.trim().is_empty() {
-            self.push_delta(&Value::String(reason.message()), separate)?;
-        }
-        wire.steer.expire_pending_into_settled();
-        self.steering.extend(wire.steer.drain_settled());
-        Ok(())
-    }
-
     pub(in crate::live::native) async fn acp_turn(
         &mut self,
         turn: &mut NativeTurn,
         state: &mut PersistentAcp,
-    ) -> Result<()> {
+    ) -> Result<Option<AcpDiagnostic>> {
         let wire = &mut state.wire;
         // wire::Acp owns one prompt slot (id 3). Translate the external IDs so
         // delayed replies can never complete another prompt on this process.
@@ -154,7 +138,14 @@ impl<H: NativeHost> Run<'_, H> {
         let mut separate = false;
         let mut rejected_tool = None;
         let mut approved_effects_completed = 0u32;
-        loop {
+        let (host, number) = (self.host(), self.turn);
+        let report = |e, rpc, eof| {
+            if let Some(cause) = AcpDiagnostic::failure(e, rpc, eof) {
+                host.on_acp_diagnostic(number, cause);
+            }
+        };
+        'prompt: loop {
+            let mut eof = false;
             let mut v = tokio::select! {
                 biased;
                 () = async {
@@ -180,7 +171,7 @@ impl<H: NativeHost> Run<'_, H> {
                     deadline = Some(tokio::time::Instant::now() + Duration::from_millis(ACP_STEER_GRACE_MS));
                     continue;
                 }
-                incoming = self.pipe.read() => incoming?,
+                incoming = self.pipe.read_with_eof(&mut eof) => incoming.inspect_err(|e| report(*e, false, eof))?,
             };
             if v["jsonrpc"] != "2.0" {
                 return Err(AgentError::Incompatible);
@@ -193,7 +184,15 @@ impl<H: NativeHost> Run<'_, H> {
             if self.settle_acp_update(&v, &mut state.used_calls)? {
                 approved_effects_completed += 1;
             }
-            if let Err(err) = self.check() {
+            // Drain already-buffered updates and the terminal reply after child exit.
+            // A new permission request still needs a live process.
+            let permission = v["method"] == "session/request_permission" && v.get("id").is_some();
+            let current = if permission {
+                self.check()
+            } else {
+                self.binding_ok()
+            };
+            if let Err(err) = current {
                 if self.binding_ok().is_ok() {
                     for _ in 0..64 {
                         let Ok(Ok(rem)) =
@@ -206,7 +205,7 @@ impl<H: NativeHost> Run<'_, H> {
                 }
                 return Err(err);
             }
-            if v["method"] == "session/request_permission" && v.get("id").is_some() {
+            if permission {
                 if !self.text.is_empty() {
                     separate = true;
                 }
@@ -214,21 +213,19 @@ impl<H: NativeHost> Run<'_, H> {
                     .await?;
                 continue;
             }
-            if v["method"] == "session/update" {
-                let update_kind = v["params"]["update"]["sessionUpdate"].as_str();
-                if update_kind != Some("agent_message_chunk") && !self.text.is_empty() {
-                    separate = true;
-                }
+            if v["method"] == "session/update"
+                && !self.text.is_empty()
+                && v["params"]["update"]["sessionUpdate"] != "agent_message_chunk"
+            {
+                separate = true;
             }
             if v.get("method").is_none() {
                 if v["id"] == id {
-                    if v.get("error").is_some() && rejected_tool.is_some() && self.check().is_ok() {
-                        return self.settle_rejected_acp(
-                            wire,
-                            &mut separate,
-                            approved_effects_completed,
-                            rejected_tool.as_ref().ok_or(Denied)?,
-                        );
+                    if v.get("error").is_some()
+                        && rejected_tool.is_some()
+                        && self.binding_ok().is_ok()
+                    {
+                        break 'prompt;
                     }
                     if self.binding().protocol == NativeProtocol::OpenCodeAcp
                         && opencode_acp::inspect_auth_required(&v, self.guard()).is_some()
@@ -246,7 +243,10 @@ impl<H: NativeHost> Run<'_, H> {
                     return Err(Stale);
                 }
             }
-            let (events, next) = wire.receive_native(&v, &mut harness, self.guard())?;
+            let prompt_error = v.get("method").is_none() && v.get("error").is_some();
+            let (events, next) = wire
+                .receive_native(&v, &mut harness, self.guard())
+                .inspect_err(|e| report(*e, prompt_error, false))?;
             if let Some(out) = next {
                 self.send(frame(out)?).await?;
             }
@@ -255,35 +255,27 @@ impl<H: NativeHost> Run<'_, H> {
                     Payload::Delta(_, text) => {
                         self.push_delta(&Value::String(text), &mut separate)?;
                     }
-                    Payload::Terminal(Stop::Completed) => {
-                        if self.text.trim().is_empty()
-                            && rejected_tool.is_some()
-                            && self.check().is_ok()
-                        {
-                            return self.settle_rejected_acp(
-                                wire,
-                                &mut separate,
-                                approved_effects_completed,
-                                rejected_tool.as_ref().ok_or(Denied)?,
-                            );
-                        }
-                        self.steering.extend(wire.steer.drain_settled());
-                        return Ok(());
-                    }
-                    Payload::Terminal(Stop::Truncated) if !self.text.is_empty() => {
-                        wire.steer.expire_pending_into_settled();
-                        self.steering.extend(wire.steer.drain_settled());
-                        return Ok(());
-                    }
-                    Payload::Terminal(Stop::Cancelled | Stop::Refused)
-                        if rejected_tool.is_some() && self.check().is_ok() =>
+                    Payload::Terminal(
+                        stop @ (Stop::Completed | Stop::Cancelled | Stop::Refused),
+                    ) if rejected_tool.is_some()
+                        && self.binding_ok().is_ok()
+                        && (stop != Stop::Completed || self.text.trim().is_empty()) =>
                     {
-                        return self.settle_rejected_acp(
-                            wire,
-                            &mut separate,
-                            approved_effects_completed,
-                            rejected_tool.as_ref().ok_or(Denied)?,
-                        );
+                        break 'prompt;
+                    }
+                    Payload::Terminal(
+                        stop @ (Stop::Completed | Stop::Truncated | Stop::TurnLimit),
+                    ) => {
+                        self.steering.extend(wire.steer.drain_settled());
+                        if stop == Stop::Completed {
+                            return Ok(None);
+                        }
+                        if !self.in_flight_direct_effects.is_empty()
+                            || (self.text.trim().is_empty() && approved_effects_completed == 0)
+                        {
+                            return Err(Denied);
+                        }
+                        return AcpDiagnostic::limit(stop).map(Some);
                     }
                     Payload::Terminal(Stop::Failed(signal)) => return self.failed_signal(&signal),
                     Payload::Terminal(_) => return Err(Denied),
@@ -291,6 +283,14 @@ impl<H: NativeHost> Run<'_, H> {
                 }
             }
         }
+        // With committed receipts, an empty summary is more honest than a blanket rejection.
+        if approved_effects_completed == 0 && self.text.trim().is_empty() {
+            let message = rejected_tool.ok_or(Denied)?.message();
+            self.push_delta(&Value::String(message), &mut separate)?;
+        }
+        wire.steer.expire_pending_into_settled();
+        self.steering.extend(wire.steer.drain_settled());
+        Ok(None)
     }
 }
 

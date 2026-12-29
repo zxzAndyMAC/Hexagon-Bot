@@ -151,10 +151,12 @@ pub(super) fn query(k: &Kernel, s: &Session, q: Q) -> Result<R> {
         }
         Q::ListGitStashes { workspace_scope_id } => {
             let x = load_ctx(k, s, None, workspace_scope_id, None)?;
-            R::GitStashList {
-                workspace_scope_id: x.scope_id,
-                stashes: branch_ops::list_stashes(&x.repo_path)?,
-            }
+            let wrap = |stashes| R::GitStashList {
+                workspace_scope_id: x.scope_id.clone(),
+                stashes,
+            };
+            let budget = FrameBudget::for_shell(&wrap(vec![]), MAX_V38_RESPONSE_PAYLOAD_BYTES)?;
+            wrap(budget.take_vec(branch_ops::list_stashes(&x.repo_path)?)?)
         }
         _ => return Err(Error::Invalid),
     };

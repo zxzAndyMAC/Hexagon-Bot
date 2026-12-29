@@ -591,6 +591,13 @@ impl NativeHost for NativeRun {
         let _ = self.driver_error.set(err);
     }
 
+    fn on_acp_diagnostic(&self, turn: u64, cause: agent::live::AcpDiagnostic) {
+        // Each daemon bridge owns one mailbox with exactly one turn.
+        if turn == 1 {
+            let _ = self.acp_diagnostic.set(cause);
+        }
+    }
+
     fn on_tool_result(&self, key: &str, failed: bool) -> agent::Result<()> {
         let hook = self
             .post_hooks

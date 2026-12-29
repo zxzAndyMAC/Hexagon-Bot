@@ -185,14 +185,7 @@ impl Kernel {
                 .store
                 .db
                 .call(move |db| recovery::list(db, include_terminal)),
-            Q::GetQuotaWindows { backend_id } => {
-                let (windows, observed_at_ms) = w3_runtime::quota(self, &backend_id)?;
-                Ok(R::QuotaWindows {
-                    backend_id,
-                    windows,
-                    observed_at_ms,
-                })
-            }
+            Q::GetQuotaWindows { backend_id } => w3_runtime::quota(self, backend_id),
             Q::GetUsageReport { window, dimension } => Ok(R::UsageReport {
                 report: Box::new(self.usage(window, dimension)?),
             }),

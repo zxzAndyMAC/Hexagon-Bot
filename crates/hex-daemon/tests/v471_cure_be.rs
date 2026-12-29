@@ -841,7 +841,7 @@ def matrix():
     approve('cat ../timbre-atlas/'+skill)
     approve('cat '+str(rw/'.hexagon/hooks.json'),False)
     approve('cat '+str(rw/skill)+' README.md',False)
-    approve('cat '+str(rw/skill)+' | wc',False)
+    approve('cat '+str(rw/skill)+' | wc README.md',False)
     approve('echo x > '+str(ro/skill),False)
     for path,ok in [('.hexagon/hooks.json',False),(skill,True)]:
         key='edit-'+str(serial)
@@ -1531,7 +1531,7 @@ fn v48_reopens_v47_schema_and_rejects_downgrade() -> Test {
     let upgraded = upgrade::open(&run, &System)?;
     assert_eq!(
         upgrade::status(&upgraded)?.current_version,
-        option_env!("HEX_APP_VERSION").unwrap_or("4.8.0")
+        option_env!("HEX_APP_VERSION").unwrap_or("4.9.0")
     );
     drop(upgraded);
     assert!(before == schema()?);

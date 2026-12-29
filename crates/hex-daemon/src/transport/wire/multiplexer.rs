@@ -454,10 +454,7 @@ impl Kernel {
             .into_iter()
             .map(|(summary, _)| summary)
             .collect::<Vec<_>>();
-        if json(&servers)?.len() > MAX_FRAME - 1024 {
-            return Err(Error::Rpc(ErrorCode::QuotaExhausted));
-        }
-        Ok(R::McpServerList { servers })
+        fit_frame_vec(servers, |servers| R::McpServerList { servers })
     }
 
     fn collect_mcp_servers_with_clients(

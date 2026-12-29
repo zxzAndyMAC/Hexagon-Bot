@@ -616,6 +616,31 @@ impl BrowserSession {
         })
     }
 
+    /// A capture may lend a read-only observation without keeping the renderer alive.
+    pub fn screencast_probe(
+        &self,
+        session: &SessionId,
+    ) -> Result<Box<dyn Fn() -> Result<bool> + Send>> {
+        self.check_ready(session)?;
+        let shared = Arc::downgrade(&self.link.shared);
+        Ok(Box::new(move || {
+            let shared = shared.upgrade().ok_or(Error::Disconnected)?;
+            let events = shared.live_events()?;
+            if events.navigating
+                || events
+                    .cast
+                    .as_ref()
+                    .is_some_and(|c| c.epoch != events.epoch)
+            {
+                return Err(Error::StaleFrame);
+            }
+            Ok(events
+                .cast
+                .as_ref()
+                .is_some_and(|cast| cast.epoch == events.epoch))
+        }))
+    }
+
     pub fn start_screencast(
         &mut self,
         on_screencast_frame: impl Fn() + Send + Sync + 'static,

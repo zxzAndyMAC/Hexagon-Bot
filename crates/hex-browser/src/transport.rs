@@ -121,6 +121,13 @@ impl Shared {
     pub fn events(&self) -> Result<MutexGuard<'_, Events>> {
         self.events.lock().map_err(|_| Error::Disconnected)
     }
+    pub(super) fn live_events(&self) -> Result<MutexGuard<'_, Events>> {
+        let events = self.events()?;
+        if self.stop.load(Ordering::Acquire) || events.dead {
+            return Err(Error::Disconnected);
+        }
+        Ok(events)
+    }
 }
 
 struct Request {
@@ -357,10 +364,7 @@ impl Link {
         if let Some(opening) = &self.opening {
             opening.check()?;
         }
-        if self.shared.stop.load(Ordering::Acquire) || self.shared.events()?.dead {
-            return Err(Error::Disconnected);
-        }
-        Ok(())
+        self.shared.live_events().map(drop)
     }
 
     fn wait<T>(&self, answers: &Receiver<Result<T>>, deadline: Instant) -> Result<T> {

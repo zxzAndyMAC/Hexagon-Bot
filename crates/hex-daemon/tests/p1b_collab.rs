@@ -1128,8 +1128,50 @@ fn interrupted_draft_recovers_once_and_is_session_fenced() -> Test {
         "UPDATE ask_wizards SET generation=? WHERE wizard_id=?",
         [generation.as_str(), id.as_str()],
     )?;
+    let original_backend = BackendId::new(db.query_row(
+        "SELECT json_extract(origin,'$.backend') FROM live_grants
+         WHERE draft=0 AND json_extract(origin,'$.session')=?",
+        [sid.as_str()],
+        |r| r.get::<_, String>(0),
+    )?);
+    assert_ne!(original_backend, backend);
+    assert!(
+        matches!(c.ping(cmd_frame(submit.clone()))?, ServerFrame::Error { error, .. }
+        if error.code == ErrorCode::BackendUnavailable)
+    );
+    assert_eq!(
+        poll_wizard(&mut c, &sid, AskWizardState::ExpiredToNeedsYou)?,
+        expired
+    );
+    assert!(
+        db.prepare(
+            "SELECT 1 FROM wire_records WHERE kind='needs_you_entries'
+        AND id=? AND json_extract(body,'$.answer') IS NULL"
+        )?
+        .exists([id.as_str()])?
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM turns", [], |r| r.get::<_, i64>(0))?,
+        1
+    );
+    assert!(matches!(peer.accept(), Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
+    drop(c);
+    drop(db);
+    daemon.shutdown()?;
+    let daemon = LiveDaemon::boot(&home, &original_backend, &peer)?;
+    let mut c = daemon.connect()?;
+    let db = Connection::open(daemon.v2_root.join("db/main.sqlite"))?;
     command(&mut c, submit.clone())?;
     command(&mut c, submit)?;
+    let (mut io, request) = accept_http_json(&peer)?;
+    assert!(request.to_string().contains("recover me"));
+    send_sse_text(&mut io, "resumed", 32)?;
+    wait_idle(&mut c, &sid)?;
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM turns", [], |r| r.get::<_, i64>(0))?,
+        2
+    );
+    assert!(matches!(peer.accept(), Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
     let item = expired.needs_you_item_id.ok_or("no inbox id")?;
     let visible:i64=db.query_row("SELECT COUNT(*) FROM wire_records WHERE kind='needs_you_entries' AND id=? AND json_extract(body,'$.answer') IS NULL",[item.as_str()],|r|r.get(0))?;
     assert_eq!(visible, 0);
@@ -2736,7 +2778,29 @@ fn ade_uds_ask_is_bound_to_original_turn_and_checks_pre_before_persisting() -> T
             send_sse_text(&mut io, "complete", 32)?;
         }
         wait_idle(&mut c, &sid)?;
-        poll_wizard(&mut c, &sid, AskWizardState::Cancelled)?;
+        if cancel {
+            poll_wizard(&mut c, &sid, AskWizardState::Cancelled)?;
+        } else {
+            let expired = poll_wizard(&mut c, &sid, AskWizardState::ExpiredToNeedsYou)?;
+            assert_eq!(expired.wizard_id, w.wizard_id);
+            let item = expired.needs_you_item_id.ok_or("missing handoff")?;
+            assert_eq!(item.as_str(), w.wizard_id.as_str());
+            let mut other = daemon.connect()?;
+            assert_eq!(
+                inbox_items(&mut other)?
+                    .iter()
+                    .filter(|e| e.item_id == item)
+                    .count(),
+                1
+            );
+            assert!(
+                db.prepare(
+                    "SELECT 1 FROM wire_records WHERE kind='needs_you_entries'
+                AND id=? AND json_extract(body,'$.answer') IS NULL"
+                )?
+                .exists([item.as_str()])?
+            );
+        }
         let result = thread.join().map_err(|_| "ADE join")??;
         assert!(result["error"].is_object() || result.to_string().contains("cancelled"));
         assert!(rpc(&path, req)?["error"].is_object());

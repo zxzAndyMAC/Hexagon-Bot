@@ -308,9 +308,7 @@ pub(super) fn query(k: &Kernel, s: &Session, q: Q) -> Result<R> {
         Q::ListNeedsYou {
             workspace_scope_id,
             include_resolved,
-        } => Ok(R::NeedsYouList {
-            entries: inbox::list(k, s, workspace_scope_id, include_resolved)?,
-        }),
+        } => inbox::list(k, s, workspace_scope_id, include_resolved),
         Q::ListLookAroundSuggestions {
             bot_id,
             include_resolved,
@@ -320,13 +318,13 @@ pub(super) fn query(k: &Kernel, s: &Session, q: Q) -> Result<R> {
             })
         }),
         Q::ListProjects { include_archived } => k.store.db.call(move |db| {
-            Ok(R::ProjectList {
-                projects: projects(db, include_archived)?,
+            fit_frame_vec(projects(db, include_archived)?, |projects| R::ProjectList {
+                projects,
             })
         }),
         Q::ListConnectors => k.store.db.call(move |db| {
-            Ok(R::ConnectorList {
-                connectors: connectors(db, epoch)?,
+            fit_frame_vec(connectors(db, epoch)?, |connectors| R::ConnectorList {
+                connectors,
             })
         }),
         _ => Err(Error::Rpc(ErrorCode::Unsupported)),

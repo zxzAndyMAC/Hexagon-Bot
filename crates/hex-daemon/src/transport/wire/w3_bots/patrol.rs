@@ -108,6 +108,17 @@ pub(super) fn list(
     Ok(all)
 }
 
+impl Kernel {
+    pub(in crate::transport::wire) fn suggestion_list(&self, s: &Session, q: Q) -> Result<R> {
+        let R::LookAroundSuggestionList { suggestions } = super::query(self, s, q)? else {
+            return Err(Error::Invalid);
+        };
+        fit_frame_vec(suggestions, |suggestions| R::LookAroundSuggestionList {
+            suggestions,
+        })
+    }
+}
+
 fn check_status() -> Result<()> {
     if LookAroundPolicy
         .check_tool(LookAroundToolKind::CheckStatus)

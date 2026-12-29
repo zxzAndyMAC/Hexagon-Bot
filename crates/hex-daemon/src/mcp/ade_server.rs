@@ -51,6 +51,7 @@ pub struct AdeMcpServer {
     group_coord: Option<GroupCoordBinding>,
     ask: Option<AskBinding>,
     pub(super) notify: Option<ask_wizard::Notify>,
+    pub(super) lease: Option<crate::platform::probe_cache::InferenceLease>,
     approve_mcp: Option<ApproveMcp>,
     surface: AdeToolSurface,
     external: Option<super::registry::Route>,
@@ -136,6 +137,7 @@ impl AdeMcpServer {
             observed: Arc::default(),
             external: None,
             notify: None,
+            lease: None,
             ask: AskBinding::capture(&store, &session_id, bot_id.as_ref()),
             approve_mcp: None,
             binding: AdeMcpSessionBinding {
@@ -265,7 +267,13 @@ impl AdeMcpServer {
             };
             return self.format_tool_result(
                 id,
-                ask.call(&self.store, &self.revoked, args, self.notify.clone()),
+                ask.call(
+                    &self.store,
+                    &self.revoked,
+                    args,
+                    self.notify.clone(),
+                    self.lease.clone(),
+                ),
             );
         }
         if self.surface == AdeToolSurface::SessionControlOnly

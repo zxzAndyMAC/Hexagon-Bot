@@ -445,6 +445,17 @@ impl Kernel {
         scope: Option<WorkspaceScopeId>,
         bot: Option<BotId>,
     ) -> Result<R> {
+        // Capability checks must see every binding, including those outside the wire budget.
+        self.skill_catalog(s, scope, bot, false)
+    }
+
+    pub(super) fn skill_catalog(
+        &self,
+        s: &Session,
+        scope: Option<WorkspaceScopeId>,
+        bot: Option<BotId>,
+        bounded: bool,
+    ) -> Result<R> {
         let mut view = self.skill_view(s, scope.clone(), bot.clone(), true)?;
         let mut manifests = view.discover()?;
         let mut checked = vec![];
@@ -476,6 +487,7 @@ impl Kernel {
             }
         }
         let mut bindings = Vec::new();
+        let mut binding_for = vec![None; manifests.len()];
         let mut changes = Vec::new();
         if let Some(id) = view.bot.clone() {
             let bot = self.store.db.call(move |db| Bot::get(db, &id))?;
@@ -503,9 +515,11 @@ impl Kernel {
                 };
                 let manifest = manifests
                     .iter()
-                    .find(|m| m.scope == entry.scope && m.name == entry.binding.skill_name);
+                    .enumerate()
+                    .find(|(_, m)| m.scope == entry.scope && m.name == entry.binding.skill_name);
                 let mut b = entry.binding.clone();
-                if let Some(m) = manifest {
+                if let Some((index, m)) = manifest {
+                    binding_for[index] = Some(bindings.len());
                     let hook = m.lifecycle_hook.is_some();
                     if !entry.accepts(&m.content_digest, hook) {
                         b.enabled = false;
@@ -551,6 +565,37 @@ impl Kernel {
             }
             current(db, &owner, bot.as_ref())
         })?;
+        if bounded {
+            let mut budget = FrameBudget::for_list(&R::SkillCatalog {
+                manifests: vec![],
+                bindings: vec![],
+            })?;
+            let mut kept = Vec::new();
+            let mut selected = vec![false; bindings.len()];
+            let mut has_binding = false;
+            for (manifest, index) in manifests.into_iter().zip(binding_for) {
+                // A scoped manifest and its binding enter the two arrays atomically.
+                let mut next = budget;
+                if !next.try_push(&manifest, !kept.is_empty())? {
+                    continue;
+                }
+                if let Some(i) = index {
+                    if !next.try_push(&bindings[i], has_binding)? {
+                        continue;
+                    }
+                    selected[i] = true;
+                    has_binding = true;
+                }
+                kept.push(manifest);
+                budget = next;
+            }
+            manifests = kept;
+            bindings = bindings
+                .into_iter()
+                .zip(selected)
+                .filter_map(|(b, keep)| keep.then_some(b))
+                .collect();
+        }
         Ok(R::SkillCatalog {
             manifests,
             bindings,

@@ -14,6 +14,7 @@ use tokio::sync::mpsc;
 pub(super) mod binding;
 #[path = "engine_policy.rs"]
 pub(super) mod engine_policy;
+pub use crate::wire::AcpDiagnostic;
 pub use binding::{LinkedNativeRoot, NativeBinding, NativeProtocol};
 
 #[derive(Clone, PartialEq, Eq)]
@@ -118,6 +119,7 @@ pub trait NativeHost: Sync {
     fn consume(&self, receipt: NativeReceipt) -> Result<()>;
     fn finish(&self, binding: &NativeBinding, exit: Option<GroupExit>, unresolved: bool);
     fn on_driver_error(&self, _err: AgentError) {}
+    fn on_acp_diagnostic(&self, _turn: u64, _cause: AcpDiagnostic) {}
     fn on_tool_observed(&self) {}
     fn revoke_output(&self) {}
     fn ade_not_ready(&self, _: AgentError) {}
@@ -230,6 +232,7 @@ impl<'a, H: NativeHost> Run<'a, H> {
         acp_model: Option<&str>,
         resume: Option<&str>,
         mut turns: mpsc::Receiver<NativeTurn>,
+        turn_settled: &AtomicBool,
     ) -> Result<()> {
         use NativeProtocol::*;
         let (protocol, mut acp) = (self.binding().protocol, None);
@@ -260,20 +263,26 @@ impl<'a, H: NativeHost> Run<'a, H> {
             self.host().begin_turn(self.binding(), self.turn, digest)?;
             self.lease.unresolved = true;
             self.tool_observed = false;
+            let mut cause = None;
             match protocol {
                 CodexAppServer => self.codex_turn(&mut turn).await?,
                 ClaudeStream => self.claude_turn(&turn).await?,
                 GeminiAcp | AgyAcp | OpenCodeAcp => {
-                    self.acp_turn(&mut turn, acp.as_mut().ok_or(Denied)?)
-                        .await?
+                    let state = acp.as_mut().ok_or(Denied)?;
+                    cause = self.acp_turn(&mut turn, state).await?;
                 }
                 LegacyCodex => self.exec_turn(&turn.prompt).await?,
             }
+            turn_settled.store(true, Ordering::Release);
             self.host().quiesce(self.binding(), self.turn)?;
-            if protocol != LegacyCodex && !alive(self.pipe.leader()) {
+            self.binding_ok()?;
+            let revocation = self.host().direct_revocation();
+            if revocation.is_some_and(TurnCancel::is_cancelled) {
                 return Err(Stale);
             }
-            self.binding_ok()?;
+            if protocol != LegacyCodex && !turns.is_closed() && !alive(self.pipe.leader()) {
+                return Err(Unavailable);
+            }
             self.guard().inspect(&self.id).map_err(|_| Denied)?;
             let text = self.finish_stream()?;
             turn.done
@@ -285,9 +294,13 @@ impl<'a, H: NativeHost> Run<'a, H> {
                 .map_err(|_| Stale)?;
             self.lease.unresolved = false;
             self.in_flight_direct_effects.clear();
-            if protocol == LegacyCodex {
+            if let Some(cause) = cause {
+                self.host().on_acp_diagnostic(self.turn, cause);
+            }
+            if protocol == LegacyCodex || (turns.is_closed() && turns.is_empty()) {
                 break;
             }
+            turn_settled.store(false, Ordering::Release);
         }
         Ok(())
     }
@@ -392,20 +405,22 @@ impl Installation {
             stream: super::stream::StreamSanitizer::default(),
             steering: Vec::new(),
         };
+        let turn_settled = AtomicBool::new(false);
         let result = tokio::select! {
             biased;
             () = cancel.cancelled() => Err(Stale),
             () = async { if let Some(t) = host.direct_revocation() { t.cancelled().await } else { std::future::pending().await } } => Err(Stale),
             () = tokio::time::sleep(Duration::from_secs(1800)) => Err(AgentError::Timeout),
-            result = run.drive(self.acp_model.as_deref(), resume, turns) => result,
+            result = run.drive(self.acp_model.as_deref(), resume, turns, &turn_settled) => result,
             err = async {
                 loop {
                     tokio::time::sleep(Duration::from_millis(50)).await;
-                    if !alive(pid) {
-                        break Unavailable;
-                    }
                     if scope.current(host, &cancel).is_err() {
                         break Stale;
+                    }
+                    if !turn_settled.load(Ordering::Acquire) && !alive(pid) {
+                        tokio::task::yield_now().await; // Poll buffered receipts before reporting exit.
+                        break Unavailable;
                     }
                 }
             } => Err(err),

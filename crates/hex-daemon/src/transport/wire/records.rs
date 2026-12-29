@@ -6,6 +6,55 @@ use serde::{Serialize, de::DeserializeOwned};
 pub(super) fn json<T: Serialize>(v: &T) -> Result<String> {
     serde_json::to_string(v).map_err(|_| Error::Invalid)
 }
+
+// QueryResult / StreamEvent and up to 128 six-byte ID escapes fit in the reserve.
+pub(super) const FRAME_PAYLOAD_BUDGET: usize = MAX_FRAME - 1024;
+
+#[derive(Clone, Copy)]
+pub(super) struct FrameBudget(usize);
+
+impl FrameBudget {
+    pub(super) fn for_list(empty: &impl Serialize) -> Result<Self> {
+        Self::for_shell(empty, FRAME_PAYLOAD_BUDGET)
+    }
+
+    // Encode the actual response with the variable arrays empty, brackets included.
+    pub(super) fn for_shell(shell: &impl Serialize, limit: usize) -> Result<Self> {
+        limit
+            .min(FRAME_PAYLOAD_BUDGET)
+            .checked_sub(json(shell)?.len())
+            .map(Self)
+            .ok_or(Error::Rpc(ErrorCode::QuotaExhausted))
+    }
+
+    pub(super) fn try_push<T: Serialize>(&mut self, item: &T, comma: bool) -> Result<bool> {
+        let bytes = json(item)?.len() + usize::from(comma);
+        if bytes > self.0 {
+            return Ok(false);
+        }
+        self.0 -= bytes;
+        Ok(true)
+    }
+
+    pub(super) fn take_vec<T: Serialize>(mut self, rows: Vec<T>) -> Result<Vec<T>> {
+        let mut kept = Vec::new();
+        for row in rows {
+            if self.try_push(&row, !kept.is_empty())? {
+                kept.push(row);
+            }
+        }
+        Ok(kept)
+    }
+}
+
+pub(super) fn fit_frame_vec<T: Serialize, S: Serialize>(
+    rows: Vec<T>,
+    wrap: impl Fn(Vec<T>) -> S,
+) -> Result<S> {
+    let budget = FrameBudget::for_list(&wrap(vec![]))?;
+    Ok(wrap(budget.take_vec(rows)?))
+}
+
 pub(super) fn decode<T: DeserializeOwned>(s: String) -> Result<T> {
     serde_json::from_str(&s).map_err(|_| Error::Invalid)
 }

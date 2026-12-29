@@ -1601,9 +1601,16 @@ fn malformed_and_oversize_replies_are_correlated_without_losing_ping() -> Test {
             include_tombstoned: false,
         },
     })?;
-    assert!(
-        matches!(p.read()?,ServerFrame::Error{request_id:Some(id),error,..} if id.as_str()=="large"&&error.code==ErrorCode::InvalidFrame)
-    );
+    let ServerFrame::QueryResult { request_id, result } = p.read()? else {
+        return Err("expected fitted memory list".into());
+    };
+    assert_eq!(request_id.as_str(), "large");
+    assert!(serde_json::to_vec(&result)?.len() <= 65536 - 1024);
+    let R::MemoryList { entries } = result else {
+        return Err("memories".into());
+    };
+    assert_eq!(entries.len(), 8);
+    assert!(entries.iter().all(|e| e.content == "test ".repeat(1500)));
     p.epoch()?;
     p.0.write_all(&65537u32.to_be_bytes())?;
     assert!(p.0.read_exact(&mut [0]).is_err());

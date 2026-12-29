@@ -274,12 +274,7 @@ impl Kernel {
         if updated_any {
             self.changes.notify();
         }
-        let (windows, observed_at_ms) = w3_runtime::quota(self, &backend_id)?;
-        Ok(QueryResponse::QuotaWindows {
-            backend_id,
-            windows,
-            observed_at_ms,
-        })
+        w3_runtime::quota(self, backend_id)
     }
     pub(super) fn live_meter(&self) -> Result<(UsageMicroCardTick, Option<QuotaSnapshot>)> {
         // Read each actor separately. Never wait on telemetry from a main DB transaction.
@@ -305,7 +300,19 @@ impl Kernel {
         window: UsageWindow,
         dimension: UsageAttributionDimension,
     ) -> Result<UsageReport> {
-        Ok(self.report(window, dimension)?.wire)
+        let mut report = self.report(window, dimension)?.wire;
+        let mut rows = std::mem::take(&mut report.attribution);
+        // At most 61, 25, 8 or 31 inclusive buckets. Charge the full series,
+        // sparkline and KPI before selecting rows. Exports use the uncut report.
+        let budget = FrameBudget::for_shell(
+            &R::UsageReport {
+                report: Box::new(report.clone()),
+            },
+            FRAME_PAYLOAD_BUDGET,
+        )?;
+        rows.sort_by_key(|r| std::cmp::Reverse(r.input_tokens.get() + r.output_tokens.get()));
+        report.attribution = budget.take_vec(rows)?;
+        Ok(report)
     }
     fn report(&self, window: UsageWindow, dimension: UsageAttributionDimension) -> Result<Report> {
         let (current, primary_quota) = self.live_meter()?;

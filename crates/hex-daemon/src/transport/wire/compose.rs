@@ -182,25 +182,48 @@ fn confirm(db: &Connection, r: ConfirmDraftRequest) -> Result<A> {
         require(Some(workspace::generation(db, id)?) == saved.generation)?;
     }
     let d = &r.edited_draft;
-    valid(
-        d.draft_id == r.draft_id
-            && d.complete
-            && saved.kind == d.kind
-            && (d.kind == ComposeDraftKind::Group) == d.group.is_some()
-            && (1..=16).contains(&d.bots.len())
-            && (d.group.is_some() || d.bots.len() == 1),
-    )?;
+    let invalid = |message| Error::Public(ErrorCode::ValidationFailed, message);
+    if d.draft_id != r.draft_id {
+        return Err(invalid("Draft ID mismatch"));
+    }
+    if !d.complete {
+        return Err(invalid("Draft is incomplete"));
+    }
+    // The original kind selects a template. Only the final edited shape is saved.
+    if (d.kind == ComposeDraftKind::Group) != d.group.is_some() {
+        return Err(invalid("Draft kind and group do not match"));
+    }
+    if !(1..=16).contains(&d.bots.len()) {
+        return Err(invalid("Draft must contain 1 to 16 bots"));
+    }
+    if d.kind == ComposeDraftKind::Bot && d.bots.len() != 1 {
+        return Err(invalid("Bot draft must contain exactly one bot"));
+    }
     let mut created_bots = vec![];
     let mut ids = std::collections::HashMap::new();
     for b in &d.bots {
-        valid(!b.temp_id.is_empty() && !ids.contains_key(&b.temp_id))?;
+        if b.temp_id.is_empty() {
+            return Err(invalid("Missing temporary bot ID"));
+        }
+        if ids.contains_key(&b.temp_id) {
+            return Err(invalid("Duplicate temporary bot ID"));
+        }
+        if b.recommended_slots.is_empty() {
+            return Err(invalid("Missing fallback slots"));
+        }
         let chain = catalog::save_chain(
             db,
             None,
             b.display_name.clone(),
             false,
             b.recommended_slots.clone(),
-        )?;
+        )
+        .map_err(|e| match e {
+            Error::Invalid if clean_catalog_text(&b.display_name, 128, false).is_ok() => {
+                invalid("Invalid fallback slots")
+            }
+            other => other,
+        })?;
         let bot = catalog::save_bot(
             db,
             None,
@@ -214,19 +237,22 @@ fn confirm(db: &Connection, r: ConfirmDraftRequest) -> Result<A> {
         created_bots.push(bot);
     }
     let created_group = if let Some(g) = &d.group {
-        valid(g.member_temp_ids.len() == ids.len())?;
-        let members = g
-            .member_temp_ids
-            .iter()
-            .map(|id| ids.get(id).cloned().ok_or(Error::Invalid))
-            .collect::<Result<_>>()?;
+        let mismatch = || invalid("Group members must match draft bots");
+        if g.member_temp_ids.len() != ids.len() {
+            return Err(mismatch());
+        }
         let mut policy = g.policy.clone();
         if let GroupRoutingMode::LeadBot { lead_bot_id } = &mut policy.routing_mode {
             *lead_bot_id = ids
                 .get(lead_bot_id.as_str())
                 .cloned()
-                .ok_or(Error::Invalid)?;
+                .ok_or_else(|| invalid("Lead bot must be a group member"))?;
         }
+        let members = g
+            .member_temp_ids
+            .iter()
+            .map(|id| ids.remove(id).ok_or_else(mismatch))
+            .collect::<Result<_>>()?;
         Some(catalog::save_group(
             db,
             None,
