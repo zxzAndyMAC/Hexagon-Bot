@@ -1,4 +1,4 @@
-// V481-LISTBOTS-UI Regression Suite (INV-V48-SEC1-01..03, INV-V48-SEC1-07, INV-V48-SEC2-03..04, INV-V48-SEC3-06..08, INV-V48-SEC4-05..07)
+// V481-LISTBOTS-UI Regression Suite (INV-V48-SEC1-01..03, INV-V48-SEC1-07, INV-V48-SEC2-03..04, INV-V48-SEC3-06..08, INV-V48-SEC4-05..07, INV-V48-SEC6-04)
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
@@ -19,11 +19,13 @@ import {
   type QueryResponse,
   type SoulPolishResult,
   type TimelineEntry,
+  type ToolReceiptSummary,
   type TurnDiffSnapshot,
   type UnifiedThreadRow,
 } from '@hexagon/protocol-ts'
 import { BotIdentitySoulTab } from '@/components/bots/BotIdentitySoulTab'
 import { ComposeAssembleBar } from '@/components/bots/ComposeAssembleBar'
+import { ChatMessageList } from '@/components/chat/ChatMessageList'
 import { AppShell } from '@/components/shell/AppShell'
 import { RightWorkbench } from '@/components/shell/RightWorkbench'
 import { ChatView } from '@/components/views/ChatView'
@@ -2237,5 +2239,258 @@ describe('V481-LISTBOTS-UI §4: Turn diff auto-refresh, localized workbench erro
     expect(annotations[0].ref.hunk_id).toBe('turn-1:天空.txt:0')
     expect(annotations[0].ref.comment).toBe('第一行需要补充标点')
     expect(() => assertValidDiffAnnotation(annotations[0].ref)).not.toThrow()
+  })
+
+  it('INV-V48-SEC6-04: ChatMessageList suppresses [data-msg-retry] on recover_failure_projection assistant rows followed by workspace-modified failure or unknown_side_effect_in_flight notices while preserving retry on normal turns', async () => {
+    await setupDemoStore()
+    await i18n.changeLanguage('zh-CN')
+    const state = useAppStore.getState()
+    const sid = state.activeSessionId!
+    const bot = state.bots[0]!
+
+    const committedWriteReceipts: ToolReceiptSummary[] = [
+      {
+        call_id: 'call-write-zhaoxia',
+        tool_name: 'native_write',
+        tier: 'write_or_command_card',
+        status: 'committed',
+        summary: 'Native workspace edit: 朝霞.txt',
+        affected_target: '朝霞.txt',
+      },
+      {
+        call_id: 'call-write-muyun',
+        tool_name: 'native_write',
+        tier: 'write_or_command_card',
+        status: 'committed',
+        summary: 'Native workspace edit: 暮云.txt',
+        affected_target: '暮云.txt',
+      },
+    ]
+
+    const unknownEffectReceipt: ToolReceiptSummary = {
+      call_id: 'call-write-unknown',
+      tool_name: 'native_write',
+      tier: 'write_or_command_card',
+      status: 'outcome_unknown',
+      summary: 'Native workspace edit: 晚风.txt',
+      affected_target: '晚风.txt',
+    }
+
+    const entries: TimelineEntry[] = [
+      {
+        session_id: sid,
+        seq: 1,
+        timestamp_ms: 1_760_000_001_000,
+        kind: {
+          kind: 'user_message',
+          text: '先回答一个纯问答确认',
+          attachments: [],
+          mentions: [],
+          reply_to: null,
+        },
+      },
+      {
+        session_id: sid,
+        seq: 2,
+        timestamp_ms: 1_760_000_002_000,
+        kind: {
+          kind: 'assistant_message',
+          bot_id: bot.bot_id,
+          turn_id: 'turn-sec6-before-ok',
+          attempt_epoch: 1,
+          backend_id: 'backend-agy',
+          model_id: 'gemini-4-neon',
+          text: '前置正常回复。',
+          tool_receipts: [],
+        },
+      },
+      {
+        session_id: sid,
+        seq: 3,
+        timestamp_ms: 1_760_000_003_000,
+        kind: {
+          kind: 'user_message',
+          text: '请创建 朝霞.txt 和 暮云.txt',
+          attachments: [],
+          mentions: [],
+          reply_to: null,
+        },
+      },
+      {
+        session_id: sid,
+        seq: 4,
+        timestamp_ms: 1_760_000_004_000,
+        kind: {
+          kind: 'assistant_message',
+          bot_id: bot.bot_id,
+          turn_id: 'turn-sec6-recover-projection',
+          attempt_epoch: 1,
+          backend_id: 'backend-agy',
+          model_id: 'gemini-4-neon',
+          text: '',
+          tool_receipts: committedWriteReceipts,
+        },
+      },
+      {
+        session_id: sid,
+        seq: 5,
+        timestamp_ms: 1_760_000_005_000,
+        kind: {
+          kind: 'system_notice',
+          code: 'backend_unavailable',
+          severity: 'alert',
+          message: 'Turn failed after modifying workspace files (2): 朝霞.txt, 暮云.txt',
+        },
+      },
+      {
+        session_id: sid,
+        seq: 6,
+        timestamp_ms: 1_760_000_006_000,
+        kind: {
+          kind: 'user_message',
+          text: '再写入 晚风.txt',
+          attachments: [],
+          mentions: [],
+          reply_to: null,
+        },
+      },
+      {
+        session_id: sid,
+        seq: 7,
+        timestamp_ms: 1_760_000_007_000,
+        kind: {
+          kind: 'assistant_message',
+          bot_id: bot.bot_id,
+          turn_id: 'turn-sec6-unknown-side-effect',
+          attempt_epoch: 1,
+          backend_id: 'backend-agy',
+          model_id: 'gemini-4-neon',
+          text: '',
+          tool_receipts: [unknownEffectReceipt],
+        },
+      },
+      {
+        session_id: sid,
+        seq: 8,
+        timestamp_ms: 1_760_000_008_000,
+        kind: {
+          kind: 'system_notice',
+          code: 'unknown_side_effect_in_flight',
+          severity: 'alert',
+          message: 'Side effect outcome unknown for 晚风.txt',
+        },
+      },
+      {
+        session_id: sid,
+        seq: 9,
+        timestamp_ms: 1_760_000_009_000,
+        kind: {
+          kind: 'user_message',
+          text: '总结一下当前工作区状态',
+          attachments: [],
+          mentions: [],
+          reply_to: null,
+        },
+      },
+      {
+        session_id: sid,
+        seq: 10,
+        timestamp_ms: 1_760_000_010_000,
+        kind: {
+          kind: 'assistant_message',
+          bot_id: bot.bot_id,
+          turn_id: 'turn-sec6-after-ok',
+          attempt_epoch: 1,
+          backend_id: 'backend-agy',
+          model_id: 'gemini-4-neon',
+          text: '当前工作区状态正常，可随时重试本轮问答。',
+          tool_receipts: [],
+        },
+      },
+    ]
+
+    useAppStore.setState((s) => {
+      const existingSnap = s.snapshots[sid]
+      return {
+        snapshots: existingSnap
+          ? {
+              ...s.snapshots,
+              [sid]: {
+                ...existingSnap,
+                entries,
+                head_seq: 10,
+              },
+            }
+          : s.snapshots,
+      }
+    })
+
+    const onRetry = vi.fn()
+    host = document.createElement('div')
+    document.body.appendChild(host)
+    root = createRoot(host)
+
+    await act(async () => {
+      root!.render(
+        <TooltipProvider delayDuration={0}>
+          <ChatMessageList
+            entries={entries}
+            sessionId={sid}
+            isGroupChat={false}
+            bots={state.bots}
+            resolveBotAvatar={() => undefined}
+            backendDisplayName={(id) => (id === 'backend-agy' ? 'Agy' : id)}
+            forcedExpandedCalls={{}}
+            highlightedCallId={null}
+            resolvingToolApprovalId={null}
+            onReply={() => {}}
+            onRetry={onRetry}
+          />
+        </TooltipProvider>,
+      )
+    })
+    await flushUiTicks()
+
+    // 1. recover_failure_projection row (seq=4) with 2 committed writes + following workspace-modified failure notice (seq=5):
+    // ZERO [data-msg-retry] on assistant row AND ZERO blind retry buttons on the notice card.
+    const recoverRow = host.querySelector<HTMLElement>('[data-entry-seq="4"]')!
+    expect(recoverRow).not.toBeNull()
+    expect(recoverRow.textContent).toContain('朝霞.txt')
+    expect(recoverRow.textContent).toContain('暮云.txt')
+    expect(recoverRow.querySelector('[data-msg-retry]')).toBeNull()
+
+    const noticeRow = host.querySelector<HTMLElement>('[data-entry-seq="5"]')!
+    expect(noticeRow).not.toBeNull()
+    expect(noticeRow.querySelector('[data-msg-retry]')).toBeNull()
+    expect(noticeRow.querySelector('[data-retry-last-turn-btn]')).toBeNull()
+    expect(noticeRow.querySelector('[data-error-primary-action="retry_last_turn"]')).toBeNull()
+
+    // 2. unknown_side_effect_in_flight follow-up notice (seq=8) also suppresses [data-msg-retry] on seq=7.
+    const unknownRow = host.querySelector<HTMLElement>('[data-entry-seq="7"]')!
+    expect(unknownRow).not.toBeNull()
+    expect(unknownRow.querySelector('[data-msg-retry]')).toBeNull()
+
+    const unknownNoticeRow = host.querySelector<HTMLElement>('[data-entry-seq="8"]')!
+    expect(unknownNoticeRow).not.toBeNull()
+    expect(unknownNoticeRow.querySelector('[data-retry-last-turn-btn]')).toBeNull()
+    expect(unknownNoticeRow.querySelector('[data-error-primary-action="retry_last_turn"]')).toBeNull()
+
+    // 3. Normal assistant turns before (seq=2) and after (seq=10) still render [data-msg-retry] and invoke onRetry cleanly.
+    const beforeNormalRow = host.querySelector<HTMLElement>('[data-entry-seq="2"]')!
+    expect(beforeNormalRow).not.toBeNull()
+    const beforeRetryBtn = beforeNormalRow.querySelector<HTMLButtonElement>('[data-msg-retry]')!
+    expect(beforeRetryBtn).not.toBeNull()
+
+    const afterNormalRow = host.querySelector<HTMLElement>('[data-entry-seq="10"]')!
+    expect(afterNormalRow).not.toBeNull()
+    const afterRetryBtn = afterNormalRow.querySelector<HTMLButtonElement>('[data-msg-retry]')!
+    expect(afterRetryBtn).not.toBeNull()
+
+    await act(async () => {
+      beforeRetryBtn.click()
+      afterRetryBtn.click()
+    })
+    expect(onRetry).toHaveBeenNthCalledWith(1, '先回答一个纯问答确认')
+    expect(onRetry).toHaveBeenNthCalledWith(2, '总结一下当前工作区状态')
   })
 })
