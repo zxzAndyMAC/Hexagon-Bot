@@ -327,7 +327,8 @@
     "systemNoticeGroupLoopStopped": "Loop no grupo detectado. A transição automática foi interrompida.",
     "systemNoticeGroupHandoffUnavailable": "A transição em grupo não está disponível.",
     "systemNoticeSpendLimitStopped": "O limite de gastos ou um preço desconhecido interrompeu esta solicitação.",
-    "systemNoticeMemoryRollbackConflict": "Conflitos ao reverter memória no turno {{turnId}}: preservado [{{details}}]"
+    "systemNoticeMemoryRollbackConflict": "Conflitos ao reverter memória no turno {{turnId}}: preservado [{{details}}]",
+    "systemNoticeAskWizardAnswered": "Perguntas respondidas. Continuando a tarefa."
   },
   "bots": {
     "composePlaceholder": "Descreva em uma frase o Bot ou grupo que deseja criar…",
@@ -832,6 +833,7 @@
     "worktreePrimary": "Checkout principal",
     "worktreeLinked": "Worktree vinculado",
     "worktreeCurrent": "Atual",
+    "worktreePolicyHint": "Árvores de trabalho isoladas ficam em ~/.hexagon-worktrees. Para exibir uma árvore vinculada externa existente, importe-a por \"Adicionar projeto\".",
     "worktreeManaged": "Worktree isolado",
     "worktreeQuiescing": "Silenciando",
     "worktreeTrashed": "Movido para lixeira",

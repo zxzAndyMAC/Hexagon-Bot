@@ -325,6 +325,10 @@ export function WorktreeGitHubPanel({
           </Button>
         </form>
 
+        <p data-worktree-policy-hint className="text-[11px] leading-relaxed text-ink-3">
+          {t('git.worktreePolicyHint')}
+        </p>
+
         {reclaimText && (
           <div
             role="status"

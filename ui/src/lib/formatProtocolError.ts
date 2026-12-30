@@ -132,6 +132,7 @@ const GROUP_DISPATCH_TO_RE = /^group\s+dispatch\s+to\s+(.+?)\.?$/i
 const FYI_NOTICE_RE = /^\[FYI\]\s*(?:\[([^\]]+)\]\s*)?(.+)$/is
 const RAW_UUID_PREFIX_RE = /^(?:[0-9a-f]{6,}(?:-[0-9a-f]{2,})+|[0-9a-f]{6,}-(?:\.{2,3}|…))$/i
 const DAEMON_RESTART_NOTICE_RE = /^interrupted\s+during\s+daemon\s+restart\.?$/i
+const ASK_WIZARD_ANSWERED_RE = /^ask\s+wizard\s+\S+\s+answered\.?$/i
 const HUMAN_REVIEW_SEALED_RE =
   /^human\s+review\s+sealed\s+the\s+unknown\s+write\.\s*continue\s+with\s+fresh\s+input\.?$/i
 const HUMAN_REVIEW_CANCELLED_RE =
@@ -421,6 +422,9 @@ export function localizeSystemNoticeMessage(
 
   if (DAEMON_RESTART_NOTICE_RE.test(trimmed)) {
     return i18n.t('chat.systemNoticeDaemonRestart')
+  }
+  if (ASK_WIZARD_ANSWERED_RE.test(trimmed)) {
+    return i18n.t('chat.systemNoticeAskWizardAnswered')
   }
   if (HUMAN_REVIEW_SEALED_RE.test(trimmed)) {
     return i18n.t('chat.systemNoticeHumanReviewSealed')

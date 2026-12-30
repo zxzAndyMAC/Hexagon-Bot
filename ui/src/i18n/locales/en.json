@@ -327,7 +327,8 @@
     "systemNoticeGroupLoopStopped": "Group loop detected. Automatic handoff stopped.",
     "systemNoticeGroupHandoffUnavailable": "Group handoff unavailable.",
     "systemNoticeSpendLimitStopped": "The spend limit or an unknown price stopped this request.",
-    "systemNoticeMemoryRollbackConflict": "Memory rollback conflicts for turn {{turnId}}: preserved [{{details}}]"
+    "systemNoticeMemoryRollbackConflict": "Memory rollback conflicts for turn {{turnId}}: preserved [{{details}}]",
+    "systemNoticeAskWizardAnswered": "Questions answered. Continuing the task."
   },
   "bots": {
     "composePlaceholder": "Describe the Bot or Group you want in one sentence…",
@@ -832,6 +833,7 @@
     "worktreePrimary": "Primary checkout",
     "worktreeLinked": "Linked worktree",
     "worktreeCurrent": "Current",
+    "worktreePolicyHint": "Isolated worktrees are stored in ~/.hexagon-worktrees. To show an existing external linked worktree, import it via \"Add Project\".",
     "worktreeManaged": "Isolated worktree",
     "worktreeQuiescing": "Quiescing",
     "worktreeTrashed": "Moved to trash",

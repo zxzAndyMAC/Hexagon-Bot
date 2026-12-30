@@ -2,8 +2,11 @@
 // Implements exact @hexagon/protocol-ts queries/commands/streams for Group Tasks,
 // FTS5 Global History Search, 5 Session Deep Ops, and Workspace Context Policy.
 import {
+  MAX_ASSISTANT_FULL_TEXT_BYTES,
   MAX_GROUP_TASK_PAGE_LIMIT,
   MAX_MEDIA_CHUNK_BYTES,
+  MAX_TIMELINE_TEXT_CHUNK_BYTES,
+  MIN_TIMELINE_TEXT_CHUNK_BYTES,
   type Bot,
   type BotId,
   type CanonicalSessionSnapshot,
@@ -26,6 +29,7 @@ import {
   type WorkspaceContextPolicySnapshot,
 } from '@hexagon/protocol-ts'
 import { ProtocolErrorException } from './client'
+import { demoSha256Hex } from './demoW3Seed'
 import {
   buildDemoSessionMarkdown,
   buildDemoWorkspacePolicy,
@@ -156,6 +160,63 @@ export class DemoW32bController {
       case 'search_history': {
         const res = runDemoHistorySearch(this.host.sessions.values(), req)
         return { op: 'history_search_results', ...res }
+      }
+
+      case 'read_timeline_entry_text_chunk': {
+        if (!Number.isInteger(req.seq) || req.seq < 1) {
+          throw err('validation_failed', 'seq must be >= 1')
+        }
+        if (
+          !Number.isInteger(req.offset) ||
+          req.offset < 0 ||
+          req.offset > MAX_ASSISTANT_FULL_TEXT_BYTES
+        ) {
+          throw err('validation_failed', `offset must be in 0..=${MAX_ASSISTANT_FULL_TEXT_BYTES}`)
+        }
+        if (
+          !Number.isInteger(req.max_bytes) ||
+          req.max_bytes < MIN_TIMELINE_TEXT_CHUNK_BYTES ||
+          req.max_bytes > MAX_TIMELINE_TEXT_CHUNK_BYTES
+        ) {
+          throw err(
+            'validation_failed',
+            `max_bytes must be in ${MIN_TIMELINE_TEXT_CHUNK_BYTES}..=${MAX_TIMELINE_TEXT_CHUNK_BYTES}`,
+          )
+        }
+        const snap = this.host.requireSession(req.session_id)
+        const entry = snap.entries.find((e) => e.seq === req.seq)
+        if (!entry || entry.kind.kind !== 'assistant_message') {
+          throw err('not_found', `Assistant timeline entry seq=${req.seq} not found`)
+        }
+        const fullText = entry.kind.text
+        const allBytes = new TextEncoder().encode(fullText)
+        const totalBytes = allBytes.length
+        if (req.offset > totalBytes) {
+          throw err('validation_failed', 'offset exceeds total_bytes')
+        }
+        if (req.offset < totalBytes && (allBytes[req.offset] & 0xc0) === 0x80) {
+          throw err('validation_failed', 'offset is not on a UTF-8 char boundary')
+        }
+        let end = Math.min(totalBytes, req.offset + req.max_bytes)
+        while (end < totalBytes && end > req.offset && (allBytes[end] & 0xc0) === 0x80) {
+          end -= 1
+        }
+        if (req.offset < totalBytes && end === req.offset) {
+          throw err('validation_failed', 'max_bytes too small for UTF-8 character')
+        }
+        const done = end >= totalBytes
+        const textChunk = new TextDecoder().decode(allBytes.slice(req.offset, end))
+        return {
+          op: 'timeline_entry_text_chunk',
+          session_id: snap.summary.session_id,
+          seq: entry.seq,
+          content_sha256: entry.kind.full_text_sha256 ?? demoSha256Hex(fullText),
+          total_bytes: totalBytes,
+          offset: req.offset,
+          text_chunk: textChunk,
+          next_offset: done ? null : end,
+          done,
+        }
       }
 
       case 'export_session_markdown': {

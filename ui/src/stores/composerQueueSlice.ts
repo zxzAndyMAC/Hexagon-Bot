@@ -53,14 +53,30 @@ export interface LiveTurnSlot {
   reasoning: string
   reasoning_elapsed_ms: SafeU64
   live_tok_per_sec: number | null
+  started_at_local_ms?: number | null
+  ttft_ms?: number | null
   tool_receipts: ToolReceiptSummary[]
   status: 'streaming' | 'completed' | 'failed' | 'cancelled'
   error: ProtocolError | null
 }
 
+export interface LastCompletedRate {
+  tokPerSec: number
+  observedAtMs: number
+  ttftMs: number | null
+  turnKey: string
+}
+
 export interface ComposerQueueV45Extensions {
   queuePausedReasonBySession: Record<SessionId, QueuePausedReason | null>
   liveTurnsBySession: Record<SessionId, Record<TurnId, LiveTurnSlot>>
+  lastCompletedRate: LastCompletedRate | null
+  recordCompletedTurnRate: (
+    sessionId: SessionId,
+    turnId: TurnId,
+    liveTokPerSec: number | null | undefined,
+    ttftMs?: number | null,
+  ) => void
   setQueuePausedReason: (sessionId: SessionId, reason: QueuePausedReason | null) => void
   continueQueuedMessages: (sessionId: SessionId) => Promise<boolean>
   flushAllPendingDraftSaves: () => Promise<void>
@@ -172,6 +188,7 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
     queuedMessagesBySession: {},
     queuePausedReasonBySession: {},
     liveTurnsBySession: {},
+    lastCompletedRate: null,
     promptHistoryBySession: readW3Storage<Record<SessionId, string[]>>(PROMPT_HISTORY_KEY, {}),
     promptHistoryCursorBySession: {},
     stashedDraftBySession: {},
@@ -186,6 +203,24 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
     ...draftHandlers,
 
     setQueuePausedReason: setPaused,
+
+    recordCompletedTurnRate: (
+      sessionId: SessionId,
+      turnId: TurnId,
+      liveTokPerSec: number | null | undefined,
+      ttftMs?: number | null,
+    ) => {
+      if (liveTokPerSec == null || !Number.isFinite(liveTokPerSec) || liveTokPerSec <= 0) return
+      const validTtft = ttftMs != null && Number.isFinite(ttftMs) && ttftMs > 0 ? ttftMs : null
+      set({
+        lastCompletedRate: {
+          tokPerSec: liveTokPerSec,
+          observedAtMs: Date.now(),
+          ttftMs: validTtft,
+          turnKey: `${sessionId}:${turnId}`,
+        },
+      } as unknown as Partial<T>)
+    },
 
     getPendingRetireQueuedItemId: (sessionId: SessionId) =>
       pendingRetireQueuedItemIdBySession.get(sessionId) ?? null,
@@ -260,9 +295,13 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
         waveHadFailureBySession.set(sessionId, false)
         waveWasCancelledBySession.set(sessionId, false)
       }
+      const stamped: LiveTurnSlot =
+        fresh.started_at_local_ms != null
+          ? fresh
+          : { ...fresh, started_at_local_ms: Date.now(), ttft_ms: fresh.ttft_ms ?? null }
       set((s) => {
         const curBySess = (s as unknown as Partial<ComposerQueueV45Extensions>).liveTurnsBySession ?? {}
-        const nextSessTurns = { ...(curBySess[sessionId] ?? {}), [turnId]: fresh }
+        const nextSessTurns = { ...(curBySess[sessionId] ?? {}), [turnId]: stamped }
         const projected = projectPrimaryLiveTurn(nextSessTurns)
         const nextLive = { ...s.liveTurns }
         if (projected) nextLive[sessionId] = projected
@@ -357,17 +396,21 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
       if (!snapshot) return
       const daemonIdle = !snapshot.summary.is_running && (snapshot.active_turns?.length ?? 0) === 0
       if (!daemonIdle) return
-      // Reconcile stale local live turns against authoritative idle daemon snapshot.
+      // Reconcile stale local live turns, dispatched IDs, and stale session running flags against authoritative idle daemon snapshot.
+      dispatchedTurnIdsBySession.delete(sessionId)
       const ext = getExt()
-      if (ext.liveTurns[sessionId] || ext.liveTurnsBySession?.[sessionId]) {
+      const hasLive = Boolean(ext.liveTurns[sessionId] || ext.liveTurnsBySession?.[sessionId])
+      const hasStaleSessionRunning = Boolean(
+        ext.sessions.find((x) => x.session_id === sessionId)?.is_running,
+      )
+      if (hasLive || hasStaleSessionRunning) {
         set((s) => {
           const curBySess = { ...((s as unknown as Partial<ComposerQueueV45Extensions>).liveTurnsBySession ?? {}) }
           delete curBySess[sessionId]
           const nextLive = { ...s.liveTurns }
           delete nextLive[sessionId]
           return {
-            liveTurnsBySession: curBySess,
-            liveTurns: nextLive,
+            ...(hasLive ? { liveTurnsBySession: curBySess, liveTurns: nextLive } : {}),
             sessions: s.sessions.map((x) =>
               x.session_id === sessionId ? { ...x, is_running: false } : x,
             ),
@@ -462,6 +505,7 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
       set({
         queuePausedReasonBySession: {},
         liveTurnsBySession: {},
+        lastCompletedRate: null,
         lastSteerOutcomeBySession: {},
         steeringInFlightBySession: {},
       } as unknown as Partial<T>)

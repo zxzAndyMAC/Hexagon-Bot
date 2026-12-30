@@ -94,6 +94,15 @@ export const MEMORY_UNDO_WINDOW_MS = 5_000 as const;
 /** Maximum raw media payload bytes transferred per chunked media query response (`32 KiB`). */
 export const MAX_MEDIA_CHUNK_BYTES = 32_768 as const;
 
+/** Maximum UTF-8 byte length of a single persisted assistant message full text (`256 KiB`). */
+export const MAX_ASSISTANT_FULL_TEXT_BYTES = 262_144 as const;
+
+/** Minimum UTF-8 byte budget accepted by `read_timeline_entry_text_chunk` (`4 B`, 1 UTF-8 scalar). */
+export const MIN_TIMELINE_TEXT_CHUNK_BYTES = 4 as const;
+
+/** Maximum UTF-8 byte budget transferred per `timeline_entry_text_chunk` response (`24 KiB`). */
+export const MAX_TIMELINE_TEXT_CHUNK_BYTES = 24_576 as const;
+
 /** Maximum raw pixel payload bytes transferred per `BrowserFrameChunk` response (`32 KiB`). */
 export const MAX_BROWSER_FRAME_CHUNK_BYTES = MAX_MEDIA_CHUNK_BYTES;
 
@@ -1399,6 +1408,24 @@ export function encodeClientFrame(frame: ClientFrame): string {
     ) {
       assertSafeU64(frame.query.offset, "offset");
       assertSafeU64(frame.query.max_bytes, "max_bytes");
+    } else if (frame.query.op === "read_timeline_entry_text_chunk") {
+      assertValidSessionIdField(frame.query.session_id, "read_timeline_entry_text_chunk.session_id");
+      const seq = assertSafeU64(frame.query.seq, "read_timeline_entry_text_chunk.seq");
+      const offset = assertSafeU64(frame.query.offset, "read_timeline_entry_text_chunk.offset");
+      const maxBytes = assertSafeU64(frame.query.max_bytes, "read_timeline_entry_text_chunk.max_bytes");
+      if (seq < 1) {
+        throw new RangeError("Invalid read_timeline_entry_text_chunk.seq: must be >= 1");
+      }
+      if (offset > MAX_ASSISTANT_FULL_TEXT_BYTES) {
+        throw new RangeError(
+          `Invalid read_timeline_entry_text_chunk.offset: must be <= ${MAX_ASSISTANT_FULL_TEXT_BYTES}`,
+        );
+      }
+      if (maxBytes < MIN_TIMELINE_TEXT_CHUNK_BYTES || maxBytes > MAX_TIMELINE_TEXT_CHUNK_BYTES) {
+        throw new RangeError(
+          `Invalid read_timeline_entry_text_chunk.max_bytes: must be in [${MIN_TIMELINE_TEXT_CHUNK_BYTES}, ${MAX_TIMELINE_TEXT_CHUNK_BYTES}]`,
+        );
+      }
     } else if (frame.query.op === "export_session_markdown") {
       if (frame.query.offset !== undefined && frame.query.offset !== null) {
         assertSafeU64(frame.query.offset, "offset");

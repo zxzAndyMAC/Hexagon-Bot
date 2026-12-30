@@ -237,6 +237,7 @@ export interface WorkspaceTurnActivityInput {
     Record<SessionId, Readonly<Record<string, LiveTurnActivitySlot | undefined>> | undefined>
   >
   activeRuns: readonly ActiveRunEntry[]
+  activeRunsSynced?: boolean
   needsYouEntries: readonly NeedsYouEntry[]
   worktreesByScope: Readonly<Record<WorkspaceScopeId, readonly WorktreeSummary[]>>
 }
@@ -293,6 +294,7 @@ export function deriveWorkspaceTurnActivityState({
   liveTurns,
   liveTurnsBySession,
   activeRuns,
+  activeRunsSynced = false,
   needsYouEntries,
   worktreesByScope,
 }: WorkspaceTurnActivityInput): WorkspaceTurnActivityState {
@@ -322,7 +324,9 @@ export function deriveWorkspaceTurnActivityState({
   const siblingBusySessionNames: string[] = []
   const seenSiblingNames = new Set<string>()
 
+  const seenSessionIds = new Set<SessionId>()
   for (const s of sessions) {
+    seenSessionIds.add(s.session_id)
     const ws = snapshots[s.session_id]?.summary.workspace ?? s.workspace
     if (ws.kind === 'unbound' || ws.scope_id !== scopeId) continue
 
@@ -341,9 +345,9 @@ export function deriveWorkspaceTurnActivityState({
     }
 
     const runs = activeRuns.filter((r) => r.session_id === s.session_id)
-    const snapRunning = Boolean(snapshots[s.session_id]?.summary.is_running)
-    const sessRunning = Boolean(s.is_running)
-    if (liveByTurnId.size === 0 && runs.length === 0 && !snapRunning && !sessRunning) continue
+    const snap = snapshots[s.session_id]
+    const summaryRunning = snap ? Boolean(snap.summary.is_running) : Boolean(s.is_running)
+    if (liveByTurnId.size === 0 && runs.length === 0 && !summaryRunning) continue
 
     activeSessionCount += 1
 
@@ -395,10 +399,57 @@ export function deriveWorkspaceTurnActivityState({
     }
   }
 
+  // Also check authoritative activeRuns for sessions not yet present in `sessions` (e.g. direct workspace_scope_id match).
+  const extraRunsBySession = new Map<SessionId, ActiveRunEntry[]>()
+  for (const run of activeRuns) {
+    if (seenSessionIds.has(run.session_id)) continue
+    const directScope = (run as ActiveRunEntry & { workspace_scope_id?: WorkspaceScopeId | null })
+      .workspace_scope_id
+    const snapWs = snapshots[run.session_id]?.summary.workspace
+    const runScope = directScope ?? (snapWs && snapWs.kind !== 'unbound' ? snapWs.scope_id : null)
+    if (runScope !== scopeId) continue
+    const bucket = extraRunsBySession.get(run.session_id)
+    if (bucket) bucket.push(run)
+    else extraRunsBySession.set(run.session_id, [run])
+  }
+  for (const [sid, runs] of extraRunsBySession.entries()) {
+    activeSessionCount += 1
+    let allWaiting = true
+    let anyWaiting = false
+    for (const run of runs) {
+      const waiting = Boolean(
+        isApprovalWaitPhase(run.phase) || hasPendingNeedsYouApproval(sid, run.turn_id),
+      )
+      if (waiting) anyWaiting = true
+      else allWaiting = false
+    }
+    if (!allWaiting) {
+      allActiveSessionsWaitingApproval = false
+    }
+    if (activeSessionId && sid === activeSessionId) {
+      currentSessionWaitingApproval = anyWaiting
+    } else if (activeSessionId && !allWaiting) {
+      siblingBusySessionCount += 1
+      const displayName = sanitizeBusySessionDisplayName([
+        snapshots[sid]?.summary.title,
+        ...runs.map((r) => r.session_title),
+      ])
+      if (displayName && !seenSiblingNames.has(displayName)) {
+        seenSiblingNames.add(displayName)
+        siblingBusySessionNames.push(displayName)
+      }
+    }
+  }
+
   const scopeWorktrees = worktreesByScope[scopeId] ?? []
-  const hasWorktreeTurn = scopeWorktrees.some(
-    (w) => w.lifecycle.kind === 'active' && (w.active_turn_count ?? 0) > 0,
-  )
+  const hasWorktreeTurn = activeRunsSynced
+    ? false
+    : scopeWorktrees.some(
+        (w, idx) =>
+          (w.is_current ?? idx === 0) &&
+          w.lifecycle.kind === 'active' &&
+          (w.active_turn_count ?? 0) > 0,
+      )
 
   const isActiveTurnRunning = activeSessionCount > 0 || hasWorktreeTurn
   const isApprovalWaitOnly =

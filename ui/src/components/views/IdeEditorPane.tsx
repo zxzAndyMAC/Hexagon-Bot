@@ -146,6 +146,7 @@ export default function IdeEditorPane() {
   const liveTurns = useAppStore((s) => s.liveTurns)
   const liveTurnsBySession = useAppStore((s) => s.liveTurnsBySession)
   const activeRuns = useAppStore((s) => s.activeRuns)
+  const activeRunsSnapshotAtMs = useAppStore((s) => s.activeRunsSnapshotAtMs)
   const needsYouEntries = useAppStore((s) => s.needsYouEntries)
   const sidecarOpen = useAppStore((s) => s.sidecarOpen)
   const activeWorkbenchTabKind = useAppStore(
@@ -642,6 +643,7 @@ export default function IdeEditorPane() {
         liveTurns,
         liveTurnsBySession,
         activeRuns,
+        activeRunsSynced: activeRunsSnapshotAtMs !== null,
         needsYouEntries,
         worktreesByScope,
       }),
@@ -653,6 +655,7 @@ export default function IdeEditorPane() {
       liveTurns,
       liveTurnsBySession,
       activeRuns,
+      activeRunsSnapshotAtMs,
       needsYouEntries,
       worktreesByScope,
     ],

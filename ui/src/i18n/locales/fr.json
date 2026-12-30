@@ -327,7 +327,8 @@
     "systemNoticeGroupLoopStopped": "Boucle de groupe détectée. Le transfert automatique a été arrêté.",
     "systemNoticeGroupHandoffUnavailable": "Le transfert de groupe n'est pas disponible.",
     "systemNoticeSpendLimitStopped": "La limite de dépenses ou un tarif inconnu a arrêté cette requête.",
-    "systemNoticeMemoryRollbackConflict": "Conflits de restauration mémoire pour le tour {{turnId}} : conservé [{{details}}]"
+    "systemNoticeMemoryRollbackConflict": "Conflits de restauration mémoire pour le tour {{turnId}} : conservé [{{details}}]",
+    "systemNoticeAskWizardAnswered": "Questions répondues. Poursuite de la tâche."
   },
   "bots": {
     "composePlaceholder": "Décrivez en une phrase le Bot ou le groupe souhaité…",
@@ -832,6 +833,7 @@
     "worktreePrimary": "Copie principale",
     "worktreeLinked": "Worktree lié",
     "worktreeCurrent": "Actuel",
+    "worktreePolicyHint": "Les arbres de travail isolés sont stockés dans ~/.hexagon-worktrees. Pour afficher un arbre lié externe existant, importez-le via « Ajouter un projet ».",
     "worktreeManaged": "Worktree isolé",
     "worktreeQuiescing": "Mise au repos",
     "worktreeTrashed": "Déplacé en corbeille",

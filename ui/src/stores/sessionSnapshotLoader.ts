@@ -1,13 +1,15 @@
-// D82-UI-CURE (P0-1 / INV-D82-01): Pure multi-page session snapshot hydrator (<= 120 lines).
-// Preserves strictly 1 RPC for non-truncated sessions, loops monotonically by `since_seq`
-// when `truncated === true`, preserves Page 1 `proposed_plans` against continuation-page drops,
-// guards against non-advancing cursors/infinite loops, and retains partial progress with
-// `truncated: true` if a continuation page fails.
-import type {
-  CanonicalSessionSnapshot,
-  ProposedPlanCard,
-  SessionId,
-  TimelineEntry,
+// D82-UI-CURE (P0-1 / INV-D82-01) + V411 §8 (INV-V411-SEC8-04..10):
+// Pure multi-page session snapshot hydrator with seamless >32 KiB assistant full-text chunk reassembly.
+// Preserves strictly 1 RPC for non-truncated sessions with <=32 KiB messages, loops monotonically by
+// `since_seq` when `truncated === true`, preserves Page 1 `proposed_plans`, and reassembles sidecar
+// full-text tails via `read_timeline_entry_text_chunk` with fail-closed bounds & SHA-256 verification.
+import {
+  MAX_ASSISTANT_FULL_TEXT_BYTES,
+  MAX_TIMELINE_TEXT_CHUNK_BYTES,
+  type CanonicalSessionSnapshot,
+  type ProposedPlanCard,
+  type SessionId,
+  type TimelineEntry,
 } from '@hexagon/protocol-ts'
 import type { HexClient } from '@/transport'
 
@@ -17,6 +19,26 @@ export interface LoadFullSessionSnapshotOptions {
 }
 
 const DEFAULT_MAX_PAGES = 64
+const MAX_TEXT_CHUNK_ITERATIONS = 32
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i
+const utf8Encoder = new TextEncoder()
+
+function utf8ByteLength(text: string): number {
+  return utf8Encoder.encode(text).length
+}
+
+async function computeSha256Hex(bytes: Uint8Array): Promise<string | null> {
+  const subtle = globalThis.crypto?.subtle
+  if (!subtle || typeof subtle.digest !== 'function') return null
+  const buf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer
+  const digest = await subtle.digest('SHA-256', buf)
+  const out = new Uint8Array(digest)
+  let hex = ''
+  for (let i = 0; i < out.length; i += 1) {
+    hex += out[i].toString(16).padStart(2, '0')
+  }
+  return hex
+}
 
 function maxEntrySeq(entries: readonly TimelineEntry[]): number | null {
   if (entries.length === 0) return null
@@ -25,6 +47,154 @@ function maxEntrySeq(entries: readonly TimelineEntry[]): number | null {
     if (entries[i].seq > max) max = entries[i].seq
   }
   return max
+}
+
+async function hydrateAssistantFullTextEntry(
+  client: HexClient,
+  sessionId: SessionId,
+  entry: TimelineEntry,
+  isStale?: () => boolean,
+): Promise<TimelineEntry> {
+  if (entry.kind.kind !== 'assistant_message') return entry
+  const fullTextBytes = entry.kind.full_text_bytes
+  if (fullTextBytes == null) return entry
+  if (
+    !Number.isInteger(entry.seq) ||
+    entry.seq < 1 ||
+    typeof fullTextBytes !== 'number' ||
+    !Number.isInteger(fullTextBytes) ||
+    fullTextBytes <= 0 ||
+    fullTextBytes > MAX_ASSISTANT_FULL_TEXT_BYTES
+  ) {
+    return entry
+  }
+
+  const expectedShaRaw = entry.kind.full_text_sha256 ?? null
+  if (expectedShaRaw !== null && !SHA256_HEX_RE.test(expectedShaRaw)) {
+    return entry
+  }
+  const expectedSha256 = expectedShaRaw ? expectedShaRaw.toLowerCase() : null
+
+  let offset = utf8ByteLength(entry.kind.text)
+  if (offset > fullTextBytes) return entry
+  if (offset === fullTextBytes) return entry
+
+  const parts: string[] = [entry.kind.text]
+  let seenContentSha256: string | null = null
+  let iterations = 0
+  let completed = false
+
+  while (offset < fullTextBytes && iterations < MAX_TEXT_CHUNK_ITERATIONS) {
+    if (isStale?.()) return entry
+    if (offset > MAX_ASSISTANT_FULL_TEXT_BYTES) return entry
+    iterations += 1
+
+    let res: Awaited<ReturnType<HexClient['query']>>
+    try {
+      res = await client.query({
+        op: 'read_timeline_entry_text_chunk',
+        session_id: sessionId,
+        seq: entry.seq,
+        offset,
+        max_bytes: MAX_TIMELINE_TEXT_CHUNK_BYTES,
+      })
+    } catch {
+      return entry
+    }
+
+    if (isStale?.() || res.op !== 'timeline_entry_text_chunk') return entry
+    if (
+      res.session_id !== sessionId ||
+      res.seq !== entry.seq ||
+      res.offset !== offset ||
+      res.total_bytes !== fullTextBytes ||
+      typeof res.text_chunk !== 'string' ||
+      typeof res.content_sha256 !== 'string' ||
+      !SHA256_HEX_RE.test(res.content_sha256) ||
+      typeof res.done !== 'boolean'
+    ) {
+      return entry
+    }
+
+    const chunkSha = res.content_sha256.toLowerCase()
+    if (expectedSha256 !== null && chunkSha !== expectedSha256) return entry
+    if (seenContentSha256 === null) {
+      seenContentSha256 = chunkSha
+    } else if (chunkSha !== seenContentSha256) {
+      return entry
+    }
+
+    const chunkUtf8Bytes = utf8ByteLength(res.text_chunk)
+    if (chunkUtf8Bytes > MAX_TIMELINE_TEXT_CHUNK_BYTES) return entry
+    const endOffset = offset + chunkUtf8Bytes
+
+    if (!res.done) {
+      if (
+        chunkUtf8Bytes <= 0 ||
+        typeof res.next_offset !== 'number' ||
+        !Number.isInteger(res.next_offset) ||
+        res.next_offset !== endOffset ||
+        res.next_offset <= offset ||
+        res.next_offset >= res.total_bytes
+      ) {
+        return entry
+      }
+      parts.push(res.text_chunk)
+      offset = res.next_offset
+    } else {
+      if (res.next_offset != null || endOffset !== res.total_bytes) {
+        return entry
+      }
+      parts.push(res.text_chunk)
+      offset = endOffset
+      completed = true
+      break
+    }
+  }
+
+  if (!completed || offset !== fullTextBytes) return entry
+
+  const assembled = parts.join('')
+  const assembledBytes = utf8Encoder.encode(assembled)
+  if (assembledBytes.length !== fullTextBytes) return entry
+
+  const targetSha256 = expectedSha256 ?? seenContentSha256
+  if (targetSha256 !== null) {
+    const actualSha256 = await computeSha256Hex(assembledBytes)
+    if (actualSha256 !== null && actualSha256 !== targetSha256) {
+      return entry
+    }
+  }
+
+  return {
+    ...entry,
+    kind: {
+      ...entry.kind,
+      text: assembled,
+    },
+  }
+}
+
+async function hydrateSnapshotEntries(
+  client: HexClient,
+  sessionId: SessionId,
+  snapshot: CanonicalSessionSnapshot,
+  isStale?: () => boolean,
+): Promise<CanonicalSessionSnapshot> {
+  const hasFullTextEntries = snapshot.entries.some(
+    (e) => e.kind.kind === 'assistant_message' && e.kind.full_text_bytes != null,
+  )
+  if (!hasFullTextEntries) return snapshot
+
+  let changed = false
+  const nextEntries: TimelineEntry[] = []
+  for (const entry of snapshot.entries) {
+    if (isStale?.()) return snapshot
+    const hydrated = await hydrateAssistantFullTextEntry(client, sessionId, entry, isStale)
+    if (hydrated !== entry) changed = true
+    nextEntries.push(hydrated)
+  }
+  return changed ? { ...snapshot, entries: nextEntries } : snapshot
 }
 
 export async function loadFullSessionSnapshot(
@@ -42,8 +212,11 @@ export async function loadFullSessionSnapshot(
   if (firstRes.op !== 'session_loaded') return null
 
   const firstPage = firstRes.snapshot
-  if (!firstPage.truncated || opts?.isStale?.()) {
+  if (opts?.isStale?.()) {
     return firstPage
+  }
+  if (!firstPage.truncated) {
+    return hydrateSnapshotEntries(client, sessionId, firstPage, opts?.isStale)
   }
 
   const entryMap = new Map<number, TimelineEntry>()
@@ -102,11 +275,13 @@ export async function loadFullSessionSnapshot(
   }
 
   const mergedEntries = [...entryMap.values()].sort((a, b) => a.seq - b.seq)
-  return {
+  const mergedSnapshot: CanonicalSessionSnapshot = {
     ...latestPage,
     from_seq: initialFromSeq,
     entries: mergedEntries,
     truncated: forcedTruncated ? true : latestPage.truncated,
     ...(proposedPlans !== undefined ? { proposed_plans: proposedPlans } : {}),
   }
+  if (opts?.isStale?.()) return mergedSnapshot
+  return hydrateSnapshotEntries(client, sessionId, mergedSnapshot, opts?.isStale)
 }

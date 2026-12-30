@@ -327,7 +327,8 @@
     "systemNoticeGroupLoopStopped": "グループ内のループを検出したため、自動引き継ぎを停止しました。",
     "systemNoticeGroupHandoffUnavailable": "グループの引き継ぎは現在利用できません。",
     "systemNoticeSpendLimitStopped": "利用上限または不明な価格設定のため、このリクエストを停止しました。",
-    "systemNoticeMemoryRollbackConflict": "ターン {{turnId}} でメモリロールバックの競合が発生しました：保持済み [{{details}}]"
+    "systemNoticeMemoryRollbackConflict": "ターン {{turnId}} でメモリロールバックの競合が発生しました：保持済み [{{details}}]",
+    "systemNoticeAskWizardAnswered": "質問に回答しました。作業を続けます。"
   },
   "bots": {
     "composePlaceholder": "作りたい Bot やグループを一文で説明してください…",
@@ -832,6 +833,7 @@
     "worktreePrimary": "メイン作業ツリー",
     "worktreeLinked": "リンク済みワークツリー",
     "worktreeCurrent": "現在",
+    "worktreePolicyHint": "分離されたワークツリーは ~/.hexagon-worktrees に保存されます。既存の外部関連ワークツリーを表示するには「プロジェクトを追加」から取り込んでください。",
     "worktreeManaged": "分離ワークツリー",
     "worktreeQuiescing": "終了待機中",
     "worktreeTrashed": "ゴミ箱へ移動済み",

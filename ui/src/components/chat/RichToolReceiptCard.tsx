@@ -151,10 +151,12 @@ export function RichToolReceiptCard({
     : ''
   const commandDisplayTarget = cleanedAffectedTarget.replace(/^\$\s+/, '')
 
+  const isShadowDiffReceipt = Boolean(receipt.call_id?.startsWith('shadow-diff-'))
+
   const headerIcon =
     payload?.kind === 'explore'
       ? 'search'
-      : payload?.kind === 'file_edit'
+      : payload?.kind === 'file_edit' || isShadowDiffReceipt
         ? 'edit'
         : payload?.kind === 'mcp'
           ? 'plug'
