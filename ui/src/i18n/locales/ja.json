@@ -1053,7 +1053,10 @@
     "safelyAbandon": "安全に破棄",
     "resumedToast": "復旧タスクを確認し、安全に再開しました",
     "abandonedToast": "中断されたタスクを安全に破棄しました",
-    "abandon": "破棄する"
+    "abandon": "破棄する",
+    "bannerTitleLive": "実行中に中断された操作の確認が必要です",
+    "bannerUnknownWriteLive": "実行中に外部書き込みが中断され、結果を自動確認できませんでした。",
+    "bannerPendingApprovalLive": "実行中に一時停止した操作があなたの判断を待っています。"
   },
   "updates": {
     "title": "バージョンとアップデート",
@@ -1180,7 +1183,14 @@
     "composeGroupMembersMismatch": "グループメンバー一覧とドラフト内のメンバーが一致しません。メンバー構成を確認してやり直してください。",
     "composeLeadBotNotMember": "指定されたリーダーはグループメンバーに含まれている必要があります。現在のメンバーから選んでやり直してください。",
     "composeMissingFallbackSlots": "モデルルートが未設定のメンバーがいます。すべてのメンバーにモデルルートを設定してやり直してください。",
-    "composeInvalidFallbackSlots": "無効または利用できないモデルルートが含まれています。有効なモデルルートを選び直してやり直してください。"
+    "composeInvalidFallbackSlots": "無効または利用できないモデルルートが含まれています。有効なモデルルートを選び直してやり直してください。",
+    "currentPermissionsDeniedTitle": "現在の権限ではこの操作を実行できません。",
+    "turnNotCompletedTitle": "このターンを完了できませんでした。",
+    "turnNotCompletedHint": "上のツール結果を確認してから、もう一度お試しください。",
+    "groupOperationDeniedTitle": "このグループ操作は許可されていません。",
+    "groupOperationDeniedHint": "現在の役割またはタスク状態ではこの操作を行えません。コーディネーターの確認後に更新してください。",
+    "approvalClosedWithTurnTitle": "ターンの終了に伴い承認が閉じられました。",
+    "approvalClosedWithTurnHint": "この承認待ちの操作が判断される前にターンが終了したため、システムが自動で閉じました。"
   },
   "attachments": {
     "clickPreviewIde": "クリックして IDE でプレビュー",
@@ -1574,7 +1584,10 @@
     "botQuestionTitle": "Bot からの質問",
     "coordinatorBudgetReached": "コーディネーターの割り当て上限に達しました。残りのタスクを確認してください。",
     "haltOptionKeepStopped": "停止したままにする",
-    "haltOptionReviewLimits": "上限を確認してから再試行"
+    "haltOptionReviewLimits": "上限を確認してから再試行",
+    "liveExternalWriteReconciliationSummary": "実行中に中断された外部書き込みの手動確認が必要です",
+    "separateApprovalRequiredSummary": "別途の手動承認が必要です",
+    "localProjectionSummary": "ローカル状態のチェックポイント"
   },
   "permission": {
     "title": "セッション権限モード",
@@ -1951,7 +1964,9 @@
     "summaryNativeWorkspaceEdit": "ワークスペースのファイル編集",
     "summaryNativeWorkspaceCommand": "ワークスペースのコマンド実行",
     "summaryReusedSessionGrant": "承認済みのセッション権限を再利用",
-    "noCommandOutput": "コマンドの出力はありませんでした"
+    "noCommandOutput": "コマンドの出力はありませんでした",
+    "approvalClosedWithTurn": "ターン終了で承認をクローズ",
+    "approvalClosedWithTurnHint": "ターン終了時にシステムが自動で閉じました（あなたによる拒否ではありません）。"
   },
   "shell": {
     "nativePromptWaiting": "システム確認を待機中…",

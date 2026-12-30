@@ -1053,7 +1053,10 @@
     "safelyAbandon": "Abandonner en sécurité",
     "resumedToast": "Tâche de reprise confirmée — poursuite en sécurité",
     "abandonedToast": "Tâche interrompue abandonnée en toute sécurité",
-    "abandon": "Abandonner"
+    "abandon": "Abandonner",
+    "bannerTitleLive": "Une opération active interrompue attend votre confirmation",
+    "bannerUnknownWriteLive": "Une écriture externe a été interrompue en cours d’exécution et son résultat n’a pas pu être vérifié automatiquement.",
+    "bannerPendingApprovalLive": "Une action mise en pause en cours d’exécution attend votre décision."
   },
   "updates": {
     "title": "Version et mises à jour",
@@ -1180,7 +1183,14 @@
     "composeGroupMembersMismatch": "La liste des membres du groupe ne correspond pas aux membres de ce brouillon. Vérifiez la liste et réessayez.",
     "composeLeadBotNotMember": "Le membre principal sélectionné doit appartenir au groupe. Choisissez un membre du groupe comme responsable et réessayez.",
     "composeMissingFallbackSlots": "Au moins un membre du brouillon n’a aucune route de modèle configurée. Sélectionnez une route pour chaque membre et réessayez.",
-    "composeInvalidFallbackSlots": "Une ou plusieurs routes de modèle des membres sont invalides ou indisponibles. Choisissez une route valide et réessayez."
+    "composeInvalidFallbackSlots": "Une ou plusieurs routes de modèle des membres sont invalides ou indisponibles. Choisissez une route valide et réessayez.",
+    "currentPermissionsDeniedTitle": "Les autorisations actuelles ne permettent pas cette opération.",
+    "turnNotCompletedTitle": "Ce tour n’a pas pu se terminer.",
+    "turnNotCompletedHint": "Vérifiez l’état des outils ci-dessus ou réessayez.",
+    "groupOperationDeniedTitle": "Cette opération de groupe n’est pas autorisée.",
+    "groupOperationDeniedHint": "Le rôle ou l’état actuel de la tâche ne permet pas cette action. Demandez au coordinateur de vérifier et mettre à jour la tâche.",
+    "approvalClosedWithTurnTitle": "L’approbation a été fermée avec le tour.",
+    "approvalClosedWithTurnHint": "Le tour s’est terminé avant que cette demande en attente ne soit tranchée ; le système l’a fermée automatiquement."
   },
   "attachments": {
     "clickPreviewIde": "Cliquer pour prévisualiser dans l’IDE",
@@ -1574,7 +1584,10 @@
     "botQuestionTitle": "Question du bot",
     "coordinatorBudgetReached": "Limite du coordinateur atteinte. Vérifiez les tâches restantes.",
     "haltOptionKeepStopped": "Rester à l’arrêt",
-    "haltOptionReviewLimits": "Vérifier les limites avant de réessayer"
+    "haltOptionReviewLimits": "Vérifier les limites avant de réessayer",
+    "liveExternalWriteReconciliationSummary": "Écriture externe interrompue en cours d’exécution — vérification manuelle requise",
+    "separateApprovalRequiredSummary": "Approbation manuelle distincte requise",
+    "localProjectionSummary": "Point de contrôle d’état local"
   },
   "permission": {
     "title": "Mode d’autorisation",
@@ -1951,7 +1964,9 @@
     "summaryNativeWorkspaceEdit": "Modification de fichier de l’espace de travail",
     "summaryNativeWorkspaceCommand": "Exécution de commande de l’espace de travail",
     "summaryReusedSessionGrant": "Autorisation de session approuvée réutilisée",
-    "noCommandOutput": "La commande n’a produit aucune sortie"
+    "noCommandOutput": "La commande n’a produit aucune sortie",
+    "approvalClosedWithTurn": "Approbation fermée avec le tour",
+    "approvalClosedWithTurnHint": "Fermée automatiquement à la fin du tour, et non refusée par vous."
   },
   "shell": {
     "nativePromptWaiting": "En attente de confirmation système…",

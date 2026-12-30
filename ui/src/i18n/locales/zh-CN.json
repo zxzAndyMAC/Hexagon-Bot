@@ -1053,7 +1053,10 @@
     "safelyAbandon": "安全放弃",
     "resumedToast": "已确认续跑，任务将继续安全执行",
     "abandonedToast": "已安全放弃该中断任务",
-    "abandon": "放弃并清理"
+    "abandon": "放弃并清理",
+    "bannerTitleLive": "运行中有中断操作需要你确认",
+    "bannerUnknownWriteLive": "当前运行中有一项外部写入操作中断，系统无法自动确认其是否已生效。",
+    "bannerPendingApprovalLive": "当前运行中有一项等待你批准的操作已暂停，请选择是否继续。"
   },
   "updates": {
     "title": "版本与更新",
@@ -1180,7 +1183,14 @@
     "composeGroupMembersMismatch": "群组成员列表与草稿成员不一致，请核对成员列表后再试。",
     "composeLeadBotNotMember": "指定的主控成员必须属于当前群组，请重新选择群内成员后再试。",
     "composeMissingFallbackSlots": "至少有一名成员尚未配置模型路由，请为所有成员选择模型后再试。",
-    "composeInvalidFallbackSlots": "存在无效或不可用的成员模型路由，请重新选择有效的模型路由后再试。"
+    "composeInvalidFallbackSlots": "存在无效或不可用的成员模型路由，请重新选择有效的模型路由后再试。",
+    "currentPermissionsDeniedTitle": "当前权限不允许执行此操作。",
+    "turnNotCompletedTitle": "本回合未能完成。",
+    "turnNotCompletedHint": "请查看上方的工具状态，或稍后重试。",
+    "groupOperationDeniedTitle": "当前不允许执行此群组协作操作。",
+    "groupOperationDeniedHint": "当前角色或任务状态无法执行该操作，请由总控核验后再更新任务。",
+    "approvalClosedWithTurnTitle": "审批已随回合关闭。",
+    "approvalClosedWithTurnHint": "所属回合在作出决定前已结束，系统已自动关闭该待审批请求。"
   },
   "attachments": {
     "clickPreviewIde": "点击在右侧 IDE 预览",
@@ -1574,7 +1584,10 @@
     "botQuestionTitle": "Bot 提问",
     "coordinatorBudgetReached": "总控派工上限已达，请检查剩余任务分配。",
     "haltOptionKeepStopped": "保持暂停",
-    "haltOptionReviewLimits": "检查上限后再重试"
+    "haltOptionReviewLimits": "检查上限后再重试",
+    "liveExternalWriteReconciliationSummary": "运行中外部写入已中断，待人工核对与解锁",
+    "separateApprovalRequiredSummary": "需要单独人工审批确认",
+    "localProjectionSummary": "本地状态检查点"
   },
   "permission": {
     "title": "会话权限模式",
@@ -1951,7 +1964,9 @@
     "summaryNativeWorkspaceEdit": "工作区文件编辑",
     "summaryNativeWorkspaceCommand": "工作区命令执行",
     "summaryReusedSessionGrant": "沿用本会话已批准授权",
-    "noCommandOutput": "命令未产生输出"
+    "noCommandOutput": "命令未产生输出",
+    "approvalClosedWithTurn": "审批已随回合关闭",
+    "approvalClosedWithTurnHint": "已随回合结束由系统自动关闭，并非你主动拒绝。"
   },
   "shell": {
     "nativePromptWaiting": "正在等待系统确认…",

@@ -3,11 +3,12 @@
 // and inline Approval anti-double-click lock + safe Reject-first focus for dangerous actions).
 import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Ban, Check, XCircle } from 'lucide-react'
+import { Ban, Check, CircleMinus, XCircle } from 'lucide-react'
 import type { SessionId, ToolApprovalResolution, ToolReceiptPayload, ToolReceiptSummary } from '@hexagon/protocol-ts'
 import {
   cleanAffectedTargetSummary,
   extractToolExitCode,
+  isApprovalClosedWithoutAuthMessage,
   localizeToolActionName,
   localizeToolReceiptSummary,
   matchSystemRejectionMessage,
@@ -59,13 +60,20 @@ export function RichToolReceiptCard({
   const isOpen = forcedExpanded || isPendingApproval || expanded
   const isRunning = receipt.status === 'running'
   const isFailed = receipt.status === 'failed'
+  const isApprovalClosedWithTurn =
+    isFailed &&
+    isApprovalClosedWithoutAuthMessage(receipt.summary) &&
+    (payload == null || (payload.kind === 'approval' && payload.resolution === 'rejected'))
   const isUserRejected =
-    isFailed && payload?.kind === 'approval' && payload.resolution === 'rejected'
+    isFailed &&
+    payload?.kind === 'approval' &&
+    payload.resolution === 'rejected' &&
+    !isApprovalClosedWithTurn
   const isApprovedResolution =
     payload?.kind === 'approval' &&
     (payload.resolution === 'approved_once' || payload.resolution === 'approved_session')
   const isApprovedThenFailed = isFailed && isApprovedResolution
-  const isExecutionFailed = isFailed && !isUserRejected
+  const isExecutionFailed = isFailed && !isUserRejected && !isApprovalClosedWithTurn
   const isUnknown = receipt.status === 'outcome_unknown'
   const failedExitCode = isExecutionFailed ? extractToolExitCode(receipt.summary) : null
   const hasNonZeroFailedExitCode = failedExitCode !== null && failedExitCode !== 0
@@ -73,17 +81,19 @@ export function RichToolReceiptCard({
   const statusText =
     receipt.status === 'committed'
       ? t('chat.toolStatusCommitted')
-      : isUserRejected
-        ? t('toolCard.rejected')
-        : isExecutionFailed
-          ? hasNonZeroFailedExitCode
-            ? t('toolCard.executionFailedExitCode', { code: failedExitCode })
-            : isApprovedThenFailed
-              ? t('toolCard.executionFailed')
-              : t('chat.toolStatusFailed')
-          : isUnknown
-            ? t('chat.toolStatusUnknown')
-            : t('chat.toolStatusRunning')
+      : isApprovalClosedWithTurn
+        ? t('toolCard.approvalClosedWithTurn')
+        : isUserRejected
+          ? t('toolCard.rejected')
+          : isExecutionFailed
+            ? hasNonZeroFailedExitCode
+              ? t('toolCard.executionFailedExitCode', { code: failedExitCode })
+              : isApprovedThenFailed
+                ? t('toolCard.executionFailed')
+                : t('chat.toolStatusFailed')
+            : isUnknown
+              ? t('chat.toolStatusUnknown')
+              : t('chat.toolStatusRunning')
 
   const isGenericApprovalSummary =
     !receipt.summary.trim() ||
@@ -157,6 +167,7 @@ export function RichToolReceiptCard({
       data-tool-header-icon={headerIcon}
       data-tool-expanded={isOpen ? 'true' : 'false'}
       data-tool-highlighted={highlighted ? 'true' : undefined}
+      data-tool-approval-closed={isApprovalClosedWithTurn ? 'true' : undefined}
       className={[
         'hx-enter-subtle rounded-[var(--r-card)] bg-inset ring-1 ring-line-soft transition-shadow duration-150',
         highlighted ? 'ring-2 ring-[var(--orange)] shadow-[var(--focus-ring)]' : '',
@@ -168,7 +179,7 @@ export function RichToolReceiptCard({
         onClick={() => setExpanded((v) => !v)}
         className="hx-focus flex w-full cursor-pointer items-center gap-2 rounded-[var(--r-card)] px-3 py-2 text-left text-[12.5px] transition-colors hover:bg-hover/70"
       >
-        {/* §1.2 Neutral status indicator: running 12px ink spinner / done neutral Check / user rejected neutral Ban / execution failed red / unknown 6px orange dot */}
+        {/* §1.2 Neutral status indicator: running 12px ink spinner / done neutral Check / system-closed neutral CircleMinus / user rejected neutral Ban / execution failed red / unknown 6px orange dot */}
         {isRunning ? (
           <span
             aria-hidden="true"
@@ -177,6 +188,8 @@ export function RichToolReceiptCard({
           />
         ) : isUnknown ? (
           <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-orange" />
+        ) : isApprovalClosedWithTurn ? (
+          <CircleMinus className="size-3.5 shrink-0 text-ink-3" aria-hidden="true" />
         ) : isUserRejected ? (
           <Ban className="size-3.5 shrink-0 text-ink-3" aria-hidden="true" />
         ) : isExecutionFailed ? (
@@ -191,7 +204,7 @@ export function RichToolReceiptCard({
             'min-w-0 flex-1 truncate',
             isRunning
               ? 'hx-thinking-shimmer'
-              : isUserRejected
+              : isUserRejected || isApprovalClosedWithTurn
                 ? 'text-ink-3'
                 : isExecutionFailed
                   ? 'text-red-ink'
@@ -228,6 +241,7 @@ export function RichToolReceiptCard({
               callId={receipt.call_id}
               sessionId={sessionId}
               resolvingApprovalId={resolvingApprovalId}
+              approvalClosedWithTurn={isApprovalClosedWithTurn}
               executionFailureDetail={isApprovedThenFailed ? localizedSummary : null}
               onOpenFile={onOpenFile}
               onResolveApproval={onResolveApproval}
@@ -250,12 +264,14 @@ export function RichToolReceiptCard({
                   )}
                 </div>
               )}
-              <div className={systemRejection ? 'text-[12px] leading-relaxed text-ink-2' : 'text-[12px] leading-relaxed text-ink-2'}>
+              <div className="text-[12px] leading-relaxed text-ink-2">
                 {systemRejection
                   ? systemRejection.reason
                     ? `${systemRejection.title} ${systemRejection.reason}`
                     : systemRejection.title
-                  : localizedSummary}
+                  : isApprovalClosedWithTurn
+                    ? t('toolCard.approvalClosedWithTurnHint')
+                    : localizedSummary}
               </div>
               {receipt.tool_name !== 'native_permission_denied' &&
                 (receipt.tool_name !== displayToolName ||
@@ -326,6 +342,7 @@ function PayloadBody({
   callId,
   sessionId,
   resolvingApprovalId,
+  approvalClosedWithTurn = false,
   executionFailureDetail,
   onOpenFile,
   onResolveApproval,
@@ -334,6 +351,7 @@ function PayloadBody({
   callId: string
   sessionId: SessionId | null
   resolvingApprovalId: string | null
+  approvalClosedWithTurn?: boolean
   executionFailureDetail?: string | null
   onOpenFile?: (relPath: string, line?: number) => void
   onResolveApproval?: RichToolReceiptCardProps['onResolveApproval']
@@ -652,19 +670,28 @@ function PayloadBody({
       {settled ? (
         <div className="flex flex-col gap-1.5">
           <span
-            data-approval-resolution={payload.resolution}
+            data-approval-resolution={approvalClosedWithTurn ? 'closed_with_turn' : payload.resolution}
             className="inline-flex h-[22px] w-fit items-center gap-1.5 rounded-full bg-surface px-2 text-[11.5px] font-medium text-ink-2 ring-1 ring-line-soft"
           >
             <span
-              className={`size-1.5 rounded-full ${payload.resolution === 'rejected' ? 'bg-ink-3' : 'bg-green'}`}
+              className={`size-1.5 rounded-full ${
+                approvalClosedWithTurn || payload.resolution === 'rejected' ? 'bg-ink-3' : 'bg-green'
+              }`}
               aria-hidden="true"
             />
-            {payload.resolution === 'approved_once'
-              ? t('toolCard.approvedOnce')
-              : payload.resolution === 'approved_session'
-                ? t('toolCard.approvedSession')
-                : t('toolCard.rejected')}
+            {approvalClosedWithTurn
+              ? t('toolCard.approvalClosedWithTurn')
+              : payload.resolution === 'approved_once'
+                ? t('toolCard.approvedOnce')
+                : payload.resolution === 'approved_session'
+                  ? t('toolCard.approvedSession')
+                  : t('toolCard.rejected')}
           </span>
+          {approvalClosedWithTurn && (
+            <p data-approval-closed-note className="m-0 text-[11.5px] leading-relaxed text-ink-3">
+              {t('toolCard.approvalClosedWithTurnHint')}
+            </p>
+          )}
           {executionFailureDetail && (
             <div
               role="alert"

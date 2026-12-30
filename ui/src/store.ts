@@ -2913,6 +2913,7 @@ export const useAppStore = create<AppState>((set, get) => {
 
       case 'turn_completed': {
         if (get().isStaleReplayedTurnCompleted(sessionId, delta.turn_id, delta.committed_seq)) break
+        if ((get().recoveryQueue?.entries.length ?? 0) > 0) void get().refreshRecoveryCheckpoints(false)
         const blockedByInFlightDispatch = get().isQueueDispatchInFlight(sessionId)
         const currentLive = get().liveTurnsBySession[sessionId]?.[delta.turn_id] ?? get().liveTurns[sessionId]
         const matchesActiveLive = !currentLive || currentLive.turn_id === delta.turn_id
@@ -3025,7 +3026,10 @@ export const useAppStore = create<AppState>((set, get) => {
             [sessionId]: { session_id: sessionId, turn_id: delta.turn_id, bot_id: delta.bot_id, error: enrichedError },
           },
         }))
-        if (delta.error.code === 'unknown_side_effect_in_flight') {
+        if (
+          delta.error.code === 'unknown_side_effect_in_flight' ||
+          (get().recoveryQueue?.entries.length ?? 0) > 0
+        ) {
           void get().refreshRecoveryCheckpoints(false)
         }
         void get().refreshAskWizards(sessionId, true).catch(() => {})
@@ -3049,6 +3053,7 @@ export const useAppStore = create<AppState>((set, get) => {
         if (st.liveTurnsBySession[sessionId]?.[delta.turn_id] || st.liveTurns[sessionId]?.turn_id === delta.turn_id) {
           get().noteWaveTurnSettled(sessionId, delta.turn_id, 'cancelled')
         }
+        if ((get().recoveryQueue?.entries.length ?? 0) > 0) void get().refreshRecoveryCheckpoints(false)
         break
       }
 

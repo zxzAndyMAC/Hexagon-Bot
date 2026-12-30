@@ -1053,7 +1053,10 @@
     "safelyAbandon": "安全放棄",
     "resumedToast": "已確認續跑，任務將繼續安全執行",
     "abandonedToast": "已安全放棄此中斷任務",
-    "abandon": "放棄並清理"
+    "abandon": "放棄並清理",
+    "bannerTitleLive": "執行中有中斷操作需要您確認",
+    "bannerUnknownWriteLive": "目前執行中有一項外部寫入操作中斷，系統無法自動確認是否已生效。",
+    "bannerPendingApprovalLive": "目前執行中有一項等待您核准的操作已暫停，請選擇是否繼續。"
   },
   "updates": {
     "title": "版本與更新",
@@ -1180,7 +1183,14 @@
     "composeGroupMembersMismatch": "群組成員清單與草稿成員不一致，請核對成員清單後再試。",
     "composeLeadBotNotMember": "指定的主控成員必須屬於目前群組，請重新選擇群內成員後再試。",
     "composeMissingFallbackSlots": "至少有一名成員尚未設定模型路由，請為所有成員選擇模型後再試。",
-    "composeInvalidFallbackSlots": "存在無效或無法使用的成員模型路由，請重新選擇有效的模型路由後再試。"
+    "composeInvalidFallbackSlots": "存在無效或無法使用的成員模型路由，請重新選擇有效的模型路由後再試。",
+    "currentPermissionsDeniedTitle": "目前權限不允許執行此操作。",
+    "turnNotCompletedTitle": "本回合未能完成。",
+    "turnNotCompletedHint": "請查看上方的工具狀態，或稍後重試。",
+    "groupOperationDeniedTitle": "目前不允許執行此群組協作操作。",
+    "groupOperationDeniedHint": "目前角色或任務狀態無法執行該操作，請由總控核驗後再更新任務。",
+    "approvalClosedWithTurnTitle": "審批已隨回合關閉。",
+    "approvalClosedWithTurnHint": "所屬回合在作出決定前已結束，系統已自動關閉該待審批請求。"
   },
   "attachments": {
     "clickPreviewIde": "點擊在右側 IDE 預覽",
@@ -1574,7 +1584,10 @@
     "botQuestionTitle": "Bot 提問",
     "coordinatorBudgetReached": "總控派工上限已達，請檢查剩餘任務分配。",
     "haltOptionKeepStopped": "保持暫停",
-    "haltOptionReviewLimits": "檢查上限後再重試"
+    "haltOptionReviewLimits": "檢查上限後再重試",
+    "liveExternalWriteReconciliationSummary": "執行中外部寫入已中斷，待人工核對與解鎖",
+    "separateApprovalRequiredSummary": "需要單獨人工審批確認",
+    "localProjectionSummary": "本地狀態檢查點"
   },
   "permission": {
     "title": "工作階段權限模式",
@@ -1951,7 +1964,9 @@
     "summaryNativeWorkspaceEdit": "工作區檔案編輯",
     "summaryNativeWorkspaceCommand": "工作區命令執行",
     "summaryReusedSessionGrant": "沿用本工作階段已核准授權",
-    "noCommandOutput": "命令未產生輸出"
+    "noCommandOutput": "命令未產生輸出",
+    "approvalClosedWithTurn": "審批已隨回合關閉",
+    "approvalClosedWithTurnHint": "已隨回合結束由系統自動關閉，並非您主動拒絕。"
   },
   "shell": {
     "nativePromptWaiting": "正在等待系統確認…",

@@ -58,6 +58,11 @@ const OUTPUT_TRUNCATED_OVERFLOW_RE =
   /max\s+token\s+limit|output\s+reached\s+max\s+token|output\s+truncat|continuing\s+in\s+a\s+follow-up\s+turn/i
 
 const REJECTED_ACTION_RE = /requested\s+action\s+was\s+rejected\.?/i
+const CURRENT_PERMISSIONS_DENIED_RE =
+  /\bthe\s+current\s+permissions\s+do\s+not\s+allow\s+this\s+operation\.?/i
+const TURN_NOT_COMPLETED_RE = /^the\s+turn\s+could\s+not\s+be\s+completed\.?$/i
+const GROUP_OPERATION_DENIED_RE = /\bgroup\s+operation\s+denied\.?/i
+const APPROVAL_CLOSED_WITHOUT_AUTH_RE = /\bapproval\s+closed\s+without\s+authorization\.?/i
 const READ_ONLY_PLAN_DENIED_RE =
   /\bread[_\s-]?only[_\s-]?plan(?:[_\s-]?denied)?\b|blocked\s+in\s+read-only\s+plan\s+mode/i
 const PROTECTED_PATH_DENIED_RE =
@@ -274,6 +279,13 @@ function stripCommandFailureBoilerplate(raw: string): string {
     .trim()
 }
 
+/** Returns true when a tool receipt or protocol error reports system closure of a pending approval on turn end. */
+export function isApprovalClosedWithoutAuthMessage(raw?: string | null): boolean {
+  if (!raw) return false
+  const cleaned = stripJsonRpcErrorCode(raw).trim()
+  return APPROVAL_CLOSED_WITHOUT_AUTH_RE.test(cleaned)
+}
+
 /** Localizes tool receipt summary text, stripping raw JSON-RPC `-32xxx` codes and system/rejection strings. */
 export function localizeToolReceiptSummary(
   rawSummary: string,
@@ -282,6 +294,12 @@ export function localizeToolReceiptSummary(
   const cleaned = stripJsonRpcErrorCode(rawSummary)
   if (!cleaned) {
     return opts?.failed ? i18n.t('toolCard.commandExecutionFailed') : ''
+  }
+  if (isApprovalClosedWithoutAuthMessage(cleaned)) {
+    return i18n.t('toolCard.approvalClosedWithTurn')
+  }
+  if (TURN_NOT_COMPLETED_RE.test(cleaned)) {
+    return i18n.t('errors.turnNotCompletedTitle')
   }
   const sys = matchSystemRejectionMessage(cleaned)
   if (sys) {
@@ -385,6 +403,30 @@ const DAEMON_PROMPT_I18N_MAP: Readonly<Record<string, string>> = {
   'Coordinator budget reached. Review the remaining assignments.': 'needsYou.coordinatorBudgetReached',
   'Keep stopped': 'needsYou.haltOptionKeepStopped',
   'Review limits before retrying': 'needsYou.haltOptionReviewLimits',
+}
+
+const LIVE_RECOVERY_SUMMARY = 'Live external write requires reconciliation'
+
+const RECOVERY_SUMMARY_I18N_MAP: Readonly<Record<string, string>> = {
+  [LIVE_RECOVERY_SUMMARY]: 'needsYou.liveExternalWriteReconciliationSummary',
+  'External write requires reconciliation': 'needsYou.externalWriteReconciliationSummary',
+  'Separate approval required': 'needsYou.separateApprovalRequiredSummary',
+  'Local projection': 'needsYou.localProjectionSummary',
+}
+
+/** Returns true when a recovery checkpoint summary denotes a live (non-restart) interruption. */
+export function isLiveRecoverySummary(summary?: string | null): boolean {
+  return (summary ?? '').trim() === LIVE_RECOVERY_SUMMARY
+}
+
+/** Localizes all 4 backend `recovery.rs` summary strings across all 7 locales (single shared table). */
+export function localizeRecoverySummary(
+  raw: string,
+  translate?: (key: string) => string,
+): string {
+  const key = RECOVERY_SUMMARY_I18N_MAP[raw.trim()]
+  if (!key) return raw
+  return translate ? translate(key) : i18n.t(key)
 }
 
 /** Localizes exact hardcoded daemon prompt/option strings across all 7 locales without altering daemon wire literals. */
@@ -577,6 +619,10 @@ export function isStructuredSystemNoticeError(
     /protected[_\s-]?path[_\s-]?denied|protected\s+path\b/i.test(msg) ||
     COMMAND_POLICY_DENIED_RE.test(msg) ||
     NATIVE_PERMISSION_DENIED_RE.test(msg) ||
+    CURRENT_PERMISSIONS_DENIED_RE.test(msg) ||
+    GROUP_OPERATION_DENIED_RE.test(msg) ||
+    APPROVAL_CLOSED_WITHOUT_AUTH_RE.test(msg) ||
+    TURN_NOT_COMPLETED_RE.test(msg) ||
     POLICY_DENIED_RE.test(msg) ||
     SCHEMA_REJECTED_RE.test(msg) ||
     REJECTED_ACTION_RE.test(msg) ||
@@ -636,12 +682,29 @@ export function matchSystemRejectionMessage(
       rawCode: 'validation_failed',
     }
   }
+  if (CURRENT_PERMISSIONS_DENIED_RE.test(matchTarget)) {
+    return {
+      title: i18n.t('errors.currentPermissionsDeniedTitle'),
+      reason: i18n.t('errors.policyDeniedHint'),
+      rawCode: 'policy_hard_refusal',
+    }
+  }
+  if (GROUP_OPERATION_DENIED_RE.test(matchTarget)) {
+    return {
+      title: i18n.t('errors.groupOperationDeniedTitle'),
+      reason: i18n.t('errors.groupOperationDeniedHint'),
+      rawCode: 'policy_hard_refusal',
+    }
+  }
   const policyMatch = POLICY_DENIED_RE.exec(matchTarget)
   if (policyMatch) {
-    const detail = stripJsonRpcErrorCode(policyMatch[1] ?? '').trim()
+    const title = i18n.t('errors.policyDeniedTitle')
+    const rawDetail = stripJsonRpcErrorCode(policyMatch[1] ?? '').trim()
+    const detail = rawDetail && rawDetail !== title ? rawDetail : ''
+    const reason = detail || i18n.t('errors.policyDeniedHint')
     return {
-      title: i18n.t('errors.policyDeniedTitle'),
-      reason: detail || i18n.t('errors.policyDeniedHint'),
+      title,
+      reason: reason === title ? '' : reason,
       rawCode: 'policy_hard_refusal',
     }
   }
@@ -659,6 +722,9 @@ export function matchSystemRejectionMessage(
 export function localizeAssistantRejectionText(text: string): string | null {
   const trimmed = text.trim()
   if (!trimmed) return null
+  if (isApprovalClosedWithoutAuthMessage(trimmed)) {
+    return i18n.t('errors.approvalClosedWithTurnTitle')
+  }
   const systemMatch = matchSystemRejectionMessage(trimmed)
   if (systemMatch) {
     return systemMatch.reason ? `${systemMatch.title} ${systemMatch.reason}` : systemMatch.title
@@ -956,6 +1022,18 @@ export function parseStructuredChatError(input: {
     }
   }
 
+  if (isApprovalClosedWithoutAuthMessage(combined)) {
+    return {
+      category: 'generic',
+      title: i18n.t('errors.approvalClosedWithTurnTitle'),
+      reason: i18n.t('errors.approvalClosedWithTurnHint'),
+      primaryAction: null,
+      secondaryAction: null,
+      rawCode: code ?? 'user_cancelled',
+      rawDetails,
+    }
+  }
+
   const systemRejection = matchSystemRejectionMessage(combined)
   if (systemRejection) {
     return {
@@ -1001,6 +1079,21 @@ export function parseStructuredChatError(input: {
   }
 
   const sanitizedMessage = stripJsonRpcErrorCode(message)
+  const sanitizedDetails = stripJsonRpcErrorCode(details)
+  const isTurnNotCompleted =
+    TURN_NOT_COMPLETED_RE.test(sanitizedMessage) ||
+    (!sanitizedMessage && TURN_NOT_COMPLETED_RE.test(sanitizedDetails))
+  if (isTurnNotCompleted && (!code || code === 'internal')) {
+    return {
+      category: 'generic',
+      title: i18n.t('errors.turnNotCompletedTitle'),
+      reason: i18n.t('errors.turnNotCompletedHint'),
+      primaryAction: null,
+      secondaryAction: null,
+      rawCode: code ?? 'internal',
+      rawDetails,
+    }
+  }
   if (code === 'validation_failed') {
     const execVerifyMsg = matchExecVerifyErrorMessage(combined)
     if (execVerifyMsg) {
@@ -1016,7 +1109,10 @@ export function parseStructuredChatError(input: {
     }
     const localizedTitle = i18n.t('errors.validationFailed')
     const hasHumanDetail = Boolean(
-      sanitizedMessage && !BARE_ENUM_RE.test(sanitizedMessage) && sanitizedMessage !== localizedTitle,
+      sanitizedMessage &&
+        !BARE_ENUM_RE.test(sanitizedMessage) &&
+        !TURN_NOT_COMPLETED_RE.test(sanitizedMessage) &&
+        sanitizedMessage !== localizedTitle,
     )
     return {
       category: 'generic',
@@ -1030,7 +1126,7 @@ export function parseStructuredChatError(input: {
   }
 
   const normalizedMsg =
-    sanitizedMessage && !BARE_ENUM_RE.test(sanitizedMessage)
+    sanitizedMessage && !BARE_ENUM_RE.test(sanitizedMessage) && !TURN_NOT_COMPLETED_RE.test(sanitizedMessage)
       ? sanitizedMessage
       : formatProtocolErrorMessage({
           code: (code as ErrorCode) ?? 'internal',
@@ -1067,10 +1163,11 @@ export function parseStructuredChatError(input: {
     }
   }
 
+  const policyFallbackReason = i18n.t('errors.policyHardRefusal')
   return {
     category: 'generic',
     title: normalizedMsg,
-    reason: code === 'policy_hard_refusal' ? i18n.t('errors.policyHardRefusal') : '',
+    reason: code === 'policy_hard_refusal' && normalizedMsg !== policyFallbackReason ? policyFallbackReason : '',
     primaryAction,
     secondaryAction: null,
     rawCode: code,
@@ -1145,6 +1242,10 @@ export function formatProtocolErrorMessage(error: ProtocolError): string {
 
   if (STALE_ATTEMPT_EPOCH_RE.test(raw)) {
     return i18n.t('errors.staleAttempt')
+  }
+
+  if (isApprovalClosedWithoutAuthMessage(raw)) {
+    return i18n.t('errors.approvalClosedWithTurnTitle')
   }
 
   const systemRejectionToast = matchSystemRejectionMessage(raw)
@@ -1240,8 +1341,13 @@ export function formatProtocolErrorMessage(error: ProtocolError): string {
     case 'permission_denied_by_user':
       return i18n.t('errors.permissionDenied')
     case 'user_cancelled': {
-      const trimmed = (error.message ?? '').trim()
-      if (trimmed && !BARE_ENUM_RE.test(trimmed) && !/^[A-Za-z0-9_.-]+$/.test(trimmed)) {
+      const trimmed = stripJsonRpcErrorCode(error.message ?? '')
+      if (
+        trimmed &&
+        !BARE_ENUM_RE.test(trimmed) &&
+        !TURN_NOT_COMPLETED_RE.test(trimmed) &&
+        !/^[A-Za-z0-9_.-]+$/.test(trimmed)
+      ) {
         return trimmed
       }
       return i18n.t('errors.userCancelled')
@@ -1275,6 +1381,9 @@ export function formatProtocolErrorMessage(error: ProtocolError): string {
     case 'internal':
     default: {
       const trimmed = stripJsonRpcErrorCode(error.message ?? '')
+      if (TURN_NOT_COMPLETED_RE.test(trimmed)) {
+        return i18n.t('errors.turnNotCompletedTitle')
+      }
       const looksLikeRawEnumOrJargon =
         !trimmed ||
         BARE_ENUM_RE.test(trimmed) ||

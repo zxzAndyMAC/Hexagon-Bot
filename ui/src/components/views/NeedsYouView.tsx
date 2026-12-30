@@ -9,7 +9,9 @@ import { useAppStore } from '@/store'
 import { readableWorkspaceName } from '@/lib/workspaceScope'
 import {
   cleanAffectedTargetSummary,
+  isLiveRecoverySummary,
   localizeDaemonPromptText,
+  localizeRecoverySummary,
   localizeToolActionName,
   localizeToolReceiptSummary,
   parseOptionRecommendedLabel,
@@ -196,9 +198,8 @@ export function NeedsYouView() {
   }
 
   const localizeEntrySummary = (raw: string): string => {
-    if (raw === 'External write requires reconciliation') {
-      return t('needsYou.externalWriteReconciliationSummary')
-    }
+    const recoveryMapped = localizeRecoverySummary(raw, t)
+    if (recoveryMapped !== raw) return recoveryMapped
     const daemonMapped = localizeDaemonPromptText(raw, t)
     if (daemonMapped !== raw) return daemonMapped
     const receiptMapped = localizeToolReceiptSummary(raw)
@@ -520,19 +521,43 @@ export function NeedsYouView() {
                     </div>
                   )}
 
-                  {entry.detail.kind === 'recovery_checkpoint' && (
-                    <div className="min-w-0 overflow-hidden rounded-[var(--r-sm)] bg-inset p-3 text-[12px] text-ink-2 ring-1 ring-line-soft">
-                      <div className="min-w-0 break-words [overflow-wrap:anywhere]">
-                        {localizeEntrySummary(entry.detail.entry.summary)}
-                      </div>
-                      {entry.detail.entry.has_unknown_external_write && (
-                        <div className="mt-1.5 flex items-center gap-1.5 text-[11.5px] text-orange-ink">
-                          <Icon name="warn" size={12} className="shrink-0" />
-                          <span className="min-w-0 break-words">{t('needsYou.unknownExternalWriteWarn')}</span>
+                  {entry.detail.kind === 'recovery_checkpoint' && (() => {
+                    const cp = entry.detail.entry
+                    const isLiveCp = isLiveRecoverySummary(cp.summary)
+                    const detailReason =
+                      cp.disposition.kind === 'pending_human_approval_review' || cp.has_pending_human_approval
+                        ? isLiveCp
+                          ? t('recovery.bannerPendingApprovalLive')
+                          : t('recovery.bannerPendingApproval')
+                        : cp.disposition.kind === 'halted_max_attempts'
+                          ? t('recovery.bannerHalted')
+                          : isLiveCp
+                            ? t('recovery.bannerUnknownWriteLive')
+                            : cp.summary.trim() === 'External write requires reconciliation'
+                              ? t('recovery.bannerUnknownWrite')
+                              : null
+                    return (
+                      <div
+                        data-recovery-mode={isLiveCp ? 'live' : 'restart'}
+                        className="min-w-0 overflow-hidden rounded-[var(--r-sm)] bg-inset p-3 text-[12px] text-ink-2 ring-1 ring-line-soft"
+                      >
+                        <div className="min-w-0 break-words [overflow-wrap:anywhere] font-medium text-ink">
+                          {localizeEntrySummary(cp.summary)}
                         </div>
-                      )}
-                    </div>
-                  )}
+                        {detailReason && (
+                          <div className="mt-1 min-w-0 break-words [overflow-wrap:anywhere] text-[11.5px] text-ink-2">
+                            {detailReason}
+                          </div>
+                        )}
+                        {cp.has_unknown_external_write && (
+                          <div className="mt-1.5 flex items-center gap-1.5 text-[11.5px] text-orange-ink">
+                            <Icon name="warn" size={12} className="shrink-0" />
+                            <span className="min-w-0 break-words">{t('needsYou.unknownExternalWriteWarn')}</span>
+                          </div>
+                        )}
+                      </div>
+                    )
+                  })()}
 
                   {entry.detail.kind === 'look_around_suggestion' && (
                     <div className="min-w-0 overflow-hidden rounded-[var(--r-sm)] bg-inset p-3 text-[12px] text-ink-2 ring-1 ring-line-soft">

@@ -1053,7 +1053,10 @@
     "safelyAbandon": "Safely Abandon",
     "resumedToast": "Confirmed recovery task — continuing safely",
     "abandonedToast": "Safely abandoned interrupted task",
-    "abandon": "Abandon"
+    "abandon": "Abandon",
+    "bannerTitleLive": "Interrupted active operation needs your confirmation",
+    "bannerUnknownWriteLive": "An external write was interrupted during an active run and its result could not be verified automatically.",
+    "bannerPendingApprovalLive": "An action paused during an active run is waiting for your decision."
   },
   "updates": {
     "title": "Version & Updates",
@@ -1180,7 +1183,14 @@
     "composeGroupMembersMismatch": "The group member list does not match the members in this draft. Review the member list and try again.",
     "composeLeadBotNotMember": "The selected lead member must belong to the group. Choose a current group member as lead and try again.",
     "composeMissingFallbackSlots": "At least one draft member has no model route configured. Select a model route for every member and try again.",
-    "composeInvalidFallbackSlots": "One or more member model routes are invalid or unavailable. Choose a valid model route and try again."
+    "composeInvalidFallbackSlots": "One or more member model routes are invalid or unavailable. Choose a valid model route and try again.",
+    "currentPermissionsDeniedTitle": "Current permissions do not allow this operation.",
+    "turnNotCompletedTitle": "This turn could not be completed.",
+    "turnNotCompletedHint": "Check the tool results above or try sending the request again.",
+    "groupOperationDeniedTitle": "This group operation is not allowed.",
+    "groupOperationDeniedHint": "The current role or task state cannot perform this action. Have the coordinator verify and update the task.",
+    "approvalClosedWithTurnTitle": "Approval closed with turn.",
+    "approvalClosedWithTurnHint": "The turn ended before this pending request was decided, so the system closed it automatically."
   },
   "attachments": {
     "clickPreviewIde": "Click to preview in IDE",
@@ -1574,7 +1584,10 @@
     "botQuestionTitle": "Bot question",
     "coordinatorBudgetReached": "Coordinator budget reached. Review the remaining assignments.",
     "haltOptionKeepStopped": "Keep stopped",
-    "haltOptionReviewLimits": "Review limits before retrying"
+    "haltOptionReviewLimits": "Review limits before retrying",
+    "liveExternalWriteReconciliationSummary": "External write interrupted during active run — reconciliation required",
+    "separateApprovalRequiredSummary": "Separate human approval required",
+    "localProjectionSummary": "Local state checkpoint"
   },
   "permission": {
     "title": "Session Permission Mode",
@@ -1951,7 +1964,9 @@
     "summaryNativeWorkspaceEdit": "Workspace file edit",
     "summaryNativeWorkspaceCommand": "Workspace command execution",
     "summaryReusedSessionGrant": "Reused approved session permission",
-    "noCommandOutput": "Command produced no output"
+    "noCommandOutput": "Command produced no output",
+    "approvalClosedWithTurn": "Approval closed with turn",
+    "approvalClosedWithTurnHint": "Closed automatically when the turn ended — not declined by you."
   },
   "shell": {
     "nativePromptWaiting": "Waiting for macOS confirmation…",

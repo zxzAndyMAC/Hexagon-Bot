@@ -7,6 +7,7 @@ import { useTranslation } from 'react-i18next'
 import { BellDot, FolderGit2, Layers, PanelRightClose, PanelRightOpen, Stethoscope, UserPlus } from 'lucide-react'
 import type { WorkspaceScope } from '@hexagon/protocol-ts'
 import { useAppStore, type MainView } from '@/store'
+import { isLiveRecoverySummary, localizeRecoverySummary } from '@/lib/formatProtocolError'
 import { isHiringDraftUnfinished } from '@/lib/hiringHelpers'
 import { readableWorkspaceName } from '@/lib/workspaceScope'
 import { bindingFor, formatBinding } from '@/keymap'
@@ -458,17 +459,25 @@ export function AppShell({ children, macOverride }: { children: ReactNode; macOv
           <ConnectionStatusBanner />
           <NativePromptBanner />
 
-          {unresolvedCheckpoints.length > 0 && activeView !== 'needs-you' && (
+          {unresolvedCheckpoints.length > 0 && activeView !== 'needs-you' && (() => {
+            const allLiveCheckpoints = unresolvedCheckpoints.every((entry) =>
+              isLiveRecoverySummary(entry.summary),
+            )
+            const recoveryBannerTitle = allLiveCheckpoints
+              ? t('recovery.bannerTitleLive')
+              : t('recovery.bannerTitle')
+            return (
             <div
               role="region"
-              aria-label={t('recovery.bannerTitle')}
+              aria-label={recoveryBannerTitle}
               data-slot="recovery-banner"
+              data-recovery-mode={allLiveCheckpoints ? 'live' : 'restart'}
               className="shrink-0 border-b border-line border-l-2 border-l-[var(--orange)] bg-inset px-4 py-2.5 text-[12px] text-ink"
             >
               <div className="mx-auto flex w-full max-w-[960px] flex-col gap-2">
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="size-1.5 shrink-0 rounded-full bg-orange" aria-hidden="true" />
-                  <span className="font-medium text-ink">{t('recovery.bannerTitle')}</span>
+                  <span className="font-medium text-ink">{recoveryBannerTitle}</span>
                   <span className="inline-flex items-center rounded-full bg-surface px-2 py-0.5 font-mono text-[11px] font-medium text-ink-2 ring-1 ring-line">
                     {t('recovery.bannerCount', { count: unresolvedCheckpoints.length })}
                   </span>
@@ -477,17 +486,19 @@ export function AppShell({ children, macOverride }: { children: ReactNode; macOv
                   {unresolvedCheckpoints.map((entry) => {
                     const key = `${entry.command_id}:${entry.action_id}`
                     const busy = resolvingCheckpointKey === key
-                    const localizedSummary =
-                      entry.summary === 'External write requires reconciliation'
-                        ? t('needsYou.externalWriteReconciliationSummary')
-                        : entry.summary
+                    const isLiveEntry = isLiveRecoverySummary(entry.summary)
+                    const localizedSummary = localizeRecoverySummary(entry.summary, t)
                     const workspaceLabel = resolveCheckpointWorkspaceName(entry.session_id)
                     const reasonText =
                       entry.disposition.kind === 'pending_human_approval_review' || entry.has_pending_human_approval
-                        ? t('recovery.bannerPendingApproval')
+                        ? isLiveEntry
+                          ? t('recovery.bannerPendingApprovalLive')
+                          : t('recovery.bannerPendingApproval')
                         : entry.disposition.kind === 'halted_max_attempts'
                           ? t('recovery.bannerHalted')
-                          : t('recovery.bannerUnknownWrite')
+                          : isLiveEntry
+                            ? t('recovery.bannerUnknownWriteLive')
+                            : t('recovery.bannerUnknownWrite')
                     return (
                       <div key={key} data-recovery-checkpoint={entry.command_id} className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-sm)] bg-surface px-3 py-2 shadow-[var(--shadow-card)]">
                         <div className="min-w-0 flex-1">
@@ -519,7 +530,8 @@ export function AppShell({ children, macOverride }: { children: ReactNode; macOv
                 </div>
               </div>
             </div>
-          )}
+            )
+          })()}
 
           {!sidecarOpen && (
             <div className="pointer-events-none absolute top-12 right-4 z-[19] max-w-[min(520px,calc(100%-32px))]">

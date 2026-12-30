@@ -1053,7 +1053,10 @@
     "safelyAbandon": "Abandonar com segurança",
     "resumedToast": "Tarefa de recuperação confirmada — continuando com segurança",
     "abandonedToast": "Tarefa interrompida abandonada com segurança",
-    "abandon": "Abandonar"
+    "abandon": "Abandonar",
+    "bannerTitleLive": "Uma operação ativa interrompida precisa da sua confirmação",
+    "bannerUnknownWriteLive": "Uma gravação externa foi interrompida durante a execução e o resultado não pôde ser verificado automaticamente.",
+    "bannerPendingApprovalLive": "Uma ação pausada durante a execução aguarda sua decisão."
   },
   "updates": {
     "title": "Versão e atualizações",
@@ -1180,7 +1183,14 @@
     "composeGroupMembersMismatch": "A lista de membros do grupo não corresponde aos membros deste rascunho. Revise a lista e tente novamente.",
     "composeLeadBotNotMember": "O membro líder selecionado deve pertencer ao grupo. Escolha um membro atual do grupo como líder e tente novamente.",
     "composeMissingFallbackSlots": "Pelo menos um membro do rascunho não tem rota de modelo configurada. Selecione uma rota para cada membro e tente novamente.",
-    "composeInvalidFallbackSlots": "Uma ou mais rotas de modelo dos membros são inválidas ou indisponíveis. Escolha uma rota válida e tente novamente."
+    "composeInvalidFallbackSlots": "Uma ou mais rotas de modelo dos membros são inválidas ou indisponíveis. Escolha uma rota válida e tente novamente.",
+    "currentPermissionsDeniedTitle": "As permissões atuais não permitem esta operação.",
+    "turnNotCompletedTitle": "Não foi possível concluir este turno.",
+    "turnNotCompletedHint": "Verifique os resultados das ferramentas acima ou tente novamente.",
+    "groupOperationDeniedTitle": "Esta operação de grupo não é permitida.",
+    "groupOperationDeniedHint": "A função ou o estado atual da tarefa não permite esta ação. Peça ao coordenador para verificar e atualizar a tarefa.",
+    "approvalClosedWithTurnTitle": "A aprovação foi encerrada com o turno.",
+    "approvalClosedWithTurnHint": "O turno terminou antes de esta solicitação pendente ser decidida, então o sistema a encerrou automaticamente."
   },
   "attachments": {
     "clickPreviewIde": "Clique para visualizar no IDE",
@@ -1574,7 +1584,10 @@
     "botQuestionTitle": "Pergunta do bot",
     "coordinatorBudgetReached": "Limite do coordenador atingido. Revise as atribuições restantes.",
     "haltOptionKeepStopped": "Manter parado",
-    "haltOptionReviewLimits": "Revisar limites antes de tentar novamente"
+    "haltOptionReviewLimits": "Revisar limites antes de tentar novamente",
+    "liveExternalWriteReconciliationSummary": "Gravação externa interrompida em execução — requer reconciliação manual",
+    "separateApprovalRequiredSummary": "Aprovação manual separada necessária",
+    "localProjectionSummary": "Ponto de verificação de estado local"
   },
   "permission": {
     "title": "Modo de permissão",
@@ -1951,7 +1964,9 @@
     "summaryNativeWorkspaceEdit": "Edição de arquivo do espaço de trabalho",
     "summaryNativeWorkspaceCommand": "Execução de comando do espaço de trabalho",
     "summaryReusedSessionGrant": "Permissão de sessão aprovada reutilizada",
-    "noCommandOutput": "O comando não produziu saída"
+    "noCommandOutput": "O comando não produziu saída",
+    "approvalClosedWithTurn": "Aprovação encerrada com o turno",
+    "approvalClosedWithTurnHint": "Encerrada automaticamente ao fim do turno — não recusada por você."
   },
   "shell": {
     "nativePromptWaiting": "Aguardando confirmação do sistema…",
