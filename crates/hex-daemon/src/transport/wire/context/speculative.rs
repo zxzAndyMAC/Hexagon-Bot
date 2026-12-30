@@ -699,11 +699,36 @@ pub(in crate::transport::wire) fn is_synthetic_wizard_continuation(text: &str) -
     if body.contains(['\r', '\n']) {
         return false;
     }
-    serde_json::from_str::<serde_json::Value>(body).is_ok_and(|v| {
-        v.is_object()
-            && v["wizard_id"].as_str().is_some_and(|id| !id.is_empty())
-            && (v["answers"].is_array() || v["state"].is_string())
-    })
+    // Compare the exact two legacy Wizard::reply encodings, including omitted
+    // answer fields, duplicate keys, and whitespace that the emitter never wrote.
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        return false;
+    };
+    let Some(id) = value["wizard_id"].as_str() else {
+        return false;
+    };
+    if !uuid::Uuid::try_parse(id).is_ok_and(|u| {
+        u.get_version_num() == 7 && u.get_variant() == uuid::Variant::RFC4122 && u.to_string() == id
+    }) {
+        return false;
+    }
+    let legacy = if value["state"] == "cancelled" {
+        serde_json::json!({"wizard_id":id,"state":"cancelled"})
+    } else {
+        let Ok(answers) = serde_json::from_value::<Vec<hex_protocol::AskWizardDraftAnswer>>(
+            value["answers"].clone(),
+        ) else {
+            return false;
+        };
+        let bubble = &value["answer_text"];
+        if !(bubble.is_null() || bubble.is_string())
+            || answers.iter().any(|a| a.question_id.is_empty())
+        {
+            return false;
+        }
+        serde_json::json!({"wizard_id":id,"answers":answers,"answer_text":bubble})
+    };
+    serde_json::to_string(&legacy).is_ok_and(|encoded| encoded == body)
 }
 
 pub(in crate::transport::wire) fn wizard_notice_id(message: &str) -> Option<&str> {
@@ -1443,8 +1468,44 @@ pub(in crate::transport::wire) fn shadow_status(
 
 #[test]
 fn inv_v411_sec9_legacy_shape_and_room_decision_bounds() {
-    let legacy = format!("{WIZARD_HEADER}\n{}", r#"{"wizard_id":"w","answers":[]}"#);
+    let id = "01960c1a-7b2e-7a11-8f30-aa2b3c4d5e02";
+    let legacy = format!(
+        "{WIZARD_HEADER}\n{}",
+        r#"{"answer_text":null,"answers":[],"wizard_id":"01960c1a-7b2e-7a11-8f30-aa2b3c4d5e02"}"#
+    );
+    for payload in [
+        serde_json::json!({"state":"cancelled","wizard_id":id}),
+        serde_json::json!({"answer_text":"blue","answers":[],"wizard_id":id}),
+    ] {
+        assert!(is_synthetic_wizard_continuation(&format!(
+            "{WIZARD_HEADER}\n{payload}"
+        )));
+    }
+    for payload in [
+        serde_json::json!({"wizard_id":"w","answers":[]}),
+        serde_json::json!({"wizard_id":id,"answers":[]}),
+        serde_json::json!({"wizard_id":id,"answers":[{}],"answer_text":null}),
+        serde_json::json!({"wizard_id":id,"answers":[],"answer_text":null,"note":"review"}),
+        serde_json::json!({"wizard_id":id,"state":"draft"}),
+        serde_json::json!({"wizard_id":"demo","state":"draft","note":"review"}),
+    ] {
+        assert!(!is_synthetic_wizard_continuation(&format!(
+            "{WIZARD_HEADER}\n{payload}"
+        )));
+    }
     assert!(is_synthetic_wizard_continuation(&legacy));
+    let mut seed = 0x4120_0006_u32;
+    for _ in 0..64 {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        let mut body = serde_json::json!({"wizard_id":id,"answers":[{"question_id":"q","selected_option_ids":[seed.to_string()]}],"answer_text":null});
+        assert!(is_synthetic_wizard_continuation(&format!(
+            "{WIZARD_HEADER}\n{body}"
+        )));
+        body["answers"][0][format!("extra{seed}")] = serde_json::json!(null);
+        assert!(!is_synthetic_wizard_continuation(&format!(
+            "{WIZARD_HEADER}\n{body}"
+        )));
+    }
     let rows = [cache::L2Row {
         seq: 1,
         speaker: hex_agent::PromptTurnRole::User,
@@ -1487,7 +1548,7 @@ fn inv_v411_sec9_old_prompts_and_out_of_scope_answers_stay_out_of_history() -> R
         };
         sessions::append(db, &mut s, user("G".into()))?;
         let id = fresh();
-        let legacy = format!("{WIZARD_HEADER}\n{}", serde_json::json!({"wizard_id":id,"answers":[]}));
+        let legacy = format!("{WIZARD_HEADER}\n{}", serde_json::json!({"wizard_id":id,"answers":[],"answer_text":null}));
         let seq = sessions::append(db, &mut s, user(legacy))?;
         let sid = &s.session_id;
         let since = s.updated_at_ms.get() as i64;

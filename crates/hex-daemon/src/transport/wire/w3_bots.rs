@@ -115,6 +115,17 @@ pub(super) fn delete_bot(db: &Connection, id: &BotId) -> Result<()> {
     Ok(())
 }
 
+// GitHub login syntax permits credential-like labels that the desktop must refuse.
+fn github_display(login: &str) -> Option<String> {
+    let lower = login.to_ascii_lowercase();
+    (!["sk-", "xoxb-", "xoxp-"]
+        .iter()
+        .any(|p| lower.starts_with(p))
+        && !lower.contains("api-key")
+        && !lower.contains("apikey"))
+    .then(|| format!("@{login}"))
+}
+
 fn connectors(db: &Connection, epoch: SafeU64) -> Result<Vec<ConnectorView>> {
     let ts = now()?;
     Ok(Connector::all(db)?
@@ -124,6 +135,15 @@ fn connectors(db: &Connection, epoch: SafeU64) -> Result<Vec<ConnectorView>> {
                 .is_some_and(|p| c.epoch != epoch || p.expires_at_ms <= ts)
             {
                 c.view.status = ConnectorStatus::Expired;
+            }
+            if c.view.kind == ConnectorKind::GitHub
+                && let Some(login) = c
+                    .view
+                    .account_display
+                    .as_deref()
+                    .and_then(|s| s.strip_prefix('@'))
+            {
+                c.view.account_display = github_display(login);
             }
             c.view
         })
@@ -300,7 +320,7 @@ fn save_profile(
     hash: Option<Sha256Hex>,
 ) -> Result<ConnectorView> {
     let mut c = current_github(db, expected, key)?;
-    c.view.account_display = Some(format!("@{login}"));
+    c.view.account_display = github_display(login);
     c.view.avatar_hash = hash;
     c.view.rev = c.view.rev.checked_add(1).ok_or(Error::Invalid)?;
     c.save(db)?;
@@ -619,6 +639,18 @@ mod avatar_tests {
             plan: None,
         };
         c.save(&db)?;
+        let mut other = Connector::get(&db, &c.view.id)?;
+        other.view.id = fresh().into();
+        other.view.account_display = Some("@healthy".into());
+        other.save(&db)?;
+        for login in ["sk-li", "Sk-a", "api-key", "APIkey42"] {
+            let view = save_profile(&db, &c.view, key, login, None)?;
+            assert_eq!(view.status, ConnectorStatus::Connected);
+            assert_eq!(view.account_display, None);
+            let rows = connectors(&db, c.epoch)?;
+            assert!(rows.contains(&view) && rows.contains(&other.view));
+            c.view = view;
+        }
         let first = c.view.clone();
         let alice = || save_profile(&db, &first, key, "alice", Some("a".repeat(64).into()));
         let view = alice()?;
@@ -633,7 +665,7 @@ mod avatar_tests {
         c.save(&db)?;
         assert!(alice().is_err());
         c.view.status = ConnectorStatus::Connected;
-        c.view.rev = 5.into();
+        c.view.rev = 9.into();
         let new_key = uuid::Uuid::now_v7();
         c.vault_key = Some(new_key);
         c.save(&db)?;

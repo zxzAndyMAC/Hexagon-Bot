@@ -457,11 +457,10 @@ impl Kernel {
             .call(move |db| workspace::persisted_roots(db, &id))?;
         let mut paths = cached.unwrap_or_default();
         for row in rows.iter().rev() {
-            if row.generation == generation
-                && !paths.contains(&row.canonical_path)
-                && let Ok(path) = verify_rehydrated_root(&scope, row)
-            {
-                paths.push(path);
+            // Run cold and cached selections through the same checks below. A failed
+            // Git lookup is not evidence that a conflicting checkout disappeared.
+            if row.generation == generation && !paths.contains(&row.canonical_path) {
+                paths.push(row.canonical_path.clone());
             }
         }
         if paths.is_empty() {
@@ -469,6 +468,11 @@ impl Kernel {
         }
         let mut valid = vec![];
         for path in paths {
+            require(
+                path.is_absolute()
+                    && path.to_str().is_some()
+                    && !path.iter().any(|part| part.eq_ignore_ascii_case(".git")),
+            )?;
             // A checkout can have been reclaimed or replaced since selection.
             // Never follow an alias or transfer a grant to a new inode.
             let meta = match path.symlink_metadata() {

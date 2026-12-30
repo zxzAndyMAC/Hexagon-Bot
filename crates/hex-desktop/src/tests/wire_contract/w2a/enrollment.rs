@@ -261,6 +261,20 @@ fn connector_avatar_is_a_lowercase_digest_in_both_replies() -> Test {
             connectors: vec![connector.clone()],
         };
         assert_eq!(crate::v3::query(&Q::ListConnectors, &list), valid);
+        let mut unsafe_display = connector.clone();
+        unsafe_display.account_display = Some("@sk-li".into());
+        assert!(!crate::v3::query(
+            &Q::ListConnectors,
+            &S::ConnectorList {
+                connectors: vec![unsafe_display.clone()]
+            }
+        ));
+        assert!(!crate::v3::command(
+            &command,
+            &A::ConnectorAuthCompleted {
+                connector: unsafe_display
+            }
+        ));
         let ack = A::ConnectorAuthCompleted { connector };
         assert_eq!(crate::v3::command(&command, &ack), valid);
     }

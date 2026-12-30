@@ -3190,3 +3190,89 @@ fn r6_double_long_fields_have_real_prefixes_and_complete_markers() -> Test {
     }
     Ok(())
 }
+
+#[test]
+fn sec8_assignment_never_reaches_stream_history_or_fts() -> Test {
+    let _lock = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let marker = " password=fixturecredential ";
+    for complete in [true, false] {
+        let mut seam = None;
+        for placement in 0..4 {
+            let mut body = "z".repeat(40 * 1024);
+            {
+                let public = "-----BEGIN CERTIFICATE-----\nlet api_key: String; task-list 🙂\n";
+                body.replace_range(..public.len(), public);
+            }
+            if placement != 0 {
+                let at = match placement {
+                    1 => 128,
+                    2 => seam.ok_or("control prefix")? - marker.len() / 2,
+                    _ => body.len() - marker.len(),
+                };
+                body.replace_range(at..at + marker.len(), marker);
+            }
+            let mut h = Http::with_protocol(ModelServiceProtocol::OpenAiResponses)?;
+            let sid = h.new_session(false)?;
+            let mut frames = approval_frames(0).to_vec();
+            frames.push(r6_text(&body));
+            if complete {
+                frames.push(r6_complete());
+            }
+            h.tx.send((Value::Array(frames), "frames"))?;
+            assert_eq!(h.send(&sid, "review")?.len(), 1);
+            let events = h.events(&sid)?;
+            let mut client = h._daemon.client()?;
+            let loaded = wait_idle(&mut client, &sid)?;
+            let mut tools = Vec::new();
+            for entry in loaded.entries {
+                if let TimelineEntryKind::AssistantMessage {
+                    text,
+                    tool_receipts,
+                    full_text_bytes,
+                    ..
+                } = entry.kind
+                {
+                    tools.extend(tool_receipts);
+                    if placement == 0 && !text.is_empty() {
+                        assert!(body.starts_with(&text) && full_text_bytes.is_some());
+                        seam = Some(text.len());
+                    } else {
+                        assert!(
+                            text.is_empty() && full_text_bytes.is_none(),
+                            "placement {placement}"
+                        );
+                        assert!(
+                            query(
+                                &mut client,
+                                Q::ReadTimelineEntryTextChunk {
+                                    session_id: sid.clone(),
+                                    seq: entry.seq,
+                                    offset: 0.into(),
+                                    max_bytes: 24576.into()
+                                }
+                            )
+                            .is_err()
+                        );
+                    }
+                }
+            }
+            assert_eq!(tools.len(), 1);
+            assert_eq!(tools[0].tool_name, "propose_plan");
+            if placement == 0 {
+                assert!(seam.is_some());
+                continue;
+            }
+            assert!(!events.contains("fixturecredential") && !events.contains("turn_completed"));
+            let db = Connection::open(h.dir.path().join(".hexagon/v2/db/main.sqlite"))?;
+            for sql in [
+                "SELECT 1 FROM wire_timeline WHERE session=? AND instr(body,'fixturecredential')",
+                "SELECT 1 FROM wire_records WHERE kind='AssistantFullText' AND id LIKE ? || '/%'",
+                "SELECT 1 FROM session_history_docs WHERE session_id=? AND instr(content,'fixturecredential')",
+                "SELECT 1 FROM session_history_fts WHERE rowid IN (SELECT doc_id FROM session_history_docs WHERE session_id=?) AND instr(indexed_text,'fixturecredential')",
+            ] {
+                assert!(!db.prepare(sql)?.exists([sid.as_str()])?);
+            }
+        }
+    }
+    Ok(())
+}

@@ -96,9 +96,7 @@ fn check_answer(text: &str) -> Result<()> {
                 .chars()
                 .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')),
     )?;
-    hex_core::SecretRedactor::new()
-        .inspect_workspace_source(text)
-        .map_err(|_| Error::Rpc(ErrorCode::SecretRedactionBlocked))
+    w3_work::inspect(text)
 }
 
 fn text_key(session: &SessionId, seq: SafeU64) -> String {
@@ -182,6 +180,7 @@ pub(super) fn resolve_assistant_text(db: &Connection, entry: &mut TimelineEntry)
     else {
         return Ok(());
     };
+    check_answer(text)?;
     let (size, hash) = match (*full_text_bytes, full_text_sha256.as_ref()) {
         (None, None) => return Ok(()),
         (Some(size), Some(hash)) => (size.get(), hash),
@@ -655,6 +654,9 @@ pub(super) fn query(db: &Connection, q: Q) -> Result<R> {
             )? {
                 let (body, fold) = row?;
                 let mut entry: TimelineEntry = decode(body)?;
+                if let TimelineEntryKind::AssistantMessage { text, .. } = &entry.kind {
+                    check_answer(text)?;
+                }
                 project_legacy_wizard(&mut entry);
                 if let Some(fold) = fold {
                     decode::<ApprovalFold>(fold)?.project(&mut entry);
@@ -761,6 +763,14 @@ fn inv_v411_sec8_full_answer_boundary_and_corruption_guards() -> Result<()> {
             .exists([text_key(&sid, seq)]);
         assert!(!exists(short)?);
         at_head(&s)?;
+        // Pre-fix databases may contain answers that only passed the source-code guard.
+        let set_short = |text: &str| db.execute(
+            "UPDATE wire_timeline SET body=json_set(body,'$.kind.text',?) WHERE session=? AND seq=?",
+            params![text,sid.as_str(),short.get() as i64]);
+        assert_eq!(set_short("password=fixturecredential")?,1);
+        let loaded = query(db, Q::LoadSession{session_id:sid.clone(),since_seq:None,limit:Some(1)});
+        assert!(matches!(loaded, Err(Error::Rpc(ErrorCode::SecretRedactionBlocked))), "{:?}",loaded.err());
+        assert_eq!(set_short("short")?,1);
         let mut text = "🙂".to_owned();
         text.push_str(&"\t\n".repeat(131064));
         text.push_str("tailkeyword!");

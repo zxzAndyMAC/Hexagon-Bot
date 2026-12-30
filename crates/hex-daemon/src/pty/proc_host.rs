@@ -27,6 +27,9 @@ use std::{
     time::Duration,
 };
 
+mod review;
+pub(crate) use review::ProcessPause;
+
 const RING_CAP: usize = MAX_MANAGED_PROCESS_LOG_RING_BYTES as usize;
 const DEFAULT_STOP_GRACE: Duration = Duration::from_secs(2);
 const INITIAL_READY_WAIT: Duration = Duration::from_millis(150);
@@ -42,6 +45,7 @@ impl ManagedProcSessionGuard {
 
 #[derive(Default)]
 struct HostRegistry {
+    reviews: HashSet<WorkspaceScopeId>,
     next_host_id: u64,
     active_hosts: HashSet<u64>,
     host_sessions: HashMap<u64, HashSet<SessionId>>,
@@ -154,19 +158,7 @@ impl ManagedProcHost {
         let meta = ProcSlotMeta::from_req(&req, cmd_trim, owner_gen, now_ms()?);
         let proc_id = meta.proc_id.clone();
         let slot = Arc::new(ProcSlot::new(meta, RING_CAP));
-        {
-            // Lock order `hosts -> slots` serializes slot installation against final-host sweeps.
-            let _hosts = self.hosts.lock().map_err(|_| Error::Stopped)?;
-            let mut map = self.slots.lock().map_err(|_| Error::Stopped)?;
-            let active = map
-                .values()
-                .filter(|s| s.meta.session_id == req.session_id && s.is_active())
-                .count();
-            if active >= MAX_MANAGED_PROCESSES_PER_SESSION as usize {
-                return Err(Error::Rpc(ErrorCode::QuotaExhausted));
-            }
-            map.insert(proc_id.clone(), Arc::clone(&slot));
-        }
+        self.install_slot(&slot)?;
         if let Err(err) = self.spawn_into_slot(&slot, &req) {
             if let Ok(mut map) = self.slots.lock()
                 && !slot.state.lock().is_ok_and(|s| s.stop_requested)

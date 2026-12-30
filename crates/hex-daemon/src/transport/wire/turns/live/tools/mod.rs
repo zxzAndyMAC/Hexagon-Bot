@@ -2028,6 +2028,9 @@ pub(super) fn dispatch_coding_tool(
             if verdict == Verdict::AutoAllow {
                 return proc_start_with_shadow_taint(&ctx, &call.call_id, &parsed);
             }
+            let Ok(target) = proc_approval_target(&parsed, ctx.secret) else {
+                return Ok(blocked("Process arguments cannot be safely reviewed"));
+            };
             let requires_host_approval_receipt = requires_host_receipt(verdict, risk);
             let g_input = guardian::GuardianInput {
                 session_id: &ctx.active.session_id,
@@ -2055,7 +2058,7 @@ pub(super) fn dispatch_coding_tool(
                     generation: Some(&ctx.root.generation),
                     call_id: &call.call_id,
                     tool_name: TOOL_PROC_START,
-                    target: &parsed.command,
+                    target: &target,
                     tier,
                     requires_host_approval_receipt,
                     high_severity: requires_host_approval_receipt
@@ -2145,6 +2148,35 @@ fn run_shell_with_shadow_taint(
         return Ok(blocked("Command denied by workspace privacy policy"));
     }
     Ok(execute_run_shell(ctx, call_id, parsed))
+}
+
+// Both admission and settlement must digest the complete, displayable request.
+pub(in crate::transport::wire::turns) fn proc_approval_target(
+    parsed: &proc_tools::ProcStartArgs,
+    secret: &[u8],
+) -> Result<String> {
+    let target = serde_json::json!({
+        "command": parsed.command,
+        "cwd_rel": parsed.cwd_rel,
+        "ready_pattern": parsed.ready_pattern,
+        "port_hint": parsed.port_hint,
+    })
+    .to_string();
+    valid(target.len() <= 512 && parsed.port_hint != Some(0))?;
+    let scanner = redactor_with_canary(secret);
+    for text in [
+        Some(parsed.command.as_str()),
+        parsed.cwd_rel.as_deref(),
+        parsed.ready_pattern.as_deref(),
+        Some(&target),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        clean_display_label(text, 512)?;
+        scanner.inspect(text).map_err(|_| Error::Denied)?;
+    }
+    Ok(target)
 }
 
 fn proc_start_with_shadow_taint(

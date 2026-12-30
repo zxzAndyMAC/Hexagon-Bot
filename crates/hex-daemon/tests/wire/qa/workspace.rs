@@ -567,6 +567,20 @@ fn qa_git_discovery_error_cannot_choose_one_skill_copy() -> Test {
         query_frame(&d, filtered.clone())?,
     ];
     let during = d.client()?.call(bind.clone())?.err();
+    d.stop()?;
+    // A cold cache and one hydrated checkout must both retain the unresolved sibling.
+    let d = desktop(h.path())?;
+    refused(&d, filtered.clone(), ErrorCode::ValidationFailed)?;
+    assert_eq!(
+        d.client()?.call(bind.clone())?,
+        Err(ErrorCode::ValidationFailed)
+    );
+    assert_eq!(pick(&d, &main)?.scope_id(), Some(scope));
+    refused(&d, filtered.clone(), ErrorCode::ValidationFailed)?;
+    assert_eq!(
+        d.client()?.call(bind.clone())?,
+        Err(ErrorCode::ValidationFailed)
+    );
     fs::write(&meta, original)?;
     let read = |r| -> Test<Option<ErrorCode>> {
         Ok(match r {

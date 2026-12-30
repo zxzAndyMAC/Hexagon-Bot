@@ -1767,7 +1767,10 @@ struct TurnShadowBoundary {
     cancel: TurnCancel,
     in_flight: DirectEffects,
     // Some(post) holds the last sealed segment throughout the human write window.
-    paused_for_human: Option<crate::scm::ShadowPostTurnCapture>,
+    paused_for_human: Option<(
+        crate::scm::ShadowPostTurnCapture,
+        Option<crate::pty::proc_host::ProcessPause>,
+    )>,
     waiters: std::collections::HashSet<ToolApprovalId>,
     write_guard: WorktreeWriteGuard,
     store: crate::scm::ShadowCheckpointStore,
@@ -1927,7 +1930,18 @@ impl TurnShadowBoundary {
                 .map_err(|_| Error::Stopped)?
                 .is_empty()
         {
-            self.paused_for_human = Some(self.seal_segment(self.lane.active.turn_id.as_str())?);
+            let pause = if let Some(scope) = &self.workspace_scope_id {
+                let Some(pause) =
+                    crate::pty::proc_host::ManagedProcHost::global().pause_workspace(scope)?
+                else {
+                    return Ok(false);
+                };
+                Some(pause)
+            } else {
+                None
+            };
+            self.paused_for_human =
+                Some((self.seal_segment(self.lane.active.turn_id.as_str())?, pause));
         }
         Ok(self.paused_for_human.is_some())
     }
@@ -1999,7 +2013,7 @@ impl TurnShadowBoundary {
     }
 
     fn capture_post(&self, turn_id: &str) -> Result<crate::scm::ShadowPostTurnCapture> {
-        if let Some(post) = &self.paused_for_human {
+        if let Some((post, _)) = &self.paused_for_human {
             return Ok(post.clone());
         }
         let post = self.seal_segment(turn_id)?;

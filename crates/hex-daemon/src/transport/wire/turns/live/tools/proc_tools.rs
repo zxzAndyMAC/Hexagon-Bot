@@ -318,11 +318,13 @@ fn emit_proc_receipt(ctx: &ToolExecCtx<'_>, call_id: &str, op: &str, target: &st
         affected_target: Some(bounded),
         payload: None,
     };
+    // Persist the launch (not process completion) before cancellation can skip terminal projection.
+    let launch = (ok && op == TOOL_PROC_START).then(String::new);
     let active = ctx.active.clone();
     let _ = ctx
         .rt
         .store
         .db
-        .write(move |db| active.publish_tool(db, receipt, None));
+        .write(move |db| active.publish_tool(db, receipt, launch));
     ctx.rt.changes.notify();
 }

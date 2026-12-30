@@ -628,3 +628,98 @@ fn inv_v411_sec8_fork_search_export_and_delete_use_complete_answer() -> Test {
     }
     d.stop()
 }
+
+#[test]
+fn sec9_human_draft_is_searchable_exportable_and_retryable_with_attachment() -> Test {
+    let h = home()?;
+    let server = TcpListener::bind("127.0.0.1:0")?;
+    let routes = vec![live::direct(&server)?];
+    let d = live::boot(h.path(), json!(routes))?;
+    let mut c = d.client()?;
+    let sid = live::configure(&mut c, &routes)?;
+    let mut stream = d.client()?;
+    stream.sub("human", timeline(&sid), None)?;
+    let prompt = "Continue the previous turn with these ask_question answers.\n{\"wizard_id\":\"demo\",\"state\":\"draft\",\"note\":\"review\"}";
+    let token = stage(
+        &mut c,
+        &sid,
+        "document",
+        "text/plain",
+        b"unique-note",
+        "dW5pcXVlLW5vdGU=",
+    )?;
+    let mut cmd = attached(&sid, token);
+    if let C::SendMessage { text, .. } = &mut cmd {
+        *text = prompt.into();
+    }
+    c.cmd(cmd)?;
+    let (io, body) = live::accept_body(&server)?;
+    assert!(body.contains("unique-note") && body.contains("review"));
+    drop(io);
+    let failed = stream.turn("human", 1)?;
+    assert!(matches!(
+        failed.last(),
+        Some(StreamDeltaEvent::TurnFailed { .. })
+    ));
+    let entry = c.load(&sid)?.entries.remove(0);
+    assert!(
+        matches!(entry.kind,TimelineEntryKind::UserMessage{text,attachments,..} if text==prompt && attachments.len()==1)
+    );
+    let R::HistorySearchResults { hits, .. } = c.query(Q::SearchHistory {
+        query: "review".into(),
+        session_id: Some(sid.clone()),
+        workspace_scope_id: None,
+        include_archived: false,
+        limit: None,
+        offset: None,
+    })?
+    else {
+        return Err("search".into());
+    };
+    assert!(hits.iter().any(|hit| hit.seq == entry.seq));
+    let R::SessionMarkdownChunk { markdown_chunk, .. } = c.query(Q::ExportSessionMarkdown {
+        session_id: sid.clone(),
+        include_tool_summaries: false,
+        offset: None,
+        max_bytes: Some(24576.into()),
+    })?
+    else {
+        return Err("export".into());
+    };
+    assert!(markdown_chunk.contains("review") && markdown_chunk.contains("wizard"));
+    c.cmd(C::RetryLastTurn {
+        command_id: uuid::Uuid::now_v7().to_string().into(),
+        session_id: sid.clone(),
+    })?;
+    let (mut io, body) = live::accept_body(&server)?;
+    assert!(body.contains("unique-note") && body.contains("review"));
+    live::headers(&mut io)?;
+    live::delta(&mut io, json!({"content":"received"}))?;
+    live::done(&mut io)?;
+    assert!(matches!(
+        stream.turn("human", failed.len() as u64 + 1)?.last(),
+        Some(StreamDeltaEvent::TurnCompleted { .. })
+    ));
+    d.stop()?;
+    // Version 2 omitted messages matching the loose legacy predicate.
+    let db = rusqlite::Connection::open(h.path().join(".hexagon/v2/db/main.sqlite"))?;
+    db.execute_batch(
+        "UPDATE history_search_meta SET schema_version=2;
+        DELETE FROM session_history_fts; DELETE FROM session_history_docs;",
+    )?;
+    drop(db);
+    let d = Daemon::launch(h.path(), false)?;
+    let R::HistorySearchResults { hits, .. } = d.client()?.query(Q::SearchHistory {
+        query: "review".into(),
+        session_id: Some(sid),
+        workspace_scope_id: None,
+        include_archived: false,
+        limit: None,
+        offset: None,
+    })?
+    else {
+        return Err("restored search".into());
+    };
+    assert!(hits.iter().any(|hit| hit.seq == entry.seq));
+    d.stop()
+}

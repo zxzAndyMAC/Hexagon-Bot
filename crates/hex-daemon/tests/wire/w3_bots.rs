@@ -1177,9 +1177,26 @@ fn connector_avatar_survives_gc_until_last_disconnect() -> Test {
         )?,
         2
     );
+    db.execute(
+        "UPDATE wire_records SET body=json_set(body,'$.view.account_display','@sk-li')
+        WHERE kind='Connector' AND id=(SELECT min(id) FROM wire_records WHERE kind='Connector')",
+        [],
+    )?;
     drop(db);
     let d = w3_services::VaultHost::start(h.path())?;
     let mut p = d.client()?;
+    let views = connectors(&mut p)?;
+    assert_eq!(
+        views.iter().filter(|v| v.account_display.is_none()).count(),
+        1
+    );
+    assert_eq!(
+        views
+            .iter()
+            .filter(|v| v.account_display.as_deref() == Some("@alice"))
+            .count(),
+        1
+    );
     let read = |size: u32| Q::ReadAvatar {
         avatar_hash: hash.clone(),
         offset: SafeU64::ZERO,

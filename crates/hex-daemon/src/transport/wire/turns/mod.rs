@@ -830,6 +830,9 @@ impl ScopeTurnActivity {
 
 pub(super) fn scope_activity(db: &Connection, sc: &WorkspaceScopeId) -> Result<ScopeTurnActivity> {
     use ScopeTurnActivity::*;
+    if crate::pty::proc_host::ManagedProcHost::global().workspace_busy(sc)? {
+        return Ok(ActivelyMutating);
+    }
     // Never infer a safe pause from the absence of a wire record or from an old ticket.
     let barrier = "SELECT EXISTS(SELECT 1 FROM sessions s WHERE s.workspace_scope_id=?1 AND (
         EXISTS(SELECT 1 FROM cleanup_barriers WHERE session_id=s.id)

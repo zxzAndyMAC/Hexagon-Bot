@@ -784,3 +784,129 @@ fn inv_v411_sec10_review_payload_matrix() -> Test {
     assert!(buffer("x").is_some());
     Ok(())
 }
+
+#[tokio::test]
+async fn sec8_bridge_accepts_public_certificate_and_split_words() -> Test {
+    use hex_protocol::*;
+    async fn exchange(q: QueryRequest, result: QueryResponse) -> Test<QueryResponse> {
+        let m = mock()?;
+        let (client, server) = tokio::join!(crate::bridge::query(&m.peer, q), async {
+            let mut io = m.accept(true).await?;
+            let ClientFrame::Query { request_id, .. } = read(&mut io).await? else {
+                return Err("missing request".into());
+            };
+            send(&mut io, &ServerFrame::QueryResult { request_id, result }).await?;
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(io)
+        });
+        let _connection = server?;
+        client.map_err(|e| format!("{e:?}").into())
+    }
+    let mut s = summary(WorkspaceScope::Unbound);
+    let sid: SessionId = uuid::Uuid::now_v7().to_string().into();
+    s.session_id = sid.clone();
+    let title = "-----BEGIN CERTIFICATE-----\nlet api_key: String;";
+    let entry = TimelineEntry {
+        seq: 1.into(),
+        session_id: sid.clone(),
+        timestamp_ms: 1.into(),
+        kind: TimelineEntryKind::AssistantMessage {
+            bot_id: "b".into(),
+            turn_id: "t".into(),
+            attempt_epoch: 1.into(),
+            backend_id: "a".into(),
+            model_id: "m".into(),
+            text: title.into(),
+            reasoning_summary: None,
+            tool_receipts: vec![],
+            routing_rationale: None,
+            full_text_bytes: None,
+            full_text_sha256: None,
+        },
+    };
+    let snapshot = Box::new(CanonicalSessionSnapshot {
+        summary: s,
+        from_seq: 0.into(),
+        head_seq: 1.into(),
+        truncated: false,
+        entries: vec![entry.clone()],
+        active_turns: vec![],
+        active_cua: None,
+        context_usage: None,
+        proposed_plans: vec![],
+    });
+    let loaded = exchange(
+        QueryRequest::LoadSession {
+            session_id: sid.clone(),
+            since_seq: None,
+            limit: None,
+        },
+        QueryResponse::SessionLoaded { snapshot },
+    )
+    .await?;
+    assert!(
+        matches!(loaded, QueryResponse::SessionLoaded{snapshot} if snapshot.entries == [entry])
+    );
+    let body = format!(
+        "{title}{}task-list🙂{}",
+        "a".repeat(20000),
+        "b".repeat(18000)
+    );
+    let seam = body.find("sk-list").ok_or("seam")?;
+    let mut assembled = String::new();
+    for (from, end) in [(0, seam), (seam, body.len())] {
+        let last = end == body.len();
+        let offset = SafeU64::from_u32(from as u32);
+        let request = QueryRequest::ReadTimelineEntryTextChunk {
+            session_id: sid.clone(),
+            seq: 1.into(),
+            offset,
+            max_bytes: 24576.into(),
+        };
+        let response = QueryResponse::TimelineEntryTextChunk {
+            session_id: sid.clone(),
+            seq: 1.into(),
+            offset,
+            total_bytes: (body.len() as u32).into(),
+            content_sha256: "a".repeat(64).into(),
+            text_chunk: body[from..end].into(),
+            done: last,
+            next_offset: (!last).then(|| (end as u32).into()),
+        };
+        let QueryResponse::TimelineEntryTextChunk { text_chunk, .. } =
+            exchange(request, response).await?
+        else {
+            return Err("chunk".into());
+        };
+        assembled.push_str(&text_chunk);
+    }
+    assert_eq!(assembled, body);
+    for blocked in [
+        "-----BEGIN PRIVATE KEY-----",
+        "-----BEGIN RSA PRIVATE KEY-----",
+        "sk-live-1234567890",
+        "AKIAx",
+        "ghp_test1234",
+        "sk-1234",
+        "sk-list sk-list",
+    ] {
+        let max = 24576.into();
+        let request = QueryRequest::ReadTimelineEntryTextChunk {
+            session_id: sid.clone(),
+            seq: 1.into(),
+            offset: 5.into(),
+            max_bytes: max,
+        };
+        let response = QueryResponse::TimelineEntryTextChunk {
+            session_id: sid.clone(),
+            seq: 1.into(),
+            offset: 5.into(),
+            total_bytes: (5 + blocked.len() as u32).into(),
+            content_sha256: "a".repeat(64).into(),
+            text_chunk: blocked.into(),
+            done: true,
+            next_offset: None,
+        };
+        assert!(!crate::pair::query(&request, &response));
+    }
+    Ok(())
+}

@@ -116,9 +116,7 @@ fn guard_visible(redactor: &core::SecretRedactor, secret: &[u8], text: &str) -> 
                 .chars()
                 .any(|c| c.is_control() && !matches!(c, '\n' | '\t' | '\r')),
     )?;
-    redactor
-        .inspect_workspace_source(text)
-        .map_err(|_| Error::Denied)?;
+    redactor.inspect(text).map_err(|_| Error::Denied)?;
     guard_secret_bytes(secret, text)
 }
 
@@ -899,6 +897,42 @@ mod visible_output_tests {
     };
 
     #[test]
+    fn sec8_source_and_assistant_assignment_boundaries_are_distinct() -> Result<()> {
+        let scanner = core::SecretRedactor::new();
+        for (key, left, right) in [
+            ("token", "<html><script>const token = ", "'abc12345';"),
+            (
+                "session",
+                "const cfg = { session: ",
+                "'local-demo', mode: 'preview' };",
+            ),
+            ("passwd", "g5_sh_passwd=", "err,"),
+        ] {
+            let body = format!("{left}{right}");
+            assert!(scanner.inspect_workspace_source(&body).is_ok());
+            assert_eq!(
+                scanner.inspect(&body),
+                Err(core::SecretFinding::CredentialAssignment(key))
+            );
+            let mut visible = String::new();
+            append_visible(&mut visible, left, &scanner, &[])?;
+            assert!(append_visible(&mut visible, right, &scanner, &[]).is_err());
+            assert!(visible.is_empty());
+            assert!(guard_visible(&scanner, &[], &body).is_err());
+        }
+        for code in [
+            "let token: String; let session: String;",
+            "-----BEGIN CERTIFICATE-----",
+            "g5_sh_passwd",
+            "g5_sh_passwd_path=err,",
+            "<html><script>const label = 'abc12345'; const cfg = { profile: 'local-demo', mode: 'preview' };</script>",
+        ] {
+            guard_visible(&scanner, &[], code)?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn r5_visible_output_checks_every_boundary_and_empties_on_rejection() -> Result<()> {
         let mut redactor = core::SecretRedactor::new();
         redactor.register_canary("offline-canary");
@@ -915,6 +949,7 @@ mod visible_output_tests {
         });
         let result = runner.run(&(0..32usize, 0..32usize, 0..64usize), |(a, b, leading)| {
             for marker in [
+                "password=fixturecredential",
                 "offline-host-marker",
                 "offline-canary",
                 "AKIAIOSFODNN7EXAMPLE",

@@ -8,8 +8,8 @@ use hex_core::{
 use rusqlite::{OptionalExtension, params};
 use std::{collections::HashMap, time::Instant};
 
-// Reindex old synthetic prompts and previously prefix-only assistant documents.
-const SCHEMA_VERSION: i64 = 2;
+// Restore genuine prompts omitted by the v2 continuation heuristic.
+const SCHEMA_VERSION: i64 = 3;
 const MAX_SEARCH_PAGE_BYTES: usize = 45 * 1024;
 
 pub(super) fn init(db: &Connection) -> Result<()> {
@@ -67,7 +67,11 @@ fn backfill(db: &Connection) -> Result<()> {
         upsert_title(db, session)?;
         let rows = stmt.query_map([session.session_id.as_str()], |r| r.get::<_, String>(0))?;
         for row in rows {
-            let entry = sessions::history_entry(db, &session.session_id, row?)?;
+            let entry = match sessions::history_entry(db, &session.session_id, row?) {
+                // A legacy answer rejected by the current guard is never searchable.
+                Err(Error::Rpc(ErrorCode::SecretRedactionBlocked)) => continue,
+                result => result?,
+            };
             index_entry(db, session, &entry)?;
         }
     }
