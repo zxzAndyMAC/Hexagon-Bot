@@ -103,6 +103,31 @@ const WORKSPACE_ACTION_FAILED_RE = /workspace\s+action\s+denied\s+or\s+failed/i
 const GROUP_DISPATCH_TO_RE = /^group\s+dispatch\s+to\s+(.+?)\.?$/i
 const FYI_NOTICE_RE = /^\[FYI\]\s*(?:\[([^\]]+)\]\s*)?(.+)$/is
 const RAW_UUID_PREFIX_RE = /^(?:[0-9a-f]{6,}(?:-[0-9a-f]{2,})+|[0-9a-f]{6,}-(?:\.{2,3}|…))$/i
+const DAEMON_RESTART_NOTICE_RE = /^interrupted\s+during\s+daemon\s+restart\.?$/i
+const HUMAN_REVIEW_SEALED_RE =
+  /^human\s+review\s+sealed\s+the\s+unknown\s+write\.\s*continue\s+with\s+fresh\s+input\.?$/i
+const HUMAN_REVIEW_CANCELLED_RE =
+  /^human\s+review\s+cancelled\s+the\s+turn\.\s*the\s+write\s+outcome\s+remains\s+unknown\.?$/i
+const WORKSPACE_METADATA_REVIEW_RE =
+  /^review\s+workspace\s+metadata\s+before\s+continuing\s*\((integrity\s+scan\s+incomplete|unexpected\s+file\s+changes)\)\.?(?:\s*check\s+\.hexagon\b.*)?$/i
+const PLAN_STEP_VERSION_RE = /^plan\s+(.+?)\s+step\s+(.+?)\s*->\s*v(\d+)\.?$/i
+const HANDOFF_CAPSULE_CARRIED_RE = /^handoff\s+capsule\s+carried\s+forward\s*:\s*(.+)$/is
+const UNVERIFIED_NATIVE_ACTION_RE =
+  /^(?:unverified\s+native\s+action|offline\s+demo\s*·\s*simulated\s+unresolved\s+effect)\.?$/i
+const GROUP_LOOP_STOPPED_RE = /^group\s+loop\s+detected\.\s*automatic\s+handoff\s+stopped\.?$/i
+const GROUP_HANDOFF_UNAVAILABLE_RE = /^group\s+handoff\s+unavailable\.?$/i
+const SPEND_LIMIT_STOPPED_RE =
+  /^the\s+spend\s+limit\s+or\s+an\s+unknown\s+price\s+stopped\s+this\s+request\.?$/i
+const SPEND_LIMIT_APPROACHING_RE = /^approaching\s+the\s+daily\s+spend\s+limit\.?$/i
+const NATIVE_ENGINE_BLOCKED_RE =
+  /this\s+native\s+engine\s+cannot\s+run(?:\s+with\s+the\s+current\s+local\s+login\s+or\s+permissions)?\.?/i
+const SIGN_IN_ENGINE_AGAIN_RE = /^sign\s+in\s+to\s+the\s+engine\s+again\s+to\s+continue\.?$/i
+const BIND_WORKSPACE_REQUIRED_RE = /bind\s+a\s+workspace\s+to\s+use\s+this\s+operation\.?/i
+const ENGINE_TEMP_UNAVAILABLE_RE =
+  /^the\s+engine\s+is\s+temporarily\s+unavailable\.(?:\s*try\s+again\s+or\s+switch\s+engines\.?)?$/i
+const ENGINE_NO_QUOTA_RE = /^this\s+engine\s+has\s+no\s+remaining\s+quota\.?$/i
+const MEMORY_ROLLBACK_CONFLICT_RE =
+  /^memory\s+rollback\s+conflicts\s+for\s+turn\s+([^\s:]+)\s*:\s*preserved\s*\[([\s\S]*)\]\.?$/i
 const NATIVE_WORKSPACE_EDIT_RE = /^native\s+workspace\s+edit(?:\s*[:：\-—]\s*(.*))?$/i
 const NATIVE_WORKSPACE_COMMAND_RE = /^native\s+workspace\s+command(?:\s*[:：\-—]\s*(.*))?$/i
 const REUSED_SESSION_GRANT_RE = /^reused\s+approved\s+session\s+grant(?:\s*[:：\-—]\s*(.*))?$/i
@@ -160,13 +185,58 @@ function localizePatrolFragment(raw: string): string {
   }
 }
 
-/** Localizes non-error system notices (e.g. `"Group dispatch to <name>"`, `"[FYI] ..."` patrol notices) across all 7 locales. */
+function localizeNoticeFragment(raw: string): string {
+  const trimmed = raw.trim()
+  if (!trimmed) return trimmed
+  const patrol = localizePatrolFragment(trimmed)
+  if (patrol !== trimmed) return patrol
+  const daemon = localizeDaemonPromptText(trimmed)
+  if (daemon !== trimmed) return daemon
+  const recovery = localizeRecoverySummary(trimmed)
+  if (recovery !== trimmed) return recovery
+  return trimmed
+}
+
+/** Localizes non-error system notices (e.g. `"Group dispatch to <name>"`, `"[FYI] ..."`, restart/review/plan/patrol/inbox notices) across all 7 locales. */
 export function localizeSystemNoticeMessage(
   rawMessage: string,
   resolveBotName?: (botId: string) => string | undefined,
 ): string {
   const trimmed = rawMessage.trim()
   if (!trimmed) return rawMessage
+
+  if (DAEMON_RESTART_NOTICE_RE.test(trimmed)) {
+    return i18n.t('chat.systemNoticeDaemonRestart')
+  }
+  if (HUMAN_REVIEW_SEALED_RE.test(trimmed)) {
+    return i18n.t('chat.systemNoticeHumanReviewSealed')
+  }
+  if (HUMAN_REVIEW_CANCELLED_RE.test(trimmed)) {
+    return i18n.t('chat.systemNoticeHumanReviewCancelled')
+  }
+  const metaMatch = WORKSPACE_METADATA_REVIEW_RE.exec(trimmed)
+  if (metaMatch) {
+    const isIncomplete = /^integrity\s+scan\s+incomplete$/i.test(metaMatch[1].trim())
+    return i18n.t(
+      isIncomplete
+        ? 'chat.systemNoticeMetadataReviewIncomplete'
+        : 'chat.systemNoticeMetadataReviewUnexpected',
+    )
+  }
+  const planMatch = PLAN_STEP_VERSION_RE.exec(trimmed)
+  if (planMatch) {
+    return i18n.t('chat.systemNoticePlanStepVersion', {
+      planId: planMatch[1].trim(),
+      stepId: planMatch[2].trim(),
+      version: planMatch[3].trim(),
+    })
+  }
+  const handoffMatch = HANDOFF_CAPSULE_CARRIED_RE.exec(trimmed)
+  if (handoffMatch) {
+    return i18n.t('chat.systemNoticeHandoffCarriedForward', {
+      summary: handoffMatch[1].trim(),
+    })
+  }
 
   const dispatchMatch = GROUP_DISPATCH_TO_RE.exec(trimmed)
   if (dispatchMatch) {
@@ -195,8 +265,57 @@ export function localizeSystemNoticeMessage(
     return botLabel ? `${prefix} · ${botLabel} · ${localizedBody}` : `${prefix} · ${localizedBody}`
   }
 
-  const patrolMapped = localizePatrolFragment(trimmed)
-  return patrolMapped !== trimmed ? patrolMapped : rawMessage
+  const emDashIdx = trimmed.indexOf(' — ')
+  if (emDashIdx > 0) {
+    const leftRaw = trimmed.slice(0, emDashIdx).trim()
+    const rightRaw = trimmed.slice(emDashIdx + 3).trim()
+    const leftLoc = localizeNoticeFragment(leftRaw)
+    let rightLoc = localizeNoticeFragment(rightRaw)
+    if (rightLoc === rightRaw && rightRaw.includes(',')) {
+      const parts = rightRaw.split(/\s*,\s*/)
+      const mapped = parts.map((p) => localizeNoticeFragment(p))
+      if (mapped.some((m, idx) => m !== parts[idx])) {
+        rightLoc = mapped.join(', ')
+      }
+    }
+    if (leftLoc !== leftRaw || rightLoc !== rightRaw) {
+      return `${leftLoc} — ${rightLoc}`
+    }
+  }
+
+  const fragmentMapped = localizeNoticeFragment(trimmed)
+  return fragmentMapped !== trimmed ? fragmentMapped : rawMessage
+}
+
+function matchHistoricalStructuredNoticeMessage(raw: string): string | null {
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  if (UNVERIFIED_NATIVE_ACTION_RE.test(trimmed)) {
+    return i18n.t('errors.unknownSideEffect')
+  }
+  if (GROUP_LOOP_STOPPED_RE.test(trimmed)) {
+    return i18n.t('chat.systemNoticeGroupLoopStopped')
+  }
+  if (GROUP_HANDOFF_UNAVAILABLE_RE.test(trimmed)) {
+    return i18n.t('chat.systemNoticeGroupHandoffUnavailable')
+  }
+  if (SPEND_LIMIT_STOPPED_RE.test(trimmed)) {
+    return i18n.t('chat.systemNoticeSpendLimitStopped')
+  }
+  if (SPEND_LIMIT_APPROACHING_RE.test(trimmed)) {
+    return i18n.t('quota.localSpendWarnDesc')
+  }
+  if (ENGINE_NO_QUOTA_RE.test(trimmed)) {
+    return i18n.t('errors.quotaExhausted')
+  }
+  const rollbackMatch = MEMORY_ROLLBACK_CONFLICT_RE.exec(trimmed)
+  if (rollbackMatch) {
+    return i18n.t('chat.systemNoticeMemoryRollbackConflict', {
+      turnId: rollbackMatch[1].trim(),
+      details: rollbackMatch[2].trim(),
+    })
+  }
+  return null
 }
 
 const COMPOSE_VALIDATION_MESSAGE_KEYS: Readonly<Record<string, string>> = {
@@ -840,10 +959,16 @@ export function parseStructuredChatError(input: {
     }
   }
 
-  const blockedMatch = /backend_blocked(?::([^\s:,;]+))?/i.exec(combined)
-  if (action?.kind === 'open_permissions_settings' || code === 'backend_blocked' || blockedMatch) {
+  const blockedMatch = /(?:backend_blocked|native_blocked)(?::([^\s:,;]+))?/i.exec(combined)
+  if (
+    action?.kind === 'open_permissions_settings' ||
+    code === 'backend_blocked' ||
+    blockedMatch ||
+    NATIVE_ENGINE_BLOCKED_RE.test(combined)
+  ) {
     const engine = lookupEngineLabel(blockedMatch?.[1], input.backends)
-    const preferPermissions = action?.kind === 'open_permissions_settings'
+    const preferPermissions =
+      action?.kind === 'open_permissions_settings' || NATIVE_ENGINE_BLOCKED_RE.test(combined)
     const permAction: StructuredErrorAction = {
       kind: 'open_permissions_settings',
       label: i18n.t('chat.structuredErrors.actionOpenPermissions'),
@@ -864,7 +989,12 @@ export function parseStructuredChatError(input: {
   }
 
   const unauthMatch = /cli_unauthenticated(?::([^\s:,;]+))?/i.exec(combined)
-  if (action?.kind === 'reauthenticate' || code === 'auth_expired' || unauthMatch) {
+  if (
+    action?.kind === 'reauthenticate' ||
+    code === 'auth_expired' ||
+    unauthMatch ||
+    SIGN_IN_ENGINE_AGAIN_RE.test(message)
+  ) {
     const engineId =
       action?.kind === 'reauthenticate' ? action.backend_id : unauthMatch?.[1]
     const engine = lookupEngineLabel(engineId, input.backends)
@@ -883,7 +1013,12 @@ export function parseStructuredChatError(input: {
   }
 
   const wsMatch = /workspace_required(?::([^\s:,;]+))?/i.exec(combined)
-  if (action?.kind === 'bind_workspace' || code === 'unbound_workspace_memory_denied' || wsMatch) {
+  if (
+    action?.kind === 'bind_workspace' ||
+    code === 'unbound_workspace_memory_denied' ||
+    wsMatch ||
+    BIND_WORKSPACE_REQUIRED_RE.test(combined)
+  ) {
     return {
       category: 'workspace_required',
       title: i18n.t('chat.structuredErrors.workspaceRequiredTitle'),
@@ -937,7 +1072,8 @@ export function parseStructuredChatError(input: {
     action?.kind === 'switch_backend' ||
     code === 'backend_unavailable' ||
     transientMatch ||
-    /^BackendUnavailable$/i.test(message)
+    /^BackendUnavailable$/i.test(message) ||
+    ENGINE_TEMP_UNAVAILABLE_RE.test(message)
   ) {
     const model = lookupModelLabel(
       input.model ?? transientMatch?.[2],
@@ -1140,8 +1276,12 @@ export function parseStructuredChatError(input: {
     }
   }
 
+  const historicalLocalized =
+    matchHistoricalStructuredNoticeMessage(sanitizedMessage) ??
+    (!sanitizedMessage ? matchHistoricalStructuredNoticeMessage(sanitizedDetails) : null)
   const normalizedMsg =
-    sanitizedMessage && !BARE_ENUM_RE.test(sanitizedMessage) && !TURN_NOT_COMPLETED_RE.test(sanitizedMessage)
+    historicalLocalized ??
+    (sanitizedMessage && !BARE_ENUM_RE.test(sanitizedMessage) && !TURN_NOT_COMPLETED_RE.test(sanitizedMessage)
       ? sanitizedMessage
       : formatProtocolErrorMessage({
           code: (code as ErrorCode) ?? 'internal',
@@ -1149,7 +1289,7 @@ export function parseStructuredChatError(input: {
           details: details || null,
           retryable: false,
           recovery_action: action ?? { kind: 'none' },
-        })
+        }))
 
   let primaryAction: StructuredErrorAction | null = null
   if (action?.kind === 'inspect_unknown_side_effect') {
@@ -1233,26 +1373,38 @@ export function formatProtocolErrorMessage(error: ProtocolError): string {
     return i18n.t('errors.keychainUnavailable')
   }
 
-  if (/backend_blocked(?::[^\s:,;]+)?/i.test(raw) || error.recovery_action?.kind === 'open_permissions_settings') {
-    const m = /backend_blocked(?::([^\s:,;]+))?/i.exec(raw)
+  if (
+    /(?:backend_blocked|native_blocked)(?::[^\s:,;]+)?/i.test(raw) ||
+    NATIVE_ENGINE_BLOCKED_RE.test(raw) ||
+    error.recovery_action?.kind === 'open_permissions_settings'
+  ) {
+    const m = /(?:backend_blocked|native_blocked)(?::([^\s:,;]+))?/i.exec(raw)
     return i18n.t('chat.structuredErrors.backendBlockedTitle', {
       engine: lookupEngineLabel(m?.[1]),
     })
   }
-  if (/cli_unauthenticated/i.test(raw)) {
+  if (/cli_unauthenticated/i.test(raw) || SIGN_IN_ENGINE_AGAIN_RE.test(msgPart)) {
     const m = /cli_unauthenticated(?::([^\s:,;]+))?/i.exec(raw)
     return i18n.t('chat.structuredErrors.unauthTitle', {
       engine: lookupEngineLabel(m?.[1]),
     })
   }
-  if (/workspace_required/i.test(raw) || error.recovery_action?.kind === 'bind_workspace') {
+  if (
+    /workspace_required/i.test(raw) ||
+    BIND_WORKSPACE_REQUIRED_RE.test(raw) ||
+    error.recovery_action?.kind === 'bind_workspace'
+  ) {
     return i18n.t('chat.structuredErrors.workspaceRequiredTitle')
   }
-  if (/backend_transient/i.test(raw)) {
+  if (/backend_transient/i.test(raw) || ENGINE_TEMP_UNAVAILABLE_RE.test(msgPart)) {
     const m = /backend_transient(?::([^\s:,;]+))?(?::([^\s:,;]+))?/i.exec(raw)
     return i18n.t('chat.structuredErrors.transientTitle', {
       model: lookupModelLabel(m?.[2], m?.[1]),
     })
+  }
+  const historicalToast = matchHistoricalStructuredNoticeMessage(msgPart)
+  if (historicalToast) {
+    return historicalToast
   }
 
   if (STALE_ATTEMPT_EPOCH_RE.test(raw)) {

@@ -134,7 +134,8 @@
     "cmdSearchHistory": "全局跨会话搜索",
     "cmdExportMarkdown": "导出当前会话为 Markdown",
     "cmdWorkspaceSets": "多仓工作区集合",
-    "cmdGroupCoordinator": "群聊总控模式（主控调度）"
+    "cmdGroupCoordinator": "群聊总控模式（主控调度）",
+    "cmdRotateContextEpoch": "开新会话（切新分段 / 轮换会话）"
   },
   "chat": {
     "greetingTitle": "随时开始，今天想推进什么？",
@@ -313,7 +314,18 @@
     "split2x2": "四宫格（2×2）",
     "outsideWorkspacePathBadge": "工作区外路径",
     "systemNoticeGroupDispatch": "已分派给 {{name}}",
-    "systemNoticeFyiPrefix": "提示"
+    "systemNoticeFyiPrefix": "提示",
+    "systemNoticeDaemonRestart": "本地服务重启过程中已中断。",
+    "systemNoticeHumanReviewSealed": "人工复核已确认该未核验写入，请继续输入新指令。",
+    "systemNoticeHumanReviewCancelled": "人工复核已取消本轮执行，该写入结果仍未知。",
+    "systemNoticeMetadataReviewIncomplete": "继续前请先核查工作区元数据（完整性扫描未完成）。请检查 .hexagon 与 MCP 配置，并确认技能与钩子审批状态。",
+    "systemNoticeMetadataReviewUnexpected": "继续前请先核查工作区元数据（检测到意外文件变更）。请检查 .hexagon 与 MCP 配置，并确认技能与钩子审批状态。",
+    "systemNoticePlanStepVersion": "计划 {{planId}} 步骤 {{stepId}} 已更新至 v{{version}}",
+    "systemNoticeHandoffCarriedForward": "已延续交接摘要：{{summary}}",
+    "systemNoticeGroupLoopStopped": "检测到群聊循环，已停止自动转交。",
+    "systemNoticeGroupHandoffUnavailable": "群聊转交当前不可用。",
+    "systemNoticeSpendLimitStopped": "消费上限或未知定价已中止本次请求。",
+    "systemNoticeMemoryRollbackConflict": "轮次 {{turnId}} 存在记忆回滚冲突：已保留 [{{details}}]"
   },
   "bots": {
     "composePlaceholder": "用一句话描述想要的 Bot 或协作群组…",

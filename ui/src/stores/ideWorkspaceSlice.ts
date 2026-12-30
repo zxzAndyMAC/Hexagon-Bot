@@ -640,7 +640,7 @@ export function createIdeWorkspaceSlice<T extends IdeWorkspaceSliceHost>(
             s.ideJumpColTarget && isVirtualPath(s.ideJumpColTarget.path) ? s.ideJumpColTarget : null,
         } as Partial<T>
 
-        // Preserve tabs seeded synchronously alongside initial activeSessionId assignment.
+        // Preserve tabs (and their transient jump/load targets) seeded synchronously alongside initial activeSessionId assignment.
         if (
           s.ideActiveScopeId === null &&
           nextScopeId !== null &&
@@ -649,7 +649,6 @@ export function createIdeWorkspaceSlice<T extends IdeWorkspaceSliceHost>(
         ) {
           const initialSig = s.ideCheckoutSigByScope[nextScopeId] ?? computeWorkspaceCheckoutSig(nextScopeId, s)
           return {
-            ...clearedTransient,
             ideActiveScopeId: nextScopeId,
             ...(initialSig
               ? { ideCheckoutSigByScope: { ...s.ideCheckoutSigByScope, [nextScopeId]: initialSig } }

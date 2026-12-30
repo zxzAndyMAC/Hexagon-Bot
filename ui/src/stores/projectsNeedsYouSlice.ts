@@ -154,7 +154,10 @@ export function createProjectsNeedsYouSlice<T extends W3Slice & W3SliceHost>(
         } finally {
           if (needsNative) get().endNativePrompt()
         }
-        if (get().client !== client) return 'failed'
+        if (get().client !== client) {
+          set({ resolvingNeedsYouId: null } as Partial<T>)
+          return 'failed'
+        }
         set({ resolvingNeedsYouId: null } as Partial<T>)
         if (res.op === 'needs_you_resolved') {
           const targetSid =
@@ -199,6 +202,15 @@ export function createProjectsNeedsYouSlice<T extends W3Slice & W3SliceHost>(
       } catch (err) {
         set({ resolvingNeedsYouId: null } as Partial<T>)
         const pe = notifyErr(err)
+        if (['conflict', 'not_found', 'stale_attempt_epoch', 'unauthorized'].includes(pe.code)) {
+          void get().refreshNeedsYou(null)
+          if (entry?.detail.kind === 'recovery_checkpoint') {
+            const host = get() as unknown as {
+              refreshRecoveryCheckpoints?: (includeTerminal?: boolean) => Promise<unknown>
+            }
+            void host.refreshRecoveryCheckpoints?.(false)
+          }
+        }
         return pe.code === 'user_cancelled' ? 'cancelled' : 'failed'
       }
     },

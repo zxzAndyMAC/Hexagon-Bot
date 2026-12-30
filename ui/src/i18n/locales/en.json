@@ -134,7 +134,8 @@
     "cmdSearchHistory": "Search Across All Sessions",
     "cmdExportMarkdown": "Export Active Session as Markdown",
     "cmdWorkspaceSets": "Multi-Repo Workspace Sets",
-    "cmdGroupCoordinator": "Group Coordinator Mode (Lead Bot)"
+    "cmdGroupCoordinator": "Group Coordinator Mode (Lead Bot)",
+    "cmdRotateContextEpoch": "New Session (Rotate Context Epoch)"
   },
   "chat": {
     "greetingTitle": "Ready to work. Where shall we start?",
@@ -313,7 +314,18 @@
     "split2x2": "Four-pane grid (2×2)",
     "outsideWorkspacePathBadge": "Outside workspace",
     "systemNoticeGroupDispatch": "Dispatched to {{name}}",
-    "systemNoticeFyiPrefix": "FYI"
+    "systemNoticeFyiPrefix": "FYI",
+    "systemNoticeDaemonRestart": "Interrupted during local service restart.",
+    "systemNoticeHumanReviewSealed": "Human review confirmed the unverified write. Continue with new input.",
+    "systemNoticeHumanReviewCancelled": "Human review cancelled the turn. The write outcome remains unknown.",
+    "systemNoticeMetadataReviewIncomplete": "Review workspace metadata before continuing (integrity scan incomplete). Check .hexagon and MCP configuration, then verify Skill and Hook approvals.",
+    "systemNoticeMetadataReviewUnexpected": "Review workspace metadata before continuing (unexpected file changes). Check .hexagon and MCP configuration, then verify Skill and Hook approvals.",
+    "systemNoticePlanStepVersion": "Plan {{planId}} step {{stepId}} updated to v{{version}}",
+    "systemNoticeHandoffCarriedForward": "Handoff capsule carried forward: {{summary}}",
+    "systemNoticeGroupLoopStopped": "Group loop detected. Automatic handoff stopped.",
+    "systemNoticeGroupHandoffUnavailable": "Group handoff unavailable.",
+    "systemNoticeSpendLimitStopped": "The spend limit or an unknown price stopped this request.",
+    "systemNoticeMemoryRollbackConflict": "Memory rollback conflicts for turn {{turnId}}: preserved [{{details}}]"
   },
   "bots": {
     "composePlaceholder": "Describe the Bot or Group you want in one sentence…",

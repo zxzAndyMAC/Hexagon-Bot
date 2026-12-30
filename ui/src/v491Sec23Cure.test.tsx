@@ -21,6 +21,7 @@ import {
   localizeToolReceiptSummary,
   parseStructuredChatError,
 } from '@/lib/formatProtocolError'
+import { ProtocolErrorException, type HexClient } from '@/transport'
 import { RichToolReceiptCard } from '@/components/chat/RichToolReceiptCard'
 import { StructuredErrorCard } from '@/components/chat/StructuredErrorCard'
 import { AppShell } from '@/components/shell/AppShell'
@@ -56,6 +57,16 @@ const FORBIDDEN_RE =
 const CJK_RE = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/
 const ENGLISH_WORD_RE = /[A-Za-z]{3,}/
 const RESTART_WORD_RE = /重启|重啟|\brestart\b|再起動|reinicio|reinício|redémarrage/i
+
+const ORIG_STORE_ACTIONS = (() => {
+  const s = useAppStore.getState()
+  return {
+    refreshRecoveryCheckpoints: s.refreshRecoveryCheckpoints,
+    refreshNeedsYou: s.refreshNeedsYou,
+    refreshSessionSnapshot: s.refreshSessionSnapshot,
+    refreshAskWizards: s.refreshAskWizards,
+  }
+})()
 
 let container: HTMLDivElement | null = null
 let root: Root | null = null
@@ -161,6 +172,7 @@ afterEach(async () => {
   container = null
   await act(async () => {
     await useAppStore.getState().disposeTransport()
+    useAppStore.setState(ORIG_STORE_ACTIONS)
   })
   vi.restoreAllMocks()
 })
@@ -847,5 +859,343 @@ describe('INV-V49-SEC3-08: store.ts refreshes recoveryQueue on turn settlement O
     })
     expect(refreshSpy).toHaveBeenCalledTimes(3)
     expect(refreshSpy).toHaveBeenLastCalledWith(false)
+  })
+})
+
+describe('INV-V49-SEC3B-01..02: Stale recovery card auto-refresh on AppShell & NeedsYouView', () => {
+  const STALE_CODES = ['conflict', 'not_found', 'stale_attempt_epoch', 'unauthorized'] as const
+
+  function makeStaleError(code: (typeof STALE_CODES)[number] | 'user_cancelled') {
+    return new ProtocolErrorException({
+      code,
+      message: code === 'user_cancelled' ? 'User cancelled' : `Stale error (${code})`,
+      retryable: false,
+      recovery_action: { kind: 'none' },
+    })
+  }
+
+  function makeTauriClientStub(
+    nativeCommandImpl: (req: unknown) => Promise<unknown>,
+    onQuery: (op: string) => void,
+  ): HexClient {
+    return {
+      mode: 'tauri',
+      query: (async (req: { op: string }) => {
+        onQuery(req.op)
+        if (req.op === 'list_recovery_checkpoints') {
+          return { op: 'recovery_checkpoint_list', queue: makeQueue([]) }
+        }
+        if (req.op === 'list_needs_you') {
+          return { op: 'needs_you_list', entries: [] }
+        }
+        return demo.query(req as Parameters<HexClient['query']>[0])
+      }) as HexClient['query'],
+      command: (async (req: Parameters<HexClient['command']>[0]) =>
+        demo.command(req)) as HexClient['command'],
+      nativeCommand: nativeCommandImpl as HexClient['nativeCommand'],
+      pickAndBindWorkspace: () => demo.pickAndBindWorkspace(),
+      subscribe: (topic, handlers, options) => demo.subscribe(topic, handlers, options),
+      unsubscribe: (subId) => demo.unsubscribe(subId),
+      setResyncHandler: (h) => demo.setResyncHandler(h),
+      setHostErrorHandler: (h) => demo.setHostErrorHandler(h),
+      setHostCommandAckHandler: (h) => demo.setHostCommandAckHandler(h),
+      setWorkspaceBoundHandler: (h) => demo.setWorkspaceBoundHandler(h),
+      getDaemonInstanceEpoch: () => demo.getDaemonInstanceEpoch(),
+      dispose: () => demo.dispose(),
+    }
+  }
+
+  it('INV-V49-SEC3B-01: AppShell [data-recovery-abandon]/[data-recovery-confirm] across non-Tauri, Tauri resolveNeedsYou, and !entry missing clears busy state, emits localized error toast, and refreshes both list_recovery_checkpoints & list_needs_you', async () => {
+    const sid = useAppStore.getState().activeSessionId!
+
+    // 1. Non-Tauri path across all 4 stale codes, exercising both abandon and confirm buttons
+    for (let idx = 0; idx < STALE_CODES.length; idx += 1) {
+      const code = STALE_CODES[idx]!
+      const cp = makeCheckpoint(`cmd-nontauri-${code}`, sid, 'Live external write requires reconciliation')
+      const queriedOps: string[] = []
+      const origQuery = demo.query.bind(demo)
+      const querySpy = vi.spyOn(demo, 'query').mockImplementation((async (req: { op: string }) => {
+        queriedOps.push(req.op)
+        if (req.op === 'list_recovery_checkpoints') {
+          return { op: 'recovery_checkpoint_list', queue: makeQueue([]) }
+        }
+        if (req.op === 'list_needs_you') {
+          return { op: 'needs_you_list', entries: [] }
+        }
+        return origQuery(req as Parameters<typeof demo.query>[0])
+      }) as typeof demo.query)
+      const cmdSpy = vi
+        .spyOn(demo, 'command')
+        .mockRejectedValueOnce(makeStaleError(code))
+
+      await act(async () => {
+        useAppStore.setState({
+          activeView: 'chat',
+          toasts: [],
+          resolvingCheckpointKey: null,
+          recoveryQueue: makeQueue([cp]),
+        })
+      })
+
+      const el = await mountNode(
+        <AppShell macOverride={false}>
+          <div>body</div>
+        </AppShell>,
+      )
+      const selector =
+        idx % 2 === 0
+          ? `[data-recovery-abandon="${cp.command_id}"]`
+          : `[data-recovery-confirm="${cp.command_id}"]`
+      const btn = el.querySelector<HTMLButtonElement>(selector)!
+      expect(btn).not.toBeNull()
+
+      await act(async () => {
+        btn.click()
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+
+      expect(useAppStore.getState().resolvingCheckpointKey).toBeNull()
+      const errToasts = useAppStore.getState().toasts.filter((t) => t.tone === 'err')
+      expect(errToasts.length, `non-Tauri ${code} error toast`).toBeGreaterThanOrEqual(1)
+      expect(errToasts[errToasts.length - 1]!.code).toBe(code)
+      expect(queriedOps).toContain('list_recovery_checkpoints')
+      expect(queriedOps).toContain('list_needs_you')
+      expect(useAppStore.getState().recoveryQueue?.entries).toHaveLength(0)
+
+      querySpy.mockRestore()
+      cmdSpy.mockRestore()
+    }
+
+    // 2. Tauri resolveNeedsYou path across all 4 stale codes
+    for (let idx = 0; idx < STALE_CODES.length; idx += 1) {
+      const code = STALE_CODES[idx]!
+      const cp = makeCheckpoint(`cmd-tauri-${code}`, sid, 'Live external write requires reconciliation')
+      const nyEntry = makeNeedsYouRecoveryEntry(`ny-tauri-${code}`, cp)
+      const queriedOps: string[] = []
+      const tauriClient = makeTauriClientStub(
+        async () => {
+          throw makeStaleError(code)
+        },
+        (op) => queriedOps.push(op),
+      )
+
+      await act(async () => {
+        useAppStore.setState({
+          client: tauriClient,
+          activeView: 'chat',
+          toasts: [],
+          resolvingCheckpointKey: null,
+          resolvingNeedsYouId: null,
+          recoveryQueue: makeQueue([cp]),
+          needsYouEntries: [nyEntry],
+        })
+      })
+
+      const el = await mountNode(
+        <AppShell macOverride={false}>
+          <div>body</div>
+        </AppShell>,
+      )
+      const selector =
+        idx % 2 === 0
+          ? `[data-recovery-abandon="${cp.command_id}"]`
+          : `[data-recovery-confirm="${cp.command_id}"]`
+      const btn = el.querySelector<HTMLButtonElement>(selector)!
+      expect(btn).not.toBeNull()
+
+      await act(async () => {
+        btn.click()
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+
+      expect(useAppStore.getState().resolvingCheckpointKey).toBeNull()
+      expect(useAppStore.getState().resolvingNeedsYouId).toBeNull()
+      const errToasts = useAppStore.getState().toasts.filter((t) => t.tone === 'err')
+      expect(errToasts.length, `Tauri resolveNeedsYou ${code} error toast`).toBeGreaterThanOrEqual(1)
+      expect(errToasts[errToasts.length - 1]!.code).toBe(code)
+      expect(queriedOps).toContain('list_recovery_checkpoints')
+      expect(queriedOps).toContain('list_needs_you')
+    }
+
+    // 3. Tauri !entry missing authoritative entry path
+    const missingCp = makeCheckpoint('cmd-tauri-missing', sid, 'Live external write requires reconciliation')
+    const missingOps: string[] = []
+    const tauriMissingClient = makeTauriClientStub(
+      async () => ({ op: 'needs_you_resolved' }),
+      (op) => missingOps.push(op),
+    )
+
+    await act(async () => {
+      useAppStore.setState({
+        client: tauriMissingClient,
+        activeView: 'chat',
+        toasts: [],
+        resolvingCheckpointKey: null,
+        recoveryQueue: makeQueue([missingCp]),
+        needsYouEntries: [],
+      })
+    })
+
+    const missingEl = await mountNode(
+      <AppShell macOverride={false}>
+        <div>body</div>
+      </AppShell>,
+    )
+    const abandonMissingBtn = missingEl.querySelector<HTMLButtonElement>(
+      `[data-recovery-abandon="${missingCp.command_id}"]`,
+    )!
+    expect(abandonMissingBtn).not.toBeNull()
+
+    await act(async () => {
+      abandonMissingBtn.click()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    expect(useAppStore.getState().resolvingCheckpointKey).toBeNull()
+    const missingErrToasts = useAppStore.getState().toasts.filter((t) => t.tone === 'err')
+    expect(missingErrToasts.length).toBeGreaterThanOrEqual(1)
+    expect(missingErrToasts[missingErrToasts.length - 1]!.text).toBe(
+      zhCnLocale.needsYou.missingAuthoritativeEntry,
+    )
+    expect(missingOps).toContain('list_recovery_checkpoints')
+    expect(missingOps).toContain('list_needs_you')
+
+    // 4. Client switch mid-flight in resolveNeedsYou clears resolvingNeedsYouId before returning 'failed'
+    let resolveInFlight!: (v: unknown) => void
+    const switchCp = makeCheckpoint('cmd-client-switch', sid, 'Live external write requires reconciliation')
+    const switchEntry = makeNeedsYouRecoveryEntry('ny-client-switch', switchCp)
+    const switchingClient = makeTauriClientStub(
+      () => new Promise((resolve) => { resolveInFlight = resolve }),
+      () => {},
+    )
+    await act(async () => {
+      useAppStore.setState({
+        client: switchingClient,
+        needsYouEntries: [switchEntry],
+        resolvingNeedsYouId: null,
+      })
+    })
+    let resultPromise!: Promise<string>
+    await act(async () => {
+      resultPromise = useAppStore
+        .getState()
+        .resolveNeedsYou(switchEntry, { kind: 'confirm_recovery', decision: 'abandon', new_command_id: null }, null)
+      useAppStore.setState({ client: demo })
+      resolveInFlight({ op: 'needs_you_resolved' })
+      await resultPromise
+    })
+    expect(await resultPromise).toBe('failed')
+    expect(useAppStore.getState().resolvingNeedsYouId).toBeNull()
+  })
+
+  it('INV-V49-SEC3B-02: NeedsYouView stale recovery card refreshes both queues on conflict/unauthorized and stays 100% silent on user_cancelled (INV-D80-06)', async () => {
+    const sid = useAppStore.getState().activeSessionId!
+
+    // 1. Stale conflict & unauthorized in NeedsYouView emit error toast and refresh both queues
+    for (const code of ['conflict', 'unauthorized'] as const) {
+      const cp = makeCheckpoint(`cmd-nyview-${code}`, sid, 'Live external write requires reconciliation')
+      const entry = makeNeedsYouRecoveryEntry(`ny-view-${code}`, cp)
+      const queriedOps: string[] = []
+      let settled = false
+      const tauriClient = makeTauriClientStub(
+        async () => {
+          settled = true
+          throw makeStaleError(code)
+        },
+        (op) => queriedOps.push(op),
+      )
+      const origTauriQuery = tauriClient.query
+      tauriClient.query = (async (req: { op: string }) => {
+        if (req.op === 'list_needs_you' && !settled) {
+          queriedOps.push(req.op)
+          return { op: 'needs_you_list', entries: [entry] }
+        }
+        return origTauriQuery(req as Parameters<HexClient['query']>[0])
+      }) as HexClient['query']
+
+      await act(async () => {
+        useAppStore.setState({
+          client: tauriClient,
+          toasts: [],
+          resolvingNeedsYouId: null,
+          recoveryQueue: makeQueue([cp]),
+          needsYouEntries: [entry],
+        })
+      })
+
+      const el = await mountNode(<NeedsYouView />)
+      // Clear initial mount refreshNeedsYou call so we assert post-error refresh
+      queriedOps.length = 0
+
+      const confirmBtn = el.querySelector<HTMLButtonElement>(
+        `[data-needs-you-recovery-confirm="${entry.item_id}"]`,
+      )!
+      expect(confirmBtn).not.toBeNull()
+
+      await act(async () => {
+        confirmBtn.click()
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+
+      expect(useAppStore.getState().resolvingNeedsYouId).toBeNull()
+      const errToasts = useAppStore.getState().toasts.filter((t) => t.tone === 'err')
+      expect(errToasts.length, `NeedsYouView ${code} error toast`).toBeGreaterThanOrEqual(1)
+      expect(errToasts[errToasts.length - 1]!.code).toBe(code)
+      expect(queriedOps).toContain('list_needs_you')
+      expect(queriedOps).toContain('list_recovery_checkpoints')
+      expect(useAppStore.getState().needsYouEntries).toHaveLength(0)
+    }
+
+    // 2. user_cancelled in NeedsYouView emits 0 red error toasts, clears busy state, and does NOT force stale refresh (INV-D80-06)
+    const cancelCp = makeCheckpoint('cmd-nyview-cancel', sid, 'Live external write requires reconciliation')
+    const cancelEntry = makeNeedsYouRecoveryEntry('ny-view-cancel', cancelCp)
+    const cancelOps: string[] = []
+    const tauriCancelClient = makeTauriClientStub(
+      async () => {
+        throw makeStaleError('user_cancelled')
+      },
+      (op) => cancelOps.push(op),
+    )
+    const origCancelQuery = tauriCancelClient.query
+    tauriCancelClient.query = (async (req: { op: string }) => {
+      if (req.op === 'list_needs_you') {
+        cancelOps.push(req.op)
+        return { op: 'needs_you_list', entries: [cancelEntry] }
+      }
+      return origCancelQuery(req as Parameters<HexClient['query']>[0])
+    }) as HexClient['query']
+
+    await act(async () => {
+      useAppStore.setState({
+        client: tauriCancelClient,
+        toasts: [],
+        resolvingNeedsYouId: null,
+        recoveryQueue: makeQueue([cancelCp]),
+        needsYouEntries: [cancelEntry],
+      })
+    })
+
+    const el = await mountNode(<NeedsYouView />)
+    cancelOps.length = 0
+
+    const card = el.querySelector<HTMLElement>(`[data-needs-you-card="${cancelEntry.item_id}"]`)!
+    const abandonBtn = Array.from(card.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
+      b.textContent?.includes(zhCnLocale.recovery.abandon),
+    )!
+    expect(abandonBtn).not.toBeNull()
+
+    await act(async () => {
+      abandonBtn.click()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    expect(useAppStore.getState().resolvingNeedsYouId).toBeNull()
+    expect(useAppStore.getState().toasts.filter((t) => t.tone === 'err')).toHaveLength(0)
+    expect(cancelOps).toHaveLength(0)
   })
 })

@@ -2057,6 +2057,7 @@ export const useAppStore = create<AppState>((set, get) => {
         if (!entry) {
           set({ resolvingCheckpointKey: null })
           get().pushToast({ tone: 'err', text: i18n.t('needsYou.missingAuthoritativeEntry') })
+          void get().refreshNeedsYou(null); void get().refreshRecoveryCheckpoints(false)
           return false
         }
         const status = await state.resolveNeedsYou(
@@ -2112,6 +2113,9 @@ export const useAppStore = create<AppState>((set, get) => {
       set({ resolvingCheckpointKey: null })
       const error = normalizeProtocolError(err)
       pushErrorToast(error)
+      if (['conflict', 'not_found', 'stale_attempt_epoch', 'unauthorized'].includes(error.code)) {
+        void get().refreshRecoveryCheckpoints(false); void get().refreshNeedsYou(null)
+      }
       return false
     }
   },

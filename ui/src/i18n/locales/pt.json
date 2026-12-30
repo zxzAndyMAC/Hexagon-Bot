@@ -134,7 +134,8 @@
     "cmdSearchHistory": "Pesquisar em todas as sessões",
     "cmdExportMarkdown": "Exportar sessão ativa em Markdown",
     "cmdWorkspaceSets": "Conjuntos de espaços multirrepositório",
-    "cmdGroupCoordinator": "Modo coordenador de grupo (Bot líder)"
+    "cmdGroupCoordinator": "Modo coordenador de grupo (Bot líder)",
+    "cmdRotateContextEpoch": "Nova sessão (alternar segmento de contexto)"
   },
   "chat": {
     "greetingTitle": "Pronto para começar. O que vamos construir?",
@@ -313,7 +314,18 @@
     "split2x2": "Grade de quatro (2×2)",
     "outsideWorkspacePathBadge": "Fora do workspace",
     "systemNoticeGroupDispatch": "Encaminhado para {{name}}",
-    "systemNoticeFyiPrefix": "Aviso"
+    "systemNoticeFyiPrefix": "Aviso",
+    "systemNoticeDaemonRestart": "Interrompido durante a reinicialização do serviço local.",
+    "systemNoticeHumanReviewSealed": "A revisão humana confirmou a gravação não verificada. Continue com uma nova entrada.",
+    "systemNoticeHumanReviewCancelled": "A revisão humana cancelou o turno. O resultado da gravação permanece desconhecido.",
+    "systemNoticeMetadataReviewIncomplete": "Revise os metadados do espaço de trabalho antes de continuar (verificação de integridade incompleta). Confira a configuração de .hexagon e MCP e valide as aprovações de Skill e Hook.",
+    "systemNoticeMetadataReviewUnexpected": "Revise os metadados do espaço de trabalho antes de continuar (alterações inesperadas de arquivo). Confira a configuração de .hexagon e MCP e valide as aprovações de Skill e Hook.",
+    "systemNoticePlanStepVersion": "Plano {{planId}}, etapa {{stepId}} atualizada para v{{version}}",
+    "systemNoticeHandoffCarriedForward": "Resumo de transição mantido: {{summary}}",
+    "systemNoticeGroupLoopStopped": "Loop no grupo detectado. A transição automática foi interrompida.",
+    "systemNoticeGroupHandoffUnavailable": "A transição em grupo não está disponível.",
+    "systemNoticeSpendLimitStopped": "O limite de gastos ou um preço desconhecido interrompeu esta solicitação.",
+    "systemNoticeMemoryRollbackConflict": "Conflitos ao reverter memória no turno {{turnId}}: preservado [{{details}}]"
   },
   "bots": {
     "composePlaceholder": "Descreva em uma frase o Bot ou grupo que deseja criar…",

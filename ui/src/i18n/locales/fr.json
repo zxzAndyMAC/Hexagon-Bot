@@ -134,7 +134,8 @@
     "cmdSearchHistory": "Rechercher dans toutes les sessions",
     "cmdExportMarkdown": "Exporter la session active en Markdown",
     "cmdWorkspaceSets": "Ensembles d’espaces multi-dépôts",
-    "cmdGroupCoordinator": "Mode coordinateur de groupe (Bot principal)"
+    "cmdGroupCoordinator": "Mode coordinateur de groupe (Bot principal)",
+    "cmdRotateContextEpoch": "Nouvelle session (changer de segment de contexte)"
   },
   "chat": {
     "greetingTitle": "Prêt à travailler. Par quoi commençons-nous ?",
@@ -313,7 +314,18 @@
     "split2x2": "Grille à quatre volets (2×2)",
     "outsideWorkspacePathBadge": "Hors espace de travail",
     "systemNoticeGroupDispatch": "Assigné à {{name}}",
-    "systemNoticeFyiPrefix": "Info"
+    "systemNoticeFyiPrefix": "Info",
+    "systemNoticeDaemonRestart": "Interrompu lors du redémarrage du service local.",
+    "systemNoticeHumanReviewSealed": "La révision humaine a confirmé l'écriture non vérifiée. Poursuivez avec une nouvelle saisie.",
+    "systemNoticeHumanReviewCancelled": "La révision humaine a annulé le tour. Le résultat de l'écriture reste inconnu.",
+    "systemNoticeMetadataReviewIncomplete": "Vérifiez les métadonnées de l'espace de travail avant de continuer (analyse d'intégrité incomplète). Contrôlez la configuration .hexagon et MCP, puis vérifiez les approbations de Skill et de Hook.",
+    "systemNoticeMetadataReviewUnexpected": "Vérifiez les métadonnées de l'espace de travail avant de continuer (modifications de fichiers inattendues). Contrôlez la configuration .hexagon et MCP, puis vérifiez les approbations de Skill et de Hook.",
+    "systemNoticePlanStepVersion": "Plan {{planId}}, étape {{stepId}} mise à jour vers v{{version}}",
+    "systemNoticeHandoffCarriedForward": "Capsule de transfert reconduite : {{summary}}",
+    "systemNoticeGroupLoopStopped": "Boucle de groupe détectée. Le transfert automatique a été arrêté.",
+    "systemNoticeGroupHandoffUnavailable": "Le transfert de groupe n'est pas disponible.",
+    "systemNoticeSpendLimitStopped": "La limite de dépenses ou un tarif inconnu a arrêté cette requête.",
+    "systemNoticeMemoryRollbackConflict": "Conflits de restauration mémoire pour le tour {{turnId}} : conservé [{{details}}]"
   },
   "bots": {
     "composePlaceholder": "Décrivez en une phrase le Bot ou le groupe souhaité…",
