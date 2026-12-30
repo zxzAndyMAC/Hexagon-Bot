@@ -1,6 +1,56 @@
 use super::*;
 use serde_json::Value;
 use sqlite::{Database, Value as Field};
+pub struct RateLimitsRecord {
+    pub observed_ms: Option<u64>,
+    pub limits: Value,
+}
+
+pub fn parse_codex_rate_limits(line: &str) -> Option<RateLimitsRecord> {
+    if !line.contains("rate_limits") && !line.contains("rateLimits") {
+        return None;
+    }
+    let v: Value = serde_json::from_str(line).ok()?;
+    let p = &v["payload"];
+    if v["type"] != "event_msg" || p["type"] != "token_count" {
+        return None;
+    }
+    let limits = p.get("rate_limits").or_else(|| p.get("rateLimits"))?;
+    if !crate::quota::codex_limit(limits) {
+        return None;
+    }
+    let mut clean = serde_json::json!({});
+    for k in ["primary", "secondary"] {
+        let window = &limits[k];
+        let (Some(used), Some(duration)) = (
+            crate::quota::percentage(window),
+            crate::quota::duration(window, None),
+        ) else {
+            continue;
+        };
+        let reset = window
+            .get("resetsAt")
+            .filter(|v| !v.is_null())
+            .or(window.get("resets_at"));
+        if reset.is_some_and(|v| !v.is_null() && !v.is_u64()) {
+            continue;
+        }
+        clean[k] = serde_json::json!({"used_percent":used,"duration_s":duration,"resets_at":reset});
+    }
+    if clean["primary"].is_null() && clean["secondary"].is_null() {
+        return None;
+    }
+    let observed_ms = match v.get("timestamp") {
+        Some(Value::String(s)) if s.contains('T') => Some(crate::time_parse::parse_reset_ms(s, 0)?),
+        Some(n) => Some(n.as_u64()?),
+        None => None,
+    };
+    Some(RateLimitsRecord {
+        observed_ms,
+        limits: clean,
+    })
+}
+
 type Row = (DigestId, Counts);
 fn n(v: &Value) -> Result<u64> {
     if v.is_null() {
@@ -99,6 +149,7 @@ pub(super) fn sqlite_rows(
     data: &[u8],
     wal: &[u8],
     out: &mut Vec<Row>,
+    go_only: bool,
 ) -> Result<()> {
     let db = if wal.is_empty() {
         Database::open(data)
@@ -138,6 +189,9 @@ pub(super) fn sqlite_rows(
                     };
                     if assistant && v["tokens"].is_object() {
                         let key = field("id").and_then(Field::as_text).ok_or(Error::Format)?;
+                        if go_only && v["providerID"] != "opencode-go" {
+                            continue;
+                        }
                         out.push((hash(key.as_bytes()), count(&v["tokens"])?))
                     }
                 }

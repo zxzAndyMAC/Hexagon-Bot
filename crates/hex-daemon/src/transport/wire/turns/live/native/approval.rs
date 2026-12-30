@@ -191,6 +191,31 @@ pub(super) struct Approved {
     settled_receipt: Option<(Option<String>, ToolReceiptSummary)>,
 }
 
+pub(super) fn write_review(
+    paths: &[String],
+    direct: bool,
+    skill: bool,
+    destructive: bool,
+    edit: bool,
+    ask: bool,
+) -> (bool, Option<tools::approval_broker::SessionGrantBucket>) {
+    // Leased edits and all skill writes need a fresh human receipt.
+    let human = skill || destructive || (edit && !direct) || ask;
+    let bucket = (!human
+        && !paths.is_empty()
+        && (direct || paths.len() == 1)
+        && !paths.iter().any(|p| Path::new(p).is_absolute()))
+    .then_some(tools::approval_broker::SessionGrantBucket::WorkspaceWriteNonDestructive);
+    (human, bucket)
+}
+
+fn commit_admission(lock: &std::sync::RwLock<()>) -> Result<std::sync::RwLockReadGuard<'_, ()>> {
+    lock.try_read().map_err(|error| match error {
+        std::sync::TryLockError::WouldBlock => Error::Stale,
+        std::sync::TryLockError::Poisoned(_) => Error::Denied,
+    })
+}
+
 impl NativeRun {
     pub(super) fn operation(&self, request: &Value) -> Result<Operation> {
         let mcp = [&request["tool_name"], &request["toolCall"]["name"]]
@@ -340,8 +365,17 @@ impl NativeRun {
         require(
             self.active.load(Ordering::Acquire) && call.binding == self.binding && call.turn == 1,
         )?;
-        let op = self.operation(request)?;
-        require(call.risk == op.risk())?;
+        let denied = || PolicyDenied {
+            reason: "Workspace permission boundary",
+        };
+        let op = match self.operation(request) {
+            Ok(op) if call.risk == op.risk() => op,
+            Ok(_) | Err(Error::Denied | Error::Invalid) => return Ok(Err(denied())),
+            Err(Error::Public(ErrorCode::PolicyHardRefusal, "CommandPolicyDenied")) => {
+                return Ok(Err(CommandPolicyDenied));
+            }
+            Err(err) => return Err(err),
+        };
         let Ok((hook, ask)) = self.check_hook(&op, request) else {
             return Ok(Err(PolicyDenied {
                 reason: "Hook denied the request",
@@ -354,12 +388,17 @@ impl NativeRun {
             .min(Instant::now() + Duration::from_secs(300));
         let call_id = call.digest.to_hex();
         let eff = self.binding.mode();
+        if eff == Mode::ReadOnlyPlan && !matches!(op, Operation::Read(_)) {
+            return Ok(Err(ReadOnlyPlanDenied));
+        }
         let base_h = ask || call.verdict != Verdict::AutoAllow || eff == Mode::ControlledApproval;
         let clip = |s: &str| s[..s.floor_char_boundary(512.min(s.len()))].to_owned();
         let spec = match &op {
             Operation::Read(_) => None,
             Operation::UnknownMutating(_, preview, ..) => {
-                require(eff != Mode::ReadOnlyPlan && self.policy.allow_shell)?;
+                if !self.policy.allow_shell {
+                    return Ok(Err(CommandPolicyDenied));
+                }
                 Some((
                     "native_unknown",
                     preview.clone(),
@@ -386,43 +425,47 @@ impl NativeRun {
                         })
                 };
                 let skill = paths.iter().any(|p| is_bound_skill(p));
-                require(paths.iter().all(|p| {
-                    !tools::is_protected_workspace_metadata_path(p) || is_bound_skill(p)
-                }))?;
+                if paths
+                    .iter()
+                    .any(|p| tools::is_protected_workspace_metadata_path(p) && !is_bound_skill(p))
+                {
+                    return Ok(Err(denied()));
+                }
                 let summary = if skill {
                     let full = paths.join(", ");
-                    require(full.len() <= 420)?;
+                    if full.len() > 420 {
+                        return Ok(Err(denied()));
+                    }
                     full
                 } else {
                     summary.clone()
                 };
-                require(eff != Mode::ReadOnlyPlan)?;
                 let t = clip(&format!(
                     "{summary} [{call_id}/{}]",
                     self.binding.generation
                 ));
-                // A leased peer may replace existing content only with a fresh human receipt.
-                let overwrite = *destructive
-                    || request["tool_name"] == "Edit"
-                        && !self.route.live_probe().is_some_and(|p| p.direct());
-                let bucket = (paths.len() == 1
-                    && !skill
-                    && !overwrite
-                    && !paths.iter().any(|p| std::path::Path::new(p).is_absolute()))
-                .then_some(
-                    tools::approval_broker::SessionGrantBucket::WorkspaceWriteNonDestructive,
+                let direct = self.route.live_probe().is_some_and(|p| p.direct());
+                let (human, bucket) = write_review(
+                    paths,
+                    direct,
+                    skill,
+                    *destructive,
+                    request["tool_name"] == "Edit",
+                    ask,
                 );
                 Some((
                     "native_write",
                     t,
-                    skill || base_h || overwrite,
+                    human || base_h,
                     true,
                     "Native workspace edit",
                     bucket,
                 ))
             }
             Operation::DirectCommand(cmd, display_cmd, cwd, risk, hook) => {
-                require(eff != Mode::ReadOnlyPlan && self.policy.allow_shell)?;
+                if !self.policy.allow_shell {
+                    return Ok(Err(CommandPolicyDenied));
+                }
                 let high = *risk == Risk::DestructiveMutation || *hook;
                 let root = self.root.as_ref().ok_or(Error::Denied)?;
                 let links = &self.binding.linked_roots;
@@ -469,9 +512,9 @@ impl NativeRun {
             let root = self.root.as_ref().ok_or(Error::Denied)?;
             let bucket = if ask { None } else { bucket };
             let reused_grant = if human && let Some(bucket) = bucket {
-                let (sid, bid, scope, generation, tier) = (
+                let (sid, turn, scope, generation, tier) = (
                     self.lane.active.session_id.clone(),
-                    self.lane.active.summary.bot_id.clone(),
+                    self.lane.active.summary.clone(),
                     root.scope.clone(),
                     root.generation.clone(),
                     self.policy.tier,
@@ -480,7 +523,7 @@ impl NativeRun {
                     tools::approval_broker::find_reusable_session_grant(
                         db,
                         &sid,
-                        &bid,
+                        &turn,
                         &scope,
                         &generation,
                         tier,
@@ -690,14 +733,7 @@ impl NativeRun {
                 Operation::UnknownMutating(..) | Operation::DirectWrite(..)
             );
             let _guard = scm
-                .then(|| {
-                    self.rt
-                        .store
-                        .scm
-                        .admission
-                        .try_read()
-                        .map_err(|_| Error::Denied)
-                })
+                .then(|| commit_admission(&self.rt.store.scm.admission))
                 .transpose()?;
             let inst = self.installation.clone();
             let claim = self.checkpoint.clone();
@@ -866,6 +902,7 @@ fn action_segment(
     text: &str,
     segments: &[shell_lex::StaticBucketCommand],
     start: &mut usize,
+    allow_repeat: bool,
 ) -> Result<usize> {
     valid(!text.contains([';', '\n', '\r']))?;
     let mut parsed = shell_lex::lex_static_bucket_tokens(text).ok_or(Error::Invalid)?;
@@ -873,7 +910,8 @@ fn action_segment(
     let [action] = parsed.as_mut_slice() else {
         return Err(Error::Invalid);
     };
-    for (index, seg) in segments.iter().enumerate().skip(*start) {
+    let first = start.saturating_sub(usize::from(allow_repeat));
+    for (index, seg) in segments.iter().enumerate().skip(first) {
         action.after_pipe = seg.after_pipe;
         if *action == *seg {
             *start = index + 1;
@@ -949,15 +987,22 @@ impl action_intent::ParseCtx<'_> {
                 targets.insert(dir);
             } else if docs.is_empty() {
                 for seg in &segments[offset..] {
-                    if !skill {
-                        require(!seg.args.iter().any(|arg| {
-                            arg.split_whitespace().any(|part| {
-                                sensitive_operand(part)
-                                    || tools::is_protected_workspace_metadata_path(part)
-                            })
+                    let inspection = shell_risk::inspection_paths(seg);
+                    for arg in &seg.args {
+                        // A pattern or heading is never authority to bypass metadata checks.
+                        if skill
+                            && tools::skill_operand(arg)
+                            && inspection.as_ref().is_some_and(|paths| paths.contains(arg))
+                        {
+                            continue;
+                        }
+                        require(!skill || !shell_risk::has_sensitive_shell(arg))?;
+                        require(!arg.split_whitespace().any(|part| {
+                            sensitive_operand(part)
+                                || tools::is_protected_workspace_metadata_path(part)
                         }))?;
                     }
-                    let Some(args) = shell_risk::inspection_paths(seg) else {
+                    let Some(args) = inspection else {
                         require(!tools::unsafe_inspection_options(seg))?;
                         readonly = false;
                         operands.push(vec![]);
@@ -978,6 +1023,7 @@ impl action_intent::ParseCtx<'_> {
                 readonly &= NativeBinding::readonly_actions(params, item);
                 for source in [item, params] {
                     let mut start = 0;
+                    let mut previous_read = false;
                     let actions = array(&source["commandActions"])?;
                     for a in actions {
                         valid(matches!(
@@ -993,11 +1039,15 @@ impl action_intent::ParseCtx<'_> {
                             if actions.len() > 1
                                 || (text != cmd && text != hdr && command != &source["command"])
                             {
-                                index = Some(action_segment(text, &segments, &mut start)?);
+                                let repeat =
+                                    previous_read && a["type"] == "read" && a["path"].is_string();
+                                index = Some(action_segment(text, &segments, &mut start, repeat)?);
                             } else if segments.len() == 1 && !git {
                                 index = Some(0);
                             }
                         }
+                        previous_read =
+                            a["type"] == "read" && index.is_some() && a["path"].is_string();
                         if !a["path"].is_null() {
                             let arg = a["path"].as_str().ok_or(Error::Invalid)?;
                             let cwd = if offset == 1 && index == Some(0) {
@@ -1006,8 +1056,12 @@ impl action_intent::ParseCtx<'_> {
                                 &base
                             };
                             let target = shell_operand(cwd, arg, root, links)?;
+                            if skill && index.is_none() {
+                                require(segments.len() == 1)?;
+                                index = Some(0);
+                            }
                             if let Some(paths) = index.and_then(|i| operands.get(i)) {
-                                require(if paths.is_empty() {
+                                require(if !skill && paths.is_empty() {
                                     target == *cwd
                                 } else {
                                     paths.contains(&target)
@@ -1043,14 +1097,11 @@ impl action_intent::ParseCtx<'_> {
                         || (!shell_risk::has_sensitive_shell(&hdr)
                             && !shell_risk::has_sensitive_shell(cmd)),
                 )?;
-                let protected = paths
-                    .iter()
-                    .any(|p| tools::is_protected_workspace_metadata_path(p));
-                require(if skill {
-                    matches!(paths.as_slice(), [path] if tools::skill_operand(path))
-                } else {
-                    !protected
-                })?;
+                let protected = paths.iter().any(|p| {
+                    tools::is_protected_workspace_metadata_path(p)
+                        && !(skill && tools::skill_operand(p))
+                });
+                require(!protected && (!skill || paths.iter().any(|p| tools::skill_operand(p))))?;
                 return Ok(Operation::Read(paths));
             }
         }
@@ -1551,6 +1602,110 @@ fn resolve_link(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inv_v410_sec8_03_each_write_path_is_checked_before_reuse() -> Result<()> {
+        let tmp = tempfile::tempdir_in("/tmp")?;
+        let dir = tmp.path().canonicalize()?;
+        let scope = crate::memory::WorkspaceScope::resolve(Some(&dir))?
+            .id()
+            .ok_or(Error::Invalid)?;
+        let root = Root::from_verified(
+            SessionId::new(fresh()),
+            scope.into(),
+            "gen".into(),
+            crate::auth::workspace::fingerprint(&dir)?,
+            dir,
+        )?;
+        std::fs::write(root.path().join("source"), "original")?;
+        std::os::unix::fs::symlink("source", root.path().join("sym"))?;
+        std::fs::hard_link(root.path().join("source"), root.path().join("hard"))?;
+        std::fs::write(root.path().join(".hexignore"), "blocked.txt\n")?;
+        let red = core::SecretRedactor::new();
+        let ctx = action_intent::ParseCtx {
+            root: &root,
+            red: &red,
+            linked_roots: &[],
+            shell: true,
+            skill: true,
+        };
+        let mut seed = 0x410803_u32;
+        for bad in [
+            ".env",
+            ".git/config",
+            ".hexagon/hooks.json",
+            "sym",
+            "hard",
+            "blocked.txt",
+            ".hexagon/skills/demo/SKILL.md",
+            "delete.txt",
+        ] {
+            let mut batch = ["朝.txt", "暮.txt", bad];
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            batch.rotate_left((seed % 3) as usize);
+            for _ in 0..3 {
+                let changes: Vec<_> = batch
+                    .iter()
+                    .map(|&path| {
+                        let kind = if path == "delete.txt" {
+                            "delete"
+                        } else {
+                            "add"
+                        };
+                        serde_json::json!({"path":path,"kind":{"type":kind}})
+                    })
+                    .collect();
+                let req = serde_json::json!({"item":{"type":"fileChange","changes":changes}});
+                let op = ctx.parse(&req, true);
+                if bad.ends_with("SKILL.md") || bad == "delete.txt" {
+                    let Operation::DirectWrite(paths, _, destructive) = op? else {
+                        return Err(Error::Invalid);
+                    };
+                    let skill = paths.iter().any(|path| tools::skill_operand(path));
+                    assert_eq!(
+                        write_review(&paths, true, skill, destructive, false, false),
+                        (true, None)
+                    );
+                } else {
+                    assert!(op.is_err(), "{batch:?} seed={seed}");
+                }
+                batch.rotate_left(1);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn inv_v410_sec8_03_05_batch_write_bucket_exclusions() {
+        let one = vec!["one".into()];
+        let batch = vec!["one".into(), "two".into()];
+        let bucket = |paths: &[String], direct, skill, delete, edit, ask| {
+            write_review(paths, direct, skill, delete, edit, ask).1
+        };
+        assert!(bucket(&one, false, false, false, false, false).is_some());
+        assert!(bucket(&batch, true, false, false, false, false).is_some());
+        assert!(bucket(&[], true, false, false, false, false).is_none());
+        assert!(bucket(&batch, false, false, false, false, false).is_none());
+        assert!(bucket(&one, false, false, false, true, false).is_none());
+        assert!(bucket(&batch, true, false, true, false, false).is_none());
+        assert!(bucket(&batch, true, false, false, false, true).is_none());
+        assert!(bucket(&batch, true, true, false, false, false).is_none());
+        let mut linked = vec!["one".into(), "/linked/two".into()];
+        for _ in 0..2 {
+            assert!(bucket(&linked, true, false, false, false, false).is_none());
+            linked.reverse();
+        }
+    }
+
+    #[test]
+    fn inv_v410_sec4_04_busy_scm_admission_is_stale() -> Result<()> {
+        let lock = std::sync::RwLock::new(());
+        let writer = lock.write().map_err(|_| Error::Stopped)?;
+        assert!(matches!(commit_admission(&lock), Err(Error::Stale)));
+        drop(writer);
+        drop(commit_admission(&lock)?);
+        Ok(())
+    }
 
     #[test]
     fn native_write_checks_inputs_before_formatting_host_digests() -> Result<()> {

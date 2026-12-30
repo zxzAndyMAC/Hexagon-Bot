@@ -200,6 +200,22 @@ impl Telemetry {
                 }
             };
             shared.publish(pool, windows.clone())?;
+            // Prefer fresh authority over a passive duplicate, then use the newest observation.
+            let at = clock()?;
+            let mut best = HashMap::new();
+            for w in windows
+                .iter()
+                .filter(|w| modern(w) || local_source(&w.source))
+            {
+                let rank = (current(w, at), w.observed_at_ms, modern(w));
+                let entry = best.entry(w.window_id.clone()).or_insert(rank);
+                *entry = (*entry).max(rank);
+            }
+            windows.retain(|w| {
+                (!modern(w) && !local_source(&w.source))
+                    || best.get(&w.window_id)
+                        == Some(&(current(w, at), w.observed_at_ms, modern(w)))
+            });
             if windows.iter().any(modern) {
                 windows.retain(|w| w.window_id != "legacy");
             }
@@ -338,4 +354,54 @@ mod tests {
         assert!(sample(&windows, time + 3).is_none());
         Ok(())
     }
+}
+
+#[test]
+fn sparse_quota_keeps_original_times_but_only_fresh_authority_dispatches() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let ledger = Telemetry::open_database(home.path())?;
+    let pool = Uuid::now_v7();
+    let now = clock()?;
+    let ingest = |src: Source, age, payload| {
+        let at = now - age;
+        let snap = quota::parse(
+            quota_scope(pool),
+            src,
+            &payload,
+            LogicalTime::new(at),
+            TimestampMs::new(at),
+            TTL,
+            Revision::initial(),
+        );
+        ledger.observe_quota_snapshots(pool, src.label(), vec![(Metric::Subscription, snap)])
+    };
+    let week = serde_json::json!({"primary":{"window_minutes":10080,"used_percent":100}});
+    assert!(ingest(Source::AppServer, DISPLAY_MS + 1, week.clone())?);
+    assert!(ledger.subscription_windows(pool)?.is_empty());
+    assert!(ingest(Source::AppServer, 61_000, week.clone())?);
+    assert!(ledger.fresh_subscription(pool)?.is_none());
+    let stale = ledger.subscription_windows(pool)?;
+    assert_eq!(stale.len(), 1);
+    assert_eq!(stale[0].valid_until_ms, Some(safe(now - 1000)?));
+    assert!(ingest(Source::CodexLocalJsonl, 10, week.clone())?);
+    assert!(ledger.fresh_subscription(pool)?.is_none());
+    assert!(ingest(
+        Source::AppServer,
+        0,
+        serde_json::json!({"primary":null,
+        "secondary":{"windowDurationMins":300,"usedPercent":30}})
+    )?);
+    assert_eq!(
+        ledger
+            .fresh_subscription(pool)?
+            .ok_or(Error::Invalid)?
+            .remaining_bps,
+        7000
+    );
+    assert_eq!(ledger.subscription_windows(pool)?.len(), 2);
+    assert!(ingest(Source::AppServer, 0, week)?);
+    let windows = ledger.subscription_windows(pool)?;
+    assert_eq!(windows.len(), 2);
+    assert!(windows.iter().all(|w| w.source == "codex_app_server"));
+    Ok(())
 }

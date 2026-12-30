@@ -234,6 +234,14 @@ pub struct Checkout {
     spec: WorktreeSpec,
 }
 impl Checkout {
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn is_main_worktree(&self) -> Result<bool> {
+        Ok(fs::symlink_metadata(self.path.join(".git"))?.is_dir())
+    }
+
     pub fn spec(&self) -> &WorktreeSpec {
         &self.spec
     }

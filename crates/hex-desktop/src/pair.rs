@@ -354,6 +354,7 @@ pub fn same_scope(a: &WorkspaceScope, b: &WorkspaceScope) -> bool {
 pub fn input_frame(action: &BrowserInputAction) -> &FrameId {
     match action {
         BrowserInputAction::Click { frame_id, .. }
+        | BrowserInputAction::Drag { frame_id, .. }
         | BrowserInputAction::InsertText { frame_id, .. }
         | BrowserInputAction::KeyPress { frame_id, .. }
         | BrowserInputAction::Scroll { frame_id, .. } => frame_id,

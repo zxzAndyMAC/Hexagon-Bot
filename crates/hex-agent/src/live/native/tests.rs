@@ -846,6 +846,8 @@ impl AgentHostPort for AcpUnitPort {
 }
 
 struct AcpTestHost {
+    fault: Option<&'static str>,
+    driver_error: std::sync::OnceLock<AgentError>,
     diagnostics: std::sync::Mutex<Vec<(u64, &'static str)>>,
     revoke_during_quiesce: Option<TurnCancel>,
     binding: session::NativeBinding,
@@ -983,6 +985,8 @@ impl AcpTestHost {
             install,
             Self {
                 binding,
+                driver_error: Default::default(),
+                fault: None,
                 diagnostics: Default::default(),
                 revoke_during_quiesce: None,
                 redactor: SecretRedactor::new(),
@@ -999,6 +1003,9 @@ impl AcpTestHost {
 }
 
 impl session::NativeHost for AcpTestHost {
+    fn on_driver_error(&self, err: AgentError) {
+        let _ = self.driver_error.set(err);
+    }
     fn direct_revocation(&self) -> Option<&TurnCancel> {
         self.revoke_during_quiesce.as_ref()
     }
@@ -1041,6 +1048,9 @@ impl session::NativeHost for AcpTestHost {
         Ok(())
     }
     fn on_delta(&self, delta: &str) -> Result<()> {
+        if self.fault == Some("output") {
+            return Err(Denied);
+        }
         self.deltas
             .lock()
             .map_err(|_| Stale)?
@@ -1048,12 +1058,18 @@ impl session::NativeHost for AcpTestHost {
         Ok(())
     }
     fn quiesce(&self, _: &session::NativeBinding, _: u64) -> Result<()> {
+        if self.fault == Some("quiesce") {
+            return Err(Denied);
+        }
         if let Some(token) = &self.revoke_during_quiesce {
             token.cancel();
         }
         Ok(())
     }
-    fn classify(&self, _: &Value) -> Result<(hex_core::ToolRiskClass, bool)> {
+    fn classify(&self, req: &Value) -> Result<(hex_core::ToolRiskClass, bool)> {
+        if req["toolCall"]["kind"] == "read" {
+            return Ok((hex_core::ToolRiskClass::ReadOnlyProbe, false));
+        }
         Ok((hex_core::ToolRiskClass::CommandExec, false))
     }
     async fn review(
@@ -1061,6 +1077,9 @@ impl session::NativeHost for AcpTestHost {
         call: &session::NativeCall,
         _: &Value,
     ) -> Result<Option<session::NativeReceipt>> {
+        if self.fault == Some("review") {
+            return Err(AgentError::Conflict);
+        }
         let allow = self
             .decisions
             .lock()
@@ -1070,7 +1089,11 @@ impl session::NativeHost for AcpTestHost {
         if allow {
             Ok(Some(session::NativeReceipt {
                 call: call.clone(),
-                expires: call.binding.expires,
+                expires: if self.fault == Some("expired") {
+                    std::time::Instant::now()
+                } else {
+                    call.binding.expires
+                },
                 authority: session::NativeAuthority::Human,
             }))
         } else {
@@ -1078,9 +1101,24 @@ impl session::NativeHost for AcpTestHost {
         }
     }
     fn consume(&self, _: session::NativeReceipt) -> Result<()> {
+        if self.fault == Some("commit") {
+            return Err(Stale);
+        }
         Ok(())
     }
     fn finish(&self, _: &session::NativeBinding, _: Option<GroupExit>, _: bool) {}
+}
+
+async fn serve_acp_turn(
+    install: Installation,
+    host: &AcpTestHost,
+) -> std::result::Result<(Result<()>, Option<session::NativeReply>), Box<dyn std::error::Error>> {
+    let (tx, rx) = session::native_mailbox();
+    let (turn, _steer, done) = session::NativeTurn::prepare("acp test".into());
+    tx.send(turn).await?;
+    drop(tx);
+    let res = install.serve(host, None, rx, TurnCancel::default()).await;
+    Ok((res, done.await.ok()))
 }
 
 async fn run_acp_turn(
@@ -1091,12 +1129,7 @@ async fn run_acp_turn(
     Box<dyn std::error::Error>,
 > {
     let (_dir, install, host) = AcpTestHost::new(script, decisions)?;
-    let (tx, rx) = session::native_mailbox();
-    let (turn, _steer, done) = session::NativeTurn::prepare("acp test".into());
-    tx.send(turn).await?;
-    drop(tx);
-    let res = install.serve(&host, None, rx, TurnCancel::default()).await;
-    let reply = done.await.ok();
+    let (res, reply) = serve_acp_turn(install, &host).await?;
     Ok((res, reply, host.chunks()))
 }
 
@@ -1177,7 +1210,11 @@ read -r _eof || true
             .is_err()
     );
     assert!(reply.await.is_err());
-    assert!(host.diagnostics.lock().map_err(|_| "poison")?.is_empty());
+    assert_eq!(host.driver_error.get(), Some(&Denied));
+    assert_eq!(
+        host.diagnostics.lock().map_err(|_| "poison")?.as_slice(),
+        &[(1, "acp_denied:binding")]
+    );
     Ok(())
 }
 
@@ -1268,10 +1305,32 @@ read -r _eof || true
 
 #[tokio::test]
 async fn d72_1a_acp_without_rejection_still_fails_closed() -> Check {
-    for terminal in [
-        r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}"#,
-        r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"refusal"}}"#,
-        r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32000,"message":"unprompted error"}}"#,
+    // INV-V410-SEC2-03 / SEC4-01: the provider's stop alone is not a local cancel.
+    assert_eq!(
+        session::AcpDiagnostic::terminal_failure(Stop::Cancelled, true),
+        (Stale, session::AcpDiagnostic::StopCancelled)
+    );
+    for (terminal, cause) in [
+        (
+            r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}"#,
+            Some((Unavailable, "acp_stop:cancelled")),
+        ),
+        (
+            r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"refusal"}}"#,
+            Some((Denied, "acp_stop:refusal")),
+        ),
+        (
+            r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"max_tokens"}}"#,
+            Some((AgentError::TooLarge, "acp_stop:max_tokens_empty")),
+        ),
+        (
+            r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"max_turn_requests"}}"#,
+            Some((Unavailable, "acp_stop:max_turn_requests_empty")),
+        ),
+        (
+            r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32000,"message":"unprompted error"}}"#,
+            None,
+        ),
     ] {
         let script = format!(
             r#"{ACP_HANDSHAKE}
@@ -1279,7 +1338,15 @@ echo '{terminal}'
 read -r _eof || true
 "#
         );
-        let (res, reply, _) = run_acp_turn(&script, vec![]).await?;
+        let (_dir, install, host) = AcpTestHost::new(&script, vec![])?;
+        let (res, reply) = serve_acp_turn(install, &host).await?;
+        if let Some((expected, diagnostic)) = cause {
+            assert_eq!(host.driver_error.get(), Some(&expected), "{terminal}");
+            assert_eq!(
+                host.diagnostics.lock().map_err(|_| "poison")?.as_slice(),
+                &[(1, diagnostic)]
+            );
+        }
         assert_eq!(
             res,
             Err(AgentError::UnknownWrite),
@@ -1287,6 +1354,112 @@ read -r _eof || true
         );
         assert!(reply.is_none());
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn inv_v410_sec5_01_id_and_tail_diagnostics() -> Check {
+    for (fault, cause) in [
+        ("id", "acp_denied:session_id"),
+        ("output", "acp_denied:output"),
+    ] {
+        let script = format!(
+            r#"{ACP_HANDSHAKE}
+echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"agy-u1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"tail"}}}}}}}}'
+echo '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"end_turn"}}}}'
+read -r _eof || true
+"#
+        );
+        let (_dir, install, mut host) = AcpTestHost::new(&script, vec![])?;
+        if fault == "id" {
+            host.redactor.register_canary("agy-u1");
+        }
+        host.fault = Some(fault);
+        let (res, reply) = serve_acp_turn(install, &host).await?;
+        assert!(res.is_err() && reply.is_none());
+        assert_eq!(host.driver_error.get(), Some(&Denied));
+        assert_eq!(
+            host.diagnostics.lock().map_err(|_| "poison")?.as_slice(),
+            &[(1, cause)]
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn inv_v410_sec4_06_cancel_and_revocation_together_are_stale() -> Check {
+    let script = format!(
+        r#"{ACP_HANDSHAKE}
+echo '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"end_turn"}}}}'
+read -r _eof || true
+"#
+    );
+    let (_dir, install, mut host) = AcpTestHost::new(&script, vec![])?;
+    let cancel = TurnCancel::default();
+    host.revoke_during_quiesce = Some(cancel.clone());
+    let (tx, rx) = session::native_mailbox();
+    let (turn, _, reply) = session::NativeTurn::prepare("cancel".into());
+    tx.send(turn).await?;
+    drop(tx);
+    assert_eq!(
+        install.serve(&host, None, rx, cancel).await,
+        Err(AgentError::UnknownWrite)
+    );
+    assert!(reply.await.is_err());
+    assert_eq!(host.driver_error.get(), Some(&Stale));
+    Ok(())
+}
+
+#[tokio::test]
+async fn inv_v410_sec4_04_sec5_01_host_error_diagnostics() -> Check {
+    for (stage, error, cause) in [
+        ("review", AgentError::Conflict, "acp_host_review"),
+        ("expired", Stale, "acp_host_commit"),
+        ("commit", Stale, "acp_host_commit"),
+        ("quiesce", Denied, "acp_denied:quiesce"),
+    ] {
+        let script = format!(
+            r#"{ACP_HANDSHAKE}
+echo '{{"jsonrpc":"2.0","id":"p","method":"session/request_permission","params":{{"sessionId":"agy-u1","toolCall":{{"kind":"read","toolCallId":"read","rawInput":{{"path":"a.txt"}}}},"options":[{{"kind":"allow_once","optionId":"allow"}}]}}}}'
+read -r _answer
+echo '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"end_turn"}}}}'
+read -r _eof || true
+"#
+        );
+        let (_dir, install, mut host) = AcpTestHost::new(&script, vec![true])?;
+        host.fault = Some(stage);
+        let (res, reply) = serve_acp_turn(install, &host).await?;
+        assert_eq!(res, Err(AgentError::UnknownWrite));
+        assert!(reply.is_none());
+        assert_eq!(host.driver_error.get(), Some(&error), "{stage}");
+        assert_eq!(
+            host.diagnostics.lock().map_err(|_| "poison")?.as_slice(),
+            &[(1, cause)]
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn inv_v410_sec4_03_reject_then_read_keeps_rejection() -> Check {
+    let script = format!(
+        r#"{ACP_HANDSHAKE}
+echo '{{"jsonrpc":"2.0","id":"p1","method":"session/request_permission","params":{{"sessionId":"agy-u1","toolCall":{{"kind":"edit","toolCallId":"edit","rawInput":{{"path":"a.txt"}}}},"options":[{{"kind":"allow_once","optionId":"allow"}},{{"kind":"reject_once","optionId":"reject"}}]}}}}'
+read -r r1
+case "$r1" in *'"optionId":"reject"'*) ;; *) exit 91;; esac
+echo '{{"jsonrpc":"2.0","id":"p2","method":"session/request_permission","params":{{"sessionId":"agy-u1","toolCall":{{"kind":"read","toolCallId":"read","rawInput":{{"path":"a.txt"}}}},"options":[{{"kind":"allow_once","optionId":"allow"}}]}}}}'
+read -r r2
+case "$r2" in *'"optionId":"allow"'*) ;; *) exit 92;; esac
+echo '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"cancelled"}}}}'
+read -r _eof || true
+"#
+    );
+    let (res, reply, _) = run_acp_turn(&script, vec![false, true]).await?;
+    assert_eq!(res, Ok(()));
+    assert_eq!(
+        reply.ok_or("no settlement")?.text,
+        "Requested action was rejected."
+    );
     Ok(())
 }
 

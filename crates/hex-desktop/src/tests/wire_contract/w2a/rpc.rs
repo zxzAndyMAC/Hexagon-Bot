@@ -301,7 +301,20 @@ async fn browser_actions_bind_the_displayed_frame() -> Test {
         )
     };
     invalid_request(annotation("other"));
+    for count in [0, 1, 65] {
+        invalid_request(C::DispatchBrowserInput {
+            session_id: "s".into(),
+            action: BrowserInputAction::Drag {
+                frame_id: id.clone(),
+                points: vec![point; count],
+            },
+        });
+    }
     for action in [
+        BrowserInputAction::Drag {
+            frame_id: id.clone(),
+            points: vec![point; 2],
+        },
         BrowserInputAction::Click {
             frame_id: id.clone(),
             point,
@@ -411,6 +424,8 @@ async fn scm_account_scope_checkout_and_reclaim() -> Test {
     )
     .await?;
     let w = WorktreeSummary {
+        is_main: None,
+        is_current: None,
         worktree_id: "tree".into(),
         workspace_scope_id: "scope".into(),
         kind: CheckoutKind::ManagedWorktree,
@@ -1083,6 +1098,8 @@ async fn shared_checkout_and_active_turn_refusals_are_successful_reclaim_results
 async fn shared_checkout_labels_and_safe_scm_diagnostics_survive_tauri() -> Test {
     use tauri::ipc::InvokeResponse;
     let tree = WorktreeSummary {
+        is_main: None,
+        is_current: None,
         worktree_id: "primary".into(),
         workspace_scope_id: "scope".into(),
         kind: CheckoutKind::SharedCheckout,

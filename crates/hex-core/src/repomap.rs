@@ -105,13 +105,17 @@ fn quoted(s: &str, lang: RepoLanguage, prev: &str) -> Option<usize> {
     Some(s.len())
 }
 
-fn declares(lang: RepoLanguage, token: &str, prev: &str) -> bool {
+fn declares(lang: RepoLanguage, token: &str, prev: &str) -> Option<&'static str> {
     use RepoLanguage::*;
     let words = match lang {
-        Rust if token == "impl" => return matches!(prev, "" | ";" | "}" | "]" | "unsafe"),
-        Rust if matches!(prev, "'" | "*" | "=" | ":" | "<" | ",") => return false,
+        Rust if token == "impl" => {
+            return matches!(prev, "" | ";" | "}" | "{" | "]" | "unsafe").then_some("impl");
+        }
+        Rust if matches!(prev, "'" | "*" | "=" | ":" | "<" | ",") => return None,
         Rust => "fn struct enum trait type const static mod",
-        JavaScript | TypeScript if !matches!(prev, "." | "=" | "return" | "new" | "import") => {
+        JavaScript | TypeScript
+            if !matches!(prev, "." | ":" | "=" | "return" | "new" | "import") =>
+        {
             "function class interface type const let var enum"
         }
         Python => "class def",
@@ -119,9 +123,9 @@ fn declares(lang: RepoLanguage, token: &str, prev: &str) -> bool {
         Go => "func type",
         Cpp if !matches!(prev, "<" | ",") => "class struct namespace enum",
         ObjC if prev == "@" => "interface implementation protocol class",
-        _ => return false,
+        _ => return None,
     };
-    words.split_ascii_whitespace().any(|w| w == token)
+    words.split_ascii_whitespace().find(|&w| w == token)
 }
 
 impl RepoFile {
@@ -151,7 +155,7 @@ impl RepoFile {
             lines: BTreeMap::new(),
         };
         let (mut depth, mut prev, mut top_line) = (0u32, "", !s.starts_with([' ', '\t']));
-        let mut declaration = None;
+        let mut declaration: Option<(&'static str, u32)> = None;
         let (mut line, mut col, mut previous) = (0, 0, s);
         while !s.is_empty() {
             if let Some(n) = quoted(s, lang, prev) {
@@ -187,52 +191,63 @@ impl RepoFile {
             previous = s;
             let (token, rest) = s.split_at(n);
             s = rest;
-            let top = depth == 0 && (lang != Python || top_line);
+            let is_top = depth == 0 && (lang != Python || top_line);
             if !word {
+                if declaration.is_some_and(|(_, d)| {
+                    d == depth && matches!(c, '{' | '}' | ';' | '=' | ':' | ',')
+                }) {
+                    declaration = None;
+                }
                 match c {
                     '{' | '(' | '[' => depth += 1,
                     '}' | ')' | ']' => depth = depth.saturating_sub(1),
-                    '<' if declaration == Some("impl") => depth += 1,
-                    '>' if declaration == Some("impl") => depth = depth.saturating_sub(1),
+                    '<' if matches!(declaration, Some(("impl", _))) => depth += 1,
+                    '>' if matches!(declaration, Some(("impl", _))) => {
+                        depth = depth.saturating_sub(1)
+                    }
                     _ => {}
                 }
-                if top && matches!(c, '{' | ';' | '=') {
+                if declaration.is_some_and(|(_, d)| depth < d) {
                     declaration = None;
                 }
-                if top && lang == ObjC && matches!(c, '-' | '+') && s.trim_start().starts_with('(')
+                if is_top
+                    && lang == ObjC
+                    && matches!(c, '-' | '+')
+                    && s.trim_start().starts_with('(')
                 {
-                    declaration = Some("method");
+                    declaration = Some(("method", depth));
                 }
-            } else if top && lang == Cpp && token == "class" && declaration == Some("enum") {
-                declaration = Some("enum class");
-            } else if top
-                && declaration == Some("const")
+            } else if lang == Cpp && token == "class" && declaration == Some(("enum", depth)) {
+                declaration = Some(("enum class", depth));
+            } else if declaration == Some(("const", depth))
                 && matches!((lang, token), (Rust, "fn") | (TypeScript, "enum"))
             {
-                declaration = Some(token);
-            } else if top && lang == Rust && declaration == Some("static") && token == "mut" {
-                declaration = Some("static mut");
-            } else if top
-                && let Some(kind) = declaration.take()
-                // Keep the original type's signature and definition location.
+                declaration = Some((if lang == Rust { "fn" } else { "enum" }, depth));
+            } else if lang == Rust && declaration == Some(("static", depth)) && token == "mut" {
+                declaration = Some(("static mut", depth));
+            } else if let Some((kind, _)) = declaration.take_if(|(_, d)| *d == depth)
                 && !(kind == "impl" && file.definitions.contains_key(token))
             {
-                let mut signature = format!("{kind} {token}");
-                // Keep short parameter lists only when free of literals and comments.
-                let tail = s.trim_start();
-                if tail.starts_with('(')
-                    && let Some(end) = tail.as_bytes().iter().take(128).position(|&b| b == b')')
-                    && tail[1..end]
-                        .chars()
-                        .all(|v| ident(v) || " :,.&*?[]".contains(v))
-                {
-                    signature.push_str(&tail[..=end]);
-                }
                 visit(token, line, col, true);
-                file.lines.insert(token.into(), line + 1);
-                file.definitions.insert(token.into(), signature);
-            } else if top && declares(lang, token, prev) {
-                declaration = Some(token);
+                if is_top {
+                    let mut signature = format!("{kind} {token}");
+                    // Keep short parameter lists only when free of literals and comments.
+                    let tail = s.trim_start();
+                    if tail.starts_with('(')
+                        && let Some(end) = tail.as_bytes().iter().take(128).position(|&b| b == b')')
+                        && tail[1..end]
+                            .chars()
+                            .all(|v| ident(v) || " :,.&*?[]".contains(v))
+                    {
+                        signature.push_str(&tail[..=end]);
+                    }
+                    file.lines.insert(token.into(), line + 1);
+                    file.definitions.insert(token.into(), signature);
+                }
+            } else if declaration.is_none()
+                && let Some(kind) = declares(lang, token, prev)
+            {
+                declaration = Some((kind, depth));
             } else if word {
                 visit(token, line, col, false);
                 let count = file.references.entry(token.into()).or_default();
@@ -448,4 +463,79 @@ impl RepoMap {
     pub fn l3(&self) -> &str {
         &self.l3
     }
+}
+
+#[test]
+fn inv_v410_sec6_02_nested_definitions_do_not_expand_map() -> Result<(), &'static str> {
+    use RepoLanguage::*;
+    for (lang, source) in [
+        (Rust, "struct Top; impl Top { fn Nested() {} }"),
+        (Swift, "struct Top { func Nested() {} }"),
+        (Python, "class Top:\n    def Nested(self): pass"),
+        (Cpp, "namespace Top { enum class Nested {}; }"),
+        (Go, "func Top() { type Nested struct {} }"),
+        (
+            JavaScript,
+            "function Top(){ const Nested=1; ({type:fake, type, other}); const [a,b]=arr; }",
+        ),
+        (
+            TypeScript,
+            "function Top(){ type Nested=number; const {type:fake}=value; }",
+        ),
+    ] {
+        let mut names = vec![];
+        let file = RepoFile::scan_identifiers(
+            "source",
+            lang,
+            source,
+            &PrivacyShield::absent(),
+            |word, _, _, def| {
+                if def {
+                    names.push(word.to_owned());
+                }
+            },
+        )
+        .ok_or("scan")?;
+        assert_eq!(names, ["Top", "Nested"], "{lang:?}");
+        assert_eq!(file.definitions().len(), 1);
+        let map = RepoMap::ui(&[&file], 600).ok_or("map")?;
+        assert!(map.contains("Top") && !map.contains("Nested"));
+    }
+    for (lang, source) in [(Go, "func (x One) Two() {}"), (ObjC, "- (void)Two:(int)x;")] {
+        let file =
+            RepoFile::scan("source", lang, source, &PrivacyShield::absent()).ok_or("scan")?;
+        assert!(file.definitions().contains_key("Two"));
+    }
+    Ok(())
+}
+
+#[test]
+fn inv_v410_sec6_02_balanced_depth_seed_41006() -> Result<(), &'static str> {
+    let mut seed = 41006_u32;
+    for _ in 0..64 {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        let depth = 1 + (seed >> 26) as usize;
+        let body = format!(
+            "{}const local=1;{}const Top=2;",
+            "{".repeat(depth),
+            "}".repeat(depth)
+        );
+        let mut names = vec![];
+        let file = RepoFile::scan_identifiers(
+            "f.js",
+            RepoLanguage::JavaScript,
+            &body,
+            &PrivacyShield::absent(),
+            |name, _, _, def| {
+                if def {
+                    names.push(name.to_owned());
+                }
+            },
+        )
+        .ok_or("scan")?;
+        assert_eq!(names, ["local", "Top"], "{seed}");
+        assert_eq!(file.definitions().len(), 1);
+        assert!(file.definitions().contains_key("Top"));
+    }
+    Ok(())
 }

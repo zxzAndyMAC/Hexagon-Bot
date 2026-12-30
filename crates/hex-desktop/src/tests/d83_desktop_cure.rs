@@ -416,6 +416,73 @@ async fn d83_p0_2_trusted_origin_cache_transitions_and_external_link_preservatio
 }
 
 #[test]
+fn inv_v410_sec7_01_to_05_static_modal_guards() -> Test {
+    use crate::native::text::Language::*;
+    for lang in [Hans, Hant, En, Ja, Es, Pt, Fr] {
+        assert!(!lang.cancel().is_empty() && !lang.confirm().is_empty());
+        assert_ne!(lang.cancel(), lang.confirm());
+    }
+    let src = include_str!("../native.m");
+    let prompt = src
+        .split_once("static int promptOnMain")
+        .ok_or("prompt")?
+        .1
+        .split_once("+ (int)prompt:")
+        .ok_or("entry")?
+        .0;
+    for guard in [
+        r#"cancelBtn.keyEquivalent = @"\x1b""#,
+        r#"confirmBtn.keyEquivalent = @"""#,
+        "confirmBtn.refusesFirstResponder = YES",
+        "confirmBtn.enabled = NO",
+        "window.defaultButtonCell = nil",
+        "window.initialFirstResponder = field ?",
+        "NSMinX(left) < NSMinX(right)",
+        "mainWindow.screen",
+        "NSEventTypeKeyDown",
+        "NSEventTypeKeyUp",
+        "NSAlertSecondButtonReturn",
+        "NSModalPanelRunLoopMode",
+        "300000000",
+        "250000000",
+        "CLOCK_UPTIME_RAW",
+        "reviewWindow == window",
+        "NSApp.active",
+        "window.keyWindow",
+        "[timer invalidate]",
+        "hexagon.confirm.cancel",
+        "hexagon.confirm.approve",
+        "hexagon.native_confirm.panel",
+    ] {
+        assert!(prompt.contains(guard), "{guard}");
+    }
+    let (_, after) = prompt
+        .split_once("postFocus = [HexagonNative focus]")
+        .ok_or("sample")?;
+    assert!(after.contains("focusIfReady();") && after.contains("epoch != postFocus"));
+    assert_eq!(prompt.matches("focusIfReady();").count(), 1);
+    for name in [
+        "NSApplicationDidResignActive",
+        "NSApplicationDidHide",
+        "NSWindowWillClose",
+        "NSWindowDidBecomeKey",
+    ] {
+        let (_, handler) = src
+            .rsplit_once(&format!("{name}Notification"))
+            .ok_or("observer")?;
+        assert!(
+            handler
+                .split("}];")
+                .next()
+                .ok_or("handler")?
+                .contains("abortReviewModal()")
+        );
+    }
+    assert!(src.contains("stopModalWithCode:NSModalResponseAbort"));
+    Ok(())
+}
+
+#[test]
 fn d83_p0_2_static_gcd_trampoline_and_lock_free_events_invariants() -> Test {
     let native_m = include_str!("../native.m");
     let drag_m = include_str!("../drag.m");

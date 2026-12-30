@@ -396,6 +396,82 @@ fn account_plane_rejects_false_authority_and_anchors_epoch_reset() {
 }
 
 #[test]
+fn inv_usage_08_cumulative_detail_is_monotone_and_never_finalizes_early() {
+    let mut meter = UsageProjector::default();
+    let mut d = request("generation");
+    d.measurement_source = SourceKind::Exact;
+    d.basis = Basis::Cumulative;
+    d.counts = TokenCounts {
+        input: Some(10),
+        output: Some(3),
+        cache_read: Some(5),
+        cache_write: Some(1),
+        reasoning: Some(1),
+        cache_read_included_in_input: true,
+        reasoning_included_in_output: true,
+    };
+    assert_eq!(
+        meter.ingest(d.clone()).map(|x| x.billable_output_delta),
+        Ok(3)
+    );
+    for n in 2..=5 {
+        d.counts.cache_read = Some(n + 4);
+        d.counts.reasoning = Some(n);
+        d.counts.cache_write = Some(n);
+        d.counts.output = Some(n + 2);
+        assert_eq!(
+            meter.ingest(d.clone()).map(|x| x.billable_output_delta),
+            Ok(1)
+        );
+        assert_eq!(meter.ingest(d.clone()).map(|x| x.deduplicated), Ok(true));
+        assert_eq!(meter.record(&d).map(|r| r.counts), Some(d.counts));
+    }
+    for counts in [
+        TokenCounts {
+            cache_read: Some(1),
+            ..d.counts
+        },
+        TokenCounts {
+            cache_write: Some(1),
+            ..d.counts
+        },
+        TokenCounts {
+            reasoning: Some(1),
+            ..d.counts
+        },
+        TokenCounts {
+            cache_read_included_in_input: false,
+            ..d.counts
+        },
+        TokenCounts {
+            reasoning_included_in_output: false,
+            ..d.counts
+        },
+    ] {
+        assert_eq!(
+            meter.ingest(UsageDelta {
+                counts,
+                ..d.clone()
+            }),
+            Err(UsageError::UnsupportedCorrection)
+        );
+    }
+    assert_eq!(
+        meter.ingest(UsageDelta {
+            basis: Basis::Delta,
+            ..d.clone()
+        }),
+        Err(UsageError::UnsupportedCorrection)
+    );
+    d.basis = Basis::Final;
+    assert_eq!(
+        meter.ingest(d.clone()).map(|x| x.billable_output_delta),
+        Ok(0)
+    );
+    assert_eq!(meter.record(&d).map(|r| r.counts), Some(d.counts));
+}
+
+#[test]
 fn usage_keeps_late_cost_on_original_request_and_rejects_scope_drift() {
     let mut meter = UsageProjector::default();
     let mut d = request("generation");

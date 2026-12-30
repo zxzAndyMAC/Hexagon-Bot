@@ -975,15 +975,57 @@ fn reply_is_anchored_to_session_and_unicode_excerpt_limit() {
 
 #[tokio::test]
 async fn all_29_authenticated_sockets_include_monitor_and_both_stops() -> Test {
-    full_pool(false).await
+    full_pool(false, 12).await
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn standards_cancelled_handoff_never_opens_a_thirtieth_socket() -> Test {
-    full_pool(true).await
+    full_pool(true, 12).await
 }
 
-async fn full_pool(cancel_handoff: bool) -> Test {
+#[tokio::test]
+async fn inv_v410_sec10_twenty_streams_share_socket_limit_and_recover() -> Test {
+    full_pool(false, crate::streams::MAX_STREAMS).await
+}
+
+#[tokio::test]
+async fn inv_v410_sec10_lock_at_capacity_yields_and_resumes_one_stream() -> Test {
+    let m = mock()?;
+    let d = desktop(&m);
+    let mut stream = Pipe::open(&m, &d, StreamTopic::KeepAwake, "lock", None).await?;
+    let mut occupied = Vec::new();
+    for _ in 0..25 {
+        occupied.push(m.peer.links.reserve_socket().map_err(|_| "slot")?);
+    }
+    assert!(m.peer.links.reserve_socket().is_err());
+    let started = Instant::now();
+    let (sent, served) = tokio::join!(
+        crate::wake_monitor::send_zero_secret_leases(
+            &m.peer,
+            SecretLeaseZeroizeReason::ScreenLocked
+        ),
+        async {
+            let mut io = m.accept(true).await?;
+            assert_eq!(stream.io.try_read(&mut [0])?, 0);
+            assert!(m.peer.links.reserve_socket().is_err());
+            let body = wire::read(&mut io).await.map_err(|_| "zeroize")?;
+            assert!(String::from_utf8(body)?.contains("ZeroSecretLeases"));
+            send(&mut io, &"Ok").await
+        }
+    );
+    served?;
+    sent.map_err(|_| "lock")?;
+    assert!(started.elapsed() < Duration::from_millis(100));
+    stream.io = m.accept(true).await?;
+    assert!(
+        matches!(read(&mut stream.io).await?,ClientFrame::Subscribe{subscription_id,..} if subscription_id.as_str()=="lock")
+    );
+    stream.cancel(&d).await?;
+    assert!(m.peer.links.reserve_socket().is_ok());
+    Ok(())
+}
+
+async fn full_pool(cancel_handoff: bool, stream_count: usize) -> Test {
     let m = mock()?;
     let d = desktop(&m);
     let mut monitor = watch(&m, 0, 1).await?;
@@ -992,22 +1034,29 @@ async fn full_pool(cancel_handoff: bool) -> Test {
     let ack = monitor.ack(17, true).await?;
     send(&mut monitor.io, &ack).await?;
     let mut streams = Vec::new();
-    for i in 0..12 {
-        streams
-            .push(Pipe::open(&m, &d, StreamTopic::KeepAwake, &format!("power-{i}"), None).await?);
+    for i in 0..stream_count {
+        let topic = if stream_count == 12 {
+            StreamTopic::KeepAwake
+        } else {
+            match i {
+                8 => StreamTopic::SessionTimeline {
+                    session_id: "s".into(),
+                },
+                9 => StreamTopic::WorkspaceDiagnostics {
+                    workspace_scope_id: "scope".into(),
+                },
+                10 => StreamTopic::BrowserStatus {
+                    session_id: "s".into(),
+                },
+                11 => StreamTopic::GroupTasks { group_id: None },
+                12.. => StreamTopic::PtyOutput {
+                    pty_session_id: format!("pty-{i}").into(),
+                },
+                _ => StreamTopic::KeepAwake,
+            }
+        };
+        streams.push(Pipe::open(&m, &d, topic, &format!("power-{i}"), None).await?);
     }
-    assert_eq!(
-        d.streams
-            .subscribe(
-                m.clone(),
-                Arc::new(|_| Ok(())),
-                Some(StreamTopic::ServiceEvents),
-                None,
-                None
-            )
-            .await,
-        Err(busy())
-    );
     let q = |query| ClientFrame::Query {
         request_id: "q".into(),
         query,
@@ -1021,18 +1070,20 @@ async fn full_pool(cancel_handoff: bool) -> Test {
         cursor: None,
     });
     let mut requests = vec![q(Q::ListServices); 5];
-    requests.extend(vec![slow.clone(); 3]);
-    requests.extend([
-        c(input("x".into())),
-        c(input("y".into())),
-        c(C::CancelComposerDraft {
-            draft_id: "d".into(),
-        }),
-        c(C::BindWorkspacePath {
-            raw_path: "unused".into(),
-        }),
-        ClientFrame::Ping { seq: 0 },
-    ]);
+    if stream_count == 12 {
+        requests.extend(vec![slow.clone(); 3]);
+        requests.extend([
+            c(input("x".into())),
+            c(input("y".into())),
+            c(C::CancelComposerDraft {
+                draft_id: "d".into(),
+            }),
+            c(C::BindWorkspacePath {
+                raw_path: "unused".into(),
+            }),
+            ClientFrame::Ping { seq: 0 },
+        ]);
+    }
     let mut sockets = Vec::new();
     for request in &requests {
         let (client, server) = tokio::join!(m.peer.lease(request), m.accept(true));
@@ -1040,6 +1091,18 @@ async fn full_pool(cancel_handoff: bool) -> Test {
     }
     let (private, server) = tokio::join!(m.peer.private_link(), m.accept(true));
     sockets.push((private.map_err(|_| "control")?, server?));
+    assert_eq!(
+        d.streams
+            .subscribe(
+                m.clone(),
+                Arc::new(|_| Ok(())),
+                Some(StreamTopic::ServiceEvents),
+                None,
+                None
+            )
+            .await,
+        Err(busy())
+    );
     assert!(matches!(m.peer.private_link().await,Err(e) if e==busy()));
     assert!(matches!(m.peer.lease(&slow).await,Err(e) if e==busy()));
     let slots = Arc::new(Semaphore::new(1));
@@ -1102,6 +1165,17 @@ async fn full_pool(cancel_handoff: bool) -> Test {
     served?;
     assert!(ui.is_ok());
     assert!(matches!(native.await?, ServerFrame::CommandAck { .. }));
+    if stream_count == crate::streams::MAX_STREAMS {
+        let (client, mut server) = sockets.pop().ok_or("private")?;
+        client.park();
+        assert!(matches!(m.peer.lease(&slow).await,Err(e) if e==busy()));
+        let private = m.peer.private_link().await.map_err(|_| "reuse")?;
+        drop(private);
+        assert_eq!(timeout(wire::LIMIT, server.read(&mut [0])).await??, 0);
+        let (client, server) = tokio::join!(m.peer.lease(&slow), m.accept(true));
+        sockets.push((client.map_err(|_| "recovery")?, server?));
+        assert_eq!(sockets.len() + streams.len(), 26);
+    }
     for pipe in &mut streams {
         pipe.cancel(&d).await?;
     }

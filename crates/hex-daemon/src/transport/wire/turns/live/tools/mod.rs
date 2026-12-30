@@ -19,31 +19,51 @@ pub mod schema;
 pub mod shell_lex;
 pub mod shell_risk;
 
-/// Skill access is a single static reader. The host binds the entire path to its pinned root.
+/// Titles and stdin filters grant no path authority. Each reader must name only skills.
 pub(crate) fn workspace_skill_reader(cmd: &str) -> bool {
     let Some(segs) = shell_lex::lex_static_bucket_tokens(cmd) else {
         return false;
     };
-    !cmd.contains(['<', '>'])
-        && !segs.is_empty()
-        && segs.iter().enumerate().all(|(i, s)| {
-            let bin = shell_risk::std_bin(&s.command);
-            s.after_pipe == (i > 0)
-            && s.env_assigns.is_empty()
-            && s.redirects.is_empty()
-            && matches!(
-                bin,
-                "cat" | "head" | "tail" | "wc" | "nl" | "sed" | "rg" | "grep"
-            )
-            && !(bin == "rg" && s.args.iter().any(|a| a == "--files"))
-            && shell_risk::inspection_paths(s).is_some_and(|paths| {
-                if i == 0 {
-                    matches!(paths.as_slice(), [p] if !p.starts_with("././") && skill_operand(p))
-                } else {
-                    paths.is_empty()
-                }
-            })
-        })
+    if cmd.contains(['<', '>']) || cmd.contains("||") {
+        return false;
+    }
+    let mut read = false;
+    for s in &segs {
+        let bin = shell_risk::std_bin(&s.command);
+        let Some(paths) = shell_risk::inspection_paths(s) else {
+            return false;
+        };
+        if !s.env_assigns.is_empty()
+            || !s.redirects.is_empty()
+            || bin == "rg" && s.args.iter().any(|a| a == "--files")
+        {
+            return false;
+        }
+        if !s.after_pipe && matches!(bin, "echo" | "printf") {
+            continue;
+        }
+        if !matches!(
+            bin,
+            "cat" | "head" | "tail" | "wc" | "nl" | "sed" | "rg" | "grep"
+        ) {
+            return false;
+        }
+        if s.after_pipe {
+            if !paths.is_empty() {
+                return false;
+            }
+        } else {
+            if paths.is_empty()
+                || paths
+                    .iter()
+                    .any(|p| p.starts_with("././") || !skill_operand(p))
+            {
+                return false;
+            }
+            read = true;
+        }
+    }
+    read
 }
 
 pub(in crate::transport::wire::turns::live) fn skill_operand(path: &str) -> bool {
@@ -1149,15 +1169,15 @@ fn try_reuse_grant(
     let Some(bucket) = bucket else {
         return Ok(false);
     };
-    let (sid, bid, scope, generation, tier) = (
+    let (sid, turn, scope, generation, tier) = (
         ctx.active.session_id.clone(),
-        ctx.active.summary.bot_id.clone(),
+        ctx.active.summary.clone(),
         ctx.root.scope.clone(),
         ctx.root.generation.clone(),
         spec.tier,
     );
     let Some(grant_id) = ctx.rt.store.db.call(move |db| {
-        find_reusable_session_grant(db, &sid, &bid, &scope, &generation, tier, bucket)
+        find_reusable_session_grant(db, &sid, &turn, &scope, &generation, tier, bucket)
     })?
     else {
         return Ok(false);

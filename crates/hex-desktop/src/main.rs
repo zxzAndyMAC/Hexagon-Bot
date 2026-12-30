@@ -132,7 +132,7 @@ impl Desktop {
             guide: Default::default(),
             cancellations: Arc::new(Semaphore::new(1)),
             streams: Default::default(),
-            // W1A accepts 32 connections. Leave space for 12 streams,
+            // W1A accepts 32 connections. Leave space for 20 streams,
             // two urgent calls, the internal watch and shutdown.
             // Admit two full startup/recovery batches. Links limits sockets separately.
             execution: Arc::new(Semaphore::new(3)),

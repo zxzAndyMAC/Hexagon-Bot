@@ -1294,6 +1294,10 @@ fn w2a_builtin_browser_rpc_and_stream_roundtrip() -> TestResult {
 
     // CDP Click / InsertText / Scroll
     for action in [
+        BrowserInputAction::Drag {
+            frame_id: frame_id.clone(),
+            points: vec![point; 2],
+        },
         BrowserInputAction::Click {
             frame_id: frame_id.clone(),
             point,
@@ -1451,6 +1455,8 @@ fn d16_d18_worktree_github_and_hook_toctou_roundtrip() -> TestResult {
     };
 
     let shared_wt = WorktreeSummary {
+        is_main: None,
+        is_current: None,
         worktree_id: wt_shared,
         workspace_scope_id: ws_scope_id.clone(),
         kind: CheckoutKind::SharedCheckout,
@@ -1467,7 +1473,11 @@ fn d16_d18_worktree_github_and_hook_toctou_roundtrip() -> TestResult {
         }],
         account_scope: Some(account.clone()),
     };
+    let legacy = roundtrip(&shared_wt)?;
+    assert!(!legacy.contains("is_main") && !legacy.contains("is_current"));
     let managed_wt = WorktreeSummary {
+        is_main: None,
+        is_current: None,
         worktree_id: wt_managed.clone(),
         workspace_scope_id: ws_scope_id.clone(),
         kind: CheckoutKind::ManagedWorktree,

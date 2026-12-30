@@ -610,3 +610,65 @@ fn r2_reclaim() -> Test {
     }
     Ok(())
 }
+
+#[test]
+fn inv_v410_sec11_reclaim_checks_current_every_stage() -> Test {
+    use WorktreeReclaimStage::*;
+    let h = home()?;
+    let main = repo(h.path())?;
+    let external = h.path().join("external");
+    git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "external",
+            external.to_str().ok_or("path")?,
+        ],
+    )?;
+    let d = desktop(h.path())?;
+    let w = pick(&d, &main)?;
+    let scope = w.scope_id().ok_or("scope")?;
+    let id = create_tree(&d, scope)?;
+    let path = fs::read_dir(h.path().join(".hexagon-worktrees"))?
+        .next()
+        .ok_or("tree")??
+        .path();
+    let mut peer = d.client()?;
+    for (current, name) in [(&external, "external"), (&path, "qa-review")] {
+        assert_eq!(pick(&d, current)?.scope_id(), Some(scope));
+        let list = trees(&mut peer, scope)?;
+        for branch_name in ["main", "external", "qa-review"] {
+            let row = list
+                .iter()
+                .find(|r| r.branch_name == branch_name)
+                .ok_or("missing checkout")?;
+            assert_eq!(row.is_main, Some(branch_name == "main"));
+            assert_eq!(row.is_current, Some(branch_name == name));
+            if branch_name == "qa-review" && name != "qa-review" {
+                continue;
+            }
+            for stage in [BeginQuiesce, AbortQuiesce, TombstoneToTrash, CompleteReap] {
+                assert_eq!(
+                    reclaim(&mut peer, &row.worktree_id, stage)?,
+                    WorktreeReclaimOutcome::RejectedSharedCheckout
+                );
+                assert_eq!(branch(&main)?, "main");
+                assert_eq!(branch(&external)?, "external");
+                assert_eq!(branch(&path)?, "qa-review");
+            }
+        }
+    }
+    pick(&d, &main)?;
+    for stage in [BeginQuiesce, TombstoneToTrash, CompleteReap] {
+        assert!(matches!(
+            reclaim(&mut peer, &id, stage)?,
+            WorktreeReclaimOutcome::Transitioned { .. }
+        ));
+    }
+    assert!(!path.exists());
+    assert_eq!(branch(&main)?, "main");
+    assert_eq!(branch(&external)?, "external");
+    d.stop()
+}

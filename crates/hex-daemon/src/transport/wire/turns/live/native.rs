@@ -95,6 +95,64 @@ impl NativePlan {
     }
 }
 
+use hex_telemetry::timing::{Phase, Wait};
+use std::sync::mpsc::Sender;
+
+enum NativeBridgeEvent {
+    Delta(String),
+    Usage(
+        core::TokenCounts,
+        core::CounterBasis,
+        core::MeasurementSource,
+    ),
+    ContextUsed(u64),
+    RateLimits(serde_json::Value, u64),
+    MeterPhase(Phase),
+}
+
+struct MeterWaitGuard {
+    tx: Sender<NativeBridgeEvent>,
+    wait: Wait,
+}
+
+impl MeterWaitGuard {
+    fn begin(tx: &Sender<NativeBridgeEvent>, wait: Wait) -> Self {
+        let _ = tx.send(NativeBridgeEvent::MeterPhase(Phase::Begin(wait)));
+        Self {
+            tx: tx.clone(),
+            wait,
+        }
+    }
+}
+
+impl Drop for MeterWaitGuard {
+    fn drop(&mut self) {
+        let _ = self
+            .tx
+            .send(NativeBridgeEvent::MeterPhase(Phase::End(self.wait)));
+    }
+}
+
+#[test]
+fn failed_native_wait_returns_its_own_interval() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let fail = || -> Result<()> {
+        let _permission = MeterWaitGuard::begin(&tx, Wait::Permission);
+        let _tool = MeterWaitGuard::begin(&tx, Wait::BlockingTool(3));
+        Err(Error::Stale)
+    };
+    assert!(fail().is_err());
+    let mut meter = Generation::new(0);
+    meter.record(0, Phase::Generation);
+    for (event, at) in rx.try_iter().zip([100, 101, 10100, 10101]) {
+        if let NativeBridgeEvent::MeterPhase(phase) = event {
+            meter.record(at, phase);
+        }
+    }
+    meter.record(10201, Phase::Stop);
+    assert_eq!(meter.metrics().active_generation_ms, 200);
+}
+
 struct NativeRun {
     channel: InferenceLease,
     rt: Runtime,
@@ -131,7 +189,8 @@ struct NativeRun {
     in_flight_receipts: Mutex<VecDeque<(Option<String>, ToolReceiptSummary)>>,
     steer: steer::SteerMailbox,
     wake: Mutex<Option<std::task::Waker>>,
-    delta_tx: std::sync::mpsc::Sender<String>,
+    event_tx: Sender<NativeBridgeEvent>,
+    tool_waits: Mutex<std::collections::BTreeMap<Wait, MeterWaitGuard>>,
 }
 
 #[derive(Default)]
@@ -231,16 +290,6 @@ fn preserve_native_failure_state(
         &active.session_id,
         turn,
     )?);
-    if !receipts.is_empty()
-        && paths.is_empty()
-        && visible.text.is_empty()
-        && receipts.iter().all(|r| {
-            r.tool_name == "native_permission_denied" && r.status == ToolExecutionStatus::Failed
-        })
-    {
-        // The denial already has a durable tool event. No assistant output arrived.
-        return Ok(None);
-    }
     if revoked
         && paths.is_empty()
         && visible.text.is_empty()
@@ -662,7 +711,7 @@ impl Host {
             .ok_or(Error::Denied)?;
         let prompt_digest = payload.turn_digest();
         let prompt_text = payload.user_message;
-        let (delta_tx, delta_rx) = std::sync::mpsc::channel();
+        let (event_tx, event_rx) = std::sync::mpsc::channel();
         let bridge = Arc::new(NativeRun {
             channel,
             rt: self.rt.clone(),
@@ -704,7 +753,8 @@ impl Host {
             in_flight_receipts: Mutex::new(VecDeque::new()),
             steer: self.control.steer(),
             wake: Mutex::new(None),
-            delta_tx,
+            event_tx,
+            tool_waits: Mutex::default(),
         });
         owner
             .set(Arc::downgrade(&bridge))
@@ -736,21 +786,73 @@ impl Host {
                 .root
                 .as_ref()
                 .is_some_and(|root| complete_shadow_scope(root).is_ok());
-        let result = bridge.serve(install, prompt_text, images.as_deref(), || {
-            while let Ok(chunk) = delta_rx.try_recv() {
-                require(bridge.channel.current() && !bridge.parent.is_cancelled())?;
-                seq += 1;
+        let emitted_text = std::cell::Cell::new(false);
+        let mut permissions = 0_u32;
+        let mut drain = |host: &mut Host,
+                         runtime: &mut agent::TurnRuntime,
+                         seq: &mut u64,
+                         channel: &InferenceLease|
+         -> Result<()> {
+            while let Ok(event) = event_rx.try_recv() {
+                require(channel.current() && !host.token.is_cancelled())?;
+                let payload = match event {
+                    NativeBridgeEvent::Delta(text) => {
+                        emitted_text.set(true);
+                        agent::Payload::Delta("native".into(), text)
+                    }
+                    NativeBridgeEvent::Usage(counts, basis, source) => agent::Payload::Usage {
+                        counts,
+                        basis,
+                        source,
+                    },
+                    NativeBridgeEvent::ContextUsed(n) => agent::Payload::ContextUsed(n),
+                    NativeBridgeEvent::RateLimits(payload, at) => {
+                        if let Ok(pool) = route.pool.parse() {
+                            let changes = host.rt.changes.clone();
+                            host.rt.ledger.observe_codex_limits_async(
+                                pool,
+                                &payload,
+                                at,
+                                move || changes.notify(),
+                            );
+                        }
+                        continue;
+                    }
+                    NativeBridgeEvent::MeterPhase(phase) => {
+                        match phase {
+                            Phase::Begin(Wait::Permission) => {
+                                permissions += 1;
+                                if permissions > 1 {
+                                    continue;
+                                }
+                            }
+                            Phase::End(Wait::Permission) => {
+                                permissions = permissions.saturating_sub(1);
+                                if permissions > 0 {
+                                    continue;
+                                }
+                            }
+                            _ => {}
+                        }
+                        host.meter.record(host.lane.clock().as_u64(), phase);
+                        continue;
+                    }
+                };
+                *seq += 1;
                 runtime
-                    .port(self)
+                    .port(host)
                     .emit(agent::Event {
                         fence: fence.clone(),
-                        seq,
+                        seq: *seq,
                         origin: agent::Origin::Live,
-                        payload: agent::Payload::Delta("native".into(), chunk),
+                        payload,
                     })
                     .map_err(|err| map_agent_error(err, None, false))?;
             }
             Ok(())
+        };
+        let result = bridge.serve(install, prompt_text, images.as_deref(), || {
+            drain(self, runtime, &mut seq, &bridge.channel)
         });
         self.native_spawn_attempted = bridge.registered.load(Ordering::Acquire);
         let mcp_seen = launcher.as_ref().map(|g| g.tool_observed());
@@ -846,6 +948,22 @@ impl Host {
             self.token.cancel();
             return Err(Error::OutcomeUnknown);
         }
+        // A successful truncation is not the cause of a subsequent host failure.
+        let cause = bridge
+            .driver_error
+            .get()
+            .and_then(|_| bridge.acp_diagnostic.get())
+            .copied();
+        // An empty message keeps the standard wording. Leave cancellation to restart recovery.
+        if result.is_err()
+            && !self.token.is_cancelled()
+            && let Some(cause) = cause
+        {
+            self.native_failure_notice = Some(FailureNotice {
+                message: String::new(),
+                cause: Some(cause),
+            });
+        }
         let reply = match result {
             Err(err) if bridge.registered.load(Ordering::Acquire) => {
                 let paths = self.finish_turn_shadow_checkpoint_with_diff(true, "native_failure")?;
@@ -854,17 +972,13 @@ impl Host {
                 let checkpoint = bridge.checkpoint.clone();
                 let active = self.lane.active.clone();
                 let through = self.through;
-                // Cancellation retires the text channel, not evidence of a completed write.
-                if self.token.is_cancelled() || !bridge.channel.current() {
+                // Only daemon restart retains guarded text. User cancellation and logout retire it.
+                let cancelled = self.token.is_cancelled();
+                let restart = cancelled && self.services.shutting_down.load(Ordering::Acquire);
+                if !restart && (cancelled || !bridge.channel.current()) {
                     self.token.revoke_output();
                 }
                 let no_output = self.output.is_empty() && !self.token.output_revoked();
-                // A successful truncation is not the cause of a subsequent host failure.
-                let cause = bridge
-                    .driver_error
-                    .get()
-                    .and_then(|_| bridge.acp_diagnostic.get())
-                    .copied();
                 let visible = self.take_visible_output();
                 let (notice, has_receipts) = self.rt.store.db.write(move |db| {
                     checkpoint.settle(db, None)?;
@@ -883,26 +997,35 @@ impl Host {
                             .is_empty();
                     Ok((notice, has_receipts))
                 })?;
-                self.native_failure_notice = notice;
+                if notice.is_some() {
+                    self.native_failure_notice = notice;
+                }
                 if unchanged
                     && (!bridge.registered.load(Ordering::Acquire)
                         || bridge.clean.load(Ordering::Acquire))
                     && !has_receipts
                     && no_output
-                    && seq == 0
-                    && delta_rx.try_recv().is_err()
+                    && !emitted_text.get()
+                    && !event_rx
+                        .try_iter()
+                        .any(|e| matches!(e, NativeBridgeEvent::Delta(_)))
                     && !bridge.effect_dispatched.load(Ordering::Acquire)
                     && !bridge.tools_confirmed.load(Ordering::Acquire)
                     && bridge.in_flight_receipts.lock().is_ok_and(|q| q.is_empty())
                     && !revoked_without_effect
                 {
-                    return self.native_failure(runtime, err);
+                    let fallback = self.native_failure_after(runtime, err, seq);
+                    if fallback.is_ok() {
+                        self.native_failure_notice = None;
+                    }
+                    return fallback;
                 }
                 return Err(err);
             }
             other => other?,
         };
         let settled = (|| -> Result<()> {
+            let plan = plan.clone();
             require(self.current(&fence) && !self.control.manual_pending())?;
             for (id, disposition) in reply.steering {
                 self.resolve_steer(&fence, &id, disposition)
@@ -918,19 +1041,7 @@ impl Host {
                 require(!parent.is_cancelled())?;
                 checkpoint.settle(db, id.as_deref())
             })?;
-            while let Ok(chunk) = delta_rx.try_recv() {
-                require(bridge.channel.current() && !bridge.parent.is_cancelled())?;
-                seq += 1;
-                runtime
-                    .port(self)
-                    .emit(agent::Event {
-                        fence: fence.clone(),
-                        seq,
-                        origin: agent::Origin::Live,
-                        payload: agent::Payload::Delta("native".into(), chunk),
-                    })
-                    .map_err(|err| map_agent_error(err, None, false))?;
-            }
+            drain(self, runtime, &mut seq, &bridge.channel)?;
             if self.output != reply.text {
                 let Some(suffix) = reply.text.strip_prefix(&self.output) else {
                     return Err(Error::Stale);
@@ -1347,7 +1458,9 @@ impl NativeRun {
                 mcp_min_autonomy: Some(AutonomyTier::L2),
             },
         )?;
+        let meter = MeterWaitGuard::begin(&self.event_tx, Wait::Permission);
         let approved = wait_live_approval(&rx, live);
+        drop(meter);
         drop(wait);
         self.approvals.remove(&id)?;
         require(approved && live())?;
@@ -1423,12 +1536,16 @@ impl NativeRun {
                 ),
             );
         }
+        let revoked = self
+            .channel
+            .direct_revocation()
+            .is_some_and(TurnCancel::is_cancelled);
+        if revoked && self.parent.is_cancelled() {
+            return Err(Error::Stale);
+        }
         if !self.parent.is_cancelled()
             && self.channel.direct_home().is_some()
-            && (self
-                .channel
-                .direct_revocation()
-                .is_some_and(TurnCancel::is_cancelled)
+            && (revoked
                 || matches!(
                     host::check_route_liveness(
                         &self.rt.providers,
@@ -1502,6 +1619,8 @@ fn driver_failure(cause: agent::AgentError, unresolved: bool, confirmed: bool) -
         Budget => Error::Rpc(ErrorCode::QuotaExhausted),
         InvalidFrame => Error::Rpc(ErrorCode::InvalidFrame),
         Stale => Error::Stale,
+        Conflict => Error::Rpc(ErrorCode::Conflict),
+        UnknownWrite => Error::OutcomeUnknown,
         Denied => Error::Rpc(ErrorCode::PolicyHardRefusal),
         _ => Error::Rpc(ErrorCode::BackendUnavailable),
     }

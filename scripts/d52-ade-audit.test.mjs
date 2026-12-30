@@ -256,7 +256,7 @@ mod tests {
 `,
   )
 
-  // hex-daemon with production HostServices::with_github wired
+  // Production wiring must preserve an injected quota factory.
   writeText(
     dir,
     'crates/hex-daemon/src/lib.rs',
@@ -267,16 +267,25 @@ mod tests {
     dir,
     'crates/hex-daemon/src/transport/mod.rs',
     `#[derive(Default)]
-pub struct HostServices;
+pub struct HostServices {
+    quota_source_factory: Option<fn()>,
+}
 
 impl HostServices {
     pub fn with_github(self) -> Self {
         self
     }
+    fn default_production_quota_source_factory(&self) -> fn() {
+        || {}
+    }
 }
 
 pub fn boot_prod() -> HostServices {
-    HostServices::default().with_github()
+    let mut host = HostServices::default().with_github();
+    if host.quota_source_factory.is_none() {
+        host.quota_source_factory = Some(host.default_production_quota_source_factory());
+    }
+    host
 }
 `,
   )
@@ -365,15 +374,15 @@ function test(name, fn) {
   tests.push({ name, fn })
 }
 
-test('01. Clean synthetic repo passes all 10 rules with 0 false positives', () => {
+test('01. Clean synthetic repo passes all 11 rules with 0 false positives', () => {
   withFixture((dir) => {
     const res = runAudit(dir)
     assert.equal(res.status, 0, `Expected exit 0, got ${res.status}:\n${res.stdout}\n${res.stderr}`)
     assert.ok(res.json, 'Expected valid JSON output')
     assert.equal(res.json.ok, true)
-    assert.equal(res.json.summary.passed, 10)
+    assert.equal(res.json.summary.passed, 11)
     assert.equal(res.json.summary.failed, 0)
-    assert.equal(res.json.summary.totalChecks, 10)
+    assert.equal(res.json.summary.totalChecks, 11)
     assert.equal(res.json.summary.totalViolations, 0)
   })
 })
@@ -446,6 +455,7 @@ mod tests {
     assert.equal(res.status, 1)
     const r02 = getCheck(res.json, 'R02')
     assert.equal(r02.ok, false)
+    assert.ok(r02.violations.some((v) => /default_production_quota_source_factory/.test(v.message)))
     assert.ok(
       r02.violations.some(
         (v) => v.file === 'crates/hex-daemon/src/transport/mod.rs' && v.line === 5 && /with_github/.test(v.message),
@@ -1035,6 +1045,55 @@ pub fn test_or_bypasses(mode: SessionPermissionMode, extra_flag: bool) -> Vec<&'
       false,
       `Clean matches!(..., ReadOnlyPlan) && extra_flag at line 28 must NOT trigger R04`,
     )
+  })
+})
+
+test('20. R11 rejects forbidden telemetry sources and an unguarded agy adapter', () => {
+  withFixture((dir) => {
+    const core = 'crates/hex-telemetry/src/lib.rs'
+    const store = 'crates/hex-daemon/src/telemetry_store/mod.rs'
+    const agy = 'crates/hex-daemon/src/telemetry_store/agy_quota.rs'
+    writeText(dir, core, `pub fn collect() {
+    let _ = Command::new("probe");
+    let _ = TcpStream::connect("example.invalid");
+    let _ = "auth.json";
+}
+`)
+    writeText(dir, 'crates/hex-daemon/src/lib.rs', 'pub mod transport;\npub mod telemetry_store;\n')
+    writeText(dir, store, `pub mod agy_quota;
+pub fn collect() {
+    let _ = "Keychain";
+    let _ = "cloudcode-pa.googleapis.com";
+    let _ = "GetUserStatus";
+    let _ = reqwest::Client::new();
+    let _ = Command::new("probe");
+    std::thread::spawn(|| {});
+}
+`)
+    writeText(dir, agy, `const TIMEOUT: Duration = Duration::from_secs(4);
+pub fn collect(v: Value) {
+    if v["num_turns"].as_u64() != Some(0) || (!v["conversation_id"].is_null() && v["conversation_id"] != " ") {
+        return;
+    }
+    let _ = Command::new("agy").args(["usage", "--json"])
+        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true").spawn();
+}
+`)
+    const res = runAudit(dir)
+    assert.equal(res.status, 1)
+    const r11 = getCheck(res.json, 'R11')
+    assert.equal(r11.ok, false)
+    const hits = (file) => r11.violations.filter((v) => v.file === file)
+    for (const [file, lines] of [[core, [3, 4]], [store, [3, 4, 5, 6]]]) {
+      for (const line of lines) {
+        assert.ok(hits(file).some((v) => v.line === line), `Missing R11 hit at ${file}:${line}`)
+      }
+      assert.ok(hits(file).some((v) => v.message.includes('start a child')))
+    }
+    assert.ok(hits(store).some((v) => v.message.includes('background')))
+    for (const guard of ['SHA256', '1,5,22', 'env_clear', 'from_secs(20)', '64*1024', 'kill()', 'wait()', 'SUCCESS', 'num_turns', 'conversation_id', 'v["conversation_id"]!=""']) {
+      assert.ok(hits(agy).some((v) => v.message.includes(guard)), `Missing R11 guard for ${guard}`)
+    }
   })
 })
 

@@ -466,6 +466,9 @@ async fn run_tts_downlink(
     mut cancel_rx: tokio::sync::oneshot::Receiver<()>,
 ) {
     let pump = async {
+        let Ok(_socket) = peer.links.reserve_socket() else {
+            return;
+        };
         let Ok(mut io) = peer.connect().await else {
             return;
         };

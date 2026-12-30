@@ -519,6 +519,18 @@ fn serve(listener: std::net::TcpListener, stop: UnixStream) -> std::io::Result<V
                     body,
                 )
             }
+            "/drag" => ("text/html","default-src 'none'; script-src 'nonce-draw'",r#"<!doctype html><canvas role="img" aria-label="blank" width="400" height="400"></canvas>
+<script nonce="draw">
+const c=document.querySelector("canvas"), p=c.getContext("2d");
+let down=false;
+c.onmousedown=e=>{down=e.buttons===1;p.beginPath();p.moveTo(e.offsetX,e.offsetY)};
+c.onmousemove=e=>{if(down&&e.buttons===1){p.lineWidth=5;p.lineTo(e.offsetX,e.offsetY);p.stroke()}};
+c.onmouseup=e=>{
+ down=false;
+ const ink=(x,y)=>p.getImageData(x,y,1,1).data[3]>0;
+ if(e.buttons===0 && ink(100,32) && ink(192,100) && !ink(100,100)) c.setAttribute("aria-label","drawn");
+};
+</script>"#.to_owned()),
             "/size.css" => ("text/css", STRICT, CSS.to_owned()),
             "/review" | "/demo-app" | "/viewport" | "/capture-fault" => {
                 let (csp, style, color) = match path.as_str() {
@@ -1116,4 +1128,84 @@ fn r2_damage_select_and_stale_input_recovery() -> Test {
     assert_eq!(served.map_err(|_| "http")??, ["/motion", "/select"]);
     close?;
     stop
+}
+
+#[test]
+fn inv_v410_sec3_signed_canvas_refresh() -> Test {
+    let Some(app) = std::env::var_os("HEX_WAVE_BROWSER") else {
+        return Ok(());
+    };
+    let _slot = cold_browser_slot()?;
+    let h = tempfile::tempdir()?;
+    let d = installed(&h, &app)?;
+    let id = session(&d, WorkspaceScope::Unbound)?;
+    open(&d, &id, VIEW)?;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let (done, stop) = UnixStream::pair()?;
+    let server = std::thread::spawn(move || serve(listener, stop));
+    let check = (|| -> Test {
+        d.client()?.cmd(C::NavigateBrowser {
+            session_id: id.clone(),
+            action: BrowserNavigationAction::Navigate {
+                url: format!("http://{addr}/drag"),
+            },
+        })?;
+        let before = capture(&d, &id)?.frame_id;
+        let point = |x, y| ImagePoint {
+            x,
+            y,
+            width: 1280.,
+            height: 750.,
+        };
+        let label = |frame_id| -> Test<String> {
+            let A::BrowserElementAnnotated { draft } =
+                d.client()?.cmd(C::AnnotateBrowserElement {
+                    session_id: id.clone(),
+                    frame_id,
+                    point: point(40., 40.),
+                    user_note: "canvas".into(),
+                })?
+            else {
+                return Err("annotation".into());
+            };
+            assert_eq!(draft.tag, "canvas");
+            assert!(draft.requires_human_confirmation);
+            draft.name.ok_or_else(|| "name".into())
+        };
+        assert_eq!(label(before.clone())?, "blank");
+        let action = BrowserInputAction::Drag {
+            frame_id: before.clone(),
+            points: vec![point(40., 40.), point(200., 40.), point(200., 200.)],
+        };
+        assert!(matches!(
+            d.client()?.cmd(C::DispatchBrowserInput {
+                session_id: id.clone(),
+                action
+            })?,
+            A::BrowserInputDispatched {
+                dispatched: true,
+                outcome_unknown: false,
+                ..
+            }
+        ));
+        let R::BrowserFrameSummary {
+            frame: Some(after), ..
+        } = d.client()?.query(Q::GetBrowserFrameSummary {
+            session_id: id.clone(),
+        })?
+        else {
+            return Err("refresh".into());
+        };
+        assert!(after.frame_id.sequence > before.sequence);
+        assert_eq!(label(after.frame_id)?, "drawn");
+        Ok(())
+    })();
+    drop(done);
+    let served = server.join();
+    d.client()?.cmd(C::CloseBrowserSession { session_id: id })?;
+    d.stop()?;
+    check?;
+    assert_eq!(served.map_err(|_| "http")??, ["/drag"]);
+    Ok(())
 }

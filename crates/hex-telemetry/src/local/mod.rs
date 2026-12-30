@@ -262,7 +262,7 @@ impl Scanner {
             } else {
                 vec![]
             };
-            sqlite_rows(source, &data, &overlay, &mut rows)?;
+            sqlite_rows(source, &data, &overlay, &mut rows, false)?;
             if optional_stamp(wal_path)? != wal {
                 return Err(Error::Changed);
             }
@@ -349,3 +349,202 @@ impl std::fmt::Display for Error {
     }
 }
 impl std::error::Error for Error {}
+
+pub use format::{RateLimitsRecord, parse_codex_rate_limits};
+
+fn safe_root(root: &Path, cache: &Path) -> Result<()> {
+    if !root.is_absolute()
+        || root.starts_with(cache)
+        || root.components().any(|c| {
+            matches!(c, std::path::Component::ParentDir) || c.as_os_str() == "antigravity-cache"
+        })
+    {
+        return Err(Error::Excluded);
+    }
+    let mut path = std::path::PathBuf::new();
+    for part in root.components() {
+        path.push(part);
+        if !fs::symlink_metadata(&path)?.is_dir() {
+            return Err(Error::Excluded);
+        }
+    }
+    Ok(())
+}
+
+fn quota_file(path: &Path, cache: &Path) -> Result<(File, Stamp)> {
+    if !watchable(path, cache) {
+        return Err(Error::Excluded);
+    }
+    safe_root(path.parent().ok_or(Error::Excluded)?, cache)?;
+    let stamp = optional_stamp(path)?.ok_or(Error::Excluded)?;
+    let file = File::open(path)?;
+    #[cfg(unix)]
+    if std::os::unix::fs::MetadataExt::nlink(&file.metadata()?) != 1 {
+        return Err(Error::Excluded);
+    }
+    if Stamp::read(&file.metadata()?)? != stamp || optional_stamp(path)?.as_ref() != Some(&stamp) {
+        return Err(Error::Changed);
+    }
+    Ok((file, stamp))
+}
+
+pub fn scan_codex_rate_limits_tail(root: &Path, cache: &Path) -> Result<Option<RateLimitsRecord>> {
+    safe_root(root, cache)?;
+    let mut dirs = vec![root.to_owned()];
+    let mut newest = Vec::with_capacity(4);
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(dir)?.flatten() {
+            let path = entry.path();
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() && !path.starts_with(cache) && entry.file_name() != "antigravity-cache"
+            {
+                dirs.push(path);
+            } else if kind.is_file()
+                && path.extension().is_some_and(|s| s == "jsonl")
+                && watchable(&path, cache)
+                && let Ok(time) = entry.metadata().and_then(|m| m.modified())
+            {
+                newest.push((time, path));
+                newest.sort_unstable_by(|a, b| b.cmp(a));
+                newest.truncate(3);
+            }
+        }
+    }
+    for (_, path) in newest {
+        let Ok((mut file, stamp)) = quota_file(&path, cache) else {
+            continue;
+        };
+        let mut data = Vec::new();
+        for limit in [64 << 10, 256 << 10] {
+            let size = stamp.size.min(limit) as usize;
+            let extra = size - data.len();
+            data.resize(size, 0);
+            data.rotate_right(extra);
+            file.seek(SeekFrom::Start(stamp.size - size as u64))?;
+            file.read_exact(&mut data[..extra])?;
+            let mut lines = data.split(|b| *b == b'\n');
+            if stamp.size > limit {
+                let _ = lines.next();
+            }
+            if let Some(mut row) = lines
+                .rev()
+                .find_map(|line| parse_codex_rate_limits(std::str::from_utf8(line).ok()?))
+            {
+                if optional_stamp(&path)?.as_ref() != Some(&stamp) {
+                    break;
+                }
+                if row.observed_ms.is_none() {
+                    row.observed_ms = Some(modified_ms(&stamp)?);
+                }
+                return Ok(Some(row));
+            }
+            if stamp.size <= limit {
+                break;
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn modified_ms(stamp: &Stamp) -> Result<u64> {
+    Ok(stamp
+        .modified
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_err(|_| Error::Format)?
+        .as_millis() as u64)
+}
+
+/// The host opens the fixed cache path with O_NOFOLLOW before passing the descriptor.
+pub fn status_line_cache(file: File) -> Result<(u64, serde_json::Value)> {
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() > 64 << 10 {
+        return Err(Error::Excluded);
+    }
+    #[cfg(unix)]
+    if std::os::unix::fs::MetadataExt::nlink(&meta) != 1 {
+        return Err(Error::Excluded);
+    }
+    let stamp = Stamp::read(&meta)?;
+    let data = bounded(&file, 64 << 10)?;
+    if Stamp::read(&file.metadata()?)? != stamp {
+        return Err(Error::Changed);
+    }
+    Ok((
+        modified_ms(&stamp)?,
+        serde_json::from_slice(&data).map_err(|_| Error::Format)?,
+    ))
+}
+
+/// Local totals do not establish a subscription limit.
+pub fn opencode_go_usage(root: &Path, cache: &Path) -> Result<u128> {
+    safe_root(root, cache)?;
+    let mut rows = Vec::new();
+    for entry in fs::read_dir(root)?.flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|s| s != "db") || !entry.file_type()?.is_file() {
+            continue;
+        }
+        let (file, stamp) = quota_file(&path, cache)?;
+        let data = bounded(file, 512 << 20)?;
+        if optional_stamp(&path)?.as_ref() != Some(&stamp) {
+            return Err(Error::Changed);
+        }
+        sqlite_rows(Source::OpenCode, &data, &[], &mut rows, true)?;
+    }
+    Ok(rows
+        .into_iter()
+        .collect::<HashMap<_, _>>()
+        .values()
+        .map(|c| c.total())
+        .sum())
+}
+
+#[cfg(test)]
+mod quota_tests {
+    use super::*;
+
+    #[test]
+    fn tail_expands_once_skips_invalid_and_refuses_links() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        let cache = root.join("cache");
+        let file = root.join("session.jsonl");
+        let good = r#"{"type":"event_msg","timestamp":"2026-01-01T00:00:00Z","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":10,"window_minutes":10080}}}}"#;
+        let other = good.replace("\"primary\"", "\"limitId\":\"other\",\"primary\"");
+        let scan = || scan_codex_rate_limits_tail(&root, &cache);
+        fs::write(&file, format!("{good}\n{other}\n{}\n", "x".repeat(70_000)))?;
+        assert_eq!(
+            scan()?.ok_or(Error::Format)?.observed_ms,
+            Some(1_767_225_600_000)
+        );
+        fs::write(&file, format!("{good}\n{}", "x".repeat(262_144)))?;
+        fs::write(root.join("a.jsonl-wal"), good)?;
+        fs::write(root.join("a.jsonl-shm"), good)?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("a.jsonl-wal"), root.join("alias.jsonl"))?;
+        assert!(scan()?.is_none());
+        fs::write(&file, good)?;
+        let base = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000);
+        File::options()
+            .write(true)
+            .open(&file)?
+            .set_modified(base)?;
+        for n in 1..=3 {
+            let path = root.join(format!("older-name-{n}.jsonl"));
+            fs::write(&path, &other)?;
+            File::options()
+                .write(true)
+                .open(path)?
+                .set_modified(base + std::time::Duration::from_secs(n))?;
+        }
+        assert!(scan()?.is_none());
+        File::options()
+            .write(true)
+            .open(file)?
+            .set_modified(base + std::time::Duration::from_secs(4))?;
+        assert!(scan()?.is_some());
+        Ok(())
+    }
+}

@@ -300,6 +300,7 @@ pub async fn send_zero_secret_leases(
     peer: &crate::wire::Peer,
     reason: SecretLeaseZeroizeReason,
 ) -> crate::Result<()> {
+    let _socket = peer.links.zeroize_socket().await?;
     let mut io = peer.connect().await?;
     let frame = PrivateZeroizeRequest::ZeroSecretLeases { reason };
     let encoded = crate::wire::encode(&frame)?;

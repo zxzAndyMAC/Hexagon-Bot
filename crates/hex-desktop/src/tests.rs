@@ -1237,7 +1237,7 @@ async fn anonymous_topics_and_stream_limits() -> Test {
         })
     ));
     assert!(serde_json::from_str::<StreamTopic>(r#"{"kind":"unknown"}"#).is_err());
-    for n in 0..11 {
+    for n in 1..crate::streams::MAX_STREAMS {
         assert!(
             streams
                 .subscribe(

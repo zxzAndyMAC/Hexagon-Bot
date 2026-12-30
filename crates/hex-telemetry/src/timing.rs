@@ -93,9 +93,11 @@ impl Generation {
             && delta.scope == CounterScope::Request
             && delta.measurement_source == MeasurementSource::Exact
             && matches!(delta.basis, CounterBasis::Cumulative | CounterBasis::Final)
-            && let Some(output) = delta.counts.output
         {
-            self.record(at.as_u64(), Phase::Output(output))
+            self.record(at.as_u64(), Phase::Generation);
+            if let Some(output) = delta.counts.normalize().output_total {
+                self.record(at.as_u64(), Phase::Output(output));
+            }
         }
     }
     /// Monotonic request timestamps. Repeated pause IDs are idempotent;
@@ -200,4 +202,27 @@ fn delayed_counts_do_not_move_ttft_or_invent_a_window() {
     assert_eq!(g.metrics().window_tok_s, Some(10.0));
     g.record(3400, Phase::Output(1));
     assert_eq!(g.metrics().window_tok_s, None);
+}
+
+#[test]
+fn overlapping_ten_second_waits_exclude_only_the_union() {
+    let mut seed = 0x959_u32;
+    for first in [Wait::Permission, Wait::BlockingTool(1)] {
+        for _ in 0..64 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let offset = u64::from(seed % 10_000);
+            let mut g = Generation::new(0);
+            g.record(100, Phase::Generation);
+            g.record(200, Phase::VisibleText);
+            g.record(600, Phase::Begin(first));
+            g.record(600 + offset, Phase::Begin(Wait::BlockingTool(2)));
+            g.record(10600, Phase::End(first));
+            g.record(10600 + offset, Phase::End(Wait::BlockingTool(2)));
+            g.record(11100 + offset, Phase::Output(40));
+            g.record(11100 + offset, Phase::Stop);
+            assert_eq!(g.metrics().active_generation_ms, 1000);
+            assert_eq!(g.metrics().ttft_ms, Some(200));
+            assert_eq!(g.metrics().live_tok_s, Some(40.0));
+        }
+    }
 }

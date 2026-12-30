@@ -14,6 +14,8 @@ use tokio::sync::mpsc;
 pub(super) mod binding;
 #[path = "engine_policy.rs"]
 pub(super) mod engine_policy;
+pub use super::telemetry::NativeTelemetryEvent;
+pub(crate) use super::telemetry::acp_usage;
 pub use crate::wire::AcpDiagnostic;
 pub use binding::{LinkedNativeRoot, NativeBinding, NativeProtocol};
 
@@ -120,6 +122,7 @@ pub trait NativeHost: Sync {
     fn finish(&self, binding: &NativeBinding, exit: Option<GroupExit>, unresolved: bool);
     fn on_driver_error(&self, _err: AgentError) {}
     fn on_acp_diagnostic(&self, _turn: u64, _cause: AcpDiagnostic) {}
+    fn on_telemetry(&self, _ev: NativeTelemetryEvent) {}
     fn on_tool_observed(&self) {}
     fn revoke_output(&self) {}
     fn ade_not_ready(&self, _: AgentError) {}
@@ -161,6 +164,7 @@ pub(super) struct Run<'a, H: NativeHost> {
     pub(super) in_flight_direct_effects: HashSet<String>,
     pub(super) approved_until: Option<Instant>,
     pub(super) turn: u64,
+    diagnostic: Option<AcpDiagnostic>,
     pub(super) prompt_payload: Option<Box<crate::prompt_projector::NativePromptPayload>>,
     pub id: String,
     pub sequence: u64,
@@ -274,17 +278,9 @@ impl<'a, H: NativeHost> Run<'a, H> {
                 LegacyCodex => self.exec_turn(&turn.prompt).await?,
             }
             turn_settled.store(true, Ordering::Release);
-            self.host().quiesce(self.binding(), self.turn)?;
-            self.binding_ok()?;
-            let revocation = self.host().direct_revocation();
-            if revocation.is_some_and(TurnCancel::is_cancelled) {
-                return Err(Denied);
-            }
-            if protocol != LegacyCodex && !turns.is_closed() && !alive(self.pipe.leader()) {
-                return Err(Unavailable);
-            }
-            self.guard().inspect(&self.id).map_err(|_| Denied)?;
-            let text = self.finish_stream()?;
+            let text = self.finish_checked(&turns)?;
+            self.host()
+                .on_telemetry(NativeTelemetryEvent::StreamFinished);
             turn.done
                 .send(NativeReply {
                     native_id: self.id.clone(),
@@ -307,17 +303,15 @@ impl<'a, H: NativeHost> Run<'a, H> {
 }
 
 impl Installation {
-    /// One task per session; any error after dispatch closes the process without retry.
-    pub async fn serve(
-        self,
-        host: &impl NativeHost,
+    fn launch_bound<'a, H: NativeHost>(
+        &self,
+        host: &'a H,
         resume: Option<&str>,
-        turns: mpsc::Receiver<NativeTurn>,
-        cancel: TurnCancel,
-    ) -> Result<()> {
+        cancel: &TurnCancel,
+    ) -> Result<(Lease<'a, H>, Channel)> {
         use NativeProtocol::*;
         let binding = host.binding()?;
-        binding.current(host, &cancel)?;
+        binding.current(host, cancel)?;
         if !cancel.claim()
             || !matches!(
                 (self.engine, binding.protocol),
@@ -342,7 +336,9 @@ impl Installation {
         }
         if let Some(id) = resume {
             identifier(&Value::from(id))?;
-            host.redactor().inspect(id).map_err(|_| Denied)?;
+            host.redactor()
+                .inspect_workspace_source(id)
+                .map_err(|_| Denied)?;
             if binding.protocol == LegacyCodex {
                 return Err(Denied);
             }
@@ -375,8 +371,8 @@ impl Installation {
         }
         cmd.env("HOME", home).env("TMPDIR", private);
         binding.account_env(&mut cmd)?;
-        binding.current(host, &cancel)?;
-        host.register(&binding, &cancel)?;
+        binding.current(host, cancel)?;
+        host.register(&binding, cancel)?;
         let lease = Lease {
             host,
             binding,
@@ -385,9 +381,29 @@ impl Installation {
             _root: root,
             _policy,
         };
-        lease.binding.current(host, &cancel)?;
+        lease.binding.current(host, cancel)?;
         let child = host.launch(&lease.binding, cmd)?;
         let pipe = Channel::adopt(child, cancel.clone())?;
+        Ok((lease, pipe))
+    }
+
+    /// One task per session; any error after dispatch closes the process without retry.
+    pub async fn serve(
+        self,
+        host: &impl NativeHost,
+        resume: Option<&str>,
+        turns: mpsc::Receiver<NativeTurn>,
+        cancel: TurnCancel,
+    ) -> Result<()> {
+        let acp = matches!(self.engine, Engine::Agy | Engine::Gemini | Engine::OpenCode);
+        let (lease, pipe) = self
+            .launch_bound(host, resume, &cancel)
+            .inspect_err(|err| {
+                if acp && *err == Denied {
+                    host.on_acp_diagnostic(1, AcpDiagnostic::DeniedBinding);
+                    host.on_driver_error(*err);
+                }
+            })?;
         let pid = pipe.leader();
         let scope = lease.binding.clone();
         let mut run = Run {
@@ -397,6 +413,7 @@ impl Installation {
             tool_observed: false,
             in_flight_direct_effects: HashSet::new(),
             turn: 0,
+            diagnostic: None,
             prompt_payload: self.prompt_payload,
             approved_until: None,
             id: resume.unwrap_or_default().to_owned(),
@@ -414,24 +431,12 @@ impl Installation {
                     Some(t) => t.cancelled().await,
                     None => std::future::pending().await,
                 }
-            } => Err(Denied),
+            } => Err(if cancel.is_cancelled() { Stale } else { Denied }),
             () = tokio::time::sleep(Duration::from_secs(1800)) => Err(AgentError::Timeout),
             result = run.drive(self.acp_model.as_deref(), resume, turns, &turn_settled) => result,
             err = scope.watchdog(host, &cancel, pid, &turn_settled) => Err(err),
         };
-        if result.is_err() && !run.text.is_empty() {
-            // Never replay an output that was still buffered by the streaming redactor.
-            if matches!(result, Err(Denied)) || run.finish_stream().is_err() {
-                host.revoke_output();
-                run.tool_observed = true;
-            }
-        }
-        if run.tool_observed {
-            host.on_tool_observed();
-        }
-        if let Err(err) = &result {
-            host.on_driver_error(*err);
-        }
+        run.report_result(&result, acp);
         let unresolved = run.lease.unresolved;
         host.set_unresolved_direct_effects(!run.in_flight_direct_effects.is_empty());
         drop(run);

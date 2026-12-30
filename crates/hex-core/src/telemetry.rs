@@ -122,14 +122,22 @@ impl TokenCounts {
     /// cache reads included in input or reasoning included in output (`T02`).
     #[must_use]
     pub fn normalize(self) -> NormalizedTokenBuckets {
-        let uncached_input = match (self.input, self.cache_read, self.cache_read_included_in_input) {
+        let uncached_input = match (
+            self.input,
+            self.cache_read,
+            self.cache_read_included_in_input,
+        ) {
             (Some(inp), Some(cr), true) => Some(inp.saturating_sub(cr)),
             (Some(inp), _, false) => Some(inp),
             (Some(inp), None, true) => Some(inp),
             (None, _, _) => None,
         };
 
-        let output_total = match (self.output, self.reasoning, self.reasoning_included_in_output) {
+        let output_total = match (
+            self.output,
+            self.reasoning,
+            self.reasoning_included_in_output,
+        ) {
             (Some(out), _, true) => Some(out),
             (Some(out), Some(r), false) => Some(out.saturating_add(r)),
             (Some(out), None, false) => Some(out),
@@ -163,6 +171,38 @@ impl TokenCounts {
         let cache_read = norm.cache_read?;
         let denom = uncached.saturating_add(cache_read).max(1);
         Some(cache_read as f64 / denom as f64)
+    }
+
+    /// Advance exact cumulative detail without changing the basis of a known bucket.
+    /// The ledger separately computes billable input/output differences.
+    #[must_use]
+    pub fn cumulative_details(self, next: Self) -> Option<Self> {
+        let monotone = |prev: Option<u64>, n: Option<u64>| n.zip(prev).is_none_or(|(v, p)| v >= p);
+        if !monotone(self.input, next.input)
+            || !monotone(self.output, next.output)
+            || !monotone(self.cache_read, next.cache_read)
+            || !monotone(self.cache_write, next.cache_write)
+            || !monotone(self.reasoning, next.reasoning)
+            || self.cache_read.is_some()
+                && next.cache_read.is_some()
+                && self.cache_read_included_in_input != next.cache_read_included_in_input
+            || self.reasoning.is_some()
+                && next.reasoning.is_some()
+                && self.reasoning_included_in_output != next.reasoning_included_in_output
+        {
+            return None;
+        }
+        let mut merged = self;
+        if next.cache_read.is_some() {
+            merged.cache_read = next.cache_read;
+            merged.cache_read_included_in_input = next.cache_read_included_in_input;
+        }
+        if next.reasoning.is_some() {
+            merged.reasoning = next.reasoning;
+            merged.reasoning_included_in_output = next.reasoning_included_in_output;
+        }
+        merged.cache_write = next.cache_write.or(self.cache_write);
+        Some(merged)
     }
 
     /// Merges a partial incoming final/adjustment onto an existing snapshot, NEVER erasing
@@ -423,8 +463,7 @@ impl UsageLedger {
     /// Isolated strictly in `unattributed_history_tokens`; NEVER assigned to whichever account
     /// happens to be signed in now or later.
     pub fn import_unattributed_history(&mut self, tokens: u64) {
-        self.unattributed_history_tokens =
-            self.unattributed_history_tokens.saturating_add(tokens);
+        self.unattributed_history_tokens = self.unattributed_history_tokens.saturating_add(tokens);
     }
 
     #[must_use]
@@ -579,6 +618,13 @@ fn apply_to_existing_slot(
             let mut out_diff = 0i64;
             let mut in_diff = 0i64;
             let mut changed = false;
+            if delta.measurement_source == MeasurementSource::Exact
+                && slot.record.measurement_source == MeasurementSource::Exact
+                && let Some(merged) = slot.record.counts.cumulative_details(delta.counts)
+            {
+                changed = merged != slot.record.counts;
+                slot.record.counts = merged;
+            }
 
             if let Some(new_out) = delta.counts.output {
                 let prev = slot
@@ -621,7 +667,8 @@ fn apply_to_existing_slot(
 
         CounterBasis::Final => {
             // P1-3: Preserve any existing `Some(n)` count if the incoming partial final omits it (`None`).
-            let merged_counts = TokenCounts::merge_preserving_known(slot.record.counts, delta.counts);
+            let merged_counts =
+                TokenCounts::merge_preserving_known(slot.record.counts, delta.counts);
             if slot.finalized && slot.record.counts == merged_counts {
                 return UsageIngestOutcome {
                     billable_output_delta: 0,
@@ -661,7 +708,8 @@ fn apply_to_existing_slot(
 
         CounterBasis::InvoiceAdjustment => {
             // T01 + P1-3: Merge preserving known fields and compute exact signed adjustment.
-            let merged_counts = TokenCounts::merge_preserving_known(slot.record.counts, delta.counts);
+            let merged_counts =
+                TokenCounts::merge_preserving_known(slot.record.counts, delta.counts);
             let prev_out = slot.record.counts.output.unwrap_or(0);
             let prev_in = slot.record.counts.input.unwrap_or(0);
             let new_out = merged_counts.output.unwrap_or(0);
@@ -775,9 +823,7 @@ impl SpeedMeter {
         }
         let was_empty = self.active_pause_reasons.is_empty();
         self.active_pause_reasons.insert(reason);
-        if was_empty
-            && let Some(start) = self.active_segment_start.take()
-        {
+        if was_empty && let Some(start) = self.active_segment_start.take() {
             self.accumulated_active_ms = self
                 .accumulated_active_ms
                 .saturating_add(at.saturating_sub(start));
@@ -1238,7 +1284,11 @@ impl PoolBudget {
     }
 
     /// Settles a reservation upon completion, releasing reserved units and recording actual consumption.
-    pub fn settle(&mut self, reservation_id: u64, actual_units: u64) -> Result<(), QuotaBudgetError> {
+    pub fn settle(
+        &mut self,
+        reservation_id: u64,
+        actual_units: u64,
+    ) -> Result<(), QuotaBudgetError> {
         if self.reservations.remove(&reservation_id).is_none() {
             return Err(QuotaBudgetError::UnknownReservation(reservation_id));
         }
@@ -1344,7 +1394,10 @@ mod tests {
         meter.record_visible_output(21, LogicalTime::new(2_300));
 
         assert_eq!(meter.ttft_ms(), Some(300));
-        assert_eq!(meter.active_generation_ms_at(LogicalTime::new(2_300)), 1_050);
+        assert_eq!(
+            meter.active_generation_ms_at(LogicalTime::new(2_300)),
+            1_050
+        );
         assert_eq!(meter.parallel_tools_observed(), 1);
         assert_eq!(meter.live_tok_per_sec(LogicalTime::new(2_300)), Some(20.0));
         assert_eq!(

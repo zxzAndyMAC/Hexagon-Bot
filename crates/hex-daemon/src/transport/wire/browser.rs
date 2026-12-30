@@ -2194,6 +2194,7 @@ impl Active {
                 use BrowserInputAction::*;
                 let id = match &action {
                     Click { frame_id, .. }
+                    | Drag { frame_id, .. }
                     | KeyPress { frame_id, .. }
                     | InsertText { frame_id, .. }
                     | Scroll { frame_id, .. } => frame_id.clone(),
@@ -2201,6 +2202,11 @@ impl Active {
                 let key = self.frame(&id)?;
                 match action {
                     Click { point: p, .. } => self.engine.click(key, point(p)),
+                    Drag { points, .. } => {
+                        require((2..=MAX_BROWSER_DRAG_POINTS).contains(&points.len()))?;
+                        self.engine
+                            .drag(key, &points.into_iter().map(point).collect::<Vec<_>>())
+                    }
                     Scroll {
                         point: p,
                         delta_x,

@@ -736,6 +736,186 @@ mod d84_tests {
     }
 
     #[test]
+    fn inv_v410_sec9_01_to_08_multi_skill_reads_are_physically_bound() -> Result<()> {
+        use hex_core::{SessionPermissionMode as Mode, ToolPermissionVerdict as Verdict};
+        use std::os::unix::fs::{MetadataExt, symlink};
+        let (_main, root) = fixture()?;
+        let (_other, ro) = fixture()?;
+        let meta = ro.path().metadata()?;
+        let links = [agent::live::LinkedNativeRoot {
+            root: ro.path().to_owned(),
+            alias: "docs".into(),
+            read_only: true,
+            identity: (meta.dev(), meta.ino()),
+        }];
+        let a = ".hexagon/skills/epicycle-check/SKILL.md";
+        let b = ".hexagon/skills/傅里叶频谱校验/SKILL.md";
+        for dir in [&root, &ro] {
+            for p in [a, b] {
+                let file = dir.path().join(p);
+                std::fs::create_dir_all(file.parent().ok_or(Error::Invalid)?)?;
+                std::fs::write(file, "safe text")?;
+            }
+        }
+        let red = Red::new();
+        let ctx = ParseCtx {
+            root: &root,
+            linked_roots: &links,
+            red: &red,
+            shell: true,
+            skill: false,
+        };
+        let parse = |cmd: &str, actions: Value| {
+            ctx.parse(
+                &json!({"item":{"type":"commandExecution","command":cmd,"commandActions":actions}}),
+                true,
+            )
+        };
+        let read = |cmd: &str, actions| -> Result<Vec<String>> {
+            let Operation::Read(paths) = parse(cmd, actions)? else {
+                return Err(Error::Invalid);
+            };
+            assert_eq!(paths.len(), 2, "{cmd}");
+            for p in &paths {
+                bound_path(p, &root, &links, false, false, false)?;
+            }
+            Ok(paths)
+        };
+        for head in [
+            "cat",
+            "head -n 5",
+            "tail -n 2",
+            "nl -ba",
+            "wc -l",
+            "sed -n '1,2p'",
+            "rg safe",
+            "grep safe",
+        ] {
+            let cmd = format!("{head} {a} {b}");
+            for actions in [
+                Value::Null,
+                json!([{"type":"unknown","command":cmd}]),
+                json!([{"type":"read","command":cmd,"path":a},{"type":"read","command":cmd,"path":b}]),
+            ] {
+                assert_eq!(read(&cmd, actions)?, [a, b]);
+            }
+        }
+        for cmd in [
+            format!("cat {a} && cat {b}"),
+            format!("echo demo; cat {a}; printf '%s' next; head {b}"),
+            format!("cat {a} {b} | grep safe | head -1"),
+            format!("cd {} && cat {a} {b}", root.path().display()),
+            format!("cd {} && cat {a} {b}", ro.path().display()),
+            format!("cat {a} {}", ro.path().join(b).display()),
+        ] {
+            read(&cmd, Value::Null)?;
+        }
+        let cmd = format!("cat {a} {b}");
+        assert!(
+            parse(
+                &cmd,
+                json!([{"type":"read","command":cmd,"path":a},
+            {"type":"read","command":cmd,"path":"forged"}])
+            )
+            .is_err()
+        );
+        assert!(
+            parse(
+                &format!("cat {a} && cat {b}"),
+                json!([
+            {"type":"read","command":format!("cat {a}"),"path":a},
+            {"type":"read","command":format!("cat {a}"),"path":b}])
+            )
+            .is_err()
+        );
+        for bad in [
+            format!("cd {} && cat {a}; cat {b}", ro.path().display()),
+            format!("cat {a} | wc {b}"),
+            format!("rg --files {a} {b}"),
+            format!("cat {a} > out"),
+            format!("sed -i '1d' {a} {b}"),
+            format!("cat {a} && rm {b}"),
+            format!("X=y cat {a} {b}"),
+            format!("cat {a} && wc"),
+            format!("cat {a} ././{b}"),
+        ] {
+            assert!(parse(&bad, Value::Null).is_err(), "{bad}");
+        }
+        let mut seed = 0x410903_u64;
+        for bad in [
+            ".hexagon/hooks.json",
+            ".hexagon/skills/demo/README.md",
+            "README.md",
+            ".env",
+            ".git/config",
+            ".mcp.json",
+            "~/.ssh",
+            "/etc/passwd",
+            "../",
+            "$HOME",
+        ] {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let mut paths = [a, b, bad];
+            paths.rotate_left((seed % 3) as usize);
+            for _ in 0..3 {
+                let raw = format!("cat {}", paths.join(" "));
+                assert!(parse(&raw, Value::Null).is_err(), "{raw} seed={seed}");
+                paths.rotate_left(1);
+            }
+            if bad != "README.md" && bad != "../" {
+                for raw in [
+                    format!("echo {bad}; {cmd}"),
+                    format!("printf '%s' {bad} && {cmd}"),
+                    format!("rg -e {bad} {a} {b}"),
+                ] {
+                    assert!(parse(&raw, Value::Null).is_err(), "{raw}");
+                }
+            }
+        }
+        let op = parse(&cmd, Value::Null)?;
+        let write = json!({"item":{"type":"fileChange","changes":[
+            {"path":a,"kind":{"type":"update"}},{"path":b,"kind":{"type":"update"}}]}});
+        for mode in [
+            Mode::ReadOnlyPlan,
+            Mode::ControlledApproval,
+            Mode::WorkspaceAuto,
+        ] {
+            assert!(mode.evaluate_tool_risk(op.risk(), false) == Verdict::AutoAllow);
+            let allow_skill = mode != Mode::ReadOnlyPlan;
+            let writer = ParseCtx {
+                skill: allow_skill,
+                ..ctx
+            };
+            let result = writer.parse(&write, true);
+            if allow_skill {
+                let Operation::DirectWrite(paths, _, _) = result? else {
+                    return Err(Error::Invalid);
+                };
+                assert_eq!(paths, [a, b]);
+                assert_eq!(
+                    write_review(&paths, true, true, false, false, false),
+                    (true, None)
+                );
+            } else {
+                assert!(result.is_err());
+            }
+        }
+        let file = root.path().join(b);
+        std::fs::write(root.path().join(".hexignore"), "傅里叶频谱校验/\n")?;
+        assert!(parse(&cmd, Value::Null).is_err());
+        std::fs::remove_file(root.path().join(".hexignore"))?;
+        std::fs::remove_file(&file)?;
+        symlink(root.path().join(a), &file)?;
+        assert!(parse(&cmd, Value::Null).is_err());
+        std::fs::remove_file(&file)?;
+        std::fs::write(root.path().join("ordinary"), "independent file")?;
+        std::fs::hard_link(root.path().join("ordinary"), &file)?;
+        assert!(parse(&cmd, Value::Null).is_err());
+        assert!(validate_read_path(a, &root, false).is_ok());
+        Ok(())
+    }
+
+    #[test]
     fn inv_df1_02_read_only_skill_paths() -> Result<()> {
         let (_tmp, root) = fixture()?;
         let path = ".hexagon/skills/demo/SKILL.md";

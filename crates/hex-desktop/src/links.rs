@@ -14,12 +14,12 @@ pub(crate) const DROP_COMMIT_LIMIT: Duration = Duration::from_secs(120);
 use tokio::{
     io::AsyncReadExt,
     net::UnixStream,
-    sync::{Mutex, MutexGuard, Semaphore, SemaphorePermit, oneshot},
+    sync::{Mutex, MutexGuard, OwnedSemaphorePermit, Semaphore, SemaphorePermit, oneshot},
 };
 
 // A parked socket can outlive a cancelled checkout. The second owner stays
 // with the descriptor (including in the oneshot) until the descriptor drops.
-type Idle = oneshot::Sender<oneshot::Sender<(UnixStream, Arc<()>)>>;
+type Idle = oneshot::Sender<oneshot::Sender<(UnixStream, Arc<()>, OwnedSemaphorePermit)>>;
 type Slot = Mutex<Entry>;
 
 #[derive(Default)]
@@ -37,6 +37,9 @@ impl Entry {
 const READ_SOCKETS: usize = 5;
 
 pub struct Links {
+    // Three more sockets are reserved for the monitor and both emergency stops.
+    sockets: Arc<Semaphore>,
+    pub(crate) yield_stream: tokio::sync::Notify,
     reads: [Slot; READ_SOCKETS],
     readers: Semaphore,
     writes: [Slot; 5],
@@ -50,6 +53,8 @@ pub struct Links {
 impl Default for Links {
     fn default() -> Self {
         Self {
+            sockets: Arc::new(Semaphore::new(26)),
+            yield_stream: Default::default(),
             reads: Default::default(),
             readers: Semaphore::new(READ_SOCKETS),
             writes: Default::default(),
@@ -65,6 +70,7 @@ impl Default for Links {
 pub struct Lease<'a> {
     // Drop the descriptor before unlocking its slot.
     pub io: UnixStream,
+    permit: OwnedSemaphorePermit,
     guard: Guard<'a>,
     between_frames: bool,
 }
@@ -84,6 +90,34 @@ fn free_slot(pool: &[Slot]) -> Result<MutexGuard<'_, Entry>> {
             slot.available().then_some(slot)
         })
         .ok_or_else(busy)
+}
+
+impl Links {
+    pub(crate) async fn wait_socket(&self) -> Result<OwnedSemaphorePermit> {
+        self.sockets
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| unavailable())
+    }
+
+    // Queue first so the resumed stream cannot race the lock notification.
+    pub(crate) async fn zeroize_socket(&self) -> Result<OwnedSemaphorePermit> {
+        let wait = self.wait_socket();
+        tokio::pin!(wait);
+        tokio::select! {
+            biased;
+            result=&mut wait => return result,
+            ()=std::future::ready(()) => self.yield_stream.notify_one(),
+        }
+        tokio::time::timeout(wire::LIMIT, wait)
+            .await
+            .map_err(|_| busy())?
+    }
+
+    pub(crate) fn reserve_socket(&self) -> Result<OwnedSemaphorePermit> {
+        self.sockets.clone().try_acquire_owned().map_err(|_| busy())
+    }
 }
 
 impl Peer {
@@ -184,20 +218,22 @@ impl Peer {
         let parked = if let Some(take) = slot.idle.take() {
             let (tx, rx) = oneshot::channel();
             if take.send(tx).is_ok() {
-                rx.await.ok().map(|(io, _)| io)
+                rx.await.ok().map(|(io, _, permit)| (io, permit))
             } else {
                 None
             }
         } else {
             None
         };
-        let io = if let Some(io) = parked {
-            io
+        let (io, permit) = if let Some(socket) = parked {
+            socket
         } else {
             if !self.live() {
                 return Err(unavailable());
             }
-            self.transport(self.connect_bounded().await.map_err(|_| unavailable())?)?
+            let permit = self.links.reserve_socket()?;
+            let io = self.transport(self.connect_bounded().await.map_err(|_| unavailable())?)?;
+            (io, permit)
         };
         let guard = Guard {
             slot,
@@ -209,6 +245,7 @@ impl Peer {
             .then_some(Lease {
                 guard,
                 io,
+                permit,
                 between_frames: true,
             })
             .ok_or_else(unavailable)
@@ -294,7 +331,7 @@ impl Lease<'_> {
         self.guard.slot.idle = Some(tx);
         let ended = self.guard.peer.ended.clone();
         let mut stop = ended.subscribe();
-        let mut socket = (self.io, self.guard.slot.owner.clone());
+        let mut socket = (self.io, self.guard.slot.owner.clone(), self.permit);
         drop(tokio::spawn(async move {
             tokio::select! {
                 biased;

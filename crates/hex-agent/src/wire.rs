@@ -150,6 +150,16 @@ pub enum AcpDiagnostic {
     RpcContext,
     MaxTokens,
     MaxTurnRequests,
+    StopCancelled,
+    StopRefusal,
+    StopTruncatedEmpty,
+    StopTurnLimitEmpty,
+    HostReview,
+    HostCommit,
+    DeniedBinding,
+    DeniedQuiesce,
+    DeniedOutput,
+    DeniedSessionId,
 }
 impl AcpDiagnostic {
     pub const fn token(self) -> &'static str {
@@ -162,6 +172,30 @@ impl AcpDiagnostic {
             Self::RpcContext => "acp_rpc_context",
             Self::MaxTokens => "acp_stop:max_tokens",
             Self::MaxTurnRequests => "acp_stop:max_turn_requests",
+            Self::StopCancelled => "acp_stop:cancelled",
+            Self::StopRefusal => "acp_stop:refusal",
+            Self::StopTruncatedEmpty => "acp_stop:max_tokens_empty",
+            Self::StopTurnLimitEmpty => "acp_stop:max_turn_requests_empty",
+            Self::HostReview => "acp_host_review",
+            Self::HostCommit => "acp_host_commit",
+            Self::DeniedBinding => "acp_denied:binding",
+            Self::DeniedQuiesce => "acp_denied:quiesce",
+            Self::DeniedOutput => "acp_denied:output",
+            Self::DeniedSessionId => "acp_denied:session_id",
+        }
+    }
+
+    pub(crate) fn terminal_failure(stop: Stop, cancelled: bool) -> (AgentError, Self) {
+        use AgentError::*;
+        match stop {
+            Stop::Cancelled => (
+                if cancelled { Stale } else { Unavailable },
+                Self::StopCancelled,
+            ),
+            Stop::Refused => (Denied, Self::StopRefusal),
+            Stop::Truncated => (TooLarge, Self::StopTruncatedEmpty),
+            Stop::TurnLimit => (Unavailable, Self::StopTurnLimitEmpty),
+            _ => (InvalidFrame, Self::InvalidFrame),
         }
     }
 
@@ -266,7 +300,7 @@ fn acp_prompt_error(error: &Value) -> AgentError {
 }
 
 impl Acp {
-    // Persistent native turns consume only text and terminal events. Settlement
+    // Persistent native turns consume text, telemetry and terminal events. Settlement
     // has already inspected tool result IDs and exit codes before this call.
     pub(crate) fn receive_native(
         &mut self,
@@ -282,7 +316,7 @@ impl Acp {
         {
             let update = &v["params"]["update"];
             match update["sessionUpdate"].as_str() {
-                Some("agent_thought_chunk" | "tool_call" | "tool_call_update" | "usage_update") => {
+                Some("agent_thought_chunk" | "tool_call" | "tool_call_update") => {
                     return Ok((vec![], None));
                 }
                 Some("agent_message_chunk") if update["content"]["type"] != "text" => {
@@ -339,9 +373,11 @@ impl Acp {
                             &mut out,
                         )?,
                     Some("tool_call" | "tool_call_update") => harness.acp(u, guard, &mut out)?,
-                    Some("usage_update") => out.push(Payload::ContextUsed(
-                        u["used"].as_u64().ok_or(InvalidFrame)?,
-                    )),
+                    Some("usage_update") => {
+                        #[cfg(unix)]
+                        out.extend(crate::live::acp_usage(&u["usage"]));
+                        out.extend(u["used"].as_u64().map(Payload::ContextUsed));
+                    }
                     _ => {}
                 }
             }
@@ -783,9 +819,17 @@ fn inv_v46_sec3_only_ignored_updates_degrade() -> Result<()> {
         json!({"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"测".repeat(24000)}}),
         json!({"sessionUpdate":"tool_call_update","locations":[{"path":null}]}),
         json!({"sessionUpdate":"usage_update","used":null}),
+        json!({"sessionUpdate":"usage_update","usage":{"inputTokens":1}}),
     ] {
         assert!(send(update)?.0.is_empty());
     }
+    let (events, next) = send(json!({"sessionUpdate":"usage_update","used":90,
+        "usage":{"inputTokens":40,"outputTokens":8,"cachedInputTokens":30,"thoughtTokens":2}}))?;
+    assert!(next.is_none());
+    assert!(matches!(events.as_slice(), [
+        Payload::Usage { counts, basis: hex_core::CounterBasis::Cumulative, .. },
+        Payload::ContextUsed(90)
+    ] if counts.normalize().uncached_input == Some(10) && counts.normalize().output_total == Some(10)));
     assert!(
         send(json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":null}}))
             .is_err()

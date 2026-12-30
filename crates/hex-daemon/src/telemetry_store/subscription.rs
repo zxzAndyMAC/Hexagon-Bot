@@ -42,7 +42,21 @@ fn exists(db: &Connection, table: &str) -> Result<bool> {
     )?)
 }
 
-const TTL: u64 = 60_000;
+const HARD_STOP_TTL_MS: u64 = 60_000;
+const TTL: u64 = HARD_STOP_TTL_MS;
+const DISPLAY_MS: u64 = 7 * 86_400_000;
+
+fn local_source(source: &str) -> bool {
+    matches!(source, "codex_local_jsonl" | "opencode_local_db")
+}
+
+fn allowed_source(source: &str) -> bool {
+    local_source(source)
+        || matches!(
+            source,
+            "claude_status_line" | "codex_app_server" | "provider_http_headers" | "agy_usage_cli"
+        )
+}
 
 impl Telemetry {
     pub fn observe_subscription(
@@ -104,114 +118,55 @@ impl Telemetry {
         let (format, tier) = provenance;
         let received = clock()?;
         let at = collected.map_or(received, |t| t.as_u64());
-        if at > received || received - at >= TTL {
+        if at > received.saturating_add(5000) {
             return Err(Error::Invalid);
         }
-
-        let now = LogicalTime::new(at);
-        let scope = quota::BillingScope {
-            host_id: ExecutionHostId::local_host(),
-            provider: "subscription".into(),
-            account_key: pool.to_string(),
-            pool_id: PoolId::new(pool.to_string()),
-        };
-        let mut sample = quota::parse(
+        let scope = quota_scope(pool);
+        let sample = quota::parse(
             scope.clone(),
             format,
             observation,
-            now,
+            LogicalTime::new(at),
             TimestampMs::new(at),
             TTL,
             Revision::initial(),
         );
-        let source = match format {
-            Source::AppServer => "codex_app_server",
-            Source::StatusLine => "claude_status_line",
-        };
-        for w in &mut sample.windows {
-            match w.duration_secs {
-                Some(quota::FIVE_HOUR_SECS) => w.window_id = quota::WINDOW_ID_FIVE_HOUR.into(),
-                Some(quota::SEVEN_DAY_SECS) => w.window_id = quota::WINDOW_ID_SEVEN_DAY.into(),
-                _ => {}
-            }
-        }
+        let source = format.label();
         let mut book = QuotaBook::default();
         book.ingest_tiered(Metric::Subscription, tier, sample);
-        let view = book.multi_window_view(&scope, LogicalTime::new(received));
+        let view = book.multi_window_view(&scope, LogicalTime::new(at));
+        // Validate against the original observation, independently of today's display TTL.
+        if view.fresh_windows().is_empty() {
+            return Err(Error::Invalid);
+        }
         self.update_subscription(pool, move |db| {
-            // Keep the sample time in the history key so forecasts survive a restart.
-            db.execute_batch(
-                "CREATE TABLE IF NOT EXISTS subscription_windows(
-                host_id TEXT NOT NULL, provider TEXT NOT NULL,
-                account_key TEXT NOT NULL, pool_id BLOB NOT NULL,
-                metric TEXT NOT NULL, window_id TEXT NOT NULL, trust_tier TEXT NOT NULL,
-                source TEXT NOT NULL, observed INTEGER NOT NULL, remaining INTEGER NOT NULL,
-                duration INTEGER, reset INTEGER,
-                PRIMARY KEY(host_id,provider,account_key,pool_id,metric,
-                            window_id,trust_tier,source,observed)) WITHOUT ROWID;",
-            )?;
-            let windows = view.fresh_windows();
-            if windows.is_empty() {
-                return Err(Error::Invalid);
-            }
-            let mut changed = false;
-            for w in windows {
-                let trust = match w.key.trust_tier {
-                    Tier::Authoritative => "authoritative",
-                    Tier::LocalLedger => "local_ledger",
-                    Tier::Estimated => "estimated",
-                };
-                let remaining = w.remaining_bps.ok_or(Error::Invalid)?.as_u16();
-                let reset = w.reset_at.map(LogicalTime::as_u64);
-                reset.map(safe).transpose()?;
-                w.duration_secs.map(safe).transpose()?;
-                let duration = w.duration_secs.map(|s| s as i64);
-                let reset = reset.map(|s| s as i64);
-                changed |= db.execute(
-                    "INSERT INTO subscription_windows
-                     SELECT ?1,?2,?3,?4,'usage_pct',?5,?6,?7,?8,?9,?10,?11
-                     WHERE NOT coalesce((
-                        SELECT observed>=?8 OR (?12 AND remaining=?9
-                            AND duration IS ?10 AND reset IS ?11)
-                        FROM subscription_windows WHERE host_id=?1 AND provider=?2
-                            AND account_key=?3 AND pool_id=?4 AND metric='usage_pct'
-                            AND window_id=?5 AND trust_tier=?6 AND source=?7
-                        ORDER BY observed DESC LIMIT 1),0)",
-                    params![
-                        scope.host_id.as_str(),
-                        scope.provider,
-                        scope.account_key,
-                        pool,
-                        w.key.window_id,
-                        trust,
-                        source,
-                        at as i64,
-                        remaining,
-                        duration,
-                        reset,
-                        collected.is_none(),
-                    ],
-                )? == 1;
-            }
-            // Keep the latest sample per source as a replay fence after its forecast ages out.
-            db.execute(
-                "DELETE FROM subscription_windows AS old WHERE host_id=? AND provider=?
-                   AND account_key=? AND pool_id=? AND observed<? AND EXISTS (
-                     SELECT 1 FROM subscription_windows AS newer WHERE
-                     (newer.host_id,newer.provider,newer.account_key,newer.pool_id,newer.metric,
-                      newer.window_id,newer.trust_tier,newer.source) =
-                     (old.host_id,old.provider,old.account_key,old.pool_id,old.metric,
-                      old.window_id,old.trust_tier,old.source) AND newer.observed>old.observed)",
-                params![
-                    scope.host_id.as_str(),
-                    scope.provider,
-                    scope.account_key,
-                    pool,
-                    at.saturating_sub(DEFAULT_BURN_WINDOW_MS) as i64,
-                ],
-            )?;
-            Ok(changed)
+            write_quota_view(db, &scope, pool, source, &view, collected.is_none())
         })
+    }
+
+    pub(crate) fn observe_codex_limits_async(
+        &self,
+        pool: Uuid,
+        payload: &serde_json::Value,
+        at: u64,
+        on_changed: impl FnOnce() + Send + 'static,
+    ) {
+        let scope = quota_scope(pool);
+        let snapshot = quota::parse(
+            scope.clone(),
+            Source::AppServer,
+            payload,
+            LogicalTime::new(at),
+            TimestampMs::new(at),
+            TTL,
+            Revision::initial(),
+        );
+        let view = build_quota_view(&scope, at, vec![(Metric::Subscription, snapshot)]);
+        self.update_subscription_async(
+            pool,
+            move |db| write_quota_view(db, &scope, pool, Source::AppServer.label(), &view, false),
+            on_changed,
+        );
     }
 
     /// Passively ingests allowlisted HTTP rate-limit headers from a DirectLlm response
@@ -226,7 +181,7 @@ impl Telemetry {
             return Ok(false);
         };
         self.update_subscription(pool, move |db| {
-            write_quota_view(db, &scope, pool, "provider_http_headers", &view)
+            write_quota_view(db, &scope, pool, "provider_http_headers", &view, false)
         })
     }
 
@@ -244,7 +199,7 @@ impl Telemetry {
         };
         self.update_subscription_async(
             pool,
-            move |db| write_quota_view(db, &scope, pool, "provider_http_headers", &view),
+            move |db| write_quota_view(db, &scope, pool, "provider_http_headers", &view, false),
             on_changed,
         );
     }
@@ -257,10 +212,11 @@ impl Telemetry {
         source_label: &str,
         snapshots: Vec<(Metric, quota::QuotaSnapshot)>,
     ) -> Result<bool> {
-        if !matches!(
-            source_label,
-            "claude_status_line" | "codex_app_server" | "provider_http_headers"
-        ) || snapshots.is_empty()
+        if !allowed_source(source_label)
+            || snapshots.is_empty()
+            || snapshots
+                .iter()
+                .any(|(_, s)| s.scope.pool_id != quota_scope(pool).pool_id)
         {
             return Err(Error::Invalid);
         }
@@ -269,7 +225,7 @@ impl Telemetry {
         let view = build_quota_view(&scope, received, snapshots);
         let source = source_label.to_owned();
         self.update_subscription(pool, move |db| {
-            write_quota_view(db, &scope, pool, &source, &view)
+            write_quota_view(db, &scope, pool, &source, &view, false)
         })
     }
 
@@ -284,6 +240,27 @@ impl Telemetry {
         self.refresh_subscription(pool)?;
         self.fresh_subscription(pool)
     }
+}
+
+#[test]
+fn reset_before_observation_cannot_enter_subscription() -> Result<()> {
+    // proptest 0x1500_2026, cc 00a407bfc7e5dcd595fe88667d7d8456f3533c73d8384376ded2986f7f3e708a
+    let home = tempfile::tempdir()?;
+    let ledger = Telemetry::open_database(home.path())?;
+    let pool = Uuid::now_v7();
+    let stale =
+        serde_json::json!({"rate_limits":{"five_hour":{"used_percentage":0,"resets_at":1}}});
+    assert!(matches!(
+        ledger.record_subscription(
+            pool,
+            (Source::StatusLine, Tier::Authoritative),
+            None,
+            &stale
+        ),
+        Err(Error::Invalid)
+    ));
+    assert!(ledger.subscription_windows(pool)?.is_empty());
+    Ok(())
 }
 
 fn quota_scope(pool: Uuid) -> quota::BillingScope {
@@ -301,11 +278,17 @@ fn build_quota_view(
     snapshots: Vec<(Metric, quota::QuotaSnapshot)>,
 ) -> quota::MultiWindowQuotaView {
     let mut book = QuotaBook::default();
+    let mut latest = received;
     for (metric, mut snap) in snapshots {
+        let at = snap.observed_at.as_u64();
+        if at > received.saturating_add(5000) {
+            continue;
+        }
+        latest = latest.max(at);
         snap.scope = scope.clone();
         book.ingest_tiered(metric, Tier::Authoritative, snap);
     }
-    book.multi_window_view(scope, LogicalTime::new(received))
+    book.multi_window_view(scope, LogicalTime::new(latest))
 }
 
 fn parse_http_headers_view(
@@ -337,6 +320,7 @@ fn write_quota_view(
     pool: Uuid,
     source: &str,
     view: &quota::MultiWindowQuotaView,
+    untimed: bool,
 ) -> Result<bool> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS subscription_windows(
@@ -348,21 +332,28 @@ fn write_quota_view(
         PRIMARY KEY(host_id,provider,account_key,pool_id,metric,
                     window_id,trust_tier,source,observed)) WITHOUT ROWID;",
     )?;
-    let windows = view.fresh_windows();
-    if windows.is_empty() {
-        return Ok(false);
-    }
+    let received = clock()?;
     let mut changed = false;
-    for w in windows {
-        if !allowed_window_id(&w.key.window_id) {
+    for w in view.windows() {
+        if !allowed_window_id(&w.key.window_id)
+            || w.observed_at.as_u64() > received.saturating_add(5000)
+            || w.reset_at.is_some_and(|r| r.as_u64() <= received)
+        {
             continue;
         }
-        let trust = match w.key.trust_tier {
+        let tier = if local_source(source) {
+            w.key.trust_tier.max(Tier::LocalLedger)
+        } else {
+            w.key.trust_tier
+        };
+        let trust = match tier {
             Tier::Authoritative => "authoritative",
             Tier::LocalLedger => "local_ledger",
             Tier::Estimated => "estimated",
         };
-        let remaining = w.remaining_bps.ok_or(Error::Invalid)?.as_u16();
+        let Some(remaining) = w.remaining_bps.map(hex_core::BasisPoints::as_u16) else {
+            continue;
+        };
         let reset = w.reset_at.map(LogicalTime::as_u64);
         reset.map(safe).transpose()?;
         w.duration_secs.map(safe).transpose()?;
@@ -373,7 +364,7 @@ fn write_quota_view(
             "INSERT INTO subscription_windows
              SELECT ?1,?2,?3,?4,'usage_pct',?5,?6,?7,?8,?9,?10,?11
              WHERE NOT coalesce((
-                SELECT observed>=?8
+                SELECT observed>=?8 OR (?12 AND remaining=?9 AND duration IS ?10 AND reset IS ?11)
                 FROM subscription_windows WHERE host_id=?1 AND provider=?2
                     AND account_key=?3 AND pool_id=?4 AND metric='usage_pct'
                     AND window_id=?5 AND trust_tier=?6 AND source=?7
@@ -390,8 +381,21 @@ fn write_quota_view(
                 remaining,
                 duration,
                 reset,
+                untimed,
             ],
         )? == 1;
+    }
+    if changed {
+        // Preserve a replay fence per source even outside the forecasting horizon.
+        db.execute(
+            "DELETE FROM subscription_windows AS old WHERE pool_id=? AND observed<? AND EXISTS (
+             SELECT 1 FROM subscription_windows AS newer WHERE
+             (newer.host_id,newer.provider,newer.account_key,newer.pool_id,newer.metric,
+              newer.window_id,newer.trust_tier,newer.source) =
+             (old.host_id,old.provider,old.account_key,old.pool_id,old.metric,
+              old.window_id,old.trust_tier,old.source) AND newer.observed>old.observed)",
+            params![pool, received.saturating_sub(DEFAULT_BURN_WINDOW_MS) as i64],
+        )?;
     }
     Ok(changed)
 }
@@ -408,11 +412,16 @@ fn allowed_window_id(id: &str) -> bool {
             | "input_tpm"
             | "output_tpm"
             | "retry_after"
-    )
+            | "1h"
+    ) || id
+        .strip_suffix('m')
+        .is_some_and(|n| matches!(n.parse::<u8>(), Ok(1..=60)))
 }
 
 fn current(w: &QuotaWindow, at: u64) -> bool {
-    w.observed_at_ms.get() <= at
+    w.trust_tier == QuotaTrustTier::Authoritative
+        && w.observed_at_ms.get() <= at
+        && at - w.observed_at_ms.get() < HARD_STOP_TTL_MS
         && w.valid_until_ms.is_some_and(|v| v.get() > at)
         && w.reset_at_ms.is_none_or(|v| v.get() > at)
 }
@@ -431,7 +440,7 @@ fn read_windows(db: &Connection, pool: Uuid, at: u64) -> Result<Vec<QuotaWindow>
             ExecutionHostId::local_host().as_str(),
             pool.to_string(),
             pool,
-            at.saturating_sub(DEFAULT_BURN_WINDOW_MS) as i64,
+            at.saturating_sub(DISPLAY_MS) as i64,
         ])?;
         let mut burn = BurnRateForecaster::new();
         let forecast = |burn: &BurnRateForecaster| {
@@ -443,15 +452,13 @@ fn read_windows(db: &Connection, pool: Uuid, at: u64) -> Result<Vec<QuotaWindow>
         while let Some(r) = rows.next()? {
             let window_id: String = r.get(0)?;
             let source: String = r.get(1)?;
-            if !matches!(
-                source.as_str(),
-                "claude_status_line" | "codex_app_server" | "provider_http_headers"
-            ) || !allowed_window_id(&window_id)
-            {
+            if !allowed_source(&source) || !allowed_window_id(&window_id) {
                 return Err(Error::Invalid);
             }
             let (tier, trust_tier) = match r.get::<_, String>(6)?.as_str() {
-                "authoritative" => (Tier::Authoritative, QuotaTrustTier::Authoritative),
+                "authoritative" if !local_source(&source) => {
+                    (Tier::Authoritative, QuotaTrustTier::Authoritative)
+                }
                 "local_ledger" => (Tier::LocalLedger, QuotaTrustTier::LocalLedger),
                 "estimated" => (Tier::Estimated, QuotaTrustTier::Estimated),
                 _ => return Err(Error::Invalid),
@@ -508,7 +515,11 @@ fn read_windows(db: &Connection, pool: Uuid, at: u64) -> Result<Vec<QuotaWindow>
             last.burn_rate_eta_s = forecast(&burn)?;
         }
     }
-    windows.retain(|w| current(w, at));
+    windows.retain(|w| {
+        w.observed_at_ms.get() <= at.saturating_add(5000)
+            && at.saturating_sub(w.observed_at_ms.get()) <= DISPLAY_MS
+            && w.reset_at_ms.is_none_or(|r| r.get() > at)
+    });
     // Keep the legacy fallback until projection: a modern window can expire first.
     if exists(db, "subscription_samples")?
         && let Some((remaining, observed, reset, stop)) = db

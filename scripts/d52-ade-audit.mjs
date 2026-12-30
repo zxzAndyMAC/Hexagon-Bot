@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // D52 Layer-1 Zero-Token Mechanical Architecture Guard for ADE-CORE-P0.
-// Enforces 10 deterministic repository invariants in < 3s with zero external npm dependencies.
+// Enforces 11 deterministic repository invariants in < 3s with zero external npm dependencies.
 
 import fs from 'node:fs'
 import path from 'node:path'
@@ -1274,7 +1274,7 @@ function parseCargoTomlLite(tomlPath) {
 }
 
 // ---------------------------------------------------------------------------
-// Rule Implementations (R01 - R10)
+// Rule Implementations (R01 - R11)
 // ---------------------------------------------------------------------------
 
 // R01: 0 Unused Frontend Dependencies
@@ -1456,6 +1456,16 @@ function runR02(ctx) {
           snippet: ref.snippet,
         })
       }
+    }
+  }
+
+  const transport = 'crates/hex-daemon/src/transport/mod.rs'
+  const file = path.join(ctx.root, transport)
+  if (fs.existsSync(file)) {
+    const { analysis } = getRustAnalysis(file, ctx.rustCache)
+    if (!/if\s+host\.quota_source_factory\.is_none\(\)\s*\{\s*host\.quota_source_factory\s*=\s*Some\(\s*host\.default_production_quota_source_factory\(/.test(analysis.prodNoStrings)) {
+      violations.push({ ruleId: 'R02', file: transport, line: 1,
+        message: 'Production host must install default_production_quota_source_factory only when not injected' })
     }
   }
 
@@ -2501,6 +2511,76 @@ function runR10(ctx) {
 // Runner & Output Formatting
 // ---------------------------------------------------------------------------
 
+// R11: Local telemetry has no network, credential, process-discovery or interactive surface.
+function runR11(ctx) {
+  const violations = []
+  const agy = 'crates/hex-daemon/src/telemetry_store/agy_quota.rs'
+  const report = (file, message, line = 1) => violations.push({ ruleId: 'R11', file, line, message })
+  const forbidden = [
+    /auth\.json|\.?credentials\.json|keychain|find-generic-password|SecItemCopyMatching|security[-_]framework|CLAUDE_WEB_COOKIE|\bSID\b|__Secure-1PSID|cookie|state\.vscdb|WorkosCursorSessionToken/i,
+    /backend-api\/wham|codex-cloud-backend|api\/oauth\/usage|claude\.ai\/api\/organizations|cloudcode-pa\.googleapis\.com|GEMINI_WEB_GRAPHQL|opencode\.ai\/console/i,
+    /csrf[_-]token|\b(?:ps|lsof|GetUserStatus|pty|openpty|forkpty|psutil|sysinfo|pgrep|tasklist|proc_pidpath)\b|\/proc\/|\/usage\b|\bpty_|_pty\b|fsevents?|\bnotify::|watcher|setInterval|time::interval/i,
+    /\b(?:reqwest|TcpStream|TcpListener|UdpSocket|UnixStream|hyper|ureq|curl|wget|WebSocket|socket2|attohttpc|surf|net::|libc::(?:connect|socket|system|popen|exec\w*|fork|posix_spawn))\b/i,
+  ]
+  let found = false
+  for (const dir of ['crates/hex-telemetry/src', 'crates/hex-daemon/src/telemetry_store']) {
+    for (const abs of walkFiles(path.join(ctx.root, dir))) {
+      const file = relPath(ctx.root, abs)
+      const { analysis } = getRustAnalysis(abs, ctx.rustCache)
+      const src = analysis.noComments
+      for (const re of forbidden) {
+        const m = re.exec(src)
+        if (m) report(file, 'Forbidden telemetry capability or endpoint', lineNumberAt(src, m.index))
+      }
+      if (file !== agy) {
+        if (/\bCommand\b|::process\b|\.spawn\s*\(|(?<!thread::)\bspawn\s*\(|::command\s*\(|\.command\s*\(|::run_bounded\b/.test(src)) {
+          report(file, 'Only the verified agy quota adapter may start a child')
+        }
+        if (/\bthread\s*::\s*spawn\b|\bthread\s*::\s*sleep\b|\bspawn_blocking\b/.test(analysis.prodNoStrings)) {
+          report(file, 'No background telemetry work')
+        }
+        continue
+      }
+      found = true
+      // A space inside a string is significant for the empty conversation ID and fixed argv.
+      const code = analysis.prodWithStrings.replace(/"(?:\\.|[^"\\])*"|\s+/g, (s) => s.startsWith('"') ? s : '')
+      const required = [
+        'binary.agent()!=Agent::Agy', '!binary.in_controlled_root()',
+        'live.report.auth!=crate::platform::Auth::Authenticated', 'binary.trust_tier()!=TrustTier::SignedMachO',
+        'Context::new(&SHA256)', 'ctx.update(&buf[..n])',
+        'ctx.finish().as_ref()!=binary.binary_sha256().as_bytes()||!binary.current_identity()',
+        '!live.report.version.as_deref().is_some_and(supported)', '(a,b,c)>=(1,5,22)',
+        'constTIMEOUT:Duration=Duration::from_secs(20);', 'letdeadline=Instant::now()+TIMEOUT;',
+        'constMAX_STDOUT:usize=64*1024;', 'ready(&stdout,PollFlags::POLLIN,deadline)',
+        'ifout.len()+n>MAX_STDOUT{returnErr(ProbeError::Busy);}',
+        'ifInstant::now()>=deadline{returnErr(ProbeError::Busy);}',
+        'if!status.success(){returnErr(ProbeError::Offline);}',
+        'whileInstant::now()<deadline', 'implDropforKillOnDrop', 'self.0.kill()', 'self.0.wait()',
+        'ifv["status"]!="SUCCESS"', 'returndecode(&out,scope,at)',
+        'ifv["num_turns"].as_u64()!=Some(0)||(!v["conversation_id"].is_null()&&v["conversation_id"]!="")',
+        'parse_windows(scope,Source::AgyUsageCli,at,&v)',
+        'KillOnDrop(Command::new(binary.path()).args(["usage","--json"]).current_dir("/").env_clear()' +
+          '.env("HOME",home).env("PATH","/usr/bin:/bin").env("AGY_CLI_DISABLE_AUTO_UPDATE","true")' +
+          '.stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::piped()).process_group(0).spawn()',
+      ]
+      for (const guard of required) {
+        if (!code.includes(guard)) report(file, 'Missing agy guard ' + guard)
+      }
+      if ((src.match(/\bCommand\s*::\s*new\b/g) ?? []).length !== 1 ||
+          (src.match(/\.spawn\s*\(/g) ?? []).length !== 1 ||
+          (src.match(/\.env\s*\(/g) ?? []).length !== 3 ||
+          (src.match(/\.args\s*\(/g) ?? []).length !== 1 ||
+          /\.envs\s*\(|\.arg\s*\(|\.command\s*\(|\.output\s*\(|\bCommand\s+as\b|thread::spawn/.test(src)) {
+        report(file, 'Unexpected agy command, arguments or environment')
+      }
+    }
+  }
+  if (!found && fs.existsSync(path.join(ctx.root, 'crates/hex-daemon/src/telemetry_store'))) {
+    report(agy, 'Missing guarded agy quota adapter')
+  }
+  return violations
+}
+
 const RULES = [
   { id: 'R01', name: 'unused-frontend-deps', fn: runR01 },
   { id: 'R02', name: 'unwired-prod-modules', fn: runR02 },
@@ -2512,6 +2592,7 @@ const RULES = [
   { id: 'R08', name: 'dag-and-reqwest-boundary', fn: runR08 },
   { id: 'R09', name: 'd40-line-caps', fn: runR09 },
   { id: 'R10', name: 'prod-rust-hygiene', fn: runR10 },
+  { id: 'R11', name: 'inv-tos-telemetry-guard', fn: runR11 },
 ]
 
 function printUsage() {

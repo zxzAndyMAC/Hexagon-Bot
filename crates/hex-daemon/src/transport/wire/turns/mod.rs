@@ -1468,7 +1468,7 @@ impl Lane {
             &mut s,
             TimelineEntryKind::SystemNotice {
                 code: Some(code),
-                message: failure_notice(notice_msg, details.as_deref()),
+                message: failure_notice(notice_msg, details.as_deref(), cause),
                 severity: NoticeSeverity::Warning,
             },
         )?;
@@ -2320,8 +2320,12 @@ mod d74_preserve_terminal_tests {
     }
 }
 
-fn failure_notice(message: String, details: Option<&str>) -> String {
-    match details {
+fn failure_notice(
+    message: String,
+    details: Option<&str>,
+    cause: Option<hex_agent::live::AcpDiagnostic>,
+) -> String {
+    let mut message = match details {
         Some(tag)
             if tag.starts_with("backend_transient:")
                 && tag.len() <= 160
@@ -2332,13 +2336,21 @@ fn failure_notice(message: String, details: Option<&str>) -> String {
             format!("{message} {tag}")
         }
         _ => message,
+    };
+    if let Some(cause) = cause {
+        message.push_str(&format!(" [cause={}]", cause.token()));
     }
+    message
 }
 
 #[test]
 fn inv_v46_model_notice_is_bounded() {
     assert_eq!(
-        failure_notice("failed".into(), Some("backend_transient:codex:gpt-5.4")),
+        failure_notice(
+            "failed".into(),
+            Some("backend_transient:codex:gpt-5.4"),
+            None
+        ),
         "failed backend_transient:codex:gpt-5.4"
     );
     for tag in [
@@ -2346,6 +2358,14 @@ fn inv_v46_model_notice_is_bounded() {
         "backend_transient:agy:x\nsecret",
         "backend_transient:api:[redacted]",
     ] {
-        assert_eq!(failure_notice("failed".into(), Some(tag)), "failed");
+        assert_eq!(failure_notice("failed".into(), Some(tag), None), "failed");
+        assert_eq!(
+            failure_notice(
+                "failed".into(),
+                Some(tag),
+                Some(hex_agent::live::AcpDiagnostic::HostReview)
+            ),
+            "failed [cause=acp_host_review]"
+        );
     }
 }

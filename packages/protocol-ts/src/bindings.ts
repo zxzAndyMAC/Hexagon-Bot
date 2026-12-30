@@ -588,7 +588,7 @@ export type BrowserFrameSummary = {
 };
 
 /**  CDP input mutation command bound to the caller's latest displayed [`FrameId`]. */
-export type BrowserInputAction = { kind: "click"; frame_id: FrameId; point: ImagePoint } |
+export type BrowserInputAction = { kind: "drag"; frame_id: FrameId; points: ImagePoint[] } | { kind: "click"; frame_id: FrameId; point: ImagePoint } |
 /**
  *  Plain, non-sensitive text insertion into a focused text/search control.
  *  Host re-validates and fails closed on sensitive inputs or credential patterns.
@@ -4059,6 +4059,8 @@ export type WorktreeReclaimStage = "begin_quiesce" | "abort_quiesce" | "tombston
 
 /**  Non-authoritative wire summary for a repository worktree (never leaks absolute paths). */
 export type WorktreeSummary = {
+	is_main?: boolean | null,
+	is_current?: boolean | null,
 	worktree_id: WorktreeId,
 	workspace_scope_id: WorkspaceScopeId,
 	kind: CheckoutKind,

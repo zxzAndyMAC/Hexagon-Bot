@@ -104,7 +104,7 @@ fn parse_duration_ms(s: &str) -> Option<u64> {
     Some(total)
 }
 
-fn parse_rfc3339_ms(s: &str) -> Option<u64> {
+pub(crate) fn parse_rfc3339_ms(s: &str) -> Option<u64> {
     if !s.is_ascii() {
         return None;
     }

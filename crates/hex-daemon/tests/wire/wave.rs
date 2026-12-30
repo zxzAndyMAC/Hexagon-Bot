@@ -772,6 +772,15 @@ fn wave_worktree_guard_switch_and_revocation() -> Test {
         matches!(c.cmd(C::SwitchWorktreeBranch{worktree_id:id.clone(),branch_name:"other".into()})?,A::WorktreeSwitched{worktree} if worktree.branch_name=="other")
     );
     let pty = terminal(&mut c, None, Some(scope.clone()))?;
+    let marker = std::fs::read(managed.join(".git"))?;
+    assert_eq!(
+        reclaim(&mut c, &id, S::BeginQuiesce)?,
+        O::RejectedSharedCheckout
+    );
+    assert_eq!(std::fs::read(managed.join(".git"))?, marker);
+    assert_eq!(qa::branch(&managed)?, "other");
+    assert_eq!(qa::branch(&path)?, "main");
+    assert_eq!(bind(&mut c, &path)?, scope);
     assert!(matches!(
         reclaim(&mut c, &id, S::BeginQuiesce)?,
         O::Transitioned {
@@ -1509,6 +1518,15 @@ fn wave_native_turn_guards_managed_tree() -> Test {
         .find(|w| w.worktree_id == id)
         .ok_or("missing")?;
     assert!(item.destructive_git_blocked && item.active_turn_count > 0);
+    let marker = std::fs::read(managed.join(".git"))?;
+    assert_eq!(
+        reclaim(&mut c, &id, WorktreeReclaimStage::BeginQuiesce)?,
+        WorktreeReclaimOutcome::RejectedSharedCheckout
+    );
+    assert_eq!(std::fs::read(managed.join(".git"))?, marker);
+    assert_eq!(qa::branch(&managed)?, "active");
+    assert_eq!(qa::branch(&path)?, "main");
+    assert_eq!(bind(&mut c, &path)?, scope);
     assert!(matches!(
         reclaim(&mut c, &id, WorktreeReclaimStage::BeginQuiesce)?,
         WorktreeReclaimOutcome::RejectedActiveTurns { active_turns: 1 }
@@ -2330,3 +2348,68 @@ fn wave_viewport_update_failure_explicitly_drains_and_fences_replay() -> Test {
     d.stop()
 }
 mod qa;
+
+#[test]
+fn inv_v410_sec10_partial_prompt_and_secret() -> Test {
+    let h = home()?;
+    let d = Daemon::launch(h.path(), false)?;
+    let mut peer = d.client()?;
+    let A::PtySessionStarted { pty } = peer.cmd(C::StartPtySession {
+        session_id: None,
+        workspace_scope_id: None,
+        dimensions: PtyDimensions { cols: 80, rows: 24 },
+        initial_label: Some("interactive".into()),
+    })?
+    else {
+        return Err("pty".into());
+    };
+    assert!(
+        pty.title
+            .is_some_and(|s| !s.is_empty() && s != "interactive")
+    );
+    let id = terminal(&mut peer, None, None)?;
+    let mut stream = d.client()?;
+    stream.sub(
+        "idle",
+        StreamTopic::PtyOutput {
+            pty_session_id: id.clone(),
+        },
+        None,
+    )?;
+    let start = std::time::Instant::now();
+    write(
+        &mut peer,
+        &id,
+        "printf 'ready%% '; sleep 0.3; printf 'sk-abc'; sleep 0.2; printf '\\033[31mdefghijklmnop\\033[0m\\n'; exit\n",
+    )?;
+    let mut data = String::new();
+    loop {
+        let ServerFrame::StreamEvent {
+            payload: StreamPayload::PtyOutput { event },
+            ..
+        } = stream.read()?
+        else {
+            return Err("unexpected event".into());
+        };
+        match event {
+            E::OutputChunk { data: s, .. } => {
+                if data.is_empty() {
+                    assert!(
+                        start.elapsed() <= std::time::Duration::from_millis(150),
+                        "{:?}",
+                        start.elapsed()
+                    );
+                    assert!(s.contains("ready% "));
+                }
+                data.push_str(&s);
+            }
+            E::Exited { .. } => break,
+            _ => {}
+        }
+    }
+    assert!(
+        data.contains("[redacted]") && !data.contains("sk-abc") && !data.contains("defghi"),
+        "{data:?}"
+    );
+    d.stop()
+}

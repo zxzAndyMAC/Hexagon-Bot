@@ -91,10 +91,13 @@ impl UsageProjector {
             {
                 return Err(UsageError::UnsupportedCorrection);
             }
-            // Core adds input/output deltas only. Additional bucket mutations
-            // must be delivered as final snapshots, never silently discarded.
+            // Incremental detail has no stable dedupe basis. Only same-source,
+            // monotone request snapshots can advance these counters before Final.
             if matches!(d.basis, CounterBasis::Delta | CounterBasis::Cumulative)
                 && (c.cache_read.is_some() || c.cache_write.is_some() || c.reasoning.is_some())
+                && (d.basis != CounterBasis::Cumulative
+                    || d.measurement_source != MeasurementSource::Exact
+                    || r.counts.cumulative_details(c).is_none())
             {
                 return Err(UsageError::UnsupportedCorrection);
             }

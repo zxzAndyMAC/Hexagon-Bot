@@ -400,6 +400,8 @@ use crate::platform::Preview;
 use crate::platform::{Agent, Installation, Mode, Pin};
 use runtime::{Owners, Runtime};
 struct Kernel {
+    // Drop order matters: join turns before discovery revokes their direct leases.
+    turns: wire::Engine,
     turn_host: Arc<wire::context::TurnHost>,
     assets: Arc<crate::assets::AssetStore>,
     hiring: Arc<crate::hiring::HiringRuntime>,
@@ -417,7 +419,6 @@ struct Kernel {
     cua: wire::CuaSupervisor,
     logs: logs::Logs,
     changes: wire::Changes,
-    turns: wire::Engine,
     epoch: hex_protocol::SafeU64,
     cleanup_check: fn() -> bool,
     vault: Arc<crate::platform::Vault<crate::platform::LocalStore>>,
@@ -482,6 +483,15 @@ impl Kernel {
             }
             let bytes = io.receive()?;
             if let Ok(frame) = serde_json::from_slice::<ClientFrame>(&bytes) {
+                if matches!(
+                    &frame,
+                    ClientFrame::Query {
+                        query: hex_protocol::QueryRequest::RefreshQuotaWindows { .. },
+                        ..
+                    }
+                ) {
+                    self.gate.application(s)?;
+                }
                 self.route(s, io, &mut streams, &mut runtime, frame)?;
                 continue;
             }
@@ -920,6 +930,10 @@ fn serve_configured(
     let resources = wire::Resources::default();
     resources.browser.prepare(root)?;
     let runtime_state = wire::w3_runtime::State::load(&main)?;
+    if host.quota_source_factory.is_none() {
+        host.quota_source_factory =
+            Some(host.default_production_quota_source_factory(providers.clone(), data_root));
+    }
     let quota_collector = crate::telemetry_store::collectors::ReadOnlyQuotaCollector::new(
         host.quota_source_factory.clone(),
     );

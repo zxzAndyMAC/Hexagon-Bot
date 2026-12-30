@@ -285,6 +285,19 @@ fn check_live_route(
 }
 
 impl NativeRun {
+    fn meter_tool(&self, key: &str, started: bool) {
+        if let Ok(mut waits) = self.tool_waits.lock() {
+            let id = port::tool_wait(key);
+            if started {
+                waits
+                    .entry(id)
+                    .or_insert_with(|| MeterWaitGuard::begin(&self.event_tx, id));
+            } else {
+                waits.remove(&id);
+            }
+        }
+    }
+
     pub(super) fn current(&self) -> Result<()> {
         check_live_route(
             &self.rt.providers,
@@ -392,26 +405,31 @@ fn pop_settled_receipt(
     }
 }
 
+fn map_host_error(err: Error) -> agent::AgentError {
+    use agent::AgentError as E;
+    match err {
+        Error::Stale | Error::Rpc(ErrorCode::StaleAttemptEpoch) => E::Stale,
+        Error::Database(rusqlite::Error::SqliteFailure(e, _))
+            if matches!(
+                e.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            ) =>
+        {
+            E::Conflict
+        }
+        Error::Rpc(ErrorCode::Conflict) => E::Conflict,
+        Error::Timeout => E::Timeout,
+        Error::OutcomeUnknown => E::UnknownWrite,
+        Error::Denied | Error::Rpc(ErrorCode::AuthExpired | ErrorCode::PolicyHardRefusal) => {
+            E::Denied
+        }
+        _ => E::Unavailable,
+    }
+}
+
 impl NativeHost for NativeRun {
     fn binding(&self) -> agent::Result<NativeBinding> {
-        self.current().map_err(|err| {
-            use agent::AgentError as E;
-            match err {
-                Error::Stale | Error::Rpc(ErrorCode::StaleAttemptEpoch) => E::Stale,
-                Error::Database(rusqlite::Error::SqliteFailure(e, _))
-                    if matches!(
-                        e.code,
-                        rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
-                    ) =>
-                {
-                    E::Conflict
-                }
-                Error::Timeout => E::Timeout,
-                Error::OutcomeUnknown => E::UnknownWrite,
-                Error::Denied | Error::Rpc(ErrorCode::AuthExpired) => E::Denied,
-                _ => E::Unavailable,
-            }
-        })?;
+        self.current().map_err(map_host_error)?;
         Ok(self.binding.clone())
     }
 
@@ -511,11 +529,60 @@ impl NativeHost for NativeRun {
             return Err(agent::AgentError::Timeout);
         }
         if !delta.is_empty() {
-            self.delta_tx
-                .send(delta.to_owned())
+            self.event_tx
+                .send(NativeBridgeEvent::Delta(delta.to_owned()))
                 .map_err(|_| agent::AgentError::Unavailable)?;
         }
         Ok(())
+    }
+
+    fn on_telemetry(&self, event: agent::live::NativeTelemetryEvent) {
+        use agent::live::NativeTelemetryEvent::*;
+        if self.parent.is_cancelled()
+            || !self.channel.current()
+            || (!self.active.load(Ordering::Acquire) && !matches!(event, StreamFinished))
+        {
+            return;
+        }
+        let event = match event {
+            Usage {
+                counts,
+                basis,
+                source,
+            } => {
+                let normalized = counts.normalize();
+                if [
+                    normalized.total,
+                    normalized.output_total,
+                    counts.input,
+                    counts.cache_read,
+                    counts.cache_write,
+                ]
+                .into_iter()
+                .flatten()
+                .any(|n| SafeU64::new(n).is_err())
+                {
+                    return;
+                }
+                NativeBridgeEvent::Usage(counts, basis, source)
+            }
+            ContextUsed(n) => NativeBridgeEvent::ContextUsed(n),
+            RateLimits {
+                source: "codex_app_server",
+                payload,
+            } if self.binding.protocol == NativeProtocol::CodexAppServer => {
+                let Ok(at) = now() else { return };
+                NativeBridgeEvent::RateLimits(payload, at.get())
+            }
+            RateLimits { .. } => return,
+            Generation => NativeBridgeEvent::MeterPhase(Phase::Generation),
+            StreamFinished => NativeBridgeEvent::MeterPhase(Phase::Stop),
+            Tool { key, started } => {
+                self.meter_tool(&key, started);
+                return;
+            }
+        };
+        let _ = self.event_tx.send(event);
     }
 
     fn quiesce(&self, binding: &NativeBinding, turn: u64) -> agent::Result<()> {
@@ -570,10 +637,20 @@ impl NativeHost for NativeRun {
         call: &NativeCall,
         request: &Value,
     ) -> agent::Result<agent::live::NativeDecision> {
+        let wait = MeterWaitGuard::begin(&self.event_tx, Wait::Permission);
         let approved = self
             .review_operation(call, request)
             .await
-            .map_err(|_| Denied)?;
+            .map_err(map_host_error)?;
+        drop(wait);
+        if let Some(key) = request["toolCall"]["toolCallId"]
+            .as_str()
+            .or(request["request"]["params"]["itemId"].as_str())
+            .or(request["item"]["id"].as_str())
+            .or(request["tool_use_id"].as_str())
+        {
+            self.meter_tool(key, approved.is_ok());
+        }
         // Evidence is advisory. Failed revalidation leaves all Shadow paths visible.
         if approved.is_ok()
             && matches!(call.risk, Risk::WorkspaceWrite | Risk::DestructiveMutation)
@@ -586,7 +663,7 @@ impl NativeHost for NativeRun {
     }
 
     fn consume(&self, receipt: NativeReceipt) -> agent::Result<()> {
-        self.commit_operation(receipt).map_err(|_| Denied)
+        self.commit_operation(receipt).map_err(map_host_error)
     }
 
     fn ade_not_ready(&self, err: agent::AgentError) {
@@ -633,6 +710,7 @@ impl NativeHost for NativeRun {
     }
 
     fn on_tool_result(&self, key: &str, failed: bool) -> agent::Result<()> {
+        self.meter_tool(key, false);
         let hook = self
             .post_hooks
             .lock()
@@ -716,7 +794,14 @@ impl NativeHost for NativeRun {
     }
 
     fn finish(&self, _: &NativeBinding, exit: Option<GroupExit>, unresolved: bool) {
+        if let Ok(mut waits) = self.tool_waits.lock() {
+            waits.clear();
+        }
         self.active.store(false, Ordering::Release);
+        // A cancelled review or an invalid receipt must never survive teardown.
+        if let Ok(mut pending) = self.pending.lock() {
+            *pending = None;
+        }
         self.guard.trigger();
         self.approvals.cancel_turn(&self.lane.active.turn_id);
         let active = self.lane.active.clone();
@@ -972,11 +1057,11 @@ mod tests {
             "Tier 1 must still fail closed when Arc<Route> is replaced"
         );
 
-        // Negative 1a: Auth::SignedOut immediately fails closed.
+        // INV-V410-SEC2-05: a real logout is not a cancelled turn.
         let (_l_out, route_signed_out) =
             make_route(id, inst.clone(), Auth::SignedOut, Instant::now(), &home)?;
         providers.sync_native(vec![route_signed_out])?;
-        assert!(
+        assert!(matches!(
             check_live_route(
                 &providers,
                 &route_initial,
@@ -985,10 +1070,9 @@ mod tests {
                 &parent,
                 &guard,
                 expires,
-            )
-            .is_err(),
-            "Tier 2 must fail closed on Auth::SignedOut"
-        );
+            ),
+            Err(Error::Rpc(ErrorCode::AuthExpired))
+        ));
 
         // Negative 1b: Auth::Expired immediately fails closed.
         let (_l_exp, route_expired) =
@@ -1028,7 +1112,8 @@ mod tests {
         providers.sync_native(vec![route_replaced.clone()])?;
         let cancelled_parent = TurnCancel::default();
         cancelled_parent.cancel();
-        assert!(
+        // INV-V410-SEC2-04: review_decision and consume share the current-route check.
+        let cancelled = || {
             check_live_route(
                 &providers,
                 &route_initial,
@@ -1038,16 +1123,29 @@ mod tests {
                 &guard,
                 expires,
             )
-            .is_err(),
-            "Tier 2 must fail closed on parent cancellation"
-        );
+        };
+        use agent::AgentError as E;
+        let review: Result<agent::live::NativeDecision> =
+            cancelled().map(|()| Err(agent::live::AcpRejectionReason::UserDeclined));
+        assert!(matches!(review.map_err(map_host_error), Err(E::Stale)));
+        assert_eq!(cancelled().map_err(map_host_error), Err(E::Stale));
+        for (err, expected) in [
+            (Error::Denied, E::Denied),
+            (Error::Timeout, E::Timeout),
+            (Error::OutcomeUnknown, E::UnknownWrite),
+            (Error::Stopped, E::Unavailable),
+            (Error::Rpc(ErrorCode::Conflict), E::Conflict),
+            (Error::Rpc(ErrorCode::StaleAttemptEpoch), E::Stale),
+        ] {
+            assert_eq!(map_host_error(err), expected);
+        }
 
         let revocable_lease = live_replaced_lease(&route_replaced, &target)?;
         revocable_lease
             .direct_revocation()
             .ok_or(Error::Stale)?
             .cancel();
-        assert!(
+        assert!(matches!(
             check_live_route(
                 &providers,
                 &route_initial,
@@ -1056,10 +1154,9 @@ mod tests {
                 &parent,
                 &guard,
                 expires,
-            )
-            .is_err(),
-            "Tier 2 must fail closed on direct_revocation"
-        );
+            ),
+            Err(Error::Rpc(ErrorCode::AuthExpired))
+        ));
 
         // Negative 2: Binary drifts on disk -> different pin/inode -> immediately fails closed!
         std::fs::remove_file(&codex_bin)?;

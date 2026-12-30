@@ -1186,7 +1186,7 @@ fn confirmed_usage_during_generation_publishes_an_estimate_then_resets() -> Test
     let mut observer = d.client()?;
     observer.sub("tick", StreamTopic::UsageMicroCard, None)?;
     assert!(
-        matches!(observer.event("tick",1)?,StreamPayload::UsageMicroCard{tick} if tick.live_tok_per_sec>0. && tick.measurement_source==MeasurementSource::Estimated && tick.primary_remaining_percent.is_none())
+        matches!(observer.event("tick",1)?,StreamPayload::UsageMicroCard{tick} if tick.live_tok_per_sec>0. && tick.measurement_source==MeasurementSource::Exact && tick.primary_remaining_percent.is_none())
     );
     done(&mut io)?;
     assert!(matches!(

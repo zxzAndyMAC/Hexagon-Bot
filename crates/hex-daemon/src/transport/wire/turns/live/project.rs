@@ -148,6 +148,20 @@ pub(super) fn project_usage<'a>(
     draft: bool,
     late: bool,
 ) -> Result<Option<(usage::Point, &'a core::UsageRecord)>> {
+    // An inclusive cache jump cannot reclassify already billed prompt tokens.
+    if delta.basis == core::CounterBasis::Cumulative
+        && delta.counts.cache_read_included_in_input
+        && delta.counts.cache_read.is_some()
+        && projector.record(delta).is_some_and(|old| {
+            old.counts
+                .normalize()
+                .uncached_input
+                .zip(delta.counts.normalize().uncached_input)
+                .is_some_and(|(before, after)| after < before)
+        })
+    {
+        return Err(Error::Invalid);
+    }
     if delta.basis == core::CounterBasis::Cumulative
         && delta.sample_id.is_some()
         && projector.record(delta).is_some_and(|previous| {
@@ -275,6 +289,15 @@ impl Host {
         runtime: &mut agent::TurnRuntime,
         err: Error,
     ) -> Result<agent::Stop> {
+        self.native_failure_after(runtime, err, 0)
+    }
+
+    pub(super) fn native_failure_after(
+        &mut self,
+        runtime: &mut agent::TurnRuntime,
+        err: Error,
+        last_seq: u64,
+    ) -> Result<agent::Stop> {
         use std::sync::atomic::Ordering::Acquire;
         // Never synthesize a 503 from quota, auth or rate-limit evidence.
         if !matches!(err, Error::Rpc(ErrorCode::BackendUnavailable))
@@ -380,7 +403,7 @@ impl Host {
         let stop = agent::Stop::Failed(signal);
         let event = agent::Event {
             fence,
-            seq: 1,
+            seq: last_seq + 1,
             origin: agent::Origin::Live,
             payload: agent::Payload::Terminal(stop.clone()),
         };
@@ -419,8 +442,12 @@ impl Host {
         let mut late = false;
         let mut measured = self.counts;
         let mut delta = None;
+        if matches!(event.map(|e| &e.payload), Some(agent::Payload::ThinkingDelta(s)) if !s.is_empty())
+        {
+            self.meter
+                .record(clock.as_u64(), hex_telemetry::timing::Phase::Generation);
+        }
         for effect in effects {
-            self.meter.effect(clock, effect);
             match effect {
                 Effect::EmitVisibleText { text, .. } => {
                     require(!self.token.output_revoked())?;
@@ -431,6 +458,7 @@ impl Host {
                         self.coalescer.reset();
                         return Err(err);
                     }
+                    self.meter.effect(clock, effect);
                     delta.get_or_insert_with(String::new).push_str(text);
                 }
                 Effect::RecordUsage { delta, late_fenced } => {
@@ -440,6 +468,7 @@ impl Host {
                     {
                         measured = record.counts;
                         if !late {
+                            self.meter.record_usage(clock, delta);
                             self.actual = spend::actual(self.price.as_ref(), record);
                             self.counts = measured;
                             if delta.measurement_source == core::MeasurementSource::Exact {
@@ -497,6 +526,11 @@ impl Host {
         }
         let metrics = self.meter.metrics();
         let rate = metrics.window_tok_s.or(metrics.live_tok_s);
+        let rate_source = if self.has_exact_usage {
+            MeasurementSource::Exact
+        } else {
+            MeasurementSource::Estimated
+        };
         let active = safe(metrics.active_generation_ms)?;
         let ttft = safe(metrics.ttft_ms.unwrap_or(0))?;
         let counts = self.counts;
@@ -584,7 +618,7 @@ impl Host {
         {
             self.discard_output();
             // Do not join a flusher waiting for the emission gate held here.
-            self.coalescer.drain_all(rate)?;
+            self.coalescer.drain_all(rate, rate_source)?;
             return Err(err);
         }
         let mut flush = if !non_delta && delta.is_some() && thinking.is_none() {
@@ -593,7 +627,7 @@ impl Host {
                 &self.token,
                 &lane,
                 delta.as_deref().unwrap_or(""),
-                rate,
+                (rate, rate_source),
                 false,
             )?;
             if f.is_empty() {
@@ -609,7 +643,7 @@ impl Host {
                 &lane,
                 thinking.as_deref().unwrap_or(""),
                 active,
-                rate,
+                (rate, rate_source),
             )?;
             if f.is_empty() {
                 self.lane = lane;
@@ -618,7 +652,7 @@ impl Host {
             }
             f
         } else {
-            let mut f = self.coalescer.drain_all(rate)?;
+            let mut f = self.coalescer.drain_all(rate, rate_source)?;
             if let Some(t) = thinking {
                 match &mut f.reasoning {
                     Some((buf, ms, r)) => {
@@ -756,7 +790,11 @@ impl Host {
                         db,
                         &mut lane,
                         text,
-                        (safe(counts.output.unwrap_or(0))?, active, final_rate),
+                        (
+                            safe(counts.normalize().output_total.unwrap_or(0))?,
+                            active,
+                            final_rate,
+                        ),
                         through,
                         &providers,
                     )?;
@@ -807,10 +845,18 @@ impl Host {
         {
             self.token.cancel()
         }
-        self.rt.changes.notify();
-        if notify {
-            usage::notify(&self.rt.store, &self.rt.ledger)
+        if completed && self.has_exact_usage && ttft != SafeU64::ZERO && self.lane.draft.is_none() {
+            usage::finish_visible_timing(
+                &self.rt.store,
+                &self.rt.ledger,
+                format!("{}/{}/0", self.lane.attempt, self.request_id),
+                ttft,
+                active,
+            );
+        } else if notify {
+            usage::notify(&self.rt.store, &self.rt.ledger);
         }
+        self.rt.changes.notify();
         Ok(())
     }
 }

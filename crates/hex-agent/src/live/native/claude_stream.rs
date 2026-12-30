@@ -44,6 +44,10 @@ impl<H: NativeHost> Run<'_, H> {
         if part.is_empty() {
             return Ok(());
         }
+        // Redaction can hold the entire first chunk. Only committed text starts TTFT.
+        if self.text.is_empty() {
+            self.host().on_telemetry(NativeTelemetryEvent::Generation);
+        }
         if *separate && !self.text.is_empty() && !part.starts_with('\n') {
             let sep = if self.text.ends_with("\n\n") {
                 ""
@@ -124,6 +128,7 @@ impl<H: NativeHost> Run<'_, H> {
             "message":{"role":"user","content":content}
         }))
         .await?;
+        let mut usage = super::telemetry::ClaudeUsage::default();
         let mut separate = false;
         loop {
             let event = self.read().await?;
@@ -135,6 +140,12 @@ impl<H: NativeHost> Run<'_, H> {
                 if self.id != id {
                     return Err(Stale);
                 }
+            }
+            if !self.id.is_empty()
+                && (event["type"] == "stream_event" || event["session_id"] == self.id)
+                && let Some(ev) = usage.observe(&event)
+            {
+                self.host().on_telemetry(ev);
             }
             self.tool_observed |= event["type"] == "control_request"
                 || event["event"]["content_block"]["type"] == "tool_use"
