@@ -9,15 +9,6 @@ export const INLINE_IDLE_HIBERNATE_MS = 30_000
 export const INLINE_ARTIFACT_MAX_BYTES = 2 * 1024 * 1024
 export const INLINE_ARTIFACT_HEIGHT_BOUNDS = { min: 140, max: 460, initial: 240, debounceMs: 80, deadbandPx: 6 } as const
 
-/**
- * D2.4 Interactive SVG Iron Red Line:
- * Returns true if SVG markup contains `<script` or inline `on*=` event handler attributes,
- * requiring sandboxed `hex-artifact://` iframe execution instead of the static `<img>` fast path.
- */
-export function isInteractiveSvgMarkup(markup: string): boolean {
-  return /<script\b/i.test(markup) || /\bon[a-z]+\s*=/i.test(markup)
-}
-
 export type InlineArtifactKind = 'html' | 'svg'
 export type InlinePoolSlotState = 'idle' | 'active' | 'hibernated'
 export interface InlineReceiptArtifact {
@@ -105,10 +96,15 @@ function syncIdleGovernance(resetTimer = false) {
   }
 }
 
+function nextClock(): number {
+  logicalClock = Math.max(logicalClock + 1, Date.now())
+  return logicalClock
+}
+
 function activateEntry(entry: PoolEntry) {
   clearGrace(entry)
   if (entry.active) {
-    entry.lastUsed = ++logicalClock
+    entry.lastUsed = nextClock()
     syncIdleGovernance(true)
     return
   }
@@ -121,7 +117,7 @@ function activateEntry(entry: PoolEntry) {
     victim.onChange('hibernated')
   }
   entry.active = true
-  entry.lastUsed = ++logicalClock
+  entry.lastUsed = nextClock()
   entry.onChange('active')
   syncIdleGovernance(true)
 }
@@ -176,7 +172,12 @@ export const inlineArtifactPool = {
     }
     syncIdleGovernance(false)
   },
-  noteActivity() {
+  noteActivity(id?: string) {
+    if (id !== undefined) {
+      const entry = entries.get(id)
+      if (!entry?.active) return
+      entry.lastUsed = nextClock()
+    }
     if (!hasAnyActiveEntry() || hoveredIds.size > 0) return
     armIdleTimer()
   },

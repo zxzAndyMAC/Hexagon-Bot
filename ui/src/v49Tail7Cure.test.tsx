@@ -57,7 +57,6 @@ import {
   INLINE_IDLE_HIBERNATE_MS,
   INLINE_OFFVIEWPORT_GRACE_MS,
   inlineArtifactPool,
-  isInteractiveSvgMarkup,
   MAX_ACTIVE_INLINE_FRAMES,
   resetInlineArtifactPoolForTest,
 } from '@/components/artifacts/inlineArtifactPool'
@@ -937,22 +936,18 @@ describe('V49-UI-FINAL (§7 U1-TAIL + 4.9.0): INV-V48-SEC7-01..07', () => {
     expect(cardText).not.toContain('No output from')
   })
 
-  it('INV-V48-SEC7-07: D16.3 memory/idle governance + D2.4 Interactive SVG Iron Red Line (static SVG -> <img> + revoke, interactive SVG -> sandbox iframe + 30s idle hibernate + 1-click resume, teardown about:blank, workbench hibernation, LRU=2 + tab-close clear)', async () => {
+  it('INV-V48-SEC7-07: D16.3 memory/idle governance + unified sandboxed SVG routing (all inline SVG -> sandbox iframe + 0ms collapse revoke + 30s idle hibernate + 1-click resume, teardown about:blank, workbench hibernation, LRU=2 + tab-close clear)', async () => {
     const demo = await setupDemoStore('zh-CN')
     expect(MAX_ACTIVE_INLINE_FRAMES).toBe(2)
     expect(INLINE_OFFVIEWPORT_GRACE_MS).toBe(800)
     expect(INLINE_IDLE_HIBERNATE_MS).toBe(30_000)
     expect(ARTIFACTS_LRU_CAP).toBe(2)
 
-    // D2.4 helper contract
     const staticSvg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/></svg>'
     const onclickMoonSvg =
       '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" onclick="this.dataset.phase=\'full\'"><circle cx="50" cy="50" r="40"/></svg>'
     const scriptMoonSvg =
       '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><circle cx="50" cy="50" r="40"/><script>window.moon=1;</script></svg>'
-    expect(isInteractiveSvgMarkup(staticSvg)).toBe(false)
-    expect(isInteractiveSvgMarkup(onclickMoonSvg)).toBe(true)
-    expect(isInteractiveSvgMarkup(scriptMoonSvg)).toBe(true)
 
     // Controlled IntersectionObserver that records rootMargin
     const recordedMargins: string[] = []
@@ -1025,30 +1020,37 @@ describe('V49-UI-FINAL (§7 U1-TAIL + 4.9.0): INV-V48-SEC7-01..07', () => {
     })
 
     try {
-      // 1. Pure static SVG -> sanitized Blob <img>, ZERO iframes, ZERO stageArtifactPreview, immediate revoke on collapse
+      // 1. Static SVG routes uniformly through sandboxed hex-artifact:// iframe in pool + immediate 0ms collapse unmount & revoke
       const staticEl = await mountNode(
         <InlineArtifactPreviewCard id="static-svg-1" kind="svg" content={staticSvg} title="Static Icon" />,
       )
       await flushMicrotasks()
 
-      const staticImg = staticEl.querySelector<HTMLImageElement>('[data-slot="inline-static-svg-img"]')!
-      expect(staticImg).not.toBeNull()
-      const staticBlobUrl = staticImg.getAttribute('src')!
-      expect(staticBlobUrl).toMatch(/^blob:sec7-/)
-      expect(staticEl.querySelector('[data-slot="artifact-sandbox-iframe"]')).toBeNull()
-      expect(stageArtifactPreview).not.toHaveBeenCalled()
-      expect(inlineArtifactPool.getActiveIds()).toHaveLength(0)
+      const staticCard = staticEl.querySelector('[data-slot="inline-artifact-card"]')!
+      expect(staticCard.getAttribute('data-inline-artifact-mode')).toBe('sandbox_iframe')
+      await act(async () => {
+        triggerHit(staticCard, true)
+      })
+      await flushMicrotasks()
 
-      // Collapse static SVG -> body unmounts and Blob URL is revoked immediately
+      expect(staticEl.querySelector('img')).toBeNull()
+      expect(staticEl.querySelector('[data-slot="artifact-sandbox-iframe"]')).not.toBeNull()
+      expect(stageArtifactPreview).toHaveBeenCalledTimes(1)
+      expect(inlineArtifactPool.getActiveIds()).toEqual(['static-svg-1'])
+
+      // Collapse static SVG -> body unmounts, iframe removed, pool released, and staged token revoked immediately
       await act(async () => {
         staticEl.querySelector<HTMLButtonElement>('[data-inline-artifact-collapse]')!.click()
       })
       await flushMicrotasks()
-      expect(staticEl.querySelector('[data-slot="inline-static-svg-img"]')).toBeNull()
+      expect(staticEl.querySelector('[data-slot="artifact-sandbox-iframe"]')).toBeNull()
       expect(staticEl.querySelector('[data-inline-artifact-body-wrap]')).toBeNull()
-      expect(revokedBlobUrls).toContain(staticBlobUrl)
+      expect(inlineArtifactPool.getActiveIds()).toHaveLength(0)
+      expect(stageEvents).toContain('revoke:sec7-tok-1')
 
-      // 2. Interactive SVGs (both onclick= and <script>) -> MUST use sandboxed hex-artifact:// iframe in pool + rootMargin 40px
+      // 2. Interactive SVGs (both onclick= and <script>) -> sandboxed hex-artifact:// iframe in pool + rootMargin 40px
+      stageArtifactPreview.mockClear()
+      stagedDocs.length = 0
       vi.useFakeTimers()
       const interEl = await mountNode(
         <div>
@@ -1071,7 +1073,7 @@ describe('V49-UI-FINAL (§7 U1-TAIL + 4.9.0): INV-V48-SEC7-01..07', () => {
         interEl.querySelectorAll<HTMLIFrameElement>('[data-slot="artifact-sandbox-iframe"]'),
       )
       expect(interactiveIframes).toHaveLength(2)
-      expect(interEl.querySelector('[data-slot="inline-static-svg-img"]')).toBeNull()
+      expect(interEl.querySelector('img')).toBeNull()
       expect(stageArtifactPreview).toHaveBeenCalledTimes(2)
       // Verify auto-resize snippet disconnects on pagehide/unload and skips when document.hidden
       expect(stagedDocs[0]).toContain('document.hidden')

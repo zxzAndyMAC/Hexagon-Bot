@@ -565,9 +565,9 @@ describe('INV-V38-D07 / D08: Inline HTML & SVG Interactive Preview', () => {
     vi.spyOn(artifactCsp, 'generateChannelToken').mockReturnValue(fixedChannel)
     document.documentElement.dataset.theme = 'dark'
 
-    const interactiveBareSvg = '<svg viewBox="0 0 100 100" onclick="void(0)"><path d="M10 10 L90 90" stroke="#000"/></svg>'
+    const bareSvg = '<svg viewBox="0 0 100 100"><path d="M10 10 L90 90" stroke="#000"/></svg>'
     const container = await mountNode(
-      <InlineArtifactPreviewCard id="svg-1" kind="svg" content={interactiveBareSvg} title="Diagram" />,
+      <InlineArtifactPreviewCard id="svg-1" kind="svg" content={bareSvg} title="Diagram" />,
     )
     const card = container.querySelector('[data-slot="inline-artifact-card"]')!
     await act(async () => {
