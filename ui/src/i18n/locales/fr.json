@@ -278,6 +278,7 @@
     "fileLinkWorkspaceRequired": "Associez d'abord un répertoire de travail local pour ouvrir les liens de fichiers de l'espace de travail.",
     "externalLinkOpenFailed": "Impossible d'ouvrir le lien externe.",
     "rejectedActionSettled": "L'action demandée a été annulée selon votre décision.",
+    "toolsCompletedSummary": "{{count}} action(s) terminée(s) ; le modèle n’a renvoyé aucun texte supplémentaire.",
     "structuredErrors": {
       "defaultEngine": "ce moteur",
       "defaultModel": "Le modèle sélectionné",
@@ -1170,6 +1171,7 @@
     "turnFailedModifiedWorkspaceTitle": "Le tour a échoué après avoir modifié {{count}} fichier(s) de l’espace de travail",
     "turnFailedModifiedWorkspaceDesc": "Vérifiez ou annulez les fichiers modifiés avant de réessayer : {{paths}}",
     "turnFailedModifiedWorkspaceToast": "Le tour a échoué après la modification de {{count}} fichier(s) ({{paths}}). Vérifiez les changements avant de réessayer.",
+    "turnFailedModifiedWorkspaceDetail": "{{count}} fichier(s) modifié(s) : {{files}}",
     "readOnlyPlanDeniedTitle": "Bloqué en mode Plan en lecture seule.",
     "readOnlyPlanDeniedHint": "Passez cette conversation en Approbation contrôlée ou Automatique dans l’espace pour autoriser les modifications.",
     "protectedPathDeniedTitle": "Le chemin protégé {{path}} a été bloqué par la politique hôte.",

@@ -2214,7 +2214,9 @@ export default function IdeEditorPane() {
           mentionedPaths={repoMapMentionedPaths}
           layout={ideBodyWidth > 0 ? (ideBodyWidth < 720 ? 'bottom' : 'inline') : undefined}
           onOpenPath={(relPath, line) => {
-            if (activeSessionId && scopeId) void openWorkspaceFile(activeSessionId, scopeId, relPath, line)
+            if (activeSessionId && scopeId) {
+              void openFileAtLocation(activeSessionId, scopeId, relPath, line ?? 1)
+            }
           }}
         />
         </div>

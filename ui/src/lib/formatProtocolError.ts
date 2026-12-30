@@ -101,7 +101,9 @@ const DENIED_READ_ONLY_AUTONOMY_RE =
 const DENIED_REQUIRES_SETTINGS_RE =
   /^denied\s*:\s*.+\s+requires?\s+human\s+confirmation\s+in\s+settings\s+ui\.?$/i
 const GUARDIAN_TIMEOUT_DYNAMIC_RE = /^guardian\s+(?:exceeded\s+)?\d+\s*ms\s+timeout\b/i
-const WORKSPACE_MODIFIED_FAILURE_RE = /Turn failed after modifying workspace files \((\d+)\):\s*(.+)/i
+const WORKSPACE_MODIFIED_FAILURE_RE = /Turn failed after modifying workspace files \((\d+)\):(?:\s*(.*))?/i
+const MACHINE_DIAGNOSTIC_TOKEN_RE =
+  /\[cause=[^\]]+\]|\bbackend_transient:[^\s,;\]]+|\bcommitted_tools:[^\s,;\]]+/gi
 const FILE_URL_BLOCKED_RE =
   /(?:file:\/\/[\s\S]{0,80}(?:blocked|not\s+allowed|forbidden|unsupported|security|127\.0\.0\.1)|(?:blocked|not\s+allowed|forbidden|unsupported|built-in\s+browser)[\s\S]{0,80}file:\/\/)/i
 const UNEXPECTED_PROTOCOL_FRAME_RE = /unexpected\s+protocol\s+frame/i
@@ -908,6 +910,38 @@ export function extractBotPrefixFromNotice(message: string): {
   return { botLabel: label, cleanMessage: match[2] }
 }
 
+export function isInlineSessionErrorVisibleInChat(params: {
+  activeSessionError:
+    | { turn_id?: string | null; bot_id?: string | null; error: { code?: string | null } }
+    | null
+    | undefined
+  entries: readonly TimelineEntry[] | undefined
+  snapshotTruncated?: boolean
+  snapshotHeadSeq?: number | null
+  isResolvedUnknownSideEffect?: boolean
+}): boolean {
+  const {
+    activeSessionError,
+    entries,
+    snapshotTruncated = false,
+    snapshotHeadSeq = null,
+    isResolvedUnknownSideEffect = false,
+  } = params
+  if (!activeSessionError) return false
+  const code = activeSessionError.error.code ?? null
+  if (isResolvedUnknownSideEffect) return false
+  if (code === 'unknown_side_effect_in_flight') return true
+  if (!activeSessionError.turn_id) return true
+  if (!entries || entries.length === 0) return false
+  if (snapshotTruncated) return false
+  if (snapshotHeadSeq != null && snapshotHeadSeq > entries[entries.length - 1].seq) {
+    return false
+  }
+  const lastUserIdx = findLastUserIndexInActiveEpoch(entries)
+  if (lastUserIdx < 0) return false
+  return !entries.slice(lastUserIdx + 1).some((e) => e.kind.kind === 'assistant_message')
+}
+
 export function shouldSuppressSystemNoticeEntry(params: {
   entry: TimelineEntry
   snapshotEntries: readonly TimelineEntry[] | undefined
@@ -916,8 +950,19 @@ export function shouldSuppressSystemNoticeEntry(params: {
     | null
     | undefined
   botDisplayName?: (botId: string) => string
+  snapshotTruncated?: boolean
+  snapshotHeadSeq?: number | null
+  isResolvedUnknownSideEffect?: boolean
 }): boolean {
-  const { entry, snapshotEntries, activeSessionError, botDisplayName } = params
+  const {
+    entry,
+    snapshotEntries,
+    activeSessionError,
+    botDisplayName,
+    snapshotTruncated = false,
+    snapshotHeadSeq = null,
+    isResolvedUnknownSideEffect = false,
+  } = params
   if (entry.kind.kind !== 'system_notice') return false
   const code = entry.kind.code ?? null
   const parsed = extractBotPrefixFromNotice(entry.kind.message)
@@ -939,20 +984,24 @@ export function shouldSuppressSystemNoticeEntry(params: {
   }
 
   if (code && activeSessionError?.error.code === code) {
-    const hasCompletedUnrelatedAnswer = trailing.some(
-      (e) =>
-        e.kind.kind === 'assistant_message' &&
-        e.kind.turn_id !== activeSessionError.turn_id &&
-        (code !== 'unknown_side_effect_in_flight' ||
-          !activeSessionError.bot_id ||
-          e.kind.bot_id === activeSessionError.bot_id) &&
-        !e.kind.tool_receipts.some((r) => r.status === 'outcome_unknown'),
-    )
+    const inlineVisible = isInlineSessionErrorVisibleInChat({
+      activeSessionError,
+      entries: snapshotEntries,
+      snapshotTruncated,
+      snapshotHeadSeq,
+      isResolvedUnknownSideEffect,
+    })
+    if (!inlineVisible) {
+      return false
+    }
     const activeBotLabel = activeSessionError.bot_id
       ? (botDisplayName?.(activeSessionError.bot_id) ?? activeSessionError.bot_id)
       : null
     if (parsed.botLabel && activeBotLabel && parsed.botLabel !== activeBotLabel) {
       return false
+    }
+    if (!snapshotEntries || snapshotEntries.length === 0) {
+      return true
     }
     const matchingTrailing = trailing.filter((e) => {
       if (e.kind.kind !== 'system_notice' || e.kind.code !== code) return false
@@ -961,11 +1010,17 @@ export function shouldSuppressSystemNoticeEntry(params: {
       return !p.botLabel || p.botLabel === activeBotLabel
     })
     const latestMatching = matchingTrailing[matchingTrailing.length - 1]
-    if (
-      !snapshotEntries ||
-      snapshotEntries.length === 0 ||
-      (isInTrailing && !hasCompletedUnrelatedAnswer && latestMatching?.seq === entry.seq)
-    ) {
+    if (isInTrailing && latestMatching?.seq === entry.seq) {
+      if (code === 'unknown_side_effect_in_flight') {
+        const hasCompletedUnrelatedAnswer = trailing.some(
+          (e) =>
+            e.kind.kind === 'assistant_message' &&
+            e.kind.turn_id !== activeSessionError.turn_id &&
+            (!activeSessionError.bot_id || e.kind.bot_id === activeSessionError.bot_id) &&
+            !e.kind.tool_receipts.some((r) => r.status === 'outcome_unknown'),
+        )
+        if (hasCompletedUnrelatedAnswer) return false
+      }
       return true
     }
   }
@@ -1196,6 +1251,68 @@ export function enrichTurnFailedProtocolError(
   return { ...error, details: [baseDetails, ...tokens].filter(Boolean).join(' ') }
 }
 
+function extractAndStripMachineDiagnosticTokens(text: string): {
+  stripped: string
+  tokens: string[]
+} {
+  const tokens: string[] = []
+  const seen = new Set<string>()
+  const stripped = text
+    .replace(MACHINE_DIAGNOSTIC_TOKEN_RE, (match) => {
+      const trimmed = match.trim()
+      if (trimmed && !seen.has(trimmed)) {
+        seen.add(trimmed)
+        tokens.push(trimmed)
+      }
+      return ' '
+    })
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/\s+([,，;；.。])/g, '$1')
+    .trim()
+  return { stripped, tokens }
+}
+
+function parseWorkspaceModifiedFailure(
+  message: string,
+  details: string,
+): { count: number; files: string; diagnosticTokens: string[] } | null {
+  const msgClean = extractAndStripMachineDiagnosticTokens(message)
+  const detailsClean = extractAndStripMachineDiagnosticTokens(details)
+  const wsModifiedMatch =
+    WORKSPACE_MODIFIED_FAILURE_RE.exec(msgClean.stripped) ??
+    WORKSPACE_MODIFIED_FAILURE_RE.exec(detailsClean.stripped)
+  if (!wsModifiedMatch) return null
+  const parsedCount = Number.parseInt(wsModifiedMatch[1], 10)
+  const count = Number.isFinite(parsedCount) ? parsedCount : 1
+  const files = (wsModifiedMatch[2] ?? '')
+    .trim()
+    .replace(/^[,，;；\s]+|[,，;；\s]+$/g, '')
+  const diagnosticTokens = [...msgClean.tokens]
+  for (const token of detailsClean.tokens) {
+    if (!diagnosticTokens.includes(token)) {
+      diagnosticTokens.push(token)
+    }
+  }
+  return { count, files, diagnosticTokens }
+}
+
+function formatWorkspaceModifiedDetailLines(parsed: {
+  count: number
+  files: string
+  diagnosticTokens: string[]
+}): string {
+  const rawLocalized = i18n.t('errors.turnFailedModifiedWorkspaceDetail', {
+    count: parsed.count,
+    files: parsed.files,
+  })
+  const summaryLine = parsed.files
+    ? rawLocalized
+    : rawLocalized.replace(/\s*[:：]\s*$/, '').trim()
+  return parsed.diagnosticTokens.length > 0
+    ? `${summaryLine}\n${parsed.diagnosticTokens.join(' ')}`
+    : summaryLine
+}
+
 export function parseStructuredChatError(input: {
   code?: ErrorCode | string | null
   message?: string | null
@@ -1222,21 +1339,24 @@ export function parseStructuredChatError(input: {
   const isUnknownSideEffect =
     code === 'unknown_side_effect_in_flight' || action?.kind === 'inspect_unknown_side_effect'
   if (!isUnknownSideEffect) {
-    const wsModifiedMatch =
-      WORKSPACE_MODIFIED_FAILURE_RE.exec(message) ?? WORKSPACE_MODIFIED_FAILURE_RE.exec(details)
-    if (wsModifiedMatch) {
-      const count = Number.parseInt(wsModifiedMatch[1], 10)
-      const paths = wsModifiedMatch[2].trim()
+    const wsModified = parseWorkspaceModifiedFailure(message, details)
+    if (wsModified) {
+      const rawReason = i18n.t('errors.turnFailedModifiedWorkspaceDesc', {
+        paths: wsModified.files,
+      })
+      const reason = wsModified.files
+        ? rawReason
+        : rawReason.replace(/\s*[:：]\s*$/, '').trim()
       return {
         category: 'generic',
         title: i18n.t('errors.turnFailedModifiedWorkspaceTitle', {
-          count: Number.isFinite(count) ? count : 1,
+          count: wsModified.count,
         }),
-        reason: i18n.t('errors.turnFailedModifiedWorkspaceDesc', { paths }),
+        reason,
         primaryAction: null,
         secondaryAction: null,
         rawCode: code ?? 'internal',
-        rawDetails,
+        rawDetails: formatWorkspaceModifiedDetailLines(wsModified),
       }
     }
   }
@@ -1627,14 +1747,11 @@ export function formatProtocolErrorMessage(error: ProtocolError): string {
     error.code !== 'unknown_side_effect_in_flight' &&
     error.recovery_action?.kind !== 'inspect_unknown_side_effect'
   ) {
-    const wsModifiedToastMatch =
-      WORKSPACE_MODIFIED_FAILURE_RE.exec(msgPart) ?? WORKSPACE_MODIFIED_FAILURE_RE.exec(detailsPart)
-    if (wsModifiedToastMatch) {
-      const count = Number.parseInt(wsModifiedToastMatch[1], 10)
-      const paths = wsModifiedToastMatch[2].trim()
+    const wsModifiedToast = parseWorkspaceModifiedFailure(msgPart, detailsPart)
+    if (wsModifiedToast) {
       return i18n.t('errors.turnFailedModifiedWorkspaceToast', {
-        count: Number.isFinite(count) ? count : 1,
-        paths,
+        count: wsModifiedToast.count,
+        paths: wsModifiedToast.files,
       })
     }
   }

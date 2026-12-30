@@ -151,6 +151,9 @@ export const Cm6CodeSurface = forwardRef<Cm6SurfaceHandle, Cm6CodeSurfaceProps>(
   const stateKeyRef = useRef<string>('')
   const suppressOnChangeRef = useRef(false)
   const lastConsumedJumpNonceRef = useRef<number | null>(null)
+  const highlightedLineRef = useRef<number | null>(highlightedLine)
+  highlightedLineRef.current = highlightedLine
+  const jumpRecenterCleanupRef = useRef<(() => void) | null>(null)
 
   const readOnlyCompRef = useRef(new Compartment())
   const languageCompRef = useRef(new Compartment())
@@ -298,7 +301,7 @@ export const Cm6CodeSurface = forwardRef<Cm6SurfaceHandle, Cm6CodeSurfaceProps>(
   }, [])
 
   const buildGutterExtension = useCallback(
-    (activeHighlightedLine: number | null, largeGuard: boolean) => {
+    (largeGuard: boolean) => {
       if (largeGuard) return []
       return [
         lineNumbers({
@@ -307,7 +310,7 @@ export const Cm6CodeSurface = forwardRef<Cm6SurfaceHandle, Cm6CodeSurfaceProps>(
         }),
         foldGutter(),
         EditorView.updateListener.of(() => {
-          syncGutterHighlight(activeHighlightedLine)
+          syncGutterHighlight(highlightedLineRef.current)
         }),
       ]
     },
@@ -325,7 +328,7 @@ export const Cm6CodeSurface = forwardRef<Cm6SurfaceHandle, Cm6CodeSurfaceProps>(
       bracketMatching(),
       search(),
       jumpLineField,
-      gutterCompRef.current.of(buildGutterExtension(highlightedLine, guard.active)),
+      gutterCompRef.current.of(buildGutterExtension(guard.active)),
       readOnlyCompRef.current.of([
         EditorState.readOnly.of(readOnly),
         EditorView.editable.of(!readOnly),
@@ -521,11 +524,11 @@ export const Cm6CodeSurface = forwardRef<Cm6SurfaceHandle, Cm6CodeSurfaceProps>(
           EditorView.editable.of(!readOnly),
         ]),
         wordWrapCompRef.current.reconfigure(effectiveWordWrap ? EditorView.lineWrapping : []),
-        gutterCompRef.current.reconfigure(buildGutterExtension(highlightedLine, guard.active)),
+        gutterCompRef.current.reconfigure(buildGutterExtension(guard.active)),
         lintCompRef.current.reconfigure(
           guard.active ? [] : [createWorkspaceDiagnosticsLinter(diagnostics ?? []), lintGutter()],
         ),
-        setJumpLineEffect.of(highlightedLine),
+        setJumpLineEffect.of(highlightedLineRef.current),
         stateSwitchedEffect.of(null),
       ],
     })
@@ -550,6 +553,8 @@ export const Cm6CodeSurface = forwardRef<Cm6SurfaceHandle, Cm6CodeSurfaceProps>(
   useEffect(() => {
     const savedStates = savedStatesRef.current
     return () => {
+      jumpRecenterCleanupRef.current?.()
+      jumpRecenterCleanupRef.current = null
       savedStates.clear()
       if (viewRef.current) {
         viewRef.current.destroy()
@@ -577,7 +582,8 @@ export const Cm6CodeSurface = forwardRef<Cm6SurfaceHandle, Cm6CodeSurfaceProps>(
     }
   }, [value])
 
-  // Sync readOnly, wordWrap, gutter, and highlightedLine compartments.
+  // Sync readOnly, wordWrap, gutter, and lint compartments (highlightedLine excluded so line jumps
+  // NEVER rebuild gutterCompRef or lintCompRef).
   useEffect(() => {
     const view = viewRef.current
     if (!view) return
@@ -588,16 +594,28 @@ export const Cm6CodeSurface = forwardRef<Cm6SurfaceHandle, Cm6CodeSurfaceProps>(
           EditorView.editable.of(!readOnly),
         ]),
         wordWrapCompRef.current.reconfigure(effectiveWordWrap ? EditorView.lineWrapping : []),
-        gutterCompRef.current.reconfigure(buildGutterExtension(highlightedLine, guard.active)),
+        gutterCompRef.current.reconfigure(buildGutterExtension(guard.active)),
         lintCompRef.current.reconfigure(
           guard.active ? [] : [createWorkspaceDiagnosticsLinter(diagnostics ?? []), lintGutter()],
         ),
-        setJumpLineEffect.of(highlightedLine),
       ],
     })
+    syncGutterHighlight(highlightedLineRef.current)
+    const rafId = requestAnimationFrame(() => syncGutterHighlight(highlightedLineRef.current))
+    return () => cancelAnimationFrame(rafId)
+  }, [readOnly, effectiveWordWrap, guard.active, diagnostics, buildGutterExtension, syncGutterHighlight])
+
+  // Sync highlightedLine via lightweight setJumpLineEffect ONLY (0 compartment rebuilds).
+  useEffect(() => {
+    const view = viewRef.current
+    if (!view) return
+    view.dispatch({
+      effects: [setJumpLineEffect.of(highlightedLine)],
+    })
     syncGutterHighlight(highlightedLine)
-    requestAnimationFrame(() => syncGutterHighlight(highlightedLine))
-  }, [readOnly, effectiveWordWrap, highlightedLine, guard.active, diagnostics, buildGutterExtension, syncGutterHighlight])
+    const rafId = requestAnimationFrame(() => syncGutterHighlight(highlightedLine))
+    return () => cancelAnimationFrame(rafId)
+  }, [highlightedLine, syncGutterHighlight])
 
   // Dynamic Lezer loader OR Shiki visible-viewport plugin (bypassed in large-file guard mode).
   useEffect(() => {
@@ -619,7 +637,10 @@ export const Cm6CodeSurface = forwardRef<Cm6SurfaceHandle, Cm6CodeSurfaceProps>(
       view.dispatch({ effects: shikiCompRef.current.reconfigure([]) })
       void langResolution.load().then((ext) => {
         if (cancelled || viewRef.current !== view) return
+        const wasFocused = view.hasFocus
+        if (wasFocused) view.contentDOM.blur()
         view.dispatch({ effects: languageCompRef.current.reconfigure(ext) })
+        if (wasFocused && viewRef.current === view) view.focus()
       })
       return () => {
         cancelled = true
@@ -644,18 +665,26 @@ export const Cm6CodeSurface = forwardRef<Cm6SurfaceHandle, Cm6CodeSurfaceProps>(
     })
   }, [guard.active, langResolution, stateKey])
 
-  // Consume external `jumpTarget` nonce once, select target line, scroll into view.
+  // Consume external `jumpTarget` nonce once, select target line/col, scroll into view,
+  // verify post-focus viewport visibility (WKWebView focus() scroll reset guard), and observe
+  // viewport resizes for 250ms to perform at most one recenter when popovers/drawers close.
   useEffect(() => {
     const view = viewRef.current
     if (!view || !jumpTarget || jumpTarget.path !== relPath) return
     if (lastConsumedJumpNonceRef.current === jumpTarget.nonce) return
     lastConsumedJumpNonceRef.current = jumpTarget.nonce
+    jumpRecenterCleanupRef.current?.()
+    jumpRecenterCleanupRef.current = null
+
     const lineNum = Math.max(1, Math.min(view.state.doc.lines, jumpTarget.line))
     const lineObj = view.state.doc.line(lineNum)
     const hasExplicitCol = jumpTarget.col != null && Number.isFinite(jumpTarget.col) && jumpTarget.col >= 1
     const colPos = hasExplicitCol
-      ? lineObj.from + Math.min(Math.trunc(jumpTarget.col!) - 1, lineObj.length)
+      ? lineObj.from + Math.min(Math.max(0, Math.trunc(jumpTarget.col!) - 1), lineObj.length)
       : lineObj.from
+    if (view.hasFocus) {
+      view.contentDOM.blur()
+    }
     view.dispatch({
       selection: hasExplicitCol ? { anchor: colPos, head: colPos } : { anchor: lineObj.from, head: lineObj.to },
       effects: [
@@ -663,9 +692,103 @@ export const Cm6CodeSurface = forwardRef<Cm6SurfaceHandle, Cm6CodeSurfaceProps>(
         setJumpLineEffect.of(lineNum),
       ],
     })
-    requestAnimationFrame(() => {
-      if (viewRef.current === view) view.focus()
+    view.requestMeasure()
+    view.focus()
+
+    let disposed = false
+    let rafId: number | null = null
+    let resizeObserver: ResizeObserver | null = null
+    let resizeTimer: ReturnType<typeof setTimeout> | null = null
+
+    const ensureTargetVisible = (v: EditorView) => {
+      const safePos = Math.max(0, Math.min(v.state.doc.length, colPos))
+      const scroller = v.scrollDOM
+      const clientHeight = scroller.clientHeight
+      if (clientHeight <= 0) return
+      let block: { top: number; bottom: number; height: number } | null = null
+      try {
+        block = v.lineBlockAt(safePos)
+      } catch {
+        block = null
+      }
+      if (!block) {
+        v.dispatch({ effects: EditorView.scrollIntoView(safePos, { y: 'center' }) })
+        return
+      }
+      const viewTop = scroller.scrollTop
+      const viewBottom = viewTop + clientHeight
+      const inside = block.top >= viewTop && block.bottom <= viewBottom
+      if (!inside) {
+        v.dispatch({ effects: EditorView.scrollIntoView(safePos, { y: 'center' }) })
+        const afterTop = scroller.scrollTop
+        if (block.top < afterTop || block.bottom > afterTop + clientHeight) {
+          scroller.scrollTop = Math.max(0, block.top - (clientHeight - block.height) / 2)
+        }
+      }
+    }
+
+    const cleanup = () => {
+      if (disposed) return
+      disposed = true
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId)
+        rafId = null
+      }
+      if (resizeTimer !== null) {
+        clearTimeout(resizeTimer)
+        resizeTimer = null
+      }
+      if (resizeObserver) {
+        resizeObserver.disconnect()
+        resizeObserver = null
+      }
+      if (jumpRecenterCleanupRef.current === cleanup) {
+        jumpRecenterCleanupRef.current = null
+      }
+    }
+    jumpRecenterCleanupRef.current = cleanup
+
+    rafId = requestAnimationFrame(() => {
+      rafId = null
+      if (disposed || viewRef.current !== view) return
+      ensureTargetVisible(view)
     })
+
+    const host = editorHostRef.current
+    if (host && typeof ResizeObserver !== 'undefined') {
+      const initRect = host.getBoundingClientRect()
+      const initW = initRect.width
+      const initH = initRect.height
+      let recenteredOnResize = false
+      resizeObserver = new ResizeObserver((entries) => {
+        if (disposed || recenteredOnResize || viewRef.current !== view) return
+        const entry = entries[0]
+        if (
+          entry &&
+          initH > 0 &&
+          Math.abs(entry.contentRect.width - initW) < 1 &&
+          Math.abs(entry.contentRect.height - initH) < 1
+        ) {
+          return
+        }
+        recenteredOnResize = true
+        ensureTargetVisible(view)
+        resizeObserver?.disconnect()
+        resizeObserver = null
+        if (resizeTimer !== null) {
+          clearTimeout(resizeTimer)
+          resizeTimer = null
+        }
+      })
+      resizeObserver.observe(host)
+      resizeTimer = setTimeout(() => {
+        resizeTimer = null
+        if (resizeObserver) {
+          resizeObserver.disconnect()
+          resizeObserver = null
+        }
+      }, 250)
+    }
   }, [jumpTarget, relPath])
 
   const submitGotoLine = () => {
@@ -783,7 +906,7 @@ export const Cm6CodeSurface = forwardRef<Cm6SurfaceHandle, Cm6CodeSurfaceProps>(
       <div
         ref={editorHostRef}
         data-slot="ide-cm6-host"
-        className="min-h-0 min-w-0 flex-1 overflow-hidden"
+        className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
       />
     </div>
   )

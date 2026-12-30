@@ -278,6 +278,7 @@
     "fileLinkWorkspaceRequired": "ワークスペース内のファイルリンクを開くには、先にローカルディレクトリをバインドしてください。",
     "externalLinkOpenFailed": "外部リンクを開けませんでした。",
     "rejectedActionSettled": "ご判断に従い、この操作をキャンセルしました。",
+    "toolsCompletedSummary": "{{count}} 件の操作を完了しましたが、モデルから追加のテキストは返されませんでした。",
     "structuredErrors": {
       "defaultEngine": "このエンジン",
       "defaultModel": "選択中のモデル",
@@ -1170,6 +1171,7 @@
     "turnFailedModifiedWorkspaceTitle": "{{count}} 件のワークスペースファイル変更後にターンが失敗しました",
     "turnFailedModifiedWorkspaceDesc": "再試行する前に変更ファイルを確認または復元してください: {{paths}}",
     "turnFailedModifiedWorkspaceToast": "{{count}} 件のファイル（{{paths}}）変更後に失敗しました。再試行前に変更を確認してください。",
+    "turnFailedModifiedWorkspaceDetail": "{{count}} 件のファイルを変更しました: {{files}}",
     "readOnlyPlanDeniedTitle": "読み取り専用プランモードのためブロックされました。",
     "readOnlyPlanDeniedHint": "ファイルやコマンドの変更を許可するには、承認制御またはワークスペース自動モードに切り替えてください。",
     "protectedPathDeniedTitle": "保護パス {{path}} への操作はホストポリシーによりブロックされました。",

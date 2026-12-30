@@ -347,7 +347,7 @@ export function BranchWorktreePopover({
       <span
         data-ide-status-non-git
         aria-disabled="true"
-        className="inline-flex h-[22px] items-center gap-1 px-1 text-ink-3 opacity-75"
+        className="inline-flex h-[22px] min-w-0 items-center gap-1 px-1 text-ink-3 opacity-75"
       >
         <GitBranch className="size-3 shrink-0 opacity-60" aria-hidden="true" />
         <span className="truncate">{t('ide.nonGitRepo')}</span>
@@ -379,7 +379,7 @@ export function BranchWorktreePopover({
               data-branch-switcher-trigger
               aria-haspopup="dialog"
               aria-expanded={open}
-              className="hx-focus inline-flex h-[22px] max-w-[200px] cursor-pointer items-center gap-1 rounded-[var(--r-xs)] px-1.5 text-ink-2 transition-colors hover:bg-hover hover:text-ink"
+              className="hx-focus inline-flex h-[22px] min-w-0 max-w-[200px] cursor-pointer items-center gap-1 rounded-[var(--r-xs)] px-1.5 text-ink-2 transition-colors hover:bg-hover hover:text-ink"
             >
               <GitBranch className="size-3 shrink-0 text-ink-3" aria-hidden="true" />
               <span className="truncate font-mono">{displayBranch}</span>

@@ -231,6 +231,13 @@ export function BrowserCuaSidecar({ isVisible = true }: { isVisible?: boolean } 
   const annotateNoteRef = useRef<HTMLInputElement | null>(null)
   const frameStageRef = useRef<HTMLDivElement | null>(null)
   const lastWheelDispatchAtRef = useRef<number>(0)
+  const liveOverlayDragRef = useRef<{
+    pointerId: number
+    startX: number
+    startY: number
+    moved: boolean
+  } | null>(null)
+  const suppressNextOverlayClickRef = useRef(false)
   const [pageInputDraft, setPageInputDraft] = useState('')
   const [replayCursorIdx, setReplayCursorIdx] = useState(0)
   const [overlayTool, setOverlayTool] = useState<OverlayTool>('select')
@@ -487,7 +494,44 @@ export function BrowserCuaSidecar({ isVisible = true }: { isVisible?: boolean } 
     ])
   }
 
+  const handleOverlayPointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
+    if (annotateMode) return
+    suppressNextOverlayClickRef.current = false
+    if (e.button !== 0) {
+      liveOverlayDragRef.current = null
+      return
+    }
+    e.preventDefault()
+    liveOverlayDragRef.current = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      moved: false,
+    }
+  }
+
+  const handleOverlayPointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
+    if (annotateMode) return
+    const drag = liveOverlayDragRef.current
+    if (!drag || drag.pointerId !== e.pointerId) return
+    if (!drag.moved && Math.hypot(e.clientX - drag.startX, e.clientY - drag.startY) >= 4) {
+      drag.moved = true
+      suppressNextOverlayClickRef.current = true
+    }
+  }
+
+  const handleOverlayPointerEnd = (e: React.PointerEvent<SVGSVGElement>) => {
+    const drag = liveOverlayDragRef.current
+    if (drag && drag.pointerId === e.pointerId) {
+      liveOverlayDragRef.current = null
+    }
+  }
+
   const handleOverlayClick = async (e: React.MouseEvent<SVGSVGElement>) => {
+    if (!annotateMode && suppressNextOverlayClickRef.current) {
+      suppressNextOverlayClickRef.current = false
+      return
+    }
     const frameId = activeFrameId()
     if (!activeSessionId || !isReady || !frameId) return
 
@@ -1260,13 +1304,14 @@ export function BrowserCuaSidecar({ isVisible = true }: { isVisible?: boolean } 
                     ref={frameStageRef}
                     tabIndex={0}
                     data-slot="browser-frame-stage"
+                    onDragStart={(e) => e.preventDefault()}
                     onClick={() => {
                       if (!annotateMode) frameStageRef.current?.focus({ preventScroll: true })
                     }}
                     onWheel={handleStageWheel}
                     onKeyDown={handleStageKeyDown}
                     style={{ aspectRatio: `${viewportWidth} / ${viewportHeight}` }}
-                    className="relative w-full overflow-hidden rounded-[var(--r-sm)] bg-canvas ring-1 ring-line outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                    className="relative w-full overflow-hidden rounded-[var(--r-sm)] bg-canvas ring-1 ring-line outline-none select-none touch-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
                   >
                     {browserFrameBlobUrl && !isFrameImgBroken ? (
                       <img
@@ -1337,9 +1382,14 @@ export function BrowserCuaSidecar({ isVisible = true }: { isVisible?: boolean } 
                         preserveAspectRatio="xMidYMid meet"
                         role="img"
                         aria-label={t('browser.overlayHint')}
+                        onDragStart={(e) => e.preventDefault()}
+                        onPointerDown={handleOverlayPointerDown}
+                        onPointerMove={handleOverlayPointerMove}
+                        onPointerUp={handleOverlayPointerEnd}
+                        onPointerCancel={handleOverlayPointerEnd}
                         onClick={(e) => void handleOverlayClick(e)}
                         className={[
-                          'absolute inset-0 h-full w-full',
+                          'absolute inset-0 h-full w-full select-none touch-none',
                           annotateMode ? 'z-20 cursor-crosshair' : 'z-10 cursor-pointer',
                         ].join(' ')}
                       >

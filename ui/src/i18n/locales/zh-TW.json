@@ -278,6 +278,7 @@
     "fileLinkWorkspaceRequired": "請先綁定本機工作目錄，再開啟工作區內檔案連結。",
     "externalLinkOpenFailed": "無法開啟外部連結。",
     "rejectedActionSettled": "已依你的決定取消該操作。",
+    "toolsCompletedSummary": "已完成 {{count}} 項操作，模型未傳回額外文字說明。",
     "structuredErrors": {
       "defaultEngine": "該引擎",
       "defaultModel": "目前模型",
@@ -1170,6 +1171,7 @@
     "turnFailedModifiedWorkspaceTitle": "回合在修改了 {{count}} 個工作區檔案後中斷",
     "turnFailedModifiedWorkspaceDesc": "重試前請先檢查或復原已變動檔案：{{paths}}",
     "turnFailedModifiedWorkspaceToast": "回合在修改 {{count}} 個檔案（{{paths}}）後中斷，請先檢查變更。",
+    "turnFailedModifiedWorkspaceDetail": "已修改 {{count}} 個檔案：{{files}}",
     "readOnlyPlanDeniedTitle": "目前為唯讀計畫模式，已攔截修改操作。",
     "readOnlyPlanDeniedHint": "如需執行檔案寫入或命令，請將目前對話切換為「受控審批」或「工作區自動」。",
     "protectedPathDeniedTitle": "受保護路徑 {{path}} 已被宿主安全策略攔截。",

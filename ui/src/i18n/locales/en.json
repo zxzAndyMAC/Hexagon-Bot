@@ -278,6 +278,7 @@
     "fileLinkWorkspaceRequired": "Bind a local workspace first to open workspace file links.",
     "externalLinkOpenFailed": "Unable to open external link.",
     "rejectedActionSettled": "Requested action was rejected.",
+    "toolsCompletedSummary": "Completed {{count}} action(s); the model returned no additional text.",
     "structuredErrors": {
       "defaultEngine": "this engine",
       "defaultModel": "The selected model",
@@ -1170,6 +1171,7 @@
     "turnFailedModifiedWorkspaceTitle": "Turn failed after modifying {{count}} workspace file(s)",
     "turnFailedModifiedWorkspaceDesc": "Review or revert modified files before retrying: {{paths}}",
     "turnFailedModifiedWorkspaceToast": "Turn failed after modifying {{count}} file(s) ({{paths}}). Inspect changes before retrying.",
+    "turnFailedModifiedWorkspaceDetail": "Modified {{count}} file(s): {{files}}",
     "readOnlyPlanDeniedTitle": "Blocked in Read-Only Plan mode.",
     "readOnlyPlanDeniedHint": "Switch this chat to Controlled Approval or Workspace Auto to allow file or command changes.",
     "protectedPathDeniedTitle": "Protected path {{path}} was blocked by host policy.",

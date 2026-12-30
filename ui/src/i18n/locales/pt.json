@@ -278,6 +278,7 @@
     "fileLinkWorkspaceRequired": "Vincule primeiro um diretório de trabalho local para abrir links de arquivos do workspace.",
     "externalLinkOpenFailed": "Não foi possível abrir o link externo.",
     "rejectedActionSettled": "A ação solicitada foi cancelada conforme sua decisão.",
+    "toolsCompletedSummary": "{{count}} ação(ões) concluída(s); o modelo não retornou texto adicional.",
     "structuredErrors": {
       "defaultEngine": "este motor",
       "defaultModel": "O modelo selecionado",
@@ -1170,6 +1171,7 @@
     "turnFailedModifiedWorkspaceTitle": "O turno falhou após modificar {{count}} arquivo(s) do espaço de trabalho",
     "turnFailedModifiedWorkspaceDesc": "Revise ou reverta os arquivos modificados antes de tentar novamente: {{paths}}",
     "turnFailedModifiedWorkspaceToast": "O turno falhou após modificar {{count}} arquivo(s) ({{paths}}). Verifique as alterações antes de tentar novamente.",
+    "turnFailedModifiedWorkspaceDetail": "{{count}} arquivo(s) modificado(s): {{files}}",
     "readOnlyPlanDeniedTitle": "Bloqueado no modo Plano somente leitura.",
     "readOnlyPlanDeniedHint": "Altere este chat para Aprovação controlada ou Automático no workspace para permitir alterações.",
     "protectedPathDeniedTitle": "O caminho protegido {{path}} foi bloqueado pela política do host.",

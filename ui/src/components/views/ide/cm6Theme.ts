@@ -30,6 +30,8 @@ export const hexagonSyntaxHighlighting = syntaxHighlighting(hexagonHighlightStyl
 export const hexagonEditorTheme = EditorView.theme({
   '&': {
     height: '100%',
+    flex: '1 1 0%',
+    minHeight: '0',
     backgroundColor: 'var(--surface)',
     color: 'var(--ink)',
     fontFamily: 'var(--mono)',
@@ -40,6 +42,8 @@ export const hexagonEditorTheme = EditorView.theme({
     outline: 'none',
   },
   '.cm-scroller': {
+    flex: '1 1 0%',
+    minHeight: '0',
     fontFamily: 'var(--mono)',
     fontSize: '12.5px',
     lineHeight: '20px',
