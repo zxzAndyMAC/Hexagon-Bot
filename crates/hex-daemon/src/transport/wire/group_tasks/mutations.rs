@@ -80,7 +80,7 @@ pub(in crate::transport::wire) fn command(k: &Kernel, s: &Session, c: C) -> Resu
         if let Some(proof) = grant {
             proof.consume(db, &c)?;
         }
-        apply(db, c, &shield, None)
+        apply(db, c, &shield, None, None)
     })?;
     k.changes.notify();
     Ok(ack)
@@ -91,6 +91,7 @@ pub(super) fn apply(
     c: C,
     shield: &PrivacyShield,
     author: Option<&Bot>,
+    wake: Option<&TurnId>,
 ) -> Result<A> {
     let actor = if author.is_some() {
         core_tasks::CloseActor::Bot
@@ -150,7 +151,7 @@ pub(super) fn apply(
                 started_at_ms: None,
             };
             if status.is_closed() {
-                guard(db, &task, actor, None)?;
+                guard(db, &task, status, actor, None, wake)?;
             }
             db.execute(
                 "INSERT INTO group_tasks VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -215,8 +216,8 @@ pub(super) fn apply(
             let next_rev = core_tasks::check_optimistic_rev(task.rev.get(), expected_rev.get())
                 .map_err(map_err)?;
             let group = Group::get(db, &task.group_id)?;
-            if closing {
-                guard(db, &task, actor, reason)?;
+            if let Some(target) = status.filter(|v| v.is_closed()) {
+                guard(db, &task, target, actor, reason, wake)?;
             }
             let previous = task.linked_turn_id.clone();
             let owner = task.owner_bot_id.clone();
@@ -262,7 +263,7 @@ pub(super) fn apply(
                 task.linked_rel_paths = paths;
             }
             if task.status.is_closed() && previous != task.linked_turn_id {
-                guard(db, &task, actor, reason)?;
+                guard(db, &task, task.status, actor, reason, wake)?;
             }
             if closing || previous != task.linked_turn_id || owner != task.owner_bot_id {
                 withdraw_task(db, &task.task_id)?;
@@ -439,6 +440,7 @@ pub(super) fn comment(db: &Connection, task: &GroupTaskId, body: String, bot: &B
         },
         &PrivacyShield::absent(),
         Some(bot),
+        None,
     )?;
     Ok(())
 }

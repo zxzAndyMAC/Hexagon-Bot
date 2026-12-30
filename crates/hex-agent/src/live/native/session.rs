@@ -278,7 +278,7 @@ impl<'a, H: NativeHost> Run<'a, H> {
             self.binding_ok()?;
             let revocation = self.host().direct_revocation();
             if revocation.is_some_and(TurnCancel::is_cancelled) {
-                return Err(Stale);
+                return Err(Denied);
             }
             if protocol != LegacyCodex && !turns.is_closed() && !alive(self.pipe.leader()) {
                 return Err(Unavailable);
@@ -409,21 +409,15 @@ impl Installation {
         let result = tokio::select! {
             biased;
             () = cancel.cancelled() => Err(Stale),
-            () = async { if let Some(t) = host.direct_revocation() { t.cancelled().await } else { std::future::pending().await } } => Err(Stale),
+            () = async {
+                match host.direct_revocation() {
+                    Some(t) => t.cancelled().await,
+                    None => std::future::pending().await,
+                }
+            } => Err(Denied),
             () = tokio::time::sleep(Duration::from_secs(1800)) => Err(AgentError::Timeout),
             result = run.drive(self.acp_model.as_deref(), resume, turns, &turn_settled) => result,
-            err = async {
-                loop {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                    if scope.current(host, &cancel).is_err() {
-                        break Stale;
-                    }
-                    if !turn_settled.load(Ordering::Acquire) && !alive(pid) {
-                        tokio::task::yield_now().await; // Poll buffered receipts before reporting exit.
-                        break Unavailable;
-                    }
-                }
-            } => Err(err),
+            err = scope.watchdog(host, &cancel, pid, &turn_settled) => Err(err),
         };
         if result.is_err() && !run.text.is_empty() {
             // Never replay an output that was still buffered by the streaming redactor.

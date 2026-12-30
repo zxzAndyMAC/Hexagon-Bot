@@ -979,6 +979,15 @@ pub(super) fn is_protected_patch_path(rel_path: &str) -> bool {
         .any(|seg| seg.eq_ignore_ascii_case(".git") || seg.eq_ignore_ascii_case(".hexignore"))
 }
 
+fn check_patch_path(shield: &hex_core::PrivacyShield, rel_path: &str) -> Result<()> {
+    validate_rel_path(rel_path)?;
+    if is_protected_patch_path(rel_path) {
+        return Err(Error::Denied);
+    }
+    check_ancestors_shield(shield, rel_path)?;
+    check_shield(shield, rel_path, false)
+}
+
 fn save_conflict_candidate(
     conflict_dir: &Path,
     label: &str,
@@ -1166,12 +1175,7 @@ impl Root {
         if skill {
             self.check_skill_target(rel_path)?;
         } else {
-            validate_rel_path(rel_path)?;
-            if is_protected_patch_path(rel_path) {
-                return Err(Error::Denied);
-            }
-            check_ancestors_shield(shield, rel_path)?;
-            check_shield(shield, rel_path, false)?;
+            check_patch_path(shield, rel_path)?;
         }
         let (parent_rel, file_name) = rel_path
             .rsplit_once('/')
@@ -1474,12 +1478,7 @@ impl Root {
             if verified.as_ref().is_some_and(|v| v.covers(rel)) {
                 self.check_skill_target(rel)?;
             } else {
-                validate_rel_path(rel)?;
-                if is_protected_patch_path(rel) {
-                    return Err(Error::Denied);
-                }
-                check_ancestors_shield(&shield, rel)?;
-                check_shield(&shield, rel, false)?;
+                check_patch_path(&shield, rel)?;
             }
             let live = self.inspect_live_state(rel, HUNK_LIMIT)?;
             match op {
@@ -2329,12 +2328,21 @@ impl ChunkedUploadStore {
         {
             return Err(retire_conflict(self, &text)?);
         }
-        let (parent, name) =
-            if hex_core::privacy_shield::is_safe_workspace_skill_path(&rel_path, false) {
-                req.root.parent(&rel_path)?
-            } else {
-                req.root.ensure_parent_dirs(&rel_path, &shield)?
-            };
+        let skill = hex_core::privacy_shield::is_safe_workspace_skill_path(&rel_path, false);
+        let (parent, name) = if begin_expected_sha256.is_some() {
+            // A missing ancestor already disproves the baseline. Never create it to check CAS.
+            if !skill {
+                check_patch_path(&shield, &rel_path)?;
+            }
+            match req.root.parent(&rel_path) {
+                Err(Error::Rpc(ErrorCode::NotFound)) => return Err(retire_conflict(self, &text)?),
+                result => result?,
+            }
+        } else if skill {
+            req.root.parent(&rel_path)?
+        } else {
+            req.root.ensure_parent_dirs(&rel_path, &shield)?
+        };
 
         let existing = read_optional_file_pinned(&parent, name, MAX_CHUNKED_FILE_BYTES as usize);
         let pinned_old = match (&begin_expected_sha256, existing) {

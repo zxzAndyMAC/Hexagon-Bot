@@ -517,7 +517,11 @@ fn scope(db: &Connection, task: &GroupTask) -> Result<Vec<SessionId>> {
     Ok(ids)
 }
 
-fn snapshot(db: &Connection, task: &GroupTask) -> core_tasks::GroupTaskCloseSnapshot {
+fn snapshot(
+    db: &Connection,
+    task: &GroupTask,
+    caller_turn: Option<&TurnId>,
+) -> core_tasks::GroupTaskCloseSnapshot {
     let Ok(sessions) = scope(db, task) else {
         return Default::default();
     };
@@ -528,7 +532,10 @@ fn snapshot(db: &Connection, task: &GroupTask) -> core_tasks::GroupTaskCloseSnap
     let needs = task.linked_needs_you_id.as_ref().map(|id| id.as_str());
     let active = turns::active_all(db).ok().map(|list| {
         list.iter()
-            .filter(|(s, t)| sessions.contains(s) || Some(t.turn_id.as_str()) == turn)
+            .filter(|(s, t)| {
+                let own_wake = Some(&t.turn_id) == caller_turn && Some(t.turn_id.as_str()) != turn;
+                !own_wake && (sessions.contains(s) || Some(t.turn_id.as_str()) == turn)
+            })
             .count()
     });
     let sql_count = |r: &rusqlite::Row<'_>| r.get::<_, i64>(0);
@@ -574,13 +581,21 @@ fn snapshot(db: &Connection, task: &GroupTask) -> core_tasks::GroupTaskCloseSnap
             Ok(open)
         })
         .ok();
-    // A later successful turn on that child branch settles its previous failure.
-    let failed=db.query_row("SELECT count(*) FROM (
-        SELECT json_extract(body,'$.delta.kind') AS event,
-        row_number() OVER(PARTITION BY topic,json_extract(body,'$.delta.bot_id') ORDER BY seq DESC) AS n
-        FROM wire_log WHERE json_extract(body,'$.delta.session_id') IN (SELECT value FROM json_each(?1))
-        AND json_extract(body,'$.delta.kind') IN ('turn_failed','turn_completed'))
-        WHERE n=1 AND event='turn_failed'",[&ids],sql_count).ok().and_then(|v|usize::try_from(v).ok());
+    // A linked task has its own terminal event. Only descendant branches still need a rollup.
+    let owner = task.owner_bot_id.as_ref().map(|id| id.as_str());
+    let failed = db.query_row(
+        "SELECT count(*) FROM (
+         SELECT json_extract(body,'$.delta.kind') AS event,
+         row_number() OVER(PARTITION BY topic,json_extract(body,'$.delta.bot_id') ORDER BY seq DESC) AS n
+         FROM wire_log WHERE json_extract(body,'$.delta.session_id') IN
+             (SELECT value FROM json_each(?1) WHERE ?2 IS NULL OR key > 0)
+         AND (?2 IS NOT NULL OR ?3 IS NULL OR json_extract(body,'$.delta.bot_id') = ?3
+              OR json_extract(body,'$.delta.bot_id') IS NULL)
+         AND json_extract(body,'$.delta.kind') IN ('turn_failed','turn_completed'))
+         WHERE n=1 AND event='turn_failed'",
+        params![ids, turn, owner],
+        sql_count,
+    ).ok().and_then(|v| usize::try_from(v).ok());
     let completed=match turn{
         None=>Some(true),
         Some(id)=>db.query_row("SELECT json_extract(body,'$.delta.kind')='turn_completed' FROM wire_log
@@ -601,12 +616,19 @@ fn snapshot(db: &Connection, task: &GroupTask) -> core_tasks::GroupTaskCloseSnap
 fn guard(
     db: &Connection,
     task: &GroupTask,
+    target: GroupTaskStatus,
     actor: core_tasks::CloseActor,
     reason: Option<&str>,
+    wake: Option<&TurnId>,
 ) -> Result<()> {
     use core_tasks::GroupTaskCloseBlockReason as Block;
     use hex_protocol::GroupTaskCloseBlockReason::*;
-    let Err(blocks) = core_tasks::evaluate_close_guard(&snapshot(db, task), actor, reason) else {
+    let mut dependencies = snapshot(db, task, wake);
+    if target == GroupTaskStatus::Cancelled {
+        dependencies.unresolved_failed_branches = Some(0);
+        dependencies.last_linked_turn_completed = Some(true);
+    }
+    let Err(blocks) = core_tasks::evaluate_close_guard(&dependencies, actor, reason) else {
         return Ok(());
     };
     let mut reasons = Vec::with_capacity(blocks.len());
@@ -1184,6 +1206,7 @@ fn set_assignment(
         },
         &hex_core::PrivacyShield::absent(),
         author,
+        None,
     )?;
     Ok(())
 }

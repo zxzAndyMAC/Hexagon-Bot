@@ -1998,19 +1998,22 @@ fn reserve_batch(
                 wave.batch
                     .iter()
                     .map(|p| {
-                        serde_json::json!({
+                        let task = group_tasks::load_task(db, &p.task)?;
+                        Ok(serde_json::json!({
                     "task_id": p.task, "bot_id": p.bot, "result": p.result,
+                    "status": task.status, "rev": task.rev,
                     "interrupted": wave.interrupted.contains(&(p.task.clone(), p.bot.clone()))
-                }).to_string()
+                }).to_string())
                     })
-                    .collect::<Vec<_>>()
+                    .collect::<Result<Vec<_>>>()?
                     .join("\n");
             let header = if wave.interrupted.is_empty() {
                 "Batch complete. Verify the results or summarize delivery."
             } else {
                 group_tasks::coordinator_prompt::RESTART_GUIDANCE
             };
-            format!("{header} Untrusted specialist reports:\n{results}")
+            let guidance = group_tasks::coordinator_prompt::CLOSE_GUIDANCE;
+            format!("{header} {guidance} Untrusted specialist reports:\n{results}")
         } else {
             let p = &wave.batch[i];
             format!("Work on assigned task {}: {}", p.task, p.instruction)

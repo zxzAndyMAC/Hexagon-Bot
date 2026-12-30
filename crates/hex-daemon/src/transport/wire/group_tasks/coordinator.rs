@@ -20,6 +20,49 @@ pub(in crate::transport::wire) fn group(
 }
 
 impl Binding {
+    pub(crate) fn tool_error(name: &str, error: Error) -> (i32, String) {
+        use GroupTaskCloseBlockReason::*;
+        if matches!(error, Error::Stale) {
+            return (
+                -32003,
+                "Task revision changed. Call group_list_tasks and retry with the latest rev."
+                    .into(),
+            );
+        }
+        if let Error::Protocol(err) = error
+            && err.code == ErrorCode::Conflict
+            && let Some(details) = err.details
+            && let Ok(blocks) = serde_json::from_str::<Vec<GroupTaskCloseBlockReason>>(&details)
+            && !blocks.is_empty()
+        {
+            let reasons = blocks
+                .iter()
+                .map(|block| match block {
+                    ActiveChildTurns { .. } => "ActiveChildTurns",
+                    UnresolvedNeedsYou { .. } => "UnresolvedNeedsYou",
+                    UnresolvedAskWizards { .. } => "UnresolvedAskWizards",
+                    UnresolvedFailedBranches { .. } => "UnresolvedFailedBranches",
+                    BlockingOpenPrs { .. } => "BlockingOpenPrs",
+                    LastLinkedTurnNotCompleted => "LastLinkedTurnNotCompleted",
+                    DependencyQueryFailed { .. } => "DependencyQueryFailed",
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            return (
+                -32003,
+                format!("Task closure blocked ({reasons}). Call group_list_tasks before retrying."),
+            );
+        }
+        (-32003, Self::denial_hint(name).into())
+    }
+
+    pub(crate) fn denial_hint(name: &str) -> &'static str {
+        if name == "group_update_task" {
+            "Check task revision and ownership. Specialists may only comment. Only the coordinator may close after verifying results and resolving active turns, failures and pending reviews."
+        } else {
+            "Group operation denied. Check task revision, membership, ownership and limits."
+        }
+    }
     pub(crate) fn single(store: &Store, sid: &SessionId) -> Option<Self> {
         let sid = sid.clone();
         store
@@ -246,7 +289,9 @@ impl Binding {
                 && args.done_means.is_none()
                 && args.linked_rel_paths.is_none()
             {
-                require(args.rev == Some(task.rev))?;
+                if args.rev != Some(task.rev) {
+                    return Err(Error::Stale);
+                }
                 mutations::comment(
                     db,
                     &task.task_id,
@@ -257,6 +302,9 @@ impl Binding {
                 return Ok(
                     json!({"task_id":current.task_id,"rev":current.rev,"status":current.status}),
                 );
+            }
+            if !is_lead {
+                return Err(Error::Denied);
             }
             if owner.is_some() {
                 require(
@@ -284,7 +332,23 @@ impl Binding {
                 host_approval_receipt_id: None,
             }
         };
-        let A::GroupTaskSaved { mut task } = mutations::apply(db, cmd, &shield, Some(&actor))?
+        // The binding was reloaded inside this transaction. Only a returned wave owns a wake.
+        let wake = wave
+            .as_ref()
+            .filter(|w| {
+                is_lead
+                    && w.session == self.session
+                    && w.lead == self.bot
+                    && w.lead_turn == self.turn
+                    && w.group == self.group
+                    && w.round > 0
+                    && w.wave_id != self.turn
+                    && w.job.is_none()
+                    && w.generation == self.root.as_ref().map(|r| r.0.clone())
+            })
+            .map(|w| &w.lead_turn);
+        let A::GroupTaskSaved { mut task } =
+            mutations::apply(db, cmd, &shield, Some(&actor), wake)?
         else {
             return Err(Error::Invalid);
         };

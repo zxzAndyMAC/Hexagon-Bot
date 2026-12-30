@@ -420,6 +420,15 @@ fn apply_driver_support_projection(b: &mut AgentBackendStatus) {
     b.execution_readiness = Some(readiness);
 }
 
+fn verified_direct(live: &Live, installation: &platform::AgentRef) -> bool {
+    live.direct()
+        && live.report.auth == platform::Auth::Authenticated
+        && live.installation.pin() == installation.pin()
+        && live.installation.path() == installation.path()
+        && live.installation.current_identity()
+        && installation.current_identity()
+}
+
 fn should_retain_tier2_route_on_transient_unknown(
     existing_route: Option<&Arc<turns::providers::Route>>,
     new_live: Option<&Live>,
@@ -436,11 +445,7 @@ fn should_retain_tier2_route_on_transient_unknown(
     let Some(old) = existing_route.and_then(|r| r.live_probe()) else {
         return false;
     };
-    old.direct()
-        && old.report.auth == platform::Auth::Authenticated
-        && old.installation.pin() == next.installation.pin()
-        && old.installation.path() == next.installation.path()
-        && old.installation.current_identity()
+    old.current() && verified_direct(old, &next.installation)
 }
 
 fn project(b: &mut AgentBackendStatus, report: &probe::ProbeReport) {
@@ -900,9 +905,12 @@ impl Kernel {
                 let alive = observed.current() || observed.direct_live();
                 if !identity_ok || !alive {
                     observed.request_refresh();
-                }
-                if !identity_ok || !alive {
-                    if !identity_ok || !observed.direct() {
+                    if identity_ok
+                        && observed.direct()
+                        && observed.report.auth == platform::Auth::Authenticated
+                    {
+                        observed.retire();
+                    } else {
                         observed.revoke_direct();
                     }
                     *b = status(
@@ -1153,15 +1161,24 @@ impl Kernel {
                 || wake == probe::ProbeEvent::IdentityDrift
                 || !cache.candidates.contains_key(id)
             {
-                let keep_live = (explicit.is_some() || wake == probe::ProbeEvent::IdentityDrift)
-                    && cache.live.get(id).is_some_and(|old| {
-                        (old.current() || old.direct_live())
-                            && selected.as_ref().is_some_and(|a| {
-                                old.installation.pin() == a.pin()
-                                    && old.installation.path() == a.path()
-                                    && old.installation.current_identity()
-                            })
-                    });
+                let keep_live = cache.live.get(id).is_some_and(|old| {
+                    selected.as_ref().is_some_and(|a| {
+                        if verified_direct(old, a) {
+                            // Retain the previous proof for revocation until the new probe settles.
+                            if !old.direct_live() {
+                                old.retire();
+                            }
+                            true
+                        } else {
+                            (explicit.is_some() || wake == probe::ProbeEvent::IdentityDrift)
+                                && !old.direct()
+                                && old.current()
+                                && old.installation.pin() == a.pin()
+                                && old.installation.path() == a.path()
+                                && old.installation.current_identity()
+                        }
+                    })
+                });
                 if !keep_live {
                     if let Some(old) = cache.live.remove(id) {
                         old.revoke_direct();
@@ -1346,10 +1363,8 @@ impl Kernel {
         if let Some(old) = cache.live.remove(id) {
             let same_pin_direct = live.as_deref().is_some_and(|next| {
                 next.direct()
-                    && old.direct()
-                    && old.installation.pin() == next.installation.pin()
-                    && old.installation.path() == next.installation.path()
                     && next.report.auth == platform::Auth::Authenticated
+                    && verified_direct(&old, &next.installation)
             });
             if same_pin_direct {
                 old.retire();

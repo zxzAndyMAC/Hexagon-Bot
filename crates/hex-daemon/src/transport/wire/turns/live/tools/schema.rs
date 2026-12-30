@@ -472,21 +472,21 @@ pub(in crate::transport::wire) fn group_tools() -> Vec<ToolDefinition> {
             json!([]),
         ),
         (
-            "Lead only. Create and delegate to owner by default. Include an instruction. With delegate=true the task automatically becomes in_progress and wakes the specialist at turn end. Do not repeat group_delegate_bot. End the turn at four assignments or batch_full.",
+            "Lead only. Create and delegate to owner by default. Include an instruction. With delegate=true the task automatically becomes in_progress and wakes the specialist at turn end. Never duplicate a waiting task. Use group_delegate_bot for existing work. End the turn at four assignments or batch_full.",
             json!({
                 "title":s,"done_means":s,"priority":priority,"owner_bot_id":s,"delegate":{"type":"boolean"},"instruction":s,"linked_rel_paths":paths
             }),
             json!(["title"]),
         ),
         (
-            "Lead only. Assign an existing task once. Queued tasks start automatically at turn end. End the turn at four.",
+            "Lead only. Assign or retry an existing waiting task by task_id, once per batch. Queued tasks start automatically at turn end. End the turn at four.",
             json!({
                 "task_id":s,"target_bot_id":s,"instruction":s,"rev":rev
             }),
             json!(["task_id", "target_bot_id", "instruction"]),
         ),
         (
-            "Update a task at the current revision or append a comment. Only the lead may change owners.",
+            crate::transport::wire::group_tasks::coordinator_prompt::CLOSE_GUIDANCE,
             json!({
                 "task_id":s,"rev":rev,"comment":s,"title":s,"done_means":s,"priority":priority,
                 "owner_bot_id":s,"linked_rel_paths":paths,"status":{"type":"string","enum":["planned","in_progress","waiting","needs_you","done","cancelled"]}

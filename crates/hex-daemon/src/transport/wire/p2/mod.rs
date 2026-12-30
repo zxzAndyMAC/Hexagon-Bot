@@ -1,6 +1,7 @@
 //! Authenticated P2 routes. State is shared by all sockets and turns for one Store.
 use super::*;
 use crate::p2::{self as engines, lsp_mux::LspMuxHost, repomap_service::RepoMapService};
+use hex_agent::live::TurnCancel;
 use rusqlite::{OptionalExtension, params};
 use std::{
     collections::HashMap,
@@ -314,21 +315,13 @@ pub(in crate::transport::wire) fn native_roots(
     s: &SessionSummary,
     path: Option<&Path>,
 ) -> Result<Vec<hex_agent::live::LinkedNativeRoot>> {
-    let (Some(primary), Some(root)) = (s.workspace.scope_id(), path) else {
-        return Ok(vec![]);
-    };
-    let mut q = db.prepare("SELECT set_id FROM workspace_sets WHERE primary_scope_id=? LIMIT 2")?;
-    let ids = q
-        .query_map([primary.as_str()], |r| r.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    match ids.as_slice() {
-        [] => Ok(vec![]),
-        [id] => engines::workspace_set::WorkspaceSet::load(db, id)?.bindings(db, root),
-        _ => Err(Error::Denied),
-    }
+    s.workspace
+        .scope_id()
+        .zip(path)
+        .map_or(Ok(vec![]), |(scope, root)| {
+            engines::workspace_set::bindings_for_checkout(db, scope, root)
+        })
 }
-
-use hex_agent::live::TurnCancel;
 
 #[derive(Default)]
 pub(super) struct Workers(Mutex<Vec<(TurnCancel, std::thread::JoinHandle<()>)>>);

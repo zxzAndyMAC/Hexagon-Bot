@@ -63,6 +63,19 @@ pub(super) struct NativePlan {
     pub(super) admitted: AtomicBool,
 }
 
+impl NativePlan {
+    pub(super) fn sandboxed_read_only(&self) -> bool {
+        // Codex must echo readOnly with no network or writable roots before turn/start.
+        cfg!(target_os = "macos")
+            && self.protocol == NativeProtocol::CodexAppServer
+            && self.rights.effective() == core::SessionPermissionMode::ReadOnlyPlan
+            && self
+                .channel
+                .as_ref()
+                .is_some_and(|c| c.direct_home().is_some() && c.current())
+    }
+}
+
 #[cfg(test)]
 impl NativePlan {
     pub(super) fn for_tier1_test(
@@ -108,6 +121,7 @@ struct NativeRun {
     acp_diagnostic: std::sync::OnceLock<agent::live::AcpDiagnostic>,
     effect_dispatched: AtomicBool,
     unresolved_direct_effect: AtomicBool,
+    external_risk: AtomicBool,
     group_confirmed: AtomicBool,
     clean: AtomicBool,
     prompt: core::ContentDigest,
@@ -281,6 +295,53 @@ fn preserve_native_failure_state(
     Ok(notice.map(|message| FailureNotice { message, cause }))
 }
 
+// Shadow Git omits ignored trees and unreadable entries. Do not infer zero writes from them.
+fn complete_shadow_scope(root: &w3_work::files::Root) -> Result<()> {
+    use nix::{
+        dir::Dir,
+        fcntl::{AtFlags, OFlag, openat},
+        sys::stat::{Mode, SFlag, fstatat},
+    };
+    let shield = root.shield()?;
+    let flags = OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK;
+    let mut dirs = vec![None::<String>];
+    while let Some(prefix) = dirs.pop() {
+        let base = root.dir(prefix.as_deref())?;
+        let mut dir = Dir::openat(&base, ".", flags | OFlag::O_DIRECTORY, Mode::empty())
+            .map_err(|_| Error::Denied)?;
+        for entry in dir.iter() {
+            let item = entry.map_err(|_| Error::Denied)?;
+            let name = item.file_name().to_str().map_err(|_| Error::Denied)?;
+            if matches!(name, "." | "..") {
+                continue;
+            }
+            let rel = prefix
+                .as_ref()
+                .map_or_else(|| name.to_owned(), |p| format!("{p}/{name}"));
+            let stat =
+                fstatat(&base, name, AtFlags::AT_SYMLINK_NOFOLLOW).map_err(|_| Error::Denied)?;
+            let kind = SFlag::from_bits_truncate(stat.st_mode);
+            if rel == ".git" && kind == SFlag::S_IFDIR {
+                continue; // Codex protects the primary Git directory.
+            }
+            require(name != ".git")?;
+            w3_work::files::check_shield(&shield, &rel, kind == SFlag::S_IFDIR)?;
+            match kind {
+                SFlag::S_IFDIR => {
+                    require(name != ".venv" && !core::is_index_noise_dir(name))?;
+                    dirs.push(Some(rel));
+                }
+                SFlag::S_IFREG => {
+                    let _file =
+                        openat(&base, name, flags, Mode::empty()).map_err(|_| Error::Denied)?;
+                }
+                _ => return Err(Error::Denied),
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Host {
     pub(super) fn request_native(
         &mut self,
@@ -321,6 +382,13 @@ impl Host {
         let path = Path::new(self.cwd.as_ref().ok_or(Error::Denied)?.path()?);
         if let Some(root) = &root {
             require(path == root.path())?;
+            // Report pre-existing exclusions before starting a native session.
+            if !matches!(
+                root.shield()?.state(),
+                core::HexignoreState::Absent | core::HexignoreState::Active { rule_count: 0 }
+            ) {
+                return Err(Error::Rpc(ErrorCode::PolicyHardRefusal));
+            }
         }
 
         let meta = path.symlink_metadata()?;
@@ -619,6 +687,12 @@ impl Host {
             acp_diagnostic: std::sync::OnceLock::new(),
             effect_dispatched: AtomicBool::new(false),
             unresolved_direct_effect: AtomicBool::new(false),
+            external_risk: AtomicBool::new(
+                self.rt
+                    .store
+                    .mcp_session_is_lazy(self.lane.active.session_id.as_str())
+                    || crate::hooks::enabled(),
+            ),
             group_confirmed: AtomicBool::new(false),
             registered: AtomicBool::new(false),
             active: Arc::default(),
@@ -647,6 +721,21 @@ impl Host {
             .as_ref()
             .filter(|_| bridge.binding.mode() != core::SessionPermissionMode::ReadOnlyPlan)
             .map(|root| (root, metadata_guard::Snapshot::capture(root)));
+        let local_scope = cfg!(target_os = "macos")
+            && protocol == CodexAppServer
+            && bridge.binding.workspace_bound
+            && bridge.binding.linked_roots.is_empty()
+            && bridge.binding.ade.is_none()
+            && !bridge.external_risk.load(Ordering::Acquire)
+            && matches!(
+                bridge.binding.mode(),
+                core::SessionPermissionMode::ControlledApproval
+                    | core::SessionPermissionMode::WorkspaceAuto
+            )
+            && bridge
+                .root
+                .as_ref()
+                .is_some_and(|root| complete_shadow_scope(root).is_ok());
         let result = bridge.serve(install, prompt_text, images.as_deref(), || {
             while let Ok(chunk) = delta_rx.try_recv() {
                 require(bridge.channel.current() && !bridge.parent.is_cancelled())?;
@@ -659,13 +748,15 @@ impl Host {
                         origin: agent::Origin::Live,
                         payload: agent::Payload::Delta("native".into(), chunk),
                     })
-                    .map_err(|_| Error::Stale)?;
+                    .map_err(|err| map_agent_error(err, None, false))?;
             }
             Ok(())
         });
+        self.native_spawn_attempted = bridge.registered.load(Ordering::Acquire);
         let mcp_seen = launcher.as_ref().map(|g| g.tool_observed());
         drop(launcher);
         if mcp_seen.is_some_and(|v| v.load(Ordering::Acquire)) {
+            bridge.external_risk.store(true, Ordering::Release);
             bridge.tools_confirmed.store(true, Ordering::Release);
         }
         // serve joins the driver after quiesce/finish, including errors and cancellation.
@@ -673,10 +764,31 @@ impl Host {
             before.reconcile(&bridge, root)?;
         }
         let bridge = Arc::try_unwrap(bridge).map_err(|_| Error::Stopped)?;
-        if bridge.registered.load(Ordering::Acquire) {
-            self.native_spawn_attempted = true;
-        }
-        let result = if bridge.clean.load(Ordering::Acquire) && result.is_ok() {
+        let confirmed = bridge.group_confirmed.load(Ordering::Acquire);
+        let unresolved = bridge.unresolved_direct_effect.load(Ordering::Acquire);
+        // A stale local command can be reconciled here only with positive evidence of no change.
+        let local_stale = confirmed
+            && unresolved
+            && matches!(result, Err(Error::OutcomeUnknown))
+            && bridge.driver_error.get() == Some(&agent::AgentError::Stale)
+            && local_scope
+            && !bridge.external_risk.load(Ordering::Acquire)
+            && bridge
+                .root
+                .as_ref()
+                .is_some_and(|root| complete_shadow_scope(root).is_ok())
+            && bridge.installation.current_identity()
+            && bridge.anchor.verify(&self.rt.store.root).is_ok();
+        let mut proven_unchanged = false;
+        let result = if local_stale {
+            proven_unchanged =
+                bridge.private.close().is_ok() && self.clear_unchanged_native_shadow();
+            if proven_unchanged {
+                Err(Error::Stale)
+            } else {
+                result
+            }
+        } else if bridge.clean.load(Ordering::Acquire) && result.is_ok() {
             // close logs and quarantines a failed removal. The anchor still fences success.
             let _ = bridge.private.close();
             bridge
@@ -711,8 +823,7 @@ impl Host {
             }
         }
         if bridge.registered.load(Ordering::Acquire)
-            && (!bridge.group_confirmed.load(Ordering::Acquire)
-                || bridge.unresolved_direct_effect.load(Ordering::Acquire))
+            && (!confirmed || (unresolved && !proven_unchanged))
             && result.is_err()
         {
             self.unknown_side_effect.store(true, Ordering::Release);
@@ -818,7 +929,7 @@ impl Host {
                         origin: agent::Origin::Live,
                         payload: agent::Payload::Delta("native".into(), chunk),
                     })
-                    .map_err(|_| Error::Stale)?;
+                    .map_err(|err| map_agent_error(err, None, false))?;
             }
             if self.output != reply.text {
                 let Some(suffix) = reply.text.strip_prefix(&self.output) else {
@@ -835,7 +946,7 @@ impl Host {
                             origin: agent::Origin::Live,
                             payload: agent::Payload::Delta("native".into(), suffix.to_owned()),
                         })
-                        .map_err(|_| Error::Stale)?;
+                        .map_err(|err| map_agent_error(err, None, false))?;
                 }
             }
             require(bridge.channel.current() && !bridge.parent.is_cancelled())?;
@@ -848,13 +959,51 @@ impl Host {
                     origin: agent::Origin::Live,
                     payload: agent::Payload::Terminal(agent::Stop::Completed),
                 })
-                .map_err(|_| Error::Stale)?;
+                .map_err(|err| map_agent_error(err, None, false))?;
             Ok(())
         })();
         self.coalescer.close();
         self.lease.take();
-        settled?;
+        if let Err(err) = settled {
+            self.finish_turn_shadow_checkpoint_with_diff(true, "native_failure")?;
+            return Err(err);
+        }
         Ok(agent::Stop::Completed)
+    }
+
+    fn clear_unchanged_native_shadow(&mut self) -> bool {
+        let Some(boundary) = &self.shadow_boundary else {
+            return false;
+        };
+        let id = self.lane.active.turn_id.as_str();
+        if !boundary.pre.skipped_paths.is_empty()
+            || !boundary.capture_post(id).is_ok_and(|post| {
+                !post.changed
+                    && post.skipped_paths.is_empty()
+                    && post.tree_oid == boundary.pre.tree_oid
+            })
+        {
+            return false;
+        }
+        let key = id.to_owned();
+        let tree = boundary.pre.tree_oid.clone();
+        let identity = boundary.root_identity.clone();
+        let cleared = self.rt.store.db.write(move |db| {
+            require(db.execute(
+                "DELETE FROM wire_records WHERE kind=?1 AND id=?2
+                 AND json_extract(body,'$.state')='Pending'
+                 AND json_extract(body,'$.pre_tree_sha')=?3 AND json_extract(body,'$.root_identity')=?4
+                 AND NOT EXISTS(SELECT 1 FROM wire_records WHERE kind='NativeMetadataReview'
+                     AND json_extract(body,'$.turn')=?2)",
+                rusqlite::params![KIND_TURN_SHADOW_INTERRUPTED, key, tree, identity],
+            )? == 1)
+        });
+        if cleared.is_err() {
+            return false;
+        }
+        self.shadow.set_host_managed(false);
+        self.shadow_boundary = None;
+        true
     }
 
     fn build_native_prompt_payload(
@@ -1274,6 +1423,27 @@ impl NativeRun {
                 ),
             );
         }
+        if !self.parent.is_cancelled()
+            && self.channel.direct_home().is_some()
+            && (self
+                .channel
+                .direct_revocation()
+                .is_some_and(TurnCancel::is_cancelled)
+                || matches!(
+                    host::check_route_liveness(
+                        &self.rt.providers,
+                        &self.route,
+                        &self.installation,
+                        &self.channel,
+                    ),
+                    Err(Error::Rpc(ErrorCode::AuthExpired))
+                ))
+        {
+            return Err(Error::Rpc(ErrorCode::AuthExpired));
+        }
+        if !self.parent.is_cancelled() && !self.channel.current() {
+            return Err(Error::Timeout);
+        }
         if let Some(err) = stream_err {
             return Err(err);
         }
@@ -1332,6 +1502,7 @@ fn driver_failure(cause: agent::AgentError, unresolved: bool, confirmed: bool) -
         Budget => Error::Rpc(ErrorCode::QuotaExhausted),
         InvalidFrame => Error::Rpc(ErrorCode::InvalidFrame),
         Stale => Error::Stale,
+        Denied => Error::Rpc(ErrorCode::PolicyHardRefusal),
         _ => Error::Rpc(ErrorCode::BackendUnavailable),
     }
 }

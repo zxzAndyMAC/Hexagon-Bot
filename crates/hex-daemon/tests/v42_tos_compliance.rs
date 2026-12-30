@@ -151,8 +151,13 @@ fn inv_tos_04_only_controlled_environment() {
 
 #[test]
 fn inv_tos_05_codex_explicit_sandbox_and_no_escalation() {
+    let driver = include_str!("../../hex-agent/src/live/native/codex_app_server.rs");
+    let binding = include_str!("../../hex-agent/src/live/native/session/binding.rs");
+    assert!(driver.contains("binding.codex_instructions(&mut params, sys)"));
+    assert!(binding.contains("developerInstructions") && binding.contains(".hexagon/**"));
     let src = [
-        include_str!("../../hex-agent/src/live/native/codex_app_server.rs"),
+        driver,
+        binding,
         include_str!("../../hex-agent/src/live/native/engine_policy.rs"),
     ]
     .join("\n");
@@ -166,8 +171,6 @@ fn inv_tos_05_codex_explicit_sandbox_and_no_escalation() {
         "read-only",
         "approvalsReviewer",
         "unbounded_connection_retries",
-        "developerInstructions",
-        ".hexagon/**",
         "grantRoot",
         "networkApprovalContext",
         "additionalPermissions",

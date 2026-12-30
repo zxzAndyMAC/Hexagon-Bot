@@ -234,17 +234,20 @@ pub(super) fn check_route_liveness(
     channel: &InferenceLease,
 ) -> Result<()> {
     if channel.direct_home().is_some() {
-        let cur = providers.route(&route.id).ok_or(Error::Denied)?;
-        let probe = cur.live_probe().ok_or(Error::Denied)?;
-        require(
-            probe.installation.pin() == installation.pin()
-                && probe.installation.path() == installation.path()
-                && probe.installation.current_identity()
-                && !matches!(
-                    probe.report.auth,
-                    crate::platform::Auth::SignedOut | crate::platform::Auth::Expired
-                ),
-        )?;
+        let expired = || Error::Rpc(ErrorCode::AuthExpired);
+        let cur = providers.route(&route.id).ok_or_else(expired)?;
+        let probe = cur.live_probe().ok_or_else(expired)?;
+        // Both an attested inference lease and Tier 2 use a host home. Never switch tiers.
+        let original = route.live_probe().ok_or_else(expired)?;
+        if probe.direct() != original.direct()
+            || probe.installation.pin() != installation.pin()
+            || probe.installation.path() != installation.path()
+            || !installation.current_identity()
+            || !probe.installation.current_identity()
+            || probe.report.auth != crate::platform::Auth::Authenticated
+        {
+            return Err(expired());
+        }
     } else {
         require(
             providers
@@ -265,15 +268,20 @@ fn check_live_route(
     guard: &AgentTreeTeardownGuard,
     expires: Instant,
 ) -> Result<()> {
-    require(
-        channel.current()
-            && !parent.is_cancelled()
-            && !guard.is_cancelled()
-            && !guard.cancel_token().is_cancelled()
-            && installation.current_identity()
-            && Instant::now() < expires,
-    )?;
-    check_route_liveness(providers, route, installation, channel)
+    if parent.is_cancelled() || guard.is_cancelled() || guard.cancel_token().is_cancelled() {
+        return Err(Error::Stale);
+    }
+    check_route_liveness(providers, route, installation, channel)?;
+    if channel
+        .direct_revocation()
+        .is_some_and(TurnCancel::is_cancelled)
+    {
+        return Err(Error::Rpc(ErrorCode::AuthExpired));
+    }
+    if Instant::now() >= expires || !channel.current() {
+        return Err(Error::Timeout);
+    }
+    require(installation.current_identity())
 }
 
 impl NativeRun {
@@ -386,7 +394,24 @@ fn pop_settled_receipt(
 
 impl NativeHost for NativeRun {
     fn binding(&self) -> agent::Result<NativeBinding> {
-        self.current().map_err(|_| agent::AgentError::Stale)?;
+        self.current().map_err(|err| {
+            use agent::AgentError as E;
+            match err {
+                Error::Stale | Error::Rpc(ErrorCode::StaleAttemptEpoch) => E::Stale,
+                Error::Database(rusqlite::Error::SqliteFailure(e, _))
+                    if matches!(
+                        e.code,
+                        rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                    ) =>
+                {
+                    E::Conflict
+                }
+                Error::Timeout => E::Timeout,
+                Error::OutcomeUnknown => E::UnknownWrite,
+                Error::Denied | Error::Rpc(ErrorCode::AuthExpired) => E::Denied,
+                _ => E::Unavailable,
+            }
+        })?;
         Ok(self.binding.clone())
     }
 
@@ -479,13 +504,16 @@ impl NativeHost for NativeRun {
     }
 
     fn on_delta(&self, delta: &str) -> agent::Result<()> {
-        if self.parent.is_cancelled() || !self.channel.current() {
+        if self.parent.is_cancelled() {
             return Err(agent::AgentError::Stale);
+        }
+        if !self.channel.current() {
+            return Err(agent::AgentError::Timeout);
         }
         if !delta.is_empty() {
             self.delta_tx
                 .send(delta.to_owned())
-                .map_err(|_| agent::AgentError::Stale)?;
+                .map_err(|_| agent::AgentError::Unavailable)?;
         }
         Ok(())
     }
@@ -521,6 +549,12 @@ impl NativeHost for NativeRun {
             Error::Invalid => agent::AgentError::InvalidFrame,
             _ => Denied,
         })?;
+        if op.is_push_or_hook()
+            || matches!(op, Operation::UnknownMutating(..))
+            || crate::hooks::enabled()
+        {
+            self.external_risk.store(true, Ordering::Release);
+        }
         Ok((op.risk(), op.is_push_or_hook()))
     }
 
@@ -692,6 +726,9 @@ impl NativeHost for NativeRun {
             .db
             .write(move |db| ledger::cancel_turn(db, &active));
         let reaped = exit.is_some_and(|g| g.leader_reaped && g.group == Cleanup::Confirmed);
+        if !exit.is_some_and(|g| g.code == Some(0) || g.signal == Some(nix::libc::SIGTERM)) {
+            self.external_risk.store(true, Ordering::Release);
+        }
         self.group_confirmed
             .store(cleared.is_ok() && reaped, Ordering::Release);
         self.clean

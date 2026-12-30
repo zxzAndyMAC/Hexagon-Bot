@@ -527,7 +527,7 @@ impl GroupCoordBinding {
         revoked: Arc<std::sync::atomic::AtomicBool>,
     ) -> std::result::Result<String, (i32, String)> {
         use crate::hooks::{run_ade_post_tool, run_ade_pre_tool};
-        let deny = || (-32003, "Group operation denied".to_owned());
+        let deny = || (-32003, Self::denial_hint(name).to_owned());
         if args.to_string().contains(token) {
             return Err(deny());
         }
@@ -545,7 +545,9 @@ impl GroupCoordBinding {
         if args.to_string().contains(token) {
             return Err(deny());
         }
-        let mut out = self.call(store, name, args, revoked).map_err(|_| deny());
+        let mut out = self
+            .call(store, name, args, revoked)
+            .map_err(|err| Self::tool_error(name, err));
         run_ade_post_tool(store, hook.as_ref(), &mut out);
         out
     }
