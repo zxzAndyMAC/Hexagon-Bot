@@ -16,6 +16,7 @@ export function CommandPalette() {
   const setSettingsOpen = useAppStore((s) => s.setSettingsOpen)
   const activeView = useAppStore((s) => s.activeView)
   const setActiveView = useAppStore((s) => s.setActiveView)
+  const setProjectsActiveTab = useAppStore((s) => s.setProjectsActiveTab)
   const createNewSession = useAppStore((s) => s.createNewSession)
   const toggleSidebar = useAppStore((s) => s.toggleSidebar)
   const toggleBrowserSidecar = useAppStore((s) => s.toggleBrowserSidecar)
@@ -208,10 +209,8 @@ export function CommandPalette() {
                 keywords={['workspace', 'set', 'sets', 'multi-repo', 'linked', 'repositories', '多仓', '工作区集合', '关联仓库']}
                 onSelect={() =>
                   run(() => {
+                    setProjectsActiveTab('sets')
                     setActiveView('projects')
-                    setTimeout(() => {
-                      document.getElementById('workspace-set-panel')?.scrollIntoView?.({ behavior: 'smooth', block: 'start' })
-                    }, 0)
                   })
                 }
               >

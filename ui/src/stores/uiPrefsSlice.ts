@@ -6,11 +6,16 @@ import { readW3Storage, writeW3Storage } from './storage'
 import type {
   EnginesSubTab,
   EnginesViewMode,
+  ProjectsActiveTab,
+  ProjectsSortMode,
+  ProjectsViewMode,
   SessionSortMode,
   UiPrefsSlice,
   W3Slice,
   W3SliceHost,
 } from './w3Types'
+
+export type { ProjectsActiveTab, ProjectsSortMode, ProjectsViewMode }
 
 export function createUiPrefsSlice<T extends W3Slice & W3SliceHost>(
   set: (partial: Partial<T> | ((state: T) => Partial<T>)) => void,
@@ -18,6 +23,11 @@ export function createUiPrefsSlice<T extends W3Slice & W3SliceHost>(
 ): UiPrefsSlice {
   const storedEnginesTab = readW3Storage<string>('enginesActiveTab', 'usage')
   const initialEnginesTab: EnginesSubTab = storedEnginesTab === 'engines' ? 'engines' : 'usage'
+  const storedProjectsView = readW3Storage<string>('projectsViewMode', 'list')
+  const initialProjectsView: ProjectsViewMode = storedProjectsView === 'grid' ? 'grid' : 'list'
+  const storedProjectsSort = readW3Storage<string>('projectsSortMode', 'recent')
+  const initialProjectsSort: ProjectsSortMode =
+    storedProjectsSort === 'name' || storedProjectsSort === 'sessions' ? storedProjectsSort : 'recent'
 
   return {
     sessionSortMode: readW3Storage<SessionSortMode>('sessionSortMode', 'recent'),
@@ -35,6 +45,10 @@ export function createUiPrefsSlice<T extends W3Slice & W3SliceHost>(
     nativePromptPendingCount: 0,
     sidebarProjectFilterScopeId: null,
     editingProjectId: null,
+    projectsActiveTab: 'saved',
+    projectsTabUserSelected: false,
+    projectsViewMode: initialProjectsView,
+    projectsSortMode: initialProjectsSort,
 
     setSessionSortMode: (mode) => {
       writeW3Storage('sessionSortMode', mode)
@@ -119,6 +133,20 @@ export function createUiPrefsSlice<T extends W3Slice & W3SliceHost>(
 
     setEditingProjectId: (projectId) => {
       set({ editingProjectId: projectId } as Partial<T>)
+    },
+
+    setProjectsActiveTab: (tab) => {
+      set({ projectsActiveTab: tab, projectsTabUserSelected: true } as Partial<T>)
+    },
+
+    setProjectsViewMode: (mode) => {
+      writeW3Storage('projectsViewMode', mode)
+      set({ projectsViewMode: mode } as Partial<T>)
+    },
+
+    setProjectsSortMode: (mode) => {
+      writeW3Storage('projectsSortMode', mode)
+      set({ projectsSortMode: mode } as Partial<T>)
     },
   }
 }
