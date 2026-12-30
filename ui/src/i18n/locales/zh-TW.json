@@ -619,7 +619,8 @@
     "guideUnsupportedUpstreamDetail": "在本機工作區隔離能力獲得驗證前，此引擎維持停用狀態；雲端端點不會混入本機工作區。",
     "complianceNoticeGeminiCli": "自 2026-06-18 起，Gemini CLI 的個人服務已停用，個人免費與 Google One / AI Pro / Ultra 使用者需自行遷移至 Antigravity（agy）。繼續使用 Gemini CLI 需改用付費 Gemini API Key、Vertex AI 或 Standard/Enterprise 授權。",
     "complianceNoticeOpenCode": "在 OpenCode 內透過 Google AI Ultra 登入適用 Google Unpaid Services 條款：提示詞、程式碼與工具呼叫可能被記錄並經人工審閱，且受個人帳號配額限制。如需商業資料保護，請改用付費 API Key。",
-    "devinUnsupportedReason": "Devin 本機共用背景程序的目錄隔離尚未驗證，已暫停本機調度以保護工作區安全。"
+    "devinUnsupportedReason": "Devin 本機共用背景程序的目錄隔離尚未驗證，已暫停本機調度以保護工作區安全。",
+    "kpiAvgTtftEmpty": "平均首字 --"
   },
   "browser": {
     "title": "內建瀏覽器與 CUA",
@@ -1735,7 +1736,14 @@
     "signedOutHint": "未登入 — 登入後顯示額度",
     "apiUnavailableHint": "供應商未開放額度介面",
     "cliQueryUnsupportedHint": "此引擎暫不支援用量查詢",
-    "signInLink": "前往登入 →"
+    "signInLink": "前往登入 →",
+    "staleBadge": "快取",
+    "observedAgo": "{{age}} 前觀測",
+    "burnRateEta": "依目前速率約 {{eta}}",
+    "awaitingTelemetryHint": "等待額度遙測 — 發起對話或點擊重新整理取得",
+    "claudeStatusLineHint": "可選：啟用 Claude Code 官方 statusLine 本機輸出，無需憑證即可顯示 5h/7d 額度。",
+    "localUsageOnlyHint": "未開放官方額度介面 — 僅統計本機已觀測用量",
+    "ttftShort": "首字 {{ms}}"
   },
   "reasoning": {
     "openaiTitle": "推理力度",

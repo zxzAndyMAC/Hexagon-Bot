@@ -619,7 +619,8 @@
     "guideUnsupportedUpstreamDetail": "ローカルワークスペースの分離が検証されるまで、このエンジンは無効のままになります。クラウド専用エンドポイントは混在しません。",
     "complianceNoticeGeminiCli": "2026-06-18 以降、Gemini CLI の個人向けサービスは終了しました。個人無料および Google One / AI Pro / Ultra ユーザーは手動で Antigravity（agy）へ移行してください。Gemini CLI の利用には有料の Gemini API Key、Vertex AI、または Standard/Enterprise ライセンスが必要です。",
     "complianceNoticeOpenCode": "OpenCode 内で Google AI Ultra によりサインインした場合、Google Unpaid Services 規約が適用されます（プロンプト・コード・ツール呼び出しが記録され人手でレビューされる場合があり、個人枠が適用されます）。商用データ保護が必要な場合は有料 API Key を使用してください。",
-    "devinUnsupportedReason": "共有 Devin デーモンの分離性が未検証のため、ワークスペース保護のためローカル実行を無効にしています。"
+    "devinUnsupportedReason": "共有 Devin デーモンの分離性が未検証のため、ワークスペース保護のためローカル実行を無効にしています。",
+    "kpiAvgTtftEmpty": "平均 TTFT --"
   },
   "browser": {
     "title": "内蔵ブラウザと CUA",
@@ -1735,7 +1736,14 @@
     "signedOutHint": "未ログイン — ログインで枠を表示",
     "apiUnavailableHint": "枠 API 未公開",
     "cliQueryUnsupportedHint": "このエンジンでは使用量照会を利用できません",
-    "signInLink": "ログイン →"
+    "signInLink": "ログイン →",
+    "staleBadge": "キャッシュ",
+    "observedAgo": "{{age}} 前に観測",
+    "burnRateEta": "現在ペースで約 {{eta}}",
+    "awaitingTelemetryHint": "使用量テレメトリ待機中 — ターン実行または更新してください",
+    "claudeStatusLineHint": "任意：Claude Code の公式 statusLine ローカル出力を有効にすると、認証情報なしで 5h/7d 枠を表示できます。",
+    "localUsageOnlyHint": "公式使用量 API なし — ローカル観測使用量のみ記録",
+    "ttftShort": "TTFT {{ms}}"
   },
   "reasoning": {
     "openaiTitle": "推論エフォート",

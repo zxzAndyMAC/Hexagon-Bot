@@ -10,11 +10,15 @@ import { TooltipProvider } from '@/components/ui/tooltip'
 import { SidebarFooterDock } from '@/components/shell/SidebarFooterDock'
 import { EnginesToolbarAndUpdates } from '@/components/views/EnginesToolbarAndUpdates'
 import {
+  buildHonestQuotaCards,
   classifyLocalSpendStage,
+  formatObservedAge,
   formatQuotaResetUtc,
   isGlobalLocalSpendWarnWindow,
+  isQuotaWindowStale,
   partitionQuotaWindows,
 } from './quotaWindows'
+import { formatWindowDuration } from '@/components/engines/enginesHelpers'
 
 ;(globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true
 
@@ -97,6 +101,28 @@ describe('§9.3 global local spend soft-warn quotaWindows helper', () => {
     const partitioned = partitionQuotaWindows([reserved, v1, otherGlobal, v2])
     expect(partitioned.globalSpendWarn).toEqual(reserved)
     expect(partitioned.vendorWindows).toEqual([v1, v2])
+  })
+
+  it('retains stale windows past 60s via isQuotaWindowStale and formats window duration by duration_s first', () => {
+    const baseMs = Date.UTC(2026, 6, 1, 12, 0, 0)
+    const staleCodexWeekly: QuotaWindow = {
+      ...makeVendorWindow('codex', '5h', 6_200),
+      window_id: 'primary',
+      duration_s: 604_800,
+      observed_at_ms: baseMs,
+      valid_until_ms: baseMs + 60_000,
+      reset_at_ms: baseMs + 5 * 86_400_000,
+    }
+    expect(formatWindowDuration(staleCodexWeekly)).toBe('7d')
+    expect(isQuotaWindowStale(staleCodexWeekly, baseMs + 59_999)).toBe(false)
+    expect(isQuotaWindowStale(staleCodexWeekly, baseMs + 61_000)).toBe(true)
+    expect(formatObservedAge(baseMs, baseMs + 125_000)).toBe('2m')
+
+    const cards = buildHonestQuotaCards([], [staleCodexWeekly], null, null, undefined, baseMs + 61_000)
+    expect(cards).toHaveLength(1)
+    expect(cards[0]?.state).toBe('stale_cached')
+    expect(cards[0]?.hasStaleWindow).toBe(true)
+    expect(cards[0]?.windows).toHaveLength(1)
   })
 })
 

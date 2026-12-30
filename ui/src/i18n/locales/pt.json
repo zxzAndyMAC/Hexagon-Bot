@@ -619,7 +619,8 @@
     "guideUnsupportedUpstreamDetail": "Este motor permanece desabilitado até que o isolamento local seja verificado. Endpoints em nuvem nunca são misturados a espaços locais.",
     "complianceNoticeGeminiCli": "Desde 2026-06-18, o serviço pessoal do Gemini CLI foi descontinuado; usuários pessoais gratuitos e Google One / AI Pro / Ultra devem migrar manualmente para o Antigravity (agy). O Gemini CLI requer uma Gemini API Key paga, Vertex AI ou licença Standard/Enterprise.",
     "complianceNoticeOpenCode": "Entrar com Google AI Ultra no OpenCode segue os termos do Google Unpaid Services: prompts, código e chamadas de ferramentas podem ser registrados e revisados por humanos, sujeitos a cotas pessoais. Use uma API Key paga se precisar de proteção comercial de dados.",
-    "devinUnsupportedReason": "O isolamento do serviço compartilhado do Devin não foi verificado; a execução local permanece desativada para proteger seu espaço de trabalho."
+    "devinUnsupportedReason": "O isolamento do serviço compartilhado do Devin não foi verificado; a execução local permanece desativada para proteger seu espaço de trabalho.",
+    "kpiAvgTtftEmpty": "TTFT médio --"
   },
   "browser": {
     "title": "Navegador integrado e CUA",
@@ -1735,7 +1736,14 @@
     "signedOutHint": "Desconectado — entre para ver cota",
     "apiUnavailableHint": "API de cota indisponível",
     "cliQueryUnsupportedHint": "Este mecanismo não expõe consulta de cota",
-    "signInLink": "Entrar →"
+    "signInLink": "Entrar →",
+    "staleBadge": "Em cache",
+    "observedAgo": "Observado há {{age}}",
+    "burnRateEta": "Neste ritmo ~{{eta}}",
+    "awaitingTelemetryHint": "Aguardando telemetria de cota — execute um turno ou atualize",
+    "claudeStatusLineHint": "Opcional: ative a saída local statusLine do Claude Code para ver a cota de 5h/7d sem credenciais.",
+    "localUsageOnlyHint": "Sem API oficial de cota — exibindo apenas uso local observado",
+    "ttftShort": "TTFT {{ms}}"
   },
   "reasoning": {
     "openaiTitle": "Esforço de raciocínio",

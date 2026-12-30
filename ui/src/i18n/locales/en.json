@@ -619,7 +619,8 @@
     "guideUnsupportedUpstreamDetail": "This engine stays disabled until local workspace isolation is verified. Cloud-only endpoints are never mixed into local workspaces.",
     "complianceNoticeGeminiCli": "Since 2026-06-18, Google has discontinued personal free and Google One / AI Pro / Ultra service in Gemini CLI; personal users should migrate manually to Antigravity (agy). Gemini CLI requires a paid Gemini API Key, Vertex AI, or a Standard/Enterprise license.",
     "complianceNoticeOpenCode": "Signing in with Google AI Ultra inside OpenCode is governed by Google Unpaid Services terms: prompts, code, and tool calls may be logged and reviewed by humans, and personal account quotas apply. Use a paid API Key if you require commercial data protection.",
-    "devinUnsupportedReason": "Shared devin daemon isolation unverified — local execution is disabled to protect workspace isolation."
+    "devinUnsupportedReason": "Shared devin daemon isolation unverified — local execution is disabled to protect workspace isolation.",
+    "kpiAvgTtftEmpty": "Avg TTFT --"
   },
   "browser": {
     "title": "Built-in Browser & CUA",
@@ -1735,7 +1736,14 @@
     "signedOutHint": "Signed out — sign in to view quota",
     "apiUnavailableHint": "Quota API unavailable",
     "cliQueryUnsupportedHint": "Quota query not exposed by this engine",
-    "signInLink": "Sign in →"
+    "signInLink": "Sign in →",
+    "staleBadge": "Cached",
+    "observedAgo": "Observed {{age}} ago",
+    "burnRateEta": "Est. {{eta}} at current pace",
+    "awaitingTelemetryHint": "Awaiting quota telemetry — run a turn or refresh",
+    "claudeStatusLineHint": "Optional: enable Claude Code statusLine local output to view 5h/7d quota without credentials.",
+    "localUsageOnlyHint": "No official quota API — showing local observed usage only",
+    "ttftShort": "TTFT {{ms}}"
   },
   "reasoning": {
     "openaiTitle": "Reasoning Effort",

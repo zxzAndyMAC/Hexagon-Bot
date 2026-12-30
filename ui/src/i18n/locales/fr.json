@@ -619,7 +619,8 @@
     "guideUnsupportedUpstreamDetail": "Ce moteur reste désactivé tant que l'isolation locale n'est pas vérifiée. Les points de terminaison cloud ne sont jamais mêlés aux espaces locaux.",
     "complianceNoticeGeminiCli": "Depuis le 2026-06-18, le service personnel de Gemini CLI a été arrêté ; les utilisateurs personnels gratuits et Google One / AI Pro / Ultra doivent migrer manuellement vers Antigravity (agy). Gemini CLI requiert une clé API Gemini payante, Vertex AI ou une licence Standard/Enterprise.",
     "complianceNoticeOpenCode": "La connexion avec Google AI Ultra dans OpenCode est soumise aux conditions Google Unpaid Services : les invites, le code et les appels d’outils peuvent être journalisés et examinés par des humains, avec des quotas personnels. Utilisez une clé API payante pour une protection commerciale des données.",
-    "devinUnsupportedReason": "L’isolation du service partagé Devin n’est pas vérifiée ; l’exécution locale est désactivée pour protéger votre espace de travail."
+    "devinUnsupportedReason": "L’isolation du service partagé Devin n’est pas vérifiée ; l’exécution locale est désactivée pour protéger votre espace de travail.",
+    "kpiAvgTtftEmpty": "TTFT moy. --"
   },
   "browser": {
     "title": "Navigateur intégré et CUA",
@@ -1735,7 +1736,14 @@
     "signedOutHint": "Déconnecté — connectez-vous",
     "apiUnavailableHint": "API de quota indisponible",
     "cliQueryUnsupportedHint": "Ce moteur n’expose pas de requête de quota",
-    "signInLink": "Connexion →"
+    "signInLink": "Connexion →",
+    "staleBadge": "En cache",
+    "observedAgo": "Observé il y a {{age}}",
+    "burnRateEta": "À ce rythme ~{{eta}}",
+    "awaitingTelemetryHint": "En attente de télémétrie de quota — lancez un tour ou actualisez",
+    "claudeStatusLineHint": "Optionnel : activez la sortie locale statusLine de Claude Code pour voir le quota 5h/7d sans identifiants.",
+    "localUsageOnlyHint": "Aucune API officielle de quota — usage local observé uniquement",
+    "ttftShort": "TTFT {{ms}}"
   },
   "reasoning": {
     "openaiTitle": "Effort de raisonnement",

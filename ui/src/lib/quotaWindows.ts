@@ -6,9 +6,23 @@ import type {
   UsageReport,
   UsageWindow,
 } from '@hexagon/protocol-ts'
+import { iconKeyForBackendStatus } from '@/providerIcons'
 
 export type LocalSpendStage = 'reserved' | 'settled' | 'unknown'
-export type HonestQuotaState = 'verified_live' | 'payg' | 'unknown' | 'unsupported_local'
+export type HonestQuotaState =
+  | 'verified_live'
+  | 'stale_cached'
+  | 'payg'
+  | 'awaiting_observation'
+  | 'opt_in_status_line'
+  | 'unknown'
+  | 'unsupported_local'
+export type QuotaHintKind =
+  | 'none'
+  | 'awaiting_observation'
+  | 'claude_status_line'
+  | 'local_usage_only'
+  | 'unsupported_local'
 export type HonestPricingState = 'known' | 'unknown' | 'unavailable_for_dimension'
 
 export const GLOBAL_LOCAL_SPEND_POOL_REF = 'local_spend_guard'
@@ -77,12 +91,76 @@ export function formatQuotaResetCountdown(resetAtMs: number, nowMs = Date.now())
   return hours > 0 ? `${days}d ${hours}h` : `${days}d`
 }
 
+/** Returns true when a retained quota window is past its authoritative hard-stop TTL (`valid_until_ms`). */
+export function isQuotaWindowStale(
+  w: Pick<QuotaWindow, 'valid_until_ms'>,
+  nowMs = Date.now(),
+): boolean {
+  return w.valid_until_ms != null && w.valid_until_ms <= nowMs
+}
+
+/** Concise relative age string for `observed_at_ms` (e.g. `45s`, `3m`, `2h`, `1d`). */
+export function formatObservedAge(observedAtMs: number, nowMs = Date.now()): string {
+  const diffMs = Math.max(0, nowMs - observedAtMs)
+  if (diffMs < 60_000) return `${Math.max(1, Math.floor(diffMs / 1000))}s`
+  if (diffMs < 3_600_000) return `${Math.floor(diffMs / 60_000)}m`
+  if (diffMs < 86_400_000) return `${Math.floor(diffMs / 3_600_000)}h`
+  return `${Math.floor(diffMs / 86_400_000)}d`
+}
+
+/** Concise burn-rate pace duration from `burn_rate_eta_s` (empty when absent or non-positive). */
+export function formatBurnRateEta(burnRateEtaS: number | null | undefined): string {
+  if (burnRateEtaS == null || !Number.isFinite(burnRateEtaS) || burnRateEtaS <= 0) return ''
+  return formatQuotaResetCountdown(burnRateEtaS * 1000, 0)
+}
+
+function matchesEngineFamily(
+  backend: AgentBackendStatus,
+  iconKeys: readonly string[],
+  prefixes: readonly string[],
+): boolean {
+  const iconKey = iconKeyForBackendStatus(backend)
+  if (iconKey && iconKeys.includes(iconKey)) return true
+  const fields = [backend.backend_id, backend.product_icon_key ?? '', backend.brand_key ?? '']
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean)
+  for (const field of fields) {
+    for (const p of prefixes) {
+      if (field === p || field.startsWith(`${p}-`) || field.startsWith(`${p}_`)) return true
+    }
+  }
+  return false
+}
+
+export function classifyCliQuotaHint(
+  backend: AgentBackendStatus,
+): Exclude<QuotaHintKind, 'none'> {
+  if (
+    matchesEngineFamily(
+      backend,
+      ['codex', 'antigravity', 'opencode'],
+      ['codex', 'agy', 'antigravity', 'opencode'],
+    )
+  ) {
+    return 'awaiting_observation'
+  }
+  if (matchesEngineFamily(backend, ['claude-code', 'claude'], ['claude'])) {
+    return 'claude_status_line'
+  }
+  if (matchesEngineFamily(backend, ['gemini-cli', 'gemini', 'cursor-agent'], ['gemini', 'cursor'])) {
+    return 'local_usage_only'
+  }
+  return 'unsupported_local'
+}
+
 export interface HonestBackendQuotaCard {
   backendId: string
   displayName: string
   backend?: AgentBackendStatus
   state: HonestQuotaState
   windows: QuotaWindow[]
+  hasStaleWindow: boolean
+  hintKind: QuotaHintKind
   todaySpendUsd: number | null
   spendWindow: UsageWindow | null
   pricingState: HonestPricingState
@@ -137,10 +215,13 @@ function isNonBackendModelAttribution(report: UsageReport | null | undefined): b
 }
 
 /**
- * Projects backends + vendor windows + usage report into identical 3-state honest cards
+ * Projects backends + vendor windows + usage report into identical honest quota cards
  * for both `UsageAnalyticsTab` and `SidebarFooterPopovers`:
- * - `verified_live`: real remaining `%` windows (`remaining_bps != null`)
+ * - `verified_live` / `stale_cached`: real remaining `%` windows (`remaining_bps != null`), retained past 60s until `reset_at_ms`
  * - `payg`: direct API backends (NEVER renders 5h/7d progress bars; honest window-accurate spend or UnknownPricing)
+ * - `awaiting_observation`: Codex / Agy / OpenCode before first window observation (never falsely marked unsupported)
+ * - `opt_in_status_line`: Claude Code zero-credential opt-in `statusLine` guidance
+ * - `unsupported_local`: Gemini / Cursor (local observed usage) or other CLIs without vendor quota API
  * - `unknown`: signed-out or unavailable quota API (NEVER renders 0%/100% progress bars)
  */
 export function buildHonestQuotaCards(
@@ -149,6 +230,7 @@ export function buildHonestQuotaCards(
   usageReport: UsageReport | null,
   fallbackBackendModelReport: UsageReport | null = null,
   currentDimension?: UsageAttributionDimension,
+  nowMs = Date.now(),
 ): HonestBackendQuotaCard[] {
   const windowsByBackend = new Map<string, QuotaWindow[]>()
   for (const w of vendorWindows) {
@@ -235,39 +317,99 @@ export function buildHonestQuotaCards(
   const seen = new Set<string>()
   const cards: HonestBackendQuotaCard[] = []
 
-  // First include all backends with live vendor windows
+  const buildUnobservedCliCard = (
+    backend: AgentBackendStatus,
+    pricing: ReturnType<typeof resolvePricing>,
+  ): HonestBackendQuotaCard => {
+    const hintKind = classifyCliQuotaHint(backend)
+    if (hintKind === 'awaiting_observation') {
+      return {
+        backendId: backend.backend_id,
+        displayName: backend.display_name,
+        backend,
+        state: 'awaiting_observation',
+        windows: [],
+        hasStaleWindow: false,
+        hintKind,
+        ...pricing,
+        signedOut: false,
+        quotaQuerySupported: true,
+      }
+    }
+    if (hintKind === 'claude_status_line') {
+      return {
+        backendId: backend.backend_id,
+        displayName: backend.display_name,
+        backend,
+        state: 'opt_in_status_line',
+        windows: [],
+        hasStaleWindow: false,
+        hintKind,
+        ...pricing,
+        signedOut: false,
+        quotaQuerySupported: true,
+      }
+    }
+    return {
+      backendId: backend.backend_id,
+      displayName: backend.display_name,
+      backend,
+      state: 'unsupported_local',
+      windows: [],
+      hasStaleWindow: false,
+      hintKind,
+      ...pricing,
+      signedOut: false,
+      quotaQuerySupported: false,
+    }
+  }
+
+  // First include all backends with live or retained stale vendor windows
   for (const [backendId, windows] of windowsByBackend.entries()) {
     seen.add(backendId)
     const backend = backends.find((b) => b.backend_id === backendId)
-    const liveWindows = windows.filter((w) => w.remaining_bps != null)
+    const retainedWindows = windows.filter(
+      (w) =>
+        w.remaining_bps != null &&
+        !(isQuotaWindowStale(w, nowMs) && w.reset_at_ms != null && w.reset_at_ms <= nowMs),
+    )
     const pricing = resolvePricing(backendId)
     const signedOut =
       backend?.ui_status.primary === 'unauthenticated' ||
       backend?.orthogonal.auth === 'signed_out' ||
       backend?.orthogonal.auth === 'expired'
 
-    if (backend?.kind === 'direct_llm' && liveWindows.length === 0) {
+    if (backend?.kind === 'direct_llm' && retainedWindows.length === 0) {
       cards.push({
         backendId,
         displayName: backend.display_name,
         backend,
         state: signedOut ? 'unknown' : 'payg',
         windows: [],
+        hasStaleWindow: false,
+        hintKind: 'none',
         ...pricing,
         signedOut,
         quotaQuerySupported: true,
       })
-    } else if (liveWindows.length > 0) {
+    } else if (retainedWindows.length > 0) {
+      const topWindows = retainedWindows.slice(0, 3)
+      const allStale = topWindows.every((w) => isQuotaWindowStale(w, nowMs))
+      const hasStaleWindow = topWindows.some((w) => isQuotaWindowStale(w, nowMs))
       cards.push({
         backendId,
         displayName: backend?.display_name ?? backendId,
         backend,
-        state: 'verified_live',
-        windows: liveWindows.slice(0, 3),
+        state: allStale ? 'stale_cached' : 'verified_live',
+        windows: topWindows,
+        hasStaleWindow,
+        hintKind: 'none',
         ...pricing,
         signedOut,
         quotaQuerySupported: true,
       })
+    } else if (backend && !signedOut) {
+      cards.push(buildUnobservedCliCard(backend, pricing))
     } else {
       cards.push({
         backendId,
@@ -275,6 +417,8 @@ export function buildHonestQuotaCards(
         backend,
         state: 'unknown',
         windows: [],
+        hasStaleWindow: false,
+        hintKind: 'none',
         ...pricing,
         signedOut,
         quotaQuerySupported: true,
@@ -282,7 +426,7 @@ export function buildHonestQuotaCards(
     }
   }
 
-  // Also include PAYG direct_llm, signed-out/unavailable, and installed authenticated CLIs without vendor quota APIs
+  // Also include PAYG direct_llm, signed-out/unavailable, and installed authenticated CLIs
   for (const backend of backends) {
     if (seen.has(backend.backend_id)) continue
     const signedOut =
@@ -298,6 +442,8 @@ export function buildHonestQuotaCards(
         backend,
         state: signedOut ? 'unknown' : 'payg',
         windows: [],
+        hasStaleWindow: false,
+        hintKind: 'none',
         ...pricing,
         signedOut,
         quotaQuerySupported: true,
@@ -309,6 +455,8 @@ export function buildHonestQuotaCards(
         backend,
         state: 'unknown',
         windows: [],
+        hasStaleWindow: false,
+        hintKind: 'none',
         ...pricing,
         signedOut: true,
         quotaQuerySupported: true,
@@ -324,16 +472,7 @@ export function buildHonestQuotaCards(
         backend.orthogonal.auth === 'not_required' ||
         backend.ui_status.primary === 'ready'
       if (installed && authenticated) {
-        cards.push({
-          backendId: backend.backend_id,
-          displayName: backend.display_name,
-          backend,
-          state: 'unsupported_local',
-          windows: [],
-          ...pricing,
-          signedOut: false,
-          quotaQuerySupported: false,
-        })
+        cards.push(buildUnobservedCliCard(backend, pricing))
       } else if (backend.quota?.status.kind === 'unknown') {
         cards.push({
           backendId: backend.backend_id,
@@ -341,6 +480,8 @@ export function buildHonestQuotaCards(
           backend,
           state: 'unknown',
           windows: [],
+          hasStaleWindow: false,
+          hintKind: 'none',
           ...pricing,
           signedOut: false,
           quotaQuerySupported: true,

@@ -1,5 +1,5 @@
 // Extracted viewport-clamped createPortal popovers for SidebarFooterDock (P0-5 / D37 / D40).
-import { useRef, type CSSProperties, type KeyboardEvent, type RefObject } from 'react'
+import { useRef, useState, type CSSProperties, type KeyboardEvent, type RefObject } from 'react'
 import { createPortal } from 'react-dom'
 import { useTranslation } from 'react-i18next'
 import {
@@ -16,21 +16,27 @@ import { iconKeyForBackendStatus } from '@/providerIcons'
 import { Icon } from '@/components/Icon'
 import { ProviderIcon } from '@/components/ProviderIcon'
 import { ShortcutKbd } from '@/components/ui/kbd'
+import { formatWindowDuration } from '@/components/engines/enginesHelpers'
+import { formatLiveTtftMs, type LiveRatePhase } from '@/lib/liveRateTail'
 import {
-  buildHonestQuotaCards, classifyLocalSpendStage, formatHonestPaygText,
-  formatQuotaResetCountdown, formatQuotaResetUtc, localSpendStageLabelKey,
+  buildHonestQuotaCards, classifyLocalSpendStage, formatBurnRateEta,
+  formatHonestPaygText, formatObservedAge, formatQuotaResetCountdown,
+  formatQuotaResetUtc, isQuotaWindowStale, localSpendStageLabelKey,
 } from '@/lib/quotaWindows'
 
 export function QuotaHoverCardPortal({
-  visible, pos, popRef, tokPerSec, quotaPinned, clientMode, backends,
-  usageReport, lastBackendModelUsageReport, usageDimension, vendorWindows,
-  globalSpendWarn, quotaRefreshing, onRefreshQuota, onOpenEngines,
-  onEnter, onLeave, onTogglePin, onOpenUsage, onOpenGeneralSettings,
+  visible, pos, popRef, tokPerSec, liveRatePhase = 'active', liveTtftMs = null,
+  quotaPinned, clientMode, backends, usageReport, lastBackendModelUsageReport,
+  usageDimension, vendorWindows, globalSpendWarn, quotaRefreshing, nowMs,
+  onRefreshQuota, onOpenEngines, onEnter, onLeave, onTogglePin, onOpenUsage,
+  onOpenGeneralSettings,
 }: {
   visible: boolean
   pos: CSSProperties | null
   popRef: RefObject<HTMLDivElement | null>
   tokPerSec: string
+  liveRatePhase?: LiveRatePhase
+  liveTtftMs?: number | null
   quotaPinned: boolean
   clientMode: string
   backends: AgentBackendStatus[]
@@ -40,6 +46,7 @@ export function QuotaHoverCardPortal({
   vendorWindows: QuotaWindow[]
   globalSpendWarn: QuotaWindow | null
   quotaRefreshing?: boolean
+  nowMs?: number
   onRefreshQuota?: () => void
   onOpenEngines?: () => void
   onEnter: () => void
@@ -49,8 +56,10 @@ export function QuotaHoverCardPortal({
   onOpenGeneralSettings: () => void
 }) {
   const { t } = useTranslation()
+  const [fallbackNowMs] = useState(() => Date.now())
   if (!visible || !pos || typeof document === 'undefined') return null
 
+  const effectiveNowMs = nowMs ?? fallbackNowMs
   const quotaBarTone = (pct: number) => (pct <= 10 ? 'bg-red' : pct <= 20 ? 'bg-orange' : 'bg-ink/70')
   const globalSpendStage = globalSpendWarn ? classifyLocalSpendStage(globalSpendWarn.window_id) : null
   const globalSpendReset =
@@ -61,19 +70,34 @@ export function QuotaHoverCardPortal({
     usageReport ?? null,
     lastBackendModelUsageReport ?? null,
     usageDimension,
+    effectiveNowMs,
   )
+  const ttftLabel = liveRatePhase !== 'idle' ? formatLiveTtftMs(liveTtftMs) : null
 
   return createPortal(
     <div
       ref={popRef}
       style={pos}
       data-slot="quota-hover-card"
+      data-live-rate-phase={liveRatePhase}
       onMouseEnter={onEnter}
       onMouseLeave={onLeave}
       className="hx-reveal z-[75] max-h-[calc(100vh-24px)] overflow-y-auto rounded-[var(--r-panel)] bg-surface p-3.5 shadow-[var(--shadow-overlay)] ring-1 ring-line"
     >
       <div className="mb-2.5 flex items-center justify-between gap-2">
-        <span className="font-mono text-[13px] font-semibold tabular-nums text-ink">{tokPerSec}</span>
+        <div className="flex min-w-0 items-baseline gap-1.5">
+          <span
+            data-quota-hover-rate
+            className={`font-mono text-[13px] font-semibold tabular-nums ${liveRatePhase === 'active' ? 'text-ink' : 'text-ink-3'}`}
+          >
+            {tokPerSec}
+          </span>
+          {ttftLabel && (
+            <span data-quota-hover-ttft className="font-mono text-[10.5px] tabular-nums text-ink-3">
+              {t('quota.ttftShort', { ms: ttftLabel })}
+            </span>
+          )}
+        </div>
         <div className="flex items-center gap-1.5">
           {onRefreshQuota && (
             <button
@@ -141,31 +165,55 @@ export function QuotaHoverCardPortal({
                   <span className="shrink-0 text-[10px] text-ink-3">
                     {t(`quota.trust.${card.windows[0]?.trust_tier ?? 'authoritative'}`)}
                   </span>
+                ) : card.state === 'stale_cached' ? (
+                  <span data-quota-stale-badge className="shrink-0 text-[10px] text-ink-3">
+                    {t('quota.staleBadge')}
+                  </span>
                 ) : card.state === 'payg' ? (
                   <span className="shrink-0 text-[10px] text-ink-3">{t('quota.paygBadge')}</span>
-                ) : card.state === 'unsupported_local' ? (
+                ) : card.state === 'awaiting_observation' ||
+                  card.state === 'opt_in_status_line' ||
+                  card.state === 'unsupported_local' ? (
                   <span className="size-1.5 shrink-0 rounded-full bg-green" aria-hidden="true" />
                 ) : (
                   <span className="size-1.5 shrink-0 rounded-full ring-1 ring-ink-3" aria-hidden="true" />
                 )}
               </div>
 
-              {card.state === 'verified_live' &&
+              {(card.state === 'verified_live' || card.state === 'stale_cached') &&
                 card.windows.map((w) => {
                   const pct =
                     w.remaining_bps != null ? Math.max(0, Math.min(100, Math.round(w.remaining_bps / 100))) : null
                   if (pct == null) return null
                   const prefix = w.trust_tier === 'estimated' ? '~' : ''
+                  const durationLabel = formatWindowDuration(w)
+                  const stale = isQuotaWindowStale(w, effectiveNowMs)
+                  const burnEta = formatBurnRateEta(w.burn_rate_eta_s)
                   return (
-                    <div key={`${card.backendId}:${w.window_id}`} className="mt-1.5 first:mt-0">
+                    <div
+                      key={`${card.backendId}:${w.window_id}`}
+                      data-quota-window-row={w.window_id}
+                      data-quota-window-stale={stale ? 'true' : 'false'}
+                      className="mt-1.5 first:mt-0"
+                    >
                       <div className="mb-1 flex items-center justify-between text-[10.5px] text-ink-2">
-                        <span className="font-mono text-ink-3">{w.window_id}</span>
+                        <span className="flex items-center gap-1 font-mono text-ink-3">
+                          <span data-quota-window-duration>{durationLabel}</span>
+                          {stale && (
+                            <span
+                              data-quota-window-stale-badge
+                              className="rounded-[4px] bg-surface px-1 py-0.5 font-sans text-[9.5px] text-ink-3 ring-1 ring-line-soft"
+                            >
+                              {t('quota.staleBadge')}
+                            </span>
+                          )}
+                        </span>
                         <span className="font-mono tabular-nums text-ink">
                           {prefix}
                           {pct}%
                           {w.reset_at_ms != null && (
                             <span className="ml-1 text-[10px] text-ink-3">
-                              {formatQuotaResetCountdown(w.reset_at_ms)}
+                              {formatQuotaResetCountdown(w.reset_at_ms, effectiveNowMs)}
                             </span>
                           )}
                         </span>
@@ -175,11 +223,28 @@ export function QuotaHoverCardPortal({
                         aria-valuenow={pct}
                         aria-valuemin={0}
                         aria-valuemax={100}
-                        aria-label={`${card.displayName} ${w.window_id}`}
+                        aria-label={`${card.displayName} ${durationLabel}`}
                         className="h-[3px] w-full overflow-hidden rounded-full bg-hover-2"
                       >
-                        <div className={`h-full rounded-full ${quotaBarTone(pct)}`} style={{ width: `${pct}%` }} />
+                        <div
+                          className={`h-full rounded-full ${quotaBarTone(pct)} ${stale ? 'opacity-65' : ''}`}
+                          style={{ width: `${pct}%` }}
+                        />
                       </div>
+                      {(stale || burnEta) && (
+                        <div className="mt-1 flex flex-wrap items-center justify-between gap-1 text-[9.5px] text-ink-3">
+                          {stale && (
+                            <span data-quota-observed-at className="font-mono tabular-nums">
+                              {t('quota.observedAgo', { age: formatObservedAge(w.observed_at_ms, effectiveNowMs) })}
+                            </span>
+                          )}
+                          {burnEta && (
+                            <span data-quota-burn-rate-eta className="ml-auto font-mono tabular-nums">
+                              {t('quota.burnRateEta', { eta: burnEta })}
+                            </span>
+                          )}
+                        </div>
+                      )}
                     </div>
                   )
                 })}
@@ -188,10 +253,34 @@ export function QuotaHoverCardPortal({
                 <div className="text-[11px] text-ink-2">{formatHonestPaygText(card, t)}</div>
               )}
 
+              {card.state === 'awaiting_observation' && (
+                <div className="mt-1 flex items-center justify-between gap-2 text-[10.5px] text-ink-3" data-quota-awaiting-observation>
+                  <span>{t('quota.awaitingTelemetryHint')}</span>
+                  {onRefreshQuota && (
+                    <button
+                      type="button"
+                      data-quota-awaiting-refresh
+                      onClick={onRefreshQuota}
+                      className="shrink-0 cursor-pointer font-medium text-accent-ink hover:underline"
+                    >
+                      {t('common.refresh')}
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {card.state === 'opt_in_status_line' && (
+                <div className="mt-1 text-[10.5px] leading-snug text-ink-3" data-quota-claude-statusline-hint>
+                  {t('quota.claudeStatusLineHint')}
+                </div>
+              )}
+
               {card.state === 'unsupported_local' && (
                 <div className="mt-1 flex flex-col gap-1" data-quota-unsupported-local>
                   <div className="text-[10.5px] text-ink-3">
-                    {t('quota.cliQueryUnsupportedHint')}
+                    {card.hintKind === 'local_usage_only'
+                      ? t('quota.localUsageOnlyHint')
+                      : t('quota.cliQueryUnsupportedHint')}
                   </div>
                 </div>
               )}

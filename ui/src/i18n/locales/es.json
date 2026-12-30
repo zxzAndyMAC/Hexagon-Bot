@@ -619,7 +619,8 @@
     "guideUnsupportedUpstreamDetail": "Este motor permanece deshabilitado hasta verificar el aislamiento local. Los puntos finales en la nube nunca se mezclan con espacios locales.",
     "complianceNoticeGeminiCli": "Desde el 2026-06-18, el servicio personal de Gemini CLI se ha discontinuado; los usuarios personales gratuitos y de Google One / AI Pro / Ultra deben migrar manualmente a Antigravity (agy). Gemini CLI requiere una Gemini API Key de pago, Vertex AI o una licencia Standard/Enterprise.",
     "complianceNoticeOpenCode": "Iniciar sesión con Google AI Ultra en OpenCode se rige por los términos de Google Unpaid Services: las indicaciones, el código y las llamadas de herramientas pueden registrarse y ser revisados por personas, y aplican cuotas personales. Usa una API Key de pago si necesitas protección comercial de datos.",
-    "devinUnsupportedReason": "El aislamiento del servicio compartido de Devin no está verificado; la ejecución local permanece desactivada para proteger tu espacio de trabajo."
+    "devinUnsupportedReason": "El aislamiento del servicio compartido de Devin no está verificado; la ejecución local permanece desactivada para proteger tu espacio de trabajo.",
+    "kpiAvgTtftEmpty": "TTFT prom. --"
   },
   "browser": {
     "title": "Navegador integrado y CUA",
@@ -1735,7 +1736,14 @@
     "signedOutHint": "Sin sesión — inicia sesión para ver cuota",
     "apiUnavailableHint": "API de cuota no disponible",
     "cliQueryUnsupportedHint": "Este motor no expone consultas de cuota",
-    "signInLink": "Iniciar sesión →"
+    "signInLink": "Iniciar sesión →",
+    "staleBadge": "En caché",
+    "observedAgo": "Observado hace {{age}}",
+    "burnRateEta": "A este ritmo ~{{eta}}",
+    "awaitingTelemetryHint": "Esperando telemetría de cuota — inicia un turno o actualiza",
+    "claudeStatusLineHint": "Opcional: activa la salida local statusLine de Claude Code para ver la cuota de 5h/7d sin credenciales.",
+    "localUsageOnlyHint": "Sin API oficial de cuota — solo uso local observado",
+    "ttftShort": "TTFT {{ms}}"
   },
   "reasoning": {
     "openaiTitle": "Esfuerzo de razonamiento",

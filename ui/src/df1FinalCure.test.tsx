@@ -483,8 +483,8 @@ describe('DF1-P2-3 (INV-DF1-12a): Unborn Git repo branch fallback and IdeEditorP
   })
 })
 
-describe('DF1-P2-4 (INV-DF1-12b): Quota popover honestly displays authenticated CLI engines without vendor quota API', () => {
-  it('classifies installed authenticated codex/agy engines without vendor windows as unsupported_local and renders cliQueryUnsupportedHint', async () => {
+describe('DF1-P2-4 + USAGE-TPS-P1-UI: Quota popover honestly classifies CLI engines by quota capability', () => {
+  it('classifies codex/agy as awaiting_observation (never unsupported), generic local CLI as unsupported_local, and signed-out claude as unknown', async () => {
     const codexCli = makeCliBackend({
       backend_id: 'codex',
       display_name: 'Codex CLI',
@@ -494,6 +494,11 @@ describe('DF1-P2-4 (INV-DF1-12b): Quota popover honestly displays authenticated 
       backend_id: 'agy',
       display_name: 'Antigravity ACP',
       kind: 'acp',
+      quota: null,
+    })
+    const genericCli = makeCliBackend({
+      backend_id: 'custom-local-cli',
+      display_name: 'Custom Local CLI',
       quota: null,
     })
     const signedOutClaude = makeCliBackend({
@@ -510,15 +515,18 @@ describe('DF1-P2-4 (INV-DF1-12b): Quota popover honestly displays authenticated 
       },
     })
 
-    const cards = buildHonestQuotaCards([codexCli, agyAcp, signedOutClaude], [], null)
+    const cards = buildHonestQuotaCards([codexCli, agyAcp, genericCli, signedOutClaude], [], null)
     const codexCard = cards.find((c) => c.backendId === 'codex')
     const agyCard = cards.find((c) => c.backendId === 'agy')
+    const genericCard = cards.find((c) => c.backendId === 'custom-local-cli')
     const claudeCard = cards.find((c) => c.backendId === 'claude_code')
 
-    expect(codexCard?.state).toBe('unsupported_local')
-    expect(codexCard?.quotaQuerySupported).toBe(false)
-    expect(agyCard?.state).toBe('unsupported_local')
-    expect(agyCard?.quotaQuerySupported).toBe(false)
+    expect(codexCard?.state).toBe('awaiting_observation')
+    expect(codexCard?.quotaQuerySupported).toBe(true)
+    expect(agyCard?.state).toBe('awaiting_observation')
+    expect(agyCard?.quotaQuerySupported).toBe(true)
+    expect(genericCard?.state).toBe('unsupported_local')
+    expect(genericCard?.quotaQuerySupported).toBe(false)
     expect(claudeCard?.state).toBe('unknown')
     expect(claudeCard?.signedOut).toBe(true)
 
@@ -530,7 +538,7 @@ describe('DF1-P2-4 (INV-DF1-12b): Quota popover honestly displays authenticated 
         tokPerSec="0 tok/s"
         quotaPinned={false}
         clientMode="tauri"
-        backends={[codexCli, agyAcp, signedOutClaude]}
+        backends={[codexCli, agyAcp, genericCli, signedOutClaude]}
         vendorWindows={[]}
         globalSpendWarn={null}
         onOpenEngines={() => {}}
@@ -544,15 +552,19 @@ describe('DF1-P2-4 (INV-DF1-12b): Quota popover honestly displays authenticated 
 
     const codexRow = document.body.querySelector('[data-quota-hover-row="codex"]')
     const agyRow = document.body.querySelector('[data-quota-hover-row="agy"]')
+    const genericRow = document.body.querySelector('[data-quota-hover-row="custom-local-cli"]')
     const claudeRow = document.body.querySelector('[data-quota-hover-row="claude_code"]')
 
-    expect(codexRow?.getAttribute('data-quota-state')).toBe('unsupported_local')
-    expect(codexRow?.textContent).toContain('Quota query not exposed by this engine')
+    expect(codexRow?.getAttribute('data-quota-state')).toBe('awaiting_observation')
+    expect(codexRow?.textContent).not.toContain('Quota query not exposed by this engine')
     expect(codexRow?.querySelector('[role="progressbar"]')).toBeNull()
     expect(codexRow?.querySelector('[data-quota-sign-in-link]')).toBeNull()
 
-    expect(agyRow?.getAttribute('data-quota-state')).toBe('unsupported_local')
-    expect(agyRow?.textContent).toContain('Quota query not exposed by this engine')
+    expect(agyRow?.getAttribute('data-quota-state')).toBe('awaiting_observation')
+    expect(agyRow?.textContent).not.toContain('Quota query not exposed by this engine')
+
+    expect(genericRow?.getAttribute('data-quota-state')).toBe('unsupported_local')
+    expect(genericRow?.textContent).toContain('Quota query not exposed by this engine')
 
     expect(claudeRow?.getAttribute('data-quota-state')).toBe('unknown')
     expect(claudeRow?.querySelector('[data-quota-sign-in-link]')).not.toBeNull()
