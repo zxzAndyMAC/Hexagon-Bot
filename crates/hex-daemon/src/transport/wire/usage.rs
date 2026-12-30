@@ -3,7 +3,7 @@
 use super::*;
 use crate::telemetry_store::Telemetry;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 #[derive(Serialize, Deserialize, Clone)]
 pub(super) struct Sample {
@@ -82,11 +82,16 @@ pub(super) fn tick(db: &Connection) -> Result<UsageMicroCardTick> {
         timestamp_ms: SafeU64::ZERO,
     };
     let mut rate = 0.;
+    let mut estimated = false;
     for row in stmt.query_map([], |r| r.get(0))? {
         current = decode(row?)?;
         rate += current.live_tok_per_sec;
+        estimated |= current.measurement_source == MeasurementSource::Estimated;
     }
     current.live_tok_per_sec = rate;
+    if estimated {
+        current.measurement_source = MeasurementSource::Estimated;
+    }
     Ok(current)
 }
 pub(super) fn notify(store: &Store, ledger: &Telemetry) {
@@ -96,6 +101,31 @@ pub(super) fn notify(store: &Store, ledger: &Telemetry) {
         let _ = drain(&store, db);
     });
 }
+// A terminal usage frame can precede the redactor's first committed text.
+pub(super) fn finish_visible_timing(
+    store: &Store,
+    ledger: &Telemetry,
+    key: String,
+    ttft: SafeU64,
+    active: SafeU64,
+) {
+    let store = store.clone();
+    ledger.actor().try_post(move |db| {
+        if drain(&store, db).is_ok() {
+            let _ = fill_visible_timing(db, &key, ttft, active);
+        }
+    });
+}
+
+fn fill_visible_timing(db: &Connection, key: &str, ttft: SafeU64, active: SafeU64) -> Result<()> {
+    db.execute(
+        "UPDATE wire_usage SET body=json_set(body,'$.ttft',?2,'$.active',?3)
+         WHERE attempt=?1 AND json_extract(body,'$.ttft')=0 AND json_extract(body,'$.point.late')=0",
+        rusqlite::params![key, ttft.get() as i64, active.get() as i64],
+    )?;
+    Ok(())
+}
+
 fn drain(store: &Store, db: &mut Connection) -> Result<()> {
     let mut pending = store.db.call(|db| Sample::all(db))?;
     if pending.is_empty() {
@@ -135,7 +165,7 @@ struct Sum {
     output: u64,
     active: u64,
     ttft: u64,
-    n: u64,
+    ttft_n: u64,
     read: u64,
     write: u64,
     estimated: bool,
@@ -167,8 +197,11 @@ impl Sum {
         } else {
             self.estimated = true
         }
-        self.n += 1;
+        self.ttft_n += u64::from(r.ttft.get() > 0);
         Ok(())
+    }
+    fn average_ttft(&self) -> u64 {
+        self.ttft.checked_div(self.ttft_n).unwrap_or(0)
     }
     fn hit_ratio(&self) -> f64 {
         let eligible = self.input.saturating_sub(self.write);
@@ -246,6 +279,29 @@ struct Unpriced {
     billing: &'static str,
     usd: Option<f64>,
 }
+impl HostServices {
+    pub(in crate::transport) fn default_production_quota_source_factory(
+        &self,
+        providers: Providers,
+        v2_root: std::path::PathBuf,
+    ) -> crate::telemetry_store::collectors::QuotaSourceFactory {
+        crate::telemetry_store::collectors::default_production_quota_source_factory(
+            self.home_dir(),
+            v2_root,
+            std::env::var_os("HEXAGON_CLAUDE_STATUS_LINE").as_deref(),
+            move |pool| {
+                let route = providers.route(&BackendId::new(pool.to_string()))?;
+                if route.native() != Some(crate::platform::Agent::Agy)
+                    || route.pool != pool.to_string()
+                {
+                    return None;
+                }
+                route.live_probe().cloned()
+            },
+        )
+    }
+}
+
 impl Kernel {
     pub(super) fn refresh_quota_windows(
         &self,
@@ -258,11 +314,20 @@ impl Kernel {
             .iter()
             .filter(|r| backend_id.as_ref().is_none_or(|id| id == &r.id))
         {
-            if let Ok(pool) = route.pool.parse::<uuid::Uuid>() {
-                let provider = match route.api {
-                    hex_agent::Api::AnthropicMessages => "anthropic",
-                    hex_agent::Api::OpenAiChat | hex_agent::Api::OpenAiResponses => "openai",
-                };
+            if let Ok(pool) = route.pool.parse::<uuid::Uuid>()
+                && self.providers.valid_now(&route.id).is_ok()
+                && self
+                    .providers
+                    .route(&route.id)
+                    .is_some_and(|r| Arc::ptr_eq(route, &r))
+            {
+                let provider = route
+                    .native()
+                    .map(crate::platform::Agent::binary)
+                    .unwrap_or(match route.api {
+                        hex_agent::Api::AnthropicMessages => "anthropic",
+                        hex_agent::Api::OpenAiChat | hex_agent::Api::OpenAiResponses => "openai",
+                    });
                 if let Ok(crate::telemetry_store::collectors::RefreshOutcome::Updated { .. }) = self
                     .quota_collector
                     .refresh_pool(&self.telemetry, pool, provider)
@@ -479,7 +544,7 @@ impl Kernel {
                 cost_source: MeasurementSource::Estimated,
                 primary_quota,
                 cache_hit_ratio: all.hit_ratio(),
-                avg_ttft_ms: safe(all.ttft.checked_div(all.n).unwrap_or(0))?,
+                avg_ttft_ms: safe(all.average_ttft())?,
             };
             Ok(Report {
                 charges,
@@ -738,4 +803,61 @@ fn write_sample(tx: &Connection, sample: &Sample) -> Result<bool> {
     tx.execute("INSERT INTO wire_usage VALUES(?,?,?) ON CONFLICT(attempt) DO UPDATE SET ts=excluded.ts,body=excluded.body WHERE json_extract(excluded.body,'$.point.seq')>json_extract(wire_usage.body,'$.point.seq')",
             rusqlite::params![key, snapshot.at.get() as i64, json(snapshot)?])?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod telemetry_tests {
+    use super::*;
+
+    #[test]
+    fn paired_ttft_and_active_rate_ownership() -> Result<()> {
+        let mut sum = Sum::default();
+        for ms in [0, 200, 100, 0] {
+            sum.add(
+                &Sample {
+                    attempt: "a".into(),
+                    point: None,
+                    session: SessionId::new("s"),
+                    workspace: None,
+                    bot: BotId::new("b"),
+                    group: None,
+                    backend: BackendId::new("engine"),
+                    model: "model".into(),
+                    at: SafeU64::ZERO,
+                    input: safe(1000)?,
+                    output: safe(8)?,
+                    speed_output: Some(safe(8)?),
+                    active: safe(1000)?,
+                    ttft: safe(ms)?,
+                },
+                0,
+            )?;
+        }
+        assert_eq!(sum.average_ttft(), 150);
+        assert_eq!(sum.speed(), 8.0);
+        let db = Connection::open_in_memory()?;
+        db.execute_batch("CREATE TABLE wire_records(kind TEXT);
+            CREATE TABLE wire_usage(attempt TEXT PRIMARY KEY, body TEXT);
+            INSERT INTO wire_usage VALUES('a/r/0','{\"ttft\":0,\"active\":0,\"point\":{\"late\":false}}')")?;
+        fill_visible_timing(&db, "a/r/0", safe(100)?, safe(500)?)?;
+        fill_visible_timing(&db, "a/r/0", safe(200)?, safe(600)?)?;
+        let times: (i64, i64) = db.query_row(
+            "SELECT json_extract(body,'$.ttft'),json_extract(body,'$.active') FROM wire_usage",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!(times, (100, 500));
+        init(&db)?;
+        let mut sample = tick(&db)?;
+        sample.live_tok_per_sec = 4.0;
+        publish(&db, &TurnId::new("a"), sample.clone())?;
+        sample.measurement_source = MeasurementSource::Exact;
+        publish(&db, &TurnId::new("b"), sample)?;
+        assert_eq!(tick(&db)?.measurement_source, MeasurementSource::Estimated);
+        stop(&db, &TurnId::new("a"))?;
+        assert_eq!(tick(&db)?.measurement_source, MeasurementSource::Exact);
+        stop(&db, &TurnId::new("b"))?;
+        assert_eq!(tick(&db)?.live_tok_per_sec, 0.0);
+        Ok(())
+    }
 }

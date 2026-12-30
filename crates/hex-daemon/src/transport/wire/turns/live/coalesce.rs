@@ -6,14 +6,23 @@ use std::sync::{Arc, Condvar, Mutex};
 pub(super) const DELTA_COALESCE_WINDOW: Duration = Duration::from_millis(50);
 pub(super) const DELTA_COALESCE_BYTES: usize = 4_096;
 
-#[derive(Default)]
 pub(super) struct PendingFlush {
     pub reasoning: Option<(String, SafeU64, Option<f64>)>,
     pub text: Option<String>,
     pub rate: Option<f64>,
+    rate_source: MeasurementSource,
 }
 
 impl PendingFlush {
+    fn empty(rate_source: MeasurementSource) -> Self {
+        Self {
+            reasoning: None,
+            text: None,
+            rate: None,
+            rate_source,
+        }
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.reasoning.is_none() && self.text.is_none()
     }
@@ -30,6 +39,7 @@ struct BufferState {
     reasoning_active: SafeU64,
     reasoning_rate: Option<f64>,
     latest_rate: Option<f64>,
+    rate_source: MeasurementSource,
     closed: bool,
 }
 
@@ -46,6 +56,7 @@ impl Default for BufferState {
             reasoning_active: SafeU64::ZERO,
             reasoning_rate: None,
             latest_rate: None,
+            rate_source: MeasurementSource::Estimated,
             closed: false,
         }
     }
@@ -116,15 +127,16 @@ impl DeltaCoalescer {
         token: &TurnCancel,
         lane: &Lane,
         chunk: &str,
-        rate: Option<f64>,
+        (rate, rate_source): (Option<f64>, MeasurementSource),
         force: bool,
     ) -> Result<PendingFlush> {
-        let mut flush = PendingFlush::default();
+        let mut flush = PendingFlush::empty(rate_source);
         let mut arm_timer = false;
         {
             let mut st = self.inner.0.lock().map_err(|_| Error::Stopped)?;
             st.lane = Some(lane.clone());
             st.latest_rate = rate;
+            st.rate_source = rate_source;
             if !st.reasoning.is_empty() {
                 flush.reasoning = Some((
                     std::mem::take(&mut st.reasoning),
@@ -174,14 +186,15 @@ impl DeltaCoalescer {
         lane: &Lane,
         chunk: &str,
         active: SafeU64,
-        rate: Option<f64>,
+        (rate, rate_source): (Option<f64>, MeasurementSource),
     ) -> Result<PendingFlush> {
-        let mut flush = PendingFlush::default();
+        let mut flush = PendingFlush::empty(rate_source);
         let mut arm_timer = false;
         {
             let mut st = self.inner.0.lock().map_err(|_| Error::Stopped)?;
             st.lane = Some(lane.clone());
             st.latest_rate = rate;
+            st.rate_source = rate_source;
             if !st.text.is_empty() {
                 flush.text = Some(std::mem::take(&mut st.text));
                 st.text_since = None;
@@ -222,7 +235,11 @@ impl DeltaCoalescer {
         Ok(flush)
     }
 
-    pub(super) fn drain_all(&mut self, rate: Option<f64>) -> Result<PendingFlush> {
+    pub(super) fn drain_all(
+        &mut self,
+        rate: Option<f64>,
+        source: MeasurementSource,
+    ) -> Result<PendingFlush> {
         let mut st = self.inner.0.lock().map_err(|_| Error::Stopped)?;
         let reasoning = (!st.reasoning.is_empty()).then(|| {
             (
@@ -240,6 +257,11 @@ impl DeltaCoalescer {
             reasoning,
             text,
             rate: rate.or(st.latest_rate),
+            rate_source: if rate.is_some() {
+                source
+            } else {
+                st.rate_source
+            },
         })
     }
 
@@ -338,6 +360,7 @@ fn flusher_loop(
                             reasoning,
                             text,
                             rate: st.latest_rate,
+                            rate_source: st.rate_source,
                         },
                     )
                 })
@@ -407,7 +430,7 @@ pub(super) fn emit_pending_flush(db: &Connection, a: &Active, flush: PendingFlus
                 primary_backend_id: Some(t.backend_id.clone()),
                 primary_backend_name: Some(t.model_id.clone()),
                 primary_remaining_percent: None,
-                measurement_source: MeasurementSource::Estimated,
+                measurement_source: flush.rate_source,
                 timestamp_ms: now()?,
             },
         )?;

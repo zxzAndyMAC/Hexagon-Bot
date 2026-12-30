@@ -95,6 +95,51 @@ impl QuotaWindowKey {
 pub enum Source {
     AppServer,
     StatusLine,
+    CodexLocalJsonl,
+    AgyUsageCli,
+    OpenCodeLocalDb,
+}
+
+impl Source {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::AppServer => "codex_app_server",
+            Self::StatusLine => "claude_status_line",
+            Self::CodexLocalJsonl => "codex_local_jsonl",
+            Self::AgyUsageCli => "agy_usage_cli",
+            Self::OpenCodeLocalDb => "opencode_local_db",
+        }
+    }
+}
+
+pub(crate) fn codex_limit(v: &Value) -> bool {
+    ["limitId", "limit_id"]
+        .iter()
+        .all(|&k| v[k].is_null() || v[k] == "codex")
+}
+
+pub(crate) fn duration(x: &Value, fallback: Option<u64>) -> Option<Option<u64>> {
+    for (key, scale) in [
+        ("duration_s", 1),
+        ("durationS", 1),
+        ("windowDurationMins", 60),
+        ("window_minutes", 60),
+        ("window_duration_mins", 60),
+    ] {
+        if !x[key].is_null() {
+            let seconds = x[key].as_u64()?.checked_mul(scale)?;
+            return (seconds > 0).then_some(Some(seconds));
+        }
+    }
+    Some(fallback)
+}
+
+pub(crate) fn percentage(x: &Value) -> Option<f64> {
+    let n = x["usedPercent"]
+        .as_f64()
+        .or(x["used_percent"].as_f64())
+        .or(x["used_percentage"].as_f64())?;
+    (0.0..=100.0).contains(&n).then_some(n)
 }
 
 fn known(scope: &BillingScope) -> bool {
@@ -123,34 +168,147 @@ pub fn parse(
     ttl_ms: u64,
     revision: Revision,
 ) -> QuotaSnapshot {
-    let fields = match source {
-        Source::AppServer => [("primary", None), ("secondary", None)],
-        Source::StatusLine => [("five_hour", Some(18000)), ("seven_day", Some(604800))],
+    let local = matches!(source, Source::CodexLocalJsonl | Source::OpenCodeLocalDb);
+    let windows = if source == Source::AgyUsageCli
+        && let Some(command) = v.get("command")
+    {
+        parse_agy_groups(command, now, wall, ttl_ms)
+    } else {
+        parse_standard_windows(source, v, now, wall, ttl_ms)
     };
-    let windows = fields
-        .into_iter()
-        .filter_map(|(key, duration)| {
-            let x = if source == Source::StatusLine {
-                &v["rate_limits"][key]
-            } else {
-                &v[key]
+    normalized(QuotaSnapshot {
+        scope,
+        revision,
+        measurement_source: if local {
+            MeasurementSource::ObservedLocal
+        } else {
+            MeasurementSource::Exact
+        },
+        authoritative: !local,
+        windows,
+        observed_at: now,
+    })
+}
+
+fn parse_agy_groups(
+    command: &Value,
+    now: LogicalTime,
+    wall: hex_core::TimestampMs,
+    ttl_ms: u64,
+) -> Vec<Window> {
+    use std::cmp::Reverse;
+
+    if command["name"] != "usage" {
+        return vec![];
+    }
+    let mut tightest = BTreeMap::new();
+    for group in command["data"]["groups"].as_array().into_iter().flatten() {
+        for bucket in group["buckets"].as_array().into_iter().flatten() {
+            let key = match bucket["window"].as_str() {
+                Some("5h") => (WINDOW_ID_FIVE_HOUR, FIVE_HOUR_SECS),
+                Some("weekly") => (WINDOW_ID_SEVEN_DAY, SEVEN_DAY_SECS),
+                _ => continue,
             };
-            let used = x["usedPercent"]
-                .as_f64()
-                .or(x["used_percentage"].as_f64())?;
-            if !(0.0..=100.0).contains(&used) {
-                return None;
+            let Some(rem) = bucket["remaining_fraction"].as_f64() else {
+                continue;
+            };
+            if !rem.is_finite() || !(0.0..=1.0).contains(&rem) {
+                continue;
             }
-            let reset_at = match x["resetsAt"].as_u64().or(x["resets_at"].as_u64()) {
-                Some(sec) => {
-                    Some(now.saturating_add(sec.checked_mul(1000)?.saturating_sub(wall.as_u64())))
+            let reset_at = match &bucket["reset_time"] {
+                Value::Null => None,
+                Value::String(s) => {
+                    let Some(ms) = crate::time_parse::parse_rfc3339_ms(s) else {
+                        continue;
+                    };
+                    Some(now.saturating_add(ms.saturating_sub(wall.as_u64())))
                 }
-                None => None,
+                _ => continue,
+            };
+            let rem_bps = (rem * 10_000.0).round().clamp(0.0, 10_000.0) as u16;
+            // On equal usage a known reset wins, then the earliest one.
+            let rank = (10_000 - rem_bps, reset_at.map(Reverse));
+            let best = tightest.entry(key).or_insert(rank);
+            *best = (*best).max(rank);
+        }
+    }
+    tightest
+        .into_iter()
+        .map(|((id, duration), (used, reset))| Window {
+            window_id: id.into(),
+            duration_secs: Some(duration),
+            used_bps: BasisPoints::new(used),
+            remaining_units: None,
+            reset_at: reset.map(|Reverse(at)| at),
+            observed_at: now,
+            valid_until: now.saturating_add(ttl_ms),
+            enforcement: Enforcement::SoftWarn,
+        })
+        .collect()
+}
+
+fn parse_standard_windows(
+    source: Source,
+    v: &Value,
+    now: LogicalTime,
+    wall: hex_core::TimestampMs,
+    ttl_ms: u64,
+) -> Vec<Window> {
+    let codex = matches!(source, Source::AppServer | Source::CodexLocalJsonl);
+    let outer = v;
+    let v = if source == Source::StatusLine {
+        &v["rate_limits"]
+    } else {
+        v.get("rate_limits")
+            .or_else(|| v.get("rateLimits"))
+            .unwrap_or(v)
+    };
+    let fields = if codex
+        || (source == Source::AgyUsageCli
+            && (v.get("primary").is_some() || v.get("secondary").is_some()))
+    {
+        [("primary", None), ("secondary", None)]
+    } else {
+        [
+            ("five_hour", Some(FIVE_HOUR_SECS)),
+            ("seven_day", Some(SEVEN_DAY_SECS)),
+        ]
+    };
+    fields
+        .into_iter()
+        .filter(|_| {
+            source != Source::OpenCodeLocalDb && (!codex || (codex_limit(outer) && codex_limit(v)))
+        })
+        .filter_map(|(key, fallback)| {
+            let x = &v[key];
+            let used = percentage(x)?;
+            let duration_secs = if source == Source::StatusLine {
+                fallback
+            } else {
+                duration(x, fallback)?
+            };
+            let window_id = match duration_secs {
+                Some(3600) => "1h".into(),
+                Some(s @ 0..=3599) => format!("{}m", s.div_ceil(60)),
+                Some(..=43200) => WINDOW_ID_FIVE_HOUR.into(),
+                Some(_) => WINDOW_ID_SEVEN_DAY.into(),
+                None => key.into(),
+            };
+            let reset_at = match x
+                .get("resetsAt")
+                .filter(|r| !r.is_null())
+                .or(x.get("resets_at"))
+            {
+                Some(value) if !value.is_null() => {
+                    let n = value.as_u64()?;
+                    let ms = if n < 10_000_000_000 { n * 1000 } else { n };
+                    Some(now.saturating_add(ms.saturating_sub(wall.as_u64())))
+                }
+                _ => None,
             };
             Some(Window {
-                window_id: key.into(),
-                duration_secs: duration
-                    .or_else(|| x["windowDurationMins"].as_u64()?.checked_mul(60)),
+                window_id,
+                duration_secs,
                 used_bps: BasisPoints::new((used * 100.0).round() as u16),
                 remaining_units: None,
                 reset_at,
@@ -159,15 +317,7 @@ pub fn parse(
                 enforcement: Enforcement::SoftWarn,
             })
         })
-        .collect();
-    normalized(QuotaSnapshot {
-        scope,
-        revision,
-        measurement_source: MeasurementSource::Exact,
-        authoritative: true,
-        windows,
-        observed_at: now,
-    })
+        .collect()
 }
 
 /// The adapter uses half-open intervals and rejects observations from the future.
@@ -329,14 +479,12 @@ fn build_window_entry(
     let is_unknown = age == Freshness::Unknown;
     let remaining_bps = if is_unknown { None } else { w.remaining_bps() };
     let used_bps = if is_unknown { None } else { w.used_bps };
-    let remaining_units = if is_unknown {
-        None
-    } else {
-        w.remaining_units
-    };
+    let remaining_units = if is_unknown { None } else { w.remaining_units };
     let authoritative = tier == QuotaTrustTier::Authoritative && snapshot.authoritative;
-    let hard_stop_active =
-        age == Freshness::Fresh && tier.can_trigger_hard_stop() && authoritative && w.is_hard_exhausted(now);
+    let hard_stop_active = age == Freshness::Fresh
+        && tier.can_trigger_hard_stop()
+        && authoritative
+        && w.is_hard_exhausted(now);
 
     QuotaWindowEntry {
         key: QuotaWindowKey::new(scope.clone(), metric, w.window_id.clone(), tier),
@@ -510,11 +658,7 @@ impl QuotaBook {
 
     /// Looks up a single window by its canonical 5-tuple [`QuotaWindowKey`].
     #[must_use]
-    pub fn window_entry(
-        &self,
-        key: &QuotaWindowKey,
-        now: LogicalTime,
-    ) -> Option<QuotaWindowEntry> {
+    pub fn window_entry(&self, key: &QuotaWindowKey, now: LogicalTime) -> Option<QuotaWindowEntry> {
         if key.pool_id != key.scope.pool_id {
             return None;
         }
@@ -561,6 +705,7 @@ pub enum ProbeError {
     ScopeUnknown,
     CapabilityMissing,
     Busy,
+    Offline,
 }
 pub enum Capability {
     ReadOnly,
@@ -585,6 +730,64 @@ pub fn probe(
                 return Err(ProbeError::ScopeUnknown);
             }
             Ok(rows.into_iter().map(normalized).collect())
+        }
+    }
+}
+
+#[test]
+fn codex_bucket_duration_and_reset_are_independent_of_position() {
+    let scope = BillingScope {
+        host_id: hex_core::ExecutionHostId::local_host(),
+        provider: "codex".into(),
+        account_key: "a".into(),
+        pool_id: PoolId::new("a".to_owned()),
+    };
+    let read = |v| {
+        parse(
+            scope.clone(),
+            Source::CodexLocalJsonl,
+            &v,
+            LogicalTime::new(0),
+            hex_core::TimestampMs::new(0),
+            60_000,
+            Revision::initial(),
+        )
+    };
+    let mut seed = 0x959_u32;
+    for (mins, id) in [
+        (7, "7m"),
+        (60, "1h"),
+        (61, "five_hour"),
+        (720, "five_hour"),
+        (721, "seven_day"),
+        (10080, "seven_day"),
+    ] {
+        for _ in 0..16 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let key = if seed & 1 == 0 {
+                "primary"
+            } else {
+                "secondary"
+            };
+            let mut data = serde_json::json!({"primary":null,"secondary":null,"limit_id":"codex"});
+            data[key] = if seed & 2 == 0 {
+                serde_json::json!({"used_percent":17,"window_minutes":mins,"resets_at":1800000000})
+            } else {
+                serde_json::json!({"usedPercent":17,"windowDurationMins":mins,"resetsAt":1800000000000_u64})
+            };
+            let sample = read(data.clone());
+            assert_eq!(sample.windows.len(), 1);
+            assert_eq!(sample.windows[0].window_id, id);
+            assert_eq!(
+                sample.windows[0].reset_at,
+                Some(LogicalTime::new(1_800_000_000_000))
+            );
+            assert_eq!(
+                QuotaTrustTier::from_snapshot(&sample),
+                QuotaTrustTier::LocalLedger
+            );
+            data["limitId"] = "other".into();
+            assert!(read(data).windows.is_empty());
         }
     }
 }

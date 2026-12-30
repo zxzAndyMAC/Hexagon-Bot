@@ -836,26 +836,55 @@ fn w3_runtime_same_quota_needs_a_new_collection_to_renew() -> Test {
         Ok(windows)
     };
     let ledger = Telemetry::open(&root)?;
-    assert!(read(&mut p)?.is_empty());
+    let dispatch = || {
+        let permit = gate.issue(&session, pool, Op::Read, Duration::from_secs(2))?;
+        ledger.subscription(&gate, &session, permit, pool)
+    };
+    let stale = read(&mut p)?;
+    assert_eq!(stale.len(), 1);
+    assert_eq!(stale[0].window_id, "five_hour");
+    assert_eq!(stale[0].source, "codex_app_server");
+    assert_eq!(stale[0].trust_tier, QuotaTrustTier::Authoritative);
+    assert_eq!(stale[0].remaining_bps, Some(8000));
+    assert_ne!(stale[0].enforcement, QuotaEnforcement::HardStop);
+    let observed = stale[0].observed_at_ms.get();
+    assert_eq!(
+        stale[0].valid_until_ms.map(SafeU64::get),
+        Some(observed + 60_000)
+    );
+    assert!(dispatch()?.is_none());
     assert!(
         !submit(&ledger)?,
         "untimed replay extended an expired sample"
     );
-    assert!(read(&mut p)?.is_empty());
+    assert_eq!(read(&mut p)?, stale);
+    assert!(dispatch()?.is_none());
     let at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_millis() as u64;
-    let collect = |time| {
+    assert!(observed + 61_000 <= at);
+    let collect_sample = |time, sample: &serde_json::Value| {
         ledger.observe_collected_subscription(
             &gate,
             &session,
             token()?,
             pool,
             (src.0, src.1, hex_core::TimestampMs::new(time)),
-            &raw,
+            sample,
         )
     };
-    assert!(collect(at - 60000).is_err());
+    let exhausted = json!({"primary":{"usedPercent":100,"windowDurationMins":300}});
+    assert!(collect_sample(at - 60_000, &exhausted)?);
+    let historical = read(&mut p)?;
+    assert_eq!(historical.len(), 1);
+    assert_eq!(historical[0].remaining_bps, Some(0));
+    assert_eq!(historical[0].observed_at_ms.get(), at - 60_000);
+    assert_eq!(historical[0].valid_until_ms.map(SafeU64::get), Some(at));
+    assert_ne!(historical[0].enforcement, QuotaEnforcement::HardStop);
+    assert!(!collect_sample(at - 60_000, &exhausted)?);
+    assert_eq!(read(&mut p)?, historical);
+    assert!(dispatch()?.is_none());
+    let collect = |time| collect_sample(time, &raw);
     assert!(collect(at + 60000).is_err());
     assert!(collect(at - 55000)?);
     let old = read(&mut p)?;
@@ -874,6 +903,10 @@ fn w3_runtime_same_quota_needs_a_new_collection_to_renew() -> Test {
     assert_eq!(fresh[0].observed_at_ms.get(), at);
     assert_eq!(fresh[0].valid_until_ms.map(SafeU64::get), Some(at + 60000));
     assert!(fresh[0].burn_rate_eta_s.is_none());
+    let current = dispatch()?.ok_or("fresh subscription missing")?;
+    assert_eq!(current.observed_ms, at);
+    assert_eq!(current.remaining_bps, 8000);
+    assert!(!current.hard_skip);
     d.stop()
 }
 

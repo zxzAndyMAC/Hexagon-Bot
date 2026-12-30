@@ -23,6 +23,7 @@ pub(super) struct Trace {
     next_tree_event: Mutex<Option<&'static str>>,
     closes: AtomicUsize,
     scroll: AtomicUsize,
+    mouse: Mutex<Vec<Value>>,
     hits: Mutex<Vec<(i64, i64)>>,
 }
 
@@ -232,7 +233,12 @@ impl CdpTransport for Fake {
             }
             "Input.insertText" => json!({}),
             "Input.dispatchMouseEvent" => {
-                if mode == Mode::AfterPress {
+                self.trace
+                    .mouse
+                    .lock()
+                    .map_err(|_| Error::Protocol)?
+                    .push(params.clone());
+                if mode == Mode::AfterPress && params["type"] == "mousePressed" {
                     self.event(
                         "Page.frameNavigated",
                         json!({"frame":{"id":"main","loaderId":"L"}}),
@@ -469,6 +475,73 @@ fn css_overlay_is_observation_only() -> Result<()> {
             .iter()
             .all(|s| !s.starts_with("Input."))
     );
+    Ok(())
+}
+
+#[test]
+fn inv_v410_sec3_drag_atomic() -> Result<()> {
+    let (mut browser, trace) = open(Mode::Normal)?;
+    let frame = browser.capture()?.id;
+    let a = point();
+    let bend = ImagePoint { x: 141.0, ..a };
+    let z = ImagePoint { y: 163.0, ..bend };
+    for invalid in [
+        vec![],
+        vec![a],
+        vec![a; 65],
+        vec![a, bend, ImagePoint { x: f64::NAN, ..a }],
+        vec![a, ImagePoint { x: a.width, ..a }],
+    ] {
+        assert!(browser.drag(frame, &invalid).is_err());
+    }
+    for stale in [
+        FrameId {
+            session: id(2),
+            ..frame
+        },
+        FrameId {
+            document_epoch: frame.document_epoch + 1,
+            ..frame
+        },
+    ] {
+        assert_eq!(browser.drag(stale, &[a, z]), Err(Error::StaleFrame));
+    }
+    assert!(trace.mouse.lock().map_err(|_| Error::Protocol)?.is_empty());
+    browser.drag(frame, &[a, bend, z])?;
+    let events = trace.mouse.lock().map_err(|_| Error::Protocol)?;
+    assert!((5..=128).contains(&events.len()));
+    assert_eq!(events[0]["type"], "mouseMoved");
+    assert_eq!(events[0]["buttons"], 0);
+    assert_eq!(events[1]["type"], "mousePressed");
+    assert_eq!(events[1]["buttons"], 1);
+    let end = events.last().ok_or(Error::Protocol)?;
+    assert_eq!(end["type"], "mouseReleased");
+    assert_eq!(end["buttons"], 0);
+    for event in [&events[1], end] {
+        assert_eq!(event["clickCount"], 1);
+        assert_eq!(event["button"], "left");
+    }
+    let moves = &events[2..events.len() - 1];
+    assert!(
+        moves
+            .iter()
+            .all(|e| e["type"] == "mouseMoved" && e["buttons"] == 1 && e["button"] == "left")
+    );
+    assert!(
+        moves
+            .iter()
+            .any(|e| e["x"] == end["x"] && e["y"] == events[0]["y"])
+    );
+    assert_eq!(end["y"], moves.last().ok_or(Error::Protocol)?["y"]);
+    drop(events);
+    let (mut other, trace) = open(Mode::WrongFrame)?;
+    let id = other.capture()?.id;
+    assert_eq!(other.drag(id, &[a, z]), Err(Error::StaleFrame));
+    assert!(trace.mouse.lock().map_err(|_| Error::Protocol)?.is_empty());
+    let (mut broken, trace) = open(Mode::AfterPress)?;
+    let id = broken.capture()?.id;
+    assert_eq!(broken.drag(id, &[a, z]), Err(Error::OutcomeUnknown));
+    assert_eq!(trace.closes.load(Ordering::Acquire), 1);
     Ok(())
 }
 

@@ -147,6 +147,9 @@ for row in sys.stdin:
             assert 'error' in json.loads(next(sys.stdin))
             for n,a in [('apply_patch',dict(op='create',rel_path=x,content='x')) for x in ['.env','.hexagon/hooks.json','link','broken','alias/file','../escape']]+[('run_shell',dict(command='cat .env'))]:
                 native(n,a,False)
+            batch=[dict(op='create',rel_path='batch'+str(i),content='data') for i in range(9)]
+            native('apply_patch',dict(files=batch),False)
+            assert all(not pathlib.Path(f['rel_path']).exists() for f in batch)
             for x in ['denied','once','grant','reuse']:
                 files=[dict(op='create',rel_path=x,content='data')]
                 if x=='once':files+=[dict(op='modify',rel_path='old',hunks=[dict(old_lines=['before'],new_lines=['after'])])]
@@ -158,9 +161,9 @@ for row in sys.stdin:
             assert not pathlib.Path(skill).exists()
             native('apply_patch',dict(op='create',rel_path=skill,content='ok'))
             assert pathlib.Path(skill).read_text()=='ok'
-            batch=[dict(op='create',rel_path='batch'+str(i),content='data') for i in range(9)]
             native('apply_patch',dict(files=batch[:8]+[dict(op='create',rel_path='.hexagon/private',content='bad')]),False)
-            native('apply_patch',dict(files=batch),False)
+            assert all(not pathlib.Path(f['rel_path']).exists() for f in batch)
+            native('apply_patch',dict(files=[dict(op='create',rel_path='reuse-batch'+str(i),content='data') for i in range(9)]))
             native('run_shell',dict(command='echo hello > shell'),False)
             native('run_shell',dict(command='printf hello > approved'))
             native('run_shell',dict(command='printf reused > approved2'))
@@ -508,12 +511,12 @@ exec /usr/bin/python3 -IBu "$HOME/mock.py" "$@" 2>>"$HOME/fixture-error"
             use ToolApprovalResolution::*;
             let mut approvals = match mode {
                 "patch" => vec![
+                    ("(+1 more)", Rejected),
                     ("denied", Rejected),
                     ("once, old", ApprovedOnce),
                     ("grant", ApprovedSession),
                     (".hexagon/skills/v45/SKILL.md", Rejected),
                     (".hexagon/skills/v45/SKILL.md", ApprovedOnce),
-                    ("(+1 more)", Rejected),
                     ("echo hello", Rejected),
                     ("printf hello", ApprovedSession),
                     ("rm -r approved", Rejected),
@@ -713,6 +716,10 @@ exec /usr/bin/python3 -IBu "$HOME/mock.py" "$@" 2>>"$HOME/fixture-error"
                     }
                 }
                 "patch"=>{
+                    for i in 0..9 {
+                        assert!(!repo.join(format!("batch{i}")).exists());
+                        assert_eq!(fs::read_to_string(repo.join(format!("reuse-batch{i}")))?, "data");
+                    }
                     assert!(!repo.join("batch0").exists()&&!repo.join("denied").exists()&&!repo.join("shell").exists()&&!repo.join("real/file").exists()&&!repo.join("absent").exists());
                     for name in ["once","grant","reuse"]{assert_eq!(fs::read_to_string(repo.join(name))?,"data");}
                     assert_eq!(fs::read_to_string(repo.join("approved"))?,"hello");

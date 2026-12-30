@@ -10,6 +10,7 @@ fn desktop() -> Desktop {
 
 #[tokio::test]
 async fn r7_pending_tasks_reject_before_build_and_recover_on_drop_or_failure() -> Result<()> {
+    assert_eq!(streams::MAX_STREAMS + 9, 29);
     let d = desktop();
     let mut queued = Vec::new();
     for (gate, limit) in [

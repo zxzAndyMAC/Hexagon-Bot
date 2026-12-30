@@ -55,7 +55,7 @@ impl Tree {
     fn scope(&self) -> Result<&WorkspaceScopeId> {
         self.owner.scope.as_ref().ok_or(Error::Denied)
     }
-    fn summary(&self, git: &Worktrees<'_>) -> Result<WorktreeSummary> {
+    fn summary(&self, git: &Worktrees<'_>, current: &Path) -> Result<WorktreeSummary> {
         let spec = self.checkout.spec();
         let (head, branch_name, active_turn_count) = git.inspect(&self.checkout)?;
         check_branch(&branch_name)?;
@@ -83,6 +83,8 @@ impl Tree {
             vec![]
         };
         Ok(WorktreeSummary {
+            is_main: Some(self.checkout.is_main_worktree()?),
+            is_current: Some(self.checkout.path() == current),
             worktree_id: spec.worktree_id().to_string().into(),
             workspace_scope_id: self.scope()?.clone(),
             kind,
@@ -158,12 +160,17 @@ impl Kernel {
         account_scope: Option<ScmAccountScope>,
     ) -> Result<WorktreeSummary> {
         match item {
-            ManagedChild::Scoped(checkout) => self
-                .cache_tree(*checkout, owner, account_scope)?
-                .summary(git),
+            ManagedChild::Scoped(checkout) => {
+                self.cache_tree(*checkout, owner, account_scope)?.summary(
+                    git,
+                    &self.directory(owner.scope.as_ref().ok_or(Error::Denied)?)?,
+                )
+            }
             ManagedChild::Metadata { id, head, branch } => {
                 check_branch(&branch)?;
                 Ok(WorktreeSummary {
+                    is_main: Some(false),
+                    is_current: Some(false),
                     worktree_id: id.into(),
                     workspace_scope_id: owner.scope.clone().ok_or(Error::Denied)?,
                     kind: CheckoutKind::ManagedWorktree,
@@ -198,7 +205,7 @@ impl Kernel {
         let owner = self.owner(s, None, Some(scope.clone()))?;
         let path = self.directory(&scope)?;
         let root = self.remember_tree(&git, &owner, &path, None)?;
-        let mut worktrees = vec![root.summary(&git)?];
+        let mut worktrees = vec![root.summary(&git, &path)?];
         for p in git.list(&root.checkout)? {
             if p == path {
                 continue;
@@ -221,7 +228,10 @@ impl Kernel {
                 }
                 continue;
             }
-            worktrees.push(self.remember_tree(&git, &owner, &p, None)?.summary(&git)?);
+            worktrees.push(
+                self.remember_tree(&git, &owner, &p, None)?
+                    .summary(&git, &path)?,
+            );
         }
         Ok(R::WorktreeList {
             workspace_scope_id: scope,
@@ -297,7 +307,7 @@ impl Kernel {
                         .map_err(branch_error)?;
                 }
                 Ok(A::WorktreeSwitched {
-                    worktree: tree.summary(&git)?,
+                    worktree: tree.summary(&git, &self.directory(tree.scope()?)?)?,
                 })
             }
             C::ReclaimManagedWorktree { worktree_id, stage } => {
@@ -318,6 +328,10 @@ impl Kernel {
         if c.spec().kind() == core::CheckoutKind::SharedCheckout {
             // The frozen outcome has no detail field. The host translates
             // this reason only after current ownership has been proven.
+            git.verify(c)?;
+            return Ok(Outcome::RejectedSharedCheckout);
+        }
+        if self.directory(t.scope()?)? == c.path() {
             git.verify(c)?;
             return Ok(Outcome::RejectedSharedCheckout);
         }

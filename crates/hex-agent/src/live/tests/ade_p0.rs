@@ -49,10 +49,14 @@ struct Broker {
     used: Mutex<std::collections::HashSet<c::ContentDigest>>,
     waiting: Notify,
     unresolved: AtomicBool,
+    driver_error: Mutex<Option<AgentError>>,
     args: Mutex<Vec<String>>,
 }
 
 impl NativeHost for Broker {
+    fn on_driver_error(&self, error: AgentError) {
+        *self.driver_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(error);
+    }
     fn binding(&self) -> Result<NativeBinding> {
         let mut binding = self.binding.clone();
         if self.revoked.load(Ordering::Acquire) {
@@ -290,6 +294,7 @@ fn fixture(
             used: Mutex::default(),
             waiting: Notify::new(),
             unresolved: AtomicBool::new(false),
+            driver_error: Mutex::new(None),
             args: Mutex::default(),
         },
     ))
@@ -585,6 +590,15 @@ async fn stale_resume_missing_bridge_refusal_and_late_approval_have_no_effect() 
             Response::Downgrade,
             Response::MissingBridge,
         ] {
+            let invalid_receipt = matches!(
+                decision,
+                Response::Expired | Response::Changed | Response::Auto
+            );
+            let check_rejected = |host: &Broker| -> Check {
+                assert!(host.unresolved.load(Ordering::Acquire));
+                assert_eq!(*host.driver_error.lock().map_err(|_| Denied)?, Some(Stale));
+                unchanged(host)
+            };
             if engine == CodexAppServer {
                 let controlled = Permission::ControlledApproval;
                 let (installation, host) = fixture(
@@ -599,7 +613,10 @@ async fn stale_resume_missing_bridge_refusal_and_late_approval_have_no_effect() 
                     assert_eq!(host.launched.load(Ordering::Acquire), 0);
                     assert_eq!(host.reviews.load(Ordering::Acquire), 0);
                 } else {
-                    if decision == Response::Downgrade {
+                    if invalid_receipt {
+                        assert_eq!(result.err(), Some(AgentError::UnknownWrite));
+                        check_rejected(&host)?;
+                    } else if decision == Response::Downgrade {
                         assert_eq!(result.err(), Some(AgentError::UnknownWrite));
                     } else {
                         assert_eq!(result?.len(), 1);
@@ -621,6 +638,10 @@ async fn stale_resume_missing_bridge_refusal_and_late_approval_have_no_effect() 
                 Response::Downgrade => {
                     assert_eq!(r.err(), Some(AgentError::UnknownWrite));
                     assert!(host.unresolved.load(Ordering::Acquire));
+                }
+                _ if invalid_receipt => {
+                    assert_eq!(r.err(), Some(AgentError::UnknownWrite));
+                    check_rejected(&host)?;
                 }
                 _ => assert_eq!(r?.len(), 1),
             }

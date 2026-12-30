@@ -1,6 +1,36 @@
 use super::*;
 use std::sync::{Arc, atomic::Ordering};
 
+use hex_telemetry::timing::{Phase, Wait};
+
+struct MeterWaitGuard<'a> {
+    host: &'a mut Host,
+    wait: Wait,
+}
+
+impl<'a> MeterWaitGuard<'a> {
+    fn begin(host: &'a mut Host, wait: Wait) -> Self {
+        host.meter
+            .record(host.lane.clock().as_u64(), Phase::Begin(wait));
+        Self { host, wait }
+    }
+}
+
+impl Drop for MeterWaitGuard<'_> {
+    fn drop(&mut self) {
+        self.host
+            .meter
+            .record(self.host.lane.clock().as_u64(), Phase::End(self.wait));
+    }
+}
+
+pub(super) fn tool_wait(id: &str) -> Wait {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hash = DefaultHasher::new();
+    id.hash(&mut hash);
+    Wait::BlockingTool(hash.finish())
+}
+
 fn check_plan_route_match(plan: &native::NativePlan, route: &Arc<providers::Route>) -> bool {
     if plan
         .channel
@@ -251,8 +281,8 @@ impl Host {
                     || plan
                     || bot_readonly_denied
                     || verdict == hex_core::ToolPermissionVerdict::DenyReadOnlyPlan;
-                let allowed_input = || {
-                    self.work_root
+                let allowed_input = |host: &Self| {
+                    host.work_root
                         .as_ref()
                         .is_some_and(|root| tools::mcp_input_allowed(root, &arguments))
                 };
@@ -261,7 +291,7 @@ impl Host {
                     && (auth.spec.truncated
                         || !serde_json::from_str(&auth.spec.input_schema_json)
                             .is_ok_and(|schema| tools::schema::matches_schema(&schema, &arguments))
-                        || !allowed_input())
+                        || !allowed_input(self))
                 {
                     self.emit_mcp_receipt(&call.call_id, MCP_INVOKE_NAME, &target, false);
                     return Ok(tools::blocked(
@@ -331,12 +361,14 @@ impl Host {
                             mcp_min_autonomy: Some(min_autonomy),
                         },
                     )?;
+                    let wait = MeterWaitGuard::begin(self, Wait::Permission);
                     let decision = tools::wait_for_approval(
                         &approval_rx,
-                        &self.token,
-                        &self.services.approvals,
+                        &wait.host.token,
+                        &wait.host.services.approvals,
                         &approval_id,
                     )?;
+                    drop(wait);
                     if decision == ToolApprovalResolution::Rejected {
                         return Ok(agent::live::ToolCallExecution {
                             content: "User denied tool execution".into(),
@@ -358,7 +390,7 @@ impl Host {
                             &approved,
                         )
                     });
-                    if current.is_err() || (hook_review && !allowed_input()) {
+                    if current.is_err() || (hook_review && !allowed_input(self)) {
                         self.emit_mcp_receipt(&call.call_id, MCP_INVOKE_NAME, &target, false);
                         return Ok(tools::blocked("MCP approval or workspace policy changed"));
                     }
@@ -883,12 +915,14 @@ impl Host {
             bot_id: Some(self.lane.active.summary.bot_id.clone()),
             arguments,
         };
+        let wait = MeterWaitGuard::begin(self, Wait::Permission);
         let reply = ask_wizard::run(
             &req,
-            Some(self.lane.active.turn_id.clone()),
-            || self.token.is_cancelled(),
-            || self.rt.changes.notify(),
+            Some(wait.host.lane.active.turn_id.clone()),
+            || wait.host.token.is_cancelled(),
+            || wait.host.rt.changes.notify(),
         );
+        drop(wait);
         if resume_writer
             && !self.token.is_cancelled()
             && let Err(error) = self.resume_question_writer()
@@ -1261,10 +1295,12 @@ impl LiveHost for Host {
         } else {
             (None, false)
         };
-        let mut exec = self.dispatch(call, review).map_err(|e| match e {
+        let wait = MeterWaitGuard::begin(self, tool_wait(&call.call_id));
+        let mut exec = wait.host.dispatch(call, review).map_err(|e| match e {
             Error::Stale => agent::AgentError::Stale,
             _ => Denied,
         })?;
+        drop(wait);
         if let Some(req) = hook {
             match crate::hooks::global_evaluator().post(
                 &self.rt.store,
@@ -1399,6 +1435,7 @@ impl agent::RuntimeHost for Host {
                 {
                     agent::AgentError::InvalidFrame
                 }
+                Error::Stale => agent::AgentError::Stale,
                 _ => Denied,
             })
     }
@@ -1785,6 +1822,18 @@ mod d78_port_tests {
         assert!(host1.bind_dispatch(&fence1).is_ok());
         assert!(host1.take(&run1, &fence1).is_ok());
 
+        // INV-V410-SEC2-02: a blocked frame and a cancelled commit have distinct causes.
+        host1.redactor.register_canary("blocked-output");
+        let blocked = Effect::EmitVisibleText {
+            epoch: core::ExecutionEpoch::initial(),
+            text: "blocked-output".into(),
+        };
+        assert_eq!(
+            agent::RuntimeHost::commit(&mut host1, &lane.state, &[blocked], None),
+            Err(Denied)
+        );
+        assert!(host1.output.is_empty());
+
         // Positive 2: Background probe refreshes to NEW Arc<Route> with identical (pin, path)
         // between native_plan -> bind_dispatch AND again between bind_dispatch -> LiveHost::take!
         let (mut host2, run2, fence2) = make_host(&route_stale)?;
@@ -1811,6 +1860,12 @@ mod d78_port_tests {
         assert!(!Arc::ptr_eq(&route_swap1, &route_swap2));
         providers.sync_native(vec![route_swap2])?;
         assert!(host2.take(&run2, &fence2).is_ok());
+        // Use a fresh token so the canary rejection cannot mask cancellation.
+        host2.token.cancel();
+        assert_eq!(
+            agent::RuntimeHost::commit(&mut host2, &lane.state, &[], None),
+            Err(agent::AgentError::Stale)
+        );
 
         // Negative 1: Tier 2 auth flips to SignedOut -> take fails honestly with AuthExpired!
         let (mut host3, run3, fence3) = make_host(&route_stale)?;

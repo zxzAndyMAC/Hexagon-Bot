@@ -611,7 +611,7 @@ fn wire_command(command: &CommandRequest) -> Result<()> {
             .then_some(())
             .ok_or_else(invalid),
         C::DispatchBrowserInput { session_id, action } => (session_id
-            == &crate::pair::input_frame(action).session_id)
+            == &crate::pair::input_frame(action).session_id && !matches!(action, hex_protocol::BrowserInputAction::Drag{points,..} if !(2..=hex_protocol::MAX_BROWSER_DRAG_POINTS).contains(&points.len())))
             .then_some(())
             .ok_or_else(invalid),
         C::UnbindWorkspace { .. }

@@ -1,5 +1,4 @@
 use super::*;
-
 impl<H: NativeHost> Run<'_, H> {
     // RPC IDs identify requests. ACP updates correlate only by session and
     // toolCallId, so a terminal ID must stay retired even on failure or reordering.
@@ -64,7 +63,7 @@ impl<H: NativeHost> Run<'_, H> {
         let writable =
             self.binding()
                 .targets_writable(&call["rawInput"], &call["locations"], floor);
-        *rejected_tool = None;
+        let mut reason = None;
         let selected = if p["sessionId"] == self.id
             && let Ok(cid) = acp_identifier(&call["toolCallId"])
             // Reusing a pending ID makes any later completion ambiguous.
@@ -72,16 +71,17 @@ impl<H: NativeHost> Run<'_, H> {
             && (call["rawInput"].is_object() || location_only)
             && writable
             && let Some(allow) = acp_option(options, "allow_once")
-            && let Some(risk) = self.permit_checked(id,p,floor,rejected_tool).await?
+            && let Some(risk) = self.permit_checked(id, p, floor, &mut reason).await?
         {
             used.insert(cid.to_owned(), true);
             if risk != ToolRiskClass::ReadOnlyProbe {
+                *rejected_tool = None;
                 self.in_flight_direct_effects.insert(cid.to_owned());
             }
             Some(allow)
         } else if self.check().is_ok() {
-            self.host()
-                .on_acp_rejection(rejected_tool.get_or_insert_with(|| self.rejection(call)))?;
+            let reason = reason.unwrap_or_else(|| self.rejection(call));
+            self.host().on_acp_rejection(rejected_tool.insert(reason))?;
             acp_option(options, "reject_once")
         } else {
             None
@@ -250,10 +250,30 @@ impl<H: NativeHost> Run<'_, H> {
             if let Some(out) = next {
                 self.send(frame(out)?).await?;
             }
+            self.observe_acp_phase(&v);
             for event in events {
                 match event {
+                    Payload::Usage {
+                        counts,
+                        basis,
+                        source,
+                    } => self
+                        .host()
+                        .on_telemetry(crate::live::NativeTelemetryEvent::Usage {
+                            counts,
+                            basis,
+                            source,
+                        }),
+                    Payload::ContextUsed(n) => self
+                        .host()
+                        .on_telemetry(crate::live::NativeTelemetryEvent::ContextUsed(n)),
                     Payload::Delta(_, text) => {
-                        self.push_delta(&Value::String(text), &mut separate)?;
+                        self.push_delta(&Value::String(text), &mut separate)
+                            .inspect_err(|e| {
+                                if *e == Denied {
+                                    self.mark_output_denied()
+                                }
+                            })?;
                     }
                     Payload::Terminal(
                         stop @ (Stop::Completed | Stop::Cancelled | Stop::Refused),
@@ -263,22 +283,20 @@ impl<H: NativeHost> Run<'_, H> {
                     {
                         break 'prompt;
                     }
-                    Payload::Terminal(
-                        stop @ (Stop::Completed | Stop::Truncated | Stop::TurnLimit),
-                    ) => {
+                    Payload::Terminal(Stop::Failed(signal)) => return self.failed_signal(&signal),
+                    Payload::Terminal(stop) => {
                         self.steering.extend(wire.steer.drain_settled());
                         if stop == Stop::Completed {
                             return Ok(None);
                         }
-                        if !self.in_flight_direct_effects.is_empty()
-                            || (self.text.trim().is_empty() && approved_effects_completed == 0)
+                        if matches!(stop, Stop::Truncated | Stop::TurnLimit)
+                            && self.in_flight_direct_effects.is_empty()
+                            && (!self.text.trim().is_empty() || approved_effects_completed > 0)
                         {
-                            return Err(Denied);
+                            return AcpDiagnostic::limit(stop).map(Some);
                         }
-                        return AcpDiagnostic::limit(stop).map(Some);
+                        return Err(self.acp_terminal_failure(stop));
                     }
-                    Payload::Terminal(Stop::Failed(signal)) => return self.failed_signal(&signal),
-                    Payload::Terminal(_) => return Err(Denied),
                     _ => {}
                 }
             }
@@ -294,23 +312,6 @@ impl<H: NativeHost> Run<'_, H> {
     }
 }
 
-fn reserve(used: &mut HashMap<String, bool>, id: &str) -> bool {
-    (used.len() < MAX_ACP_CALLS || used.contains_key(id))
-        && used.insert(id.to_owned(), false).is_none()
-}
-
-#[test]
-fn replay_retires_pending_acp_id_before_a_late_completion() -> Result<()> {
-    let mut used = HashMap::new();
-    assert!(reserve(&mut used, "id"));
-    used.insert("id".into(), true);
-    assert!(!reserve(&mut used, "id"));
-    assert!(!opencode_acp::settle_call(
-        &mut used,
-        "id",
-        "completed",
-        |_, _| Err(Denied)
-    )?);
-    assert!(!reserve(&mut used, "id"));
-    Ok(())
-}
+#[path = "acp_ids.rs"]
+mod ids;
+use ids::reserve;

@@ -338,10 +338,16 @@ pub enum BrowserNavKey {
     Backspace,
 }
 
+pub const MAX_BROWSER_DRAG_POINTS: usize = 64;
+
 /// CDP input mutation command bound to the caller's latest displayed [`FrameId`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum BrowserInputAction {
+    Drag {
+        frame_id: FrameId,
+        points: Vec<ImagePoint>,
+    },
     Click {
         frame_id: FrameId,
         point: ImagePoint,

@@ -8,6 +8,7 @@
 #include <signal.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <time.h>
 
 typedef unsigned char Buffer[4096];
 static NSString *string(const Buffer *bytes) {
@@ -267,20 +268,63 @@ static int promptOnMain(const Buffer *details, uint64_t epoch, Buffer *output,
         field.placeholderString = hint;
         field.accessibilityLabel = field.placeholderString;
         alert.accessoryView = field;
-        alert.window.initialFirstResponder = field;
     }
-    [alert addButtonWithTitle:no];
-    [alert addButtonWithTitle:yes];
-    // D75-3: Materialize and lay out the alert window before binding reviewWindow
-    // so NSApplicationDidResignActiveNotification always holds the live modal window.
+    NSButton *cancelBtn = [alert addButtonWithTitle:no];
+    NSButton *confirmBtn = [alert addButtonWithTitle:yes];
+    cancelBtn.keyEquivalent = @"\x1b";
+    confirmBtn.keyEquivalent = @"";
+    confirmBtn.refusesFirstResponder = YES;
+    confirmBtn.enabled = NO;
+    cancelBtn.accessibilityIdentifier = @"hexagon.confirm.cancel";
+    confirmBtn.accessibilityIdentifier = @"hexagon.confirm.approve";
     [alert layout];
-    reviewWindow = alert.window;
+    NSWindow *window = alert.window;
+    window.defaultButtonCell = nil;
+    window.initialFirstResponder = field ? (NSView *)field : cancelBtn;
+    window.accessibilityIdentifier = @"hexagon.native_confirm.panel";
+    NSScreen *screen = mainWindow.screen;
+    if (!screen || reviewWindow || epoch != [HexagonNative focus]) return -2;
+    reviewWindow = window;
+    __block uint64_t since = 0;
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    // Start a new dwell on every key acquisition, including an activating click.
+    id key = [center addObserverForName:NSWindowDidBecomeKeyNotification object:window queue:nil
+        usingBlock:^(NSNotification *n) {
+            confirmBtn.enabled = NO;
+            NSRect frame = screen.visibleFrame;
+            [window setFrameOrigin:NSMakePoint(NSMidX(frame) - NSWidth(window.frame) / 2,
+                                               NSMidY(frame) - NSHeight(window.frame) / 2)];
+            window.defaultButtonCell = nil;
+            [window makeFirstResponder:window.initialFirstResponder];
+            since = 0;
+        }];
+    NSTimer *timer = [NSTimer timerWithTimeInterval:0.03 repeats:YES block:^(NSTimer *tick) {
+        if (!(reviewWindow == window && epoch == focusEpoch && NSApp.active &&
+              window.keyWindow && window.visible && NSApp.modalWindow == window)) {
+            confirmBtn.enabled = NO;
+            since = 0;
+            return;
+        }
+        uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (!since) since = now;
+        NSRect left = [cancelBtn convertRect:cancelBtn.bounds toView:nil];
+        NSRect right = [confirmBtn convertRect:confirmBtn.bounds toView:nil];
+        confirmBtn.enabled = NSMinX(left) < NSMinX(right) && now - since >= 300000000 &&
+            !window.defaultButtonCell && !confirmBtn.keyEquivalent.length;
+    }];
+    [NSRunLoop.mainRunLoop addTimer:timer forMode:NSModalPanelRunLoopMode];
     NSModalResponse answer = [alert runModal];
+    uint64_t postFocus = [HexagonNative focus];
+    NSEventType event = NSApp.currentEvent.type;
+    uint64_t elapsed = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - since;
+    [timer invalidate];
+    [center removeObserver:key];
     reviewWindow = nil;
     focusIfReady();
     int result = 0;
-    if (answer == NSModalResponseAbort || epoch != [HexagonNative focus]) result = -2;
-    else if (answer == NSAlertSecondButtonReturn) {
+    if (answer == NSModalResponseAbort || epoch != postFocus) result = -2;
+    else if (answer == NSAlertSecondButtonReturn && confirmBtn.enabled && since &&
+             elapsed >= 250000000 && event != NSEventTypeKeyDown && event != NSEventTypeKeyUp) {
         result = 1;
         if (field) {
             NSString *value = field.stringValue;
@@ -402,6 +446,36 @@ static void submitNotification(UNUserNotificationCenter *center, NSString *body,
 }
 @end
 
+static void abortReviewModal(void) {
+    ++focusEpoch;
+    // D75-3: abortModal throws NSAbortModalException, which is swallowed
+    // at the NSNotificationCenter boundary and leaves orderOut + wake as
+    // unreachable dead code on macOS 26. stopModalWithCode: is non-throwing,
+    // so orderOut and the ApplicationDefined wake event dismiss the modal
+    // immediately (< 100 ms) on focus loss.
+    NSWindow *modal = reviewWindow;
+    if (modal != nil) {
+        [NSApp stopModalWithCode:NSModalResponseAbort];
+        [modal orderOut:nil];
+        NSWindow *activeModal = NSApp.modalWindow;
+        if (activeModal != nil && activeModal != modal) {
+            [activeModal orderOut:nil];
+        }
+        NSEvent *wake = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
+                                           location:NSZeroPoint
+                                      modifierFlags:0
+                                          timestamp:0
+                                       windowNumber:0
+                                            context:nil
+                                            subtype:0
+                                              data1:0
+                                              data2:0];
+        if (wake != nil) {
+            [NSApp postEvent:wake atStart:YES];
+        }
+    }
+}
+
 __attribute__((constructor)) static void monitorApplication(void) {
     @autoreleasepool {
         focusEpoch = 1;
@@ -410,33 +484,16 @@ __attribute__((constructor)) static void monitorApplication(void) {
             if (n.object == mainWindow && !reviewWindow) ++focusEpoch;
         }];
         [center addObserverForName:NSApplicationDidResignActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
-            ++focusEpoch;
-            // D75-3: abortModal throws NSAbortModalException, which is swallowed
-            // at the NSNotificationCenter boundary and leaves orderOut + wake as
-            // unreachable dead code on macOS 26. stopModalWithCode: is non-throwing,
-            // so orderOut and the ApplicationDefined wake event dismiss the modal
-            // immediately (< 100 ms) on focus loss.
-            NSWindow *modal = reviewWindow;
-            if (modal != nil) {
-                [NSApp stopModalWithCode:NSModalResponseAbort];
-                [modal orderOut:nil];
-                NSWindow *activeModal = NSApp.modalWindow;
-                if (activeModal != nil && activeModal != modal) {
-                    [activeModal orderOut:nil];
-                }
-                NSEvent *wake = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
-                                                   location:NSZeroPoint
-                                              modifierFlags:0
-                                                  timestamp:0
-                                               windowNumber:0
-                                                    context:nil
-                                                    subtype:0
-                                                      data1:0
-                                                      data2:0];
-                if (wake != nil) {
-                    [NSApp postEvent:wake atStart:YES];
-                }
-            }
+            abortReviewModal();
+        }];
+        [center addObserverForName:NSApplicationDidHideNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
+            abortReviewModal();
+        }];
+        [center addObserverForName:NSWindowWillCloseNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
+            if (n.object == mainWindow) abortReviewModal();
+        }];
+        [center addObserverForName:NSWindowDidBecomeKeyNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
+            if (reviewWindow && n.object != mainWindow && n.object != reviewWindow) abortReviewModal();
         }];
         [center addObserverForName:NSApplicationWillFinishLaunchingNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
             (void)n;

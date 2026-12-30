@@ -4088,6 +4088,8 @@ fn real_create_github_pull_request_command_enforces_0_1_1_post_counts() -> TestR
     let wt = WorktreeId::new(Uuid::now_v7().to_string());
     let remote = resolve_origin_remote(&repo_dir)?.ok_or("missing origin remote")?;
     let tree = WorktreeSummary {
+        is_main: None,
+        is_current: None,
         worktree_id: wt.clone(),
         workspace_scope_id: ws.clone(),
         kind: CheckoutKind::ManagedWorktree,

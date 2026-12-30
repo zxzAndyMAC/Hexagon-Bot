@@ -2,6 +2,86 @@
 use super::*;
 use serde_json::json;
 
+impl<H: NativeHost> Run<'_, H> {
+    pub(in crate::live::native) fn mark_output_denied(&mut self) {
+        self.diagnostic = Some(AcpDiagnostic::DeniedOutput);
+    }
+
+    pub(in crate::live::native) fn acp_terminal_failure(&mut self, stop: Stop) -> AgentError {
+        let (error, cause) =
+            AcpDiagnostic::terminal_failure(stop, self.lease.cancel.is_cancelled());
+        self.diagnostic = Some(cause);
+        error
+    }
+
+    pub(super) fn finish_checked(&mut self, turns: &mpsc::Receiver<NativeTurn>) -> Result<String> {
+        let host = self.host();
+        if let Err(err) = host.quiesce(self.binding(), self.turn) {
+            if err == Denied {
+                self.diagnostic = Some(AcpDiagnostic::DeniedQuiesce);
+            }
+            return Err(err);
+        }
+        self.binding_ok()?;
+        if host
+            .direct_revocation()
+            .is_some_and(TurnCancel::is_cancelled)
+        {
+            return Err(if self.lease.cancel.is_cancelled() {
+                Stale
+            } else {
+                Denied
+            });
+        }
+        if self.binding().protocol != NativeProtocol::LegacyCodex
+            && !turns.is_closed()
+            && !alive(self.pipe.leader())
+        {
+            return Err(Unavailable);
+        }
+        if self.guard().inspect_workspace_source(&self.id).is_err() {
+            self.diagnostic = Some(AcpDiagnostic::DeniedSessionId);
+            return Err(Denied);
+        }
+        self.finish_stream().inspect_err(|err| {
+            if *err == Denied {
+                self.mark_output_denied();
+            }
+        })
+    }
+
+    pub(super) fn report_result(&mut self, result: &Result<()>, acp: bool) {
+        let host = self.host();
+        if let Err(err) = result {
+            if !self.text.is_empty() {
+                let flush = if *err == Denied {
+                    Err(Denied)
+                } else {
+                    self.finish_stream().map(drop)
+                };
+                if *err != Denied && flush == Err(Denied) && self.diagnostic.is_none() {
+                    self.mark_output_denied();
+                }
+                // A cancelled tail cannot be delivered. Keep only already validated frames.
+                if flush.is_err() && !(*err == Stale && flush == Err(Stale)) {
+                    host.revoke_output();
+                    self.tool_observed = true;
+                }
+            }
+            let cause = self
+                .diagnostic
+                .or((*err == Denied).then_some(AcpDiagnostic::DeniedBinding));
+            if acp && let Some(cause) = cause {
+                host.on_acp_diagnostic(self.turn.max(1), cause);
+            }
+            host.on_driver_error(*err);
+        }
+        if self.tool_observed {
+            host.on_tool_observed();
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum NativeProtocol {
     CodexAppServer,
@@ -853,13 +933,18 @@ impl<H: NativeHost> Run<'_, H> {
             risk,
             verdict,
         };
-        let receipt = match host.review_decision(&call, request).await? {
+        let receipt = match host
+            .review_decision(&call, request)
+            .await
+            .inspect_err(|_| self.diagnostic = Some(AcpDiagnostic::HostReview))?
+        {
             Ok(r) => r,
             Err(why) => {
                 *reason = Some(why);
                 return Ok(None);
             }
         };
+        self.diagnostic = Some(AcpDiagnostic::HostCommit);
         self.check()?;
         if receipt.call != call
             || receipt.expires <= Instant::now()
@@ -870,10 +955,12 @@ impl<H: NativeHost> Run<'_, H> {
             || verdict == Verdict::RequireScopedApproval
                 && receipt.authority == NativeAuthority::Policy
         {
-            return Ok(None);
+            return Err(Stale);
         }
-        self.approved_until = Some(receipt.expires);
+        let expires = receipt.expires;
         host.consume(receipt)?;
+        self.approved_until = Some(expires);
+        self.diagnostic = None;
         self.check()?;
         if self.binding().protocol == NativeProtocol::ClaudeStream && risk != Risk::ReadOnlyProbe {
             let key = request["tool_use_id"]

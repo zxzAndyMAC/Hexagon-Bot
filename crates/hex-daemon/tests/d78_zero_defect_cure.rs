@@ -467,16 +467,19 @@ fn resolve_approval(
         digest(entry)?,
         digest(&(kind, sid, aid, resolution, None::<&String>))?,
     )?;
-    command(
-        c,
-        C::ResolveToolApproval {
-            session_id: sid.clone(),
-            approval_id: aid.clone(),
-            resolution,
-            note: None,
-            host_approval_receipt_id: Some(receipt),
-        },
-    )?;
+    let decision = C::ResolveToolApproval {
+        session_id: sid.clone(),
+        approval_id: aid.clone(),
+        resolution,
+        note: None,
+        host_approval_receipt_id: Some(receipt),
+    };
+    command(c, decision.clone())?;
+    // INV-V410-SEC7-06: a fresh request ID cannot replay the consumed receipt.
+    assert!(matches!(
+        c.ping(cmd_frame(decision))?,
+        ServerFrame::Error { .. }
+    ));
     Ok(())
 }
 
@@ -1187,15 +1190,9 @@ done
     d.stop()
 }
 
-/// INV-D78-09: Both Agy (`gemini.rs` `tool_call_update(completed)`) and Codex (`codex_app_server.rs`
-/// `item/completed`) emit a second `StreamDeltaEvent::ToolEvent` after true disk completion with
-/// the EXACT SAME `call_id`, `status == Committed`, `digest == Some("settled")`, 0 extra timeline
-/// messages, and no duplicate tool cards; while `"failed"`/`"cancelled"` NEVER emit `"settled"`.
-#[test]
-fn d78_4_true_on_disk_settled_tool_event_for_agy_and_codex() -> Test {
-    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+fn direct_fixture() -> Test<(TempDir, PathBuf, PathBuf)> {
     let models_json = r#"{"models":[{"slug":"gpt-5.4","priority":1,"supported_reasoning_levels":[{"effort":"low"}]}]}"#;
-    let (_tmp, home, repo) = temp_root("hx-d78-settled-", models_json)?;
+    let (tmp, home, repo) = temp_root("hx-d78-settled-", models_json)?;
 
     // Agy mock: tc-ok completes after writing disk; tc-fail fails (must NOT emit digest="settled").
     let agy_script = r##"#!/bin/sh
@@ -1223,6 +1220,39 @@ while IFS= read -r line; do
       ;;
     *'"method":"session/prompt"'*)
       pid=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      case "$line" in
+        *V411_USAGE*)
+          emit '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-d78-set","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"streaming now!"}}}}'
+          sleep 0.04
+          for update in 1 2; do
+            emit '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-d78-set","update":{"sessionUpdate":"usage_update","used":7,"usage":{"inputTokens":5,"cachedInputTokens":3,"outputTokens":2}}}}'
+          done
+          n=0
+          while [ ! -f "$HOME/release-usage" ] && [ "$n" -lt 200 ]; do n=$((n+1)); sleep 0.05; done
+          emit '{"jsonrpc":"2.0","id":'"$pid"',"result":{"stopReason":"end_turn"}}'
+          continue ;;
+        *V410_STREAM*)
+          emit '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-d78-set","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"streaming now!"}}}}'
+          continue ;;
+        *V410_REFUSE*)
+          emit '{"jsonrpc":"2.0","id":'"$pid"',"result":{"stopReason":"refusal"}}'
+          continue ;;
+        *V410_READ*)
+          n=0
+          check_permission() {
+            n=$((n+1))
+            emit '{"jsonrpc":"2.0","id":"p'"$n"'","method":"session/request_permission","params":{"sessionId":"agy-d78-set","toolCall":{"kind":"'"$1"'","toolCallId":"c'"$n"'","rawInput":{"Path":"'"$2"'"}},"options":[{"kind":"allow_once","optionId":"allow"},{"kind":"reject_once","optionId":"reject"}]}}'
+            IFS= read -r response || exit 90
+            case "$response" in *'"optionId":"'"$3"'"'*) ;; *) exit 91;; esac
+          }
+          check_permission read 练习簿.md allow
+          check_permission read .hexagon/skills/傅里叶频谱校验/SKILL.md allow
+          check_permission edit 练习簿.md reject
+          check_permission read ../outside reject
+          check_permission read .git/config reject
+          emit '{"jsonrpc":"2.0","id":'"$pid"',"result":{"stopReason":"max_tokens"}}'
+          continue ;;
+      esac
       opts='[{"kind":"allow_once","optionId":"allow-once"},{"kind":"reject_once","optionId":"reject-once"}]'
       emit '{"jsonrpc":"2.0","id":"p-ok","method":"session/request_permission","params":{"sessionId":"agy-d78-set","toolCall":{"kind":"edit","toolCallId":"tc-ok","rawInput":{"Path":"agy_settled.txt","Content":"written-on-disk\n","Overwrite":true},"locations":[{"path":"agy_settled.txt"}],"content":[{"type":"diff","newText":"written-on-disk\n"}]},"options":'"$opts"'}}'
       if [ "$(ans)" = "allow" ]; then printf 'written-on-disk\n' > agy_settled.txt; fi
@@ -1255,7 +1285,7 @@ while IFS= read -r line; do
       rid=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
       emit '{"id":'"$rid"',"result":{"serverInfo":{"name":"codex","version":"0.177.4"}}}'
       ;;
-    *'"method":"thread/start"'*)
+    *'"method":"thread/start"'*|*'"method":"thread/resume"'*)
       rid=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
       ade=$(printf '%s' "$line" | /usr/bin/python3 -IBc 'import json,sys;print(json.load(sys.stdin)["params"]["config"]["mcp_servers"]["ade"]["command"])')
       test -x "$ade" || exit 96
@@ -1266,6 +1296,35 @@ while IFS= read -r line; do
     *'"method":"turn/start"'*)
       rid=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
       emit '{"id":'"$rid"',"result":{"turn":{"id":"tu-set"}}}'
+      if [ -f "$HOME/v410-write" ]; then
+        read -r one two < "$HOME/v410-write" || exit 97
+        change() { printf '{"path":"%s","kind":{"type":"add"},"diff":"+ok\\n"}' "$1"; }
+        batch=$(change "$one")
+        if [ -n "$two" ]; then batch="$batch,$(change "$two")"; fi
+        emit '{"method":"item/started","params":{"threadId":"th-set","turnId":"tu-set","item":{"id":"batch","type":"fileChange","changes":['"$batch"']}}}'
+        emit '{"id":103,"method":"item/fileChange/requestApproval","params":{"threadId":"th-set","turnId":"tu-set","itemId":"batch"}}'
+        test "$(ans)" = allow || exit 98
+        for file in "$one" "$two"; do
+          if [ -n "$file" ]; then (set -C; printf 'ok\n' > "$file") || exit 99; fi
+        done
+        emit '{"method":"item/completed","params":{"threadId":"th-set","turnId":"tu-set","item":{"id":"batch","type":"fileChange","status":"completed"}}}'
+        emit '{"method":"turn/completed","params":{"threadId":"th-set","turn":{"id":"tu-set","status":"completed"}}}'
+        continue
+      fi
+      case "$line" in
+        *V411_USAGE*)
+          emit '{"method":"item/agentMessage/delta","params":{"threadId":"th-set","turnId":"tu-set","itemId":"m1","delta":"streaming now!"}}'
+          sleep 0.04
+          emit '{"method":"account/rateLimits/updated","params":{"rateLimits":{"primary":{"usedPercent":15,"windowMinutes":300,"resetsAt":1800000000}}}}'
+          emit '{"method":"thread/tokenUsage/updated","params":{"threadId":"th-set","turnId":"tu-set","tokenUsage":{"last":{"inputTokens":5,"cachedInputTokens":3,"outputTokens":2},"total":{"outputTokens":22}}}}'
+          n=0
+          while [ ! -f "$HOME/release-usage" ] && [ "$n" -lt 200 ]; do n=$((n+1)); sleep 0.05; done
+          emit '{"method":"turn/completed","params":{"threadId":"th-set","turn":{"id":"tu-set","status":"completed"}}}'
+          continue ;;
+        *V410_STREAM*)
+          emit '{"method":"item/agentMessage/delta","params":{"threadId":"th-set","turnId":"tu-set","itemId":"m1","delta":"streaming now!"}}'
+          continue ;;
+      esac
       emit '{"method":"item/started","params":{"threadId":"th-set","turnId":"tu-set","item":{"id":"fc-ok","type":"fileChange","changes":[{"path":"codex_settled.txt","kind":{"type":"add"},"diff":"+codex\n"}]}}}'
       emit '{"id":101,"method":"item/fileChange/requestApproval","params":{"threadId":"th-set","turnId":"tu-set","itemId":"fc-ok"}}'
       test "$(ans)" = allow || exit 91
@@ -1287,6 +1346,428 @@ done
 
     write_exec(&home.join(".local/bin/agy"), agy_script)?;
     write_exec(&home.join(".local/bin/codex"), codex_script)?;
+    Ok((tmp, home, repo))
+}
+
+fn direct_session(c: &mut Client, repo: &Path, agent: Agent, model: &str) -> Test<SessionId> {
+    let backend = wait_backend(c, agent)?;
+    let scope = bind_workspace(c, repo)?;
+    let bot = create_bot(
+        c,
+        "Restart",
+        backend.backend_id,
+        model,
+        ToolPermissionProfile::StandardWorkspace,
+    )?;
+    let sid = create_session(c, SessionTarget::DirectBot { bot_id: bot.bot_id }, scope)?;
+    set_l1(c, &sid)?;
+    Ok(sid)
+}
+
+#[test]
+fn inv_v410_sec8_01_02_06_batch_grant_survives_turns_with_single_use_wire() -> Test {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for batches in [
+        ["暮.txt 朝.txt", "山茶.txt"],
+        ["山茶.txt", "暮.txt 朝.txt"],
+        ["暮.txt 朝.txt", "山茶.txt 海棠.txt"],
+    ] {
+        let (_tmp, home, repo) = direct_fixture()?;
+        let d = Daemon::start(&home)?;
+        let mut c = d.client()?;
+        let sid = direct_session(&mut c, &repo, Agent::Codex, "gpt-5.4")?;
+        let db = Connection::open_with_flags(
+            home.join(".hexagon/v2/db/main.sqlite"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        for (index, batch) in batches.into_iter().enumerate() {
+            fs::write(home.join("v410-write"), format!("{batch}\n"))?;
+            let turn = send_msg(&mut c, &sid, "write", vec![])?
+                .pop()
+                .ok_or("turn")?;
+            if index == 0 {
+                let (aid, entry, _) = wait_approval(&mut c, &sid, &[])?;
+                resolve_approval(
+                    &mut c,
+                    &sid,
+                    &aid,
+                    &entry,
+                    ToolApprovalResolution::ApprovedSession,
+                )?;
+            }
+            let snap = wait_snapshot_settled(&mut c, &sid)?;
+            assert!(snap.active_turns.is_empty());
+            let saved: (i64, i64) = db.query_row(
+                "SELECT count(*),sum(reusable) FROM tool_approvals WHERE session=?",
+                [sid.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(saved, (1, 1));
+            for file in batch.split_whitespace() {
+                assert_eq!(fs::read_to_string(repo.join(file))?, "ok\n");
+            }
+            if index == 1 {
+                let topic = serde_json::to_string(&StreamTopic::SessionTimeline {
+                    session_id: sid.clone(),
+                })?;
+                let reused: i64 = db.query_row(
+                    "SELECT count(*) FROM wire_log WHERE topic=? AND body LIKE ? AND body LIKE '%native_write approved (session)%'",
+                    rusqlite::params![topic, format!("%{}%", turn.as_str())], |r| r.get(0),
+                )?;
+                assert_eq!(reused, 1);
+            }
+        }
+        drop(c);
+        d.stop()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn inv_usage_08_native_exact_counts_and_terminal_zero() -> Test {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for (agent, model) in [
+        (Agent::Claude, "sonnet"),
+        (Agent::Codex, "gpt-5.4"),
+        (Agent::Agy, "neon"),
+    ] {
+        let (_tmp, home, repo) = direct_fixture()?;
+        if agent == Agent::Claude {
+            write_exec(
+                &home.join(".local/bin/claude"),
+                r##"#!/bin/sh
+case "$1" in
+ --version) echo '2.1.346 (Claude Code)'; exit 0;;
+ auth) echo '{"loggedIn":true}'; exit 0;;
+esac
+IFS= read -r prompt || exit 91
+echo '{"type":"system","subtype":"init","session_id":"claude-test"}'
+echo '{"type":"stream_event","event":{"type":"message_start","message":{"usage":{"input_tokens":5,"cache_read_input_tokens":10,"output_tokens":0}}}}'
+echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"streaming now!"}}}'
+sleep 0.04
+echo '{"type":"stream_event","event":{"type":"message_delta","usage":{"output_tokens":2}}}'
+          n=0
+          while [ ! -f "$HOME/release-usage" ] && [ "$n" -lt 200 ]; do n=$((n+1)); sleep 0.05; done
+echo '{"type":"result","session_id":"claude-test","subtype":"success","is_error":false,"result":"streaming now!","usage":{"input_tokens":5,"cache_read_input_tokens":10,"output_tokens":2}}'
+read -r eof
+exit 0
+"##,
+            )?;
+        }
+        // Cold script verification belongs to fixture setup, outside the bounded probe.
+        let fixture = home.join(".local/bin").join(agent.binary());
+        assert!(
+            std::process::Command::new(fixture)
+                .env_clear()
+                .arg("--version")
+                .output()?
+                .status
+                .success()
+        );
+        let d = Daemon::start(&home)?;
+        let mut c = d.client()?;
+        let A::BackendsProbed { backends, .. } = command(
+            &mut c,
+            C::ProbeAllBackends {
+                include_login_shell_path: false,
+            },
+        )?
+        else {
+            return Err("probe".into());
+        };
+        let observed = backends
+            .iter()
+            .find(|b| b.display_name == agent.binary())
+            .ok_or("missing backend")?;
+        assert_eq!(
+            observed.orthogonal.auth,
+            protocol::AuthState::Authenticated,
+            "{agent:?} {:?}",
+            observed.ui_status
+        );
+        let sid = direct_session(&mut c, &repo, agent, model)?;
+        let mut stream = open_session_delta_stream(&d.sock, &sid)?;
+        let turn = send_msg(&mut c, &sid, "V411_USAGE", vec![])?
+            .pop()
+            .ok_or("turn")?;
+        let totals = |c: &mut Client| -> Test<protocol::UsageKpiSummary> {
+            let R::UsageReport { report } = query(
+                c,
+                Q::GetUsageReport {
+                    window: protocol::UsageWindow::OneHour,
+                    dimension: protocol::UsageAttributionDimension::BackendModel,
+                },
+            )?
+            else {
+                return Err("report".into());
+            };
+            Ok(report.kpi)
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let kpi = totals(&mut c)?;
+            if kpi.total_output_tokens.get() == 2 && kpi.live_tok_per_sec > 0. {
+                break;
+            }
+            if let Some(ServerFrame::StreamEvent {
+                payload:
+                    StreamPayload::SessionDelta {
+                        delta: StreamDeltaEvent::TurnFailed { failure: error, .. },
+                    },
+                ..
+            }) = read_wire_frame(&mut stream)?
+            {
+                return Err(format!("{agent:?} failed {error:?}").into());
+            }
+            assert!(Instant::now() < deadline, "{agent:?} {kpi:?}");
+            thread::sleep(Duration::from_millis(30));
+        }
+        fs::write(home.join("release-usage"), [])?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            assert!(Instant::now() < deadline, "{agent:?}");
+            if let Some(ServerFrame::StreamEvent {
+                payload: StreamPayload::SessionDelta { delta },
+                ..
+            }) = read_wire_frame(&mut stream)?
+            {
+                match delta {
+                    StreamDeltaEvent::TurnCompleted {
+                        turn_id,
+                        output_tokens,
+                        ..
+                    } => {
+                        assert_eq!(turn_id, turn);
+                        assert_eq!(output_tokens.get(), 2);
+                        break;
+                    }
+                    StreamDeltaEvent::TurnFailed { .. } => {
+                        return Err(format!("{agent:?} failed").into());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let kpi = totals(&mut c)?;
+        assert_eq!(kpi.total_output_tokens.get(), 2);
+        assert_eq!(kpi.live_tok_per_sec, 0.);
+        d.stop()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn inv_v410_sec2_01_shutdown_during_direct_stream_preserves_queue() -> Test {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let restart = TimelineEntryKind::SystemNotice {
+        code: None,
+        severity: protocol::NoticeSeverity::Info,
+        message: "Interrupted during daemon restart.".into(),
+    };
+    for (agent, model) in [(Agent::Agy, "neon"), (Agent::Codex, "gpt-5.4")] {
+        let (_tmp, home, repo) = direct_fixture()?;
+        let d = Daemon::start(&home)?;
+        let mut c = d.client()?;
+        let sid = direct_session(&mut c, &repo, agent, model)?;
+        let mut sub = open_session_delta_stream(&d.sock, &sid)?;
+        let turn = send_msg(&mut c, &sid, "V410_STREAM", vec![])?
+            .pop()
+            .ok_or("turn")?;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if Instant::now() >= deadline {
+                return Err("missing active native stream".into());
+            }
+            if let Some(ServerFrame::StreamEvent {
+                payload:
+                    StreamPayload::SessionDelta {
+                        delta: StreamDeltaEvent::TextDelta { turn_id, delta, .. },
+                    },
+                ..
+            }) = read_wire_frame(&mut sub)?
+                && turn_id == turn
+                && delta.contains("streaming")
+            {
+                break;
+            }
+        }
+        let queue: Vec<_> = ["first", "second"]
+            .into_iter()
+            .map(|text| protocol::PersistedQueuedMessage {
+                id: fresh_id(),
+                text: text.into(),
+                mentions: vec![],
+                created_at_ms: protocol::SafeU64::ZERO,
+            })
+            .collect();
+        let saved = command(
+            &mut c,
+            C::SaveSessionDraft {
+                session_id: sid.clone(),
+                queued_messages: queue.clone(),
+                text: String::new(),
+                attachment_tokens: vec![],
+                retained_attachment_ids: vec![],
+                stashed_text: None,
+                base_revision: Some(protocol::SafeU64::ZERO),
+                window_id: Some(fresh_id()),
+            },
+        )?;
+        assert!(matches!(saved, A::SessionDraftSaved { .. }));
+        drop(sub);
+        drop(c);
+        d.stop()?; // Request::Shutdown and join before recovery can repair a missing notice.
+        {
+            let db = Connection::open_with_flags(
+                home.join(".hexagon/v2/db/main.sqlite"),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )?;
+            let body: String = db.query_row(
+                "SELECT body FROM wire_timeline WHERE session=? ORDER BY seq DESC LIMIT 1",
+                [sid.as_str()],
+                |row| row.get(0),
+            )?;
+            let entry: protocol::TimelineEntry = serde_json::from_str(&body)?;
+            assert_eq!(entry.kind, restart);
+        }
+        let warm = Daemon::start(&home)?;
+        let mut c = warm.client()?;
+        let snap = wait_snapshot_settled(&mut c, &sid)?;
+        assert!(snap.active_turns.is_empty() && !snap.summary.is_running);
+        assert!(snap.entries.iter().any(|e| matches!(&e.kind,
+            TimelineEntryKind::AssistantMessage { turn_id, text, .. }
+                if *turn_id == turn && text.contains("streaming"))));
+        assert_eq!(snap.entries.iter().filter(|e| e.kind == restart).count(), 1);
+        assert!(!snap.entries.iter().any(|e| matches!(
+            e.kind,
+            TimelineEntryKind::SystemNotice {
+                code: Some(ErrorCode::PolicyHardRefusal),
+                ..
+            }
+        )));
+        let sent = snap
+            .entries
+            .iter()
+            .filter(|e| matches!(e.kind, TimelineEntryKind::UserMessage { .. }));
+        assert_eq!(sent.count(), 1);
+        let R::SessionDraft { draft: Some(draft) } =
+            query(&mut c, Q::GetSessionDraft { session_id: sid })?
+        else {
+            return Err("lost pending queue".into());
+        };
+        assert_eq!(draft.queued_messages, queue);
+        drop(c);
+        warm.stop()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn inv_v410_sec4_05_07_read_only_linked_tree_retains_denials() -> Test {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_tmp, home, repo) = direct_fixture()?;
+    let tree = home.join("圆绘新树410");
+    for args in [
+        vec!["init", "-q"],
+        vec![
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "fixture",
+        ],
+        vec!["worktree", "add", "--detach", "../圆绘新树410", "HEAD"],
+    ] {
+        assert!(
+            std::process::Command::new("/usr/bin/git")
+                .env_clear()
+                .env("HOME", &home)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .current_dir(&repo)
+                .args(args)
+                .status()?
+                .success()
+        );
+    }
+    assert!(tree.join(".git").is_file());
+    fs::write(tree.join("练习簿.md"), "original")?;
+    let skill = tree.join(".hexagon/skills/傅里叶频谱校验");
+    fs::create_dir_all(&skill)?;
+    fs::write(skill.join("SKILL.md"), "Read only")?;
+    let d = Daemon::start(&home)?;
+    let mut c = d.client()?;
+    let sid = direct_session(&mut c, &tree, Agent::Agy, "neon")?;
+    command(
+        &mut c,
+        C::SetSessionPermissionMode {
+            session_id: sid.clone(),
+            mode: SessionPermissionMode::ReadOnlyPlan,
+            host_approval_receipt_id: None,
+        },
+    )?;
+    let turn = send_msg(&mut c, &sid, "V410_READ", vec![])?
+        .pop()
+        .ok_or("turn")?;
+    let snap = wait_snapshot_settled(&mut c, &sid)?;
+    assert!(snap.entries.iter().any(|e| matches!(&e.kind,
+        TimelineEntryKind::AssistantMessage { turn_id, text, tool_receipts, .. }
+            if *turn_id == turn && text.is_empty() && tool_receipts.len() == 3
+            && tool_receipts.iter().all(|r| r.tool_name == "native_permission_denied"
+                && r.status == ToolExecutionStatus::Failed))));
+    assert!(snap.entries.iter().any(|e| matches!(&e.kind,
+        TimelineEntryKind::SystemNotice { code: Some(ErrorCode::ContextOverflow), message, .. }
+            if message.ends_with(" [cause=acp_stop:max_tokens_empty]"))));
+    assert_eq!(fs::read_to_string(tree.join("练习簿.md"))?, "original");
+    drop(c);
+    d.stop()
+}
+
+#[test]
+fn inv_v410_sec2_05_direct_policy_refusals_are_not_interruptions() -> Test {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for prompt in ["V410_REFUSE", "V410_SHIELD"] {
+        let (_tmp, home, repo) = direct_fixture()?;
+        let d = Daemon::start(&home)?;
+        let mut c = d.client()?;
+        let sid = direct_session(&mut c, &repo, Agent::Agy, "neon")?;
+        if prompt == "V410_SHIELD" {
+            fs::write(repo.join(".hexignore"), "private/**\n")?;
+        }
+        assert_eq!(send_msg(&mut c, &sid, prompt, vec![])?.len(), 1);
+        let snap = wait_snapshot_settled(&mut c, &sid)?;
+        if prompt == "V410_REFUSE" {
+            assert!(snap.entries.iter().any(|e| matches!(&e.kind,
+                TimelineEntryKind::SystemNotice { message, .. }
+                    if message.ends_with(" [cause=acp_stop:refusal]"))));
+        }
+        assert!(
+            snap.entries.iter().any(|e| matches!(
+                e.kind,
+                TimelineEntryKind::SystemNotice {
+                    code: Some(ErrorCode::PolicyHardRefusal),
+                    ..
+                }
+            )),
+            "{prompt}: {:?}",
+            snap.entries
+        );
+        drop(c);
+        d.stop()?;
+    }
+    Ok(())
+}
+
+/// INV-D78-09: Both Agy (`gemini.rs` `tool_call_update(completed)`) and Codex (`codex_app_server.rs`
+/// `item/completed`) emit a second `StreamDeltaEvent::ToolEvent` after true disk completion with
+/// the EXACT SAME `call_id`, `status == Committed`, `digest == Some("settled")`, 0 extra timeline
+/// messages, and no duplicate tool cards; while `"failed"`/`"cancelled"` NEVER emit `"settled"`.
+#[test]
+fn d78_4_true_on_disk_settled_tool_event_for_agy_and_codex() -> Test {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_tmp, home, repo) = direct_fixture()?;
 
     let d = Daemon::start(&home)?;
     let mut c = d.client()?;

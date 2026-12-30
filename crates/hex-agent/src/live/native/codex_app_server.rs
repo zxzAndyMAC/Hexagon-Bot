@@ -251,6 +251,7 @@ impl<H: NativeHost> Run<'_, H> {
                 self.steering.push((name, SteerDisposition::Injected));
                 continue;
             };
+            self.observe_codex_telemetry(&v, active);
             retry.observe(&v, method, &self.id, active);
             self.tool_observed |= Self::codex_tool_event(method, p);
             if let Some(id) = v.get("id") {
@@ -431,6 +432,7 @@ impl<H: NativeHost> Run<'_, H> {
         let mut msg_boundary = false;
         loop {
             let event = self.pipe.read().await?;
+            self.observe_exec_telemetry(&event);
             match event["type"].as_str() {
                 Some("item.completed") if event["item"]["type"] == "agent_message" => {
                     self.push_delta(&event["item"]["text"], &mut msg_boundary)?;

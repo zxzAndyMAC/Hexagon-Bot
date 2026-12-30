@@ -2286,8 +2286,26 @@ exit 1
     else {
         return Err("snapshot".into());
     };
-    assert!(!snapshot.entries.iter().any(|e| matches!(&e.kind,
-        protocol::TimelineEntryKind::AssistantMessage { turn_id, .. } if *turn_id == turn)));
+    let messages: Vec<_> = snapshot
+        .entries
+        .iter()
+        .filter_map(|e| match &e.kind {
+            protocol::TimelineEntryKind::AssistantMessage {
+                turn_id,
+                text,
+                tool_receipts,
+                ..
+            } if *turn_id == turn => Some((text, tool_receipts)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(messages.len(), 1);
+    let (text, receipts) = messages[0];
+    assert!(text.is_empty());
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].tool_name, "native_permission_denied");
+    assert_eq!(receipts[0].status, protocol::ToolExecutionStatus::Failed);
+    assert!(receipts[0].digest.is_none() && receipts[0].affected_target.is_none());
     drop(c);
     d.stop()?;
     let d = daemon(&home)?;

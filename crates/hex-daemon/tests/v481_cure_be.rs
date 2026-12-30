@@ -2893,7 +2893,7 @@ for line in sys.stdin:
             send(id=req['id'],error=dict(code=429 if case=='rpc429' else -32000,
                  message=msg+' private-481-marker',data=dict(params='private-481-payload')))
             continue
-        out=dict(stopReason=case if case in ['max_tokens','max_turn_requests'] else 'end_turn')
+        out=dict(stopReason=case if case in ['max_tokens','max_turn_requests','refusal','cancelled'] else 'end_turn')
     send(id=req['id'],result=out)
     if method=='session/prompt' and case=='exit':os._exit(0)
 "#;
@@ -3133,6 +3133,10 @@ exec /usr/bin/python3 -IBu "$HOME/peer.py" 2>>"$HOME/errors"
     assert_eq!(commits, settled);
     let timeline = serde_json::to_string(&snapshot.entries)?;
     assert!(!timeline.contains("private-481-") && !timeline.contains("display-only"));
+    // INV-V410-SEC5-03: genuine tool-only success and recovery both keep empty text.
+    assert!(snapshot.entries.iter().any(|e| matches!(&e.kind,
+        TimelineEntryKind::AssistantMessage { turn_id, text, tool_receipts, .. }
+            if *turn_id == turn && text.is_empty() && tool_receipts.len() == 2)));
     if let Some((code, cause)) = failure {
         assert_eq!((completed, failures.len()), (0, 1), "{case}");
         let error = &failures[0];
@@ -3152,12 +3156,25 @@ exec /usr/bin/python3 -IBu "$HOME/peer.py" 2>>"$HOME/errors"
         if code == ErrorCode::BackendUnavailable {
             assert!(details.starts_with("backend_transient:agy:"));
         }
-        assert!(snapshot.entries.iter().any(|e| matches!(&e.kind,
-            TimelineEntryKind::AssistantMessage { turn_id, text, tool_receipts, .. }
-                if *turn_id == turn && text.is_empty() && tool_receipts.len() == 2)));
-        assert!(snapshot.entries.iter().any(|e| matches!(&e.kind,
-            TimelineEntryKind::SystemNotice { message, .. }
-                if message.starts_with(&error.message) && !message.contains("[cause="))));
+        // INV-V410-SEC5-02/04: exactly one durable notice follows the recovered receipts.
+        let notices: Vec<_> = snapshot
+            .entries
+            .iter()
+            .filter_map(|e| match &e.kind {
+                TimelineEntryKind::SystemNotice {
+                    message,
+                    code: Some(c),
+                    ..
+                } if *c == code => Some(message.as_str()),
+                _ => None,
+            })
+            .collect();
+        let expected = if details.starts_with("backend_transient:") {
+            format!("{} {details}", error.message)
+        } else {
+            format!("{} [cause={cause}]", error.message)
+        };
+        assert_eq!(notices, [expected.as_str()]);
     } else {
         assert_eq!((completed, failures.len()), (1, 0), "{case}");
         assert!(!timeline.contains("Turn failed after modifying workspace files"));
@@ -3177,6 +3194,8 @@ fn inv_v48_sec6_02_approved_writes_settle_without_summary() -> Test {
 fn inv_v48_sec6_03_real_failures_retain_both_writes_and_only_safe_diagnostics() -> Test {
     use ErrorCode::*;
     for (case, code, token) in [
+        ("cancelled", BackendUnavailable, "acp_stop:cancelled"),
+        ("refusal", PolicyHardRefusal, "acp_stop:refusal"),
         ("eof", BackendUnavailable, "acp_eof"),
         ("invalid", InvalidFrame, "acp_invalid_frame"),
         ("rpc", BackendUnavailable, "acp_rpc_error"),
@@ -3994,7 +4013,7 @@ fn v49_migration_preserves_the_v48_catalog_and_rejects_downgrade() -> Test {
     let upgraded = upgrade::open(root, &System)?;
     assert_eq!(
         upgrade::status(&upgraded)?.current_version,
-        option_env!("HEX_APP_VERSION").unwrap_or("4.10.0")
+        option_env!("HEX_APP_VERSION").unwrap_or("4.11.0")
     );
     drop(upgraded);
     assert_eq!(catalog()?, before);

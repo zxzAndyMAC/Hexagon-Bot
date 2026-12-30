@@ -304,6 +304,7 @@ fn lexical(
     };
     let shield = engines::shield(&fd)?;
     let mut hits = vec![];
+    let mut local = vec![];
     let mut definitions = vec![];
     let mut remaining = 16usize * 1024 * 1024;
     let stopped = fs_walk::walk_nofollow_files(&fd, &shield, 64, |dir, name, other| {
@@ -326,11 +327,21 @@ fn lexical(
         let Ok(uri) = lsp::uri(&root.join(other)) else {
             return true;
         };
+        let mut declaration = None;
+        let hits = if other == rel && matches!(kind, lsp::Query::Definition) {
+            &mut local
+        } else {
+            &mut hits
+        };
         let file = RepoFile::scan_identifiers(other, lang, &source, &shield, |w, l, c, def| {
             if w != symbol || hits.len() > MAX_LSP_LOCATIONS {
                 return;
             }
             if match kind {
+                lsp::Query::Hover if def => {
+                    declaration.get_or_insert(l);
+                    false
+                }
                 lsp::Query::Definition => def,
                 lsp::Query::References => true,
                 lsp::Query::ReferencesOnly => !def,
@@ -340,9 +351,16 @@ fn lexical(
             }
         });
         if matches!(kind, lsp::Query::Hover)
-            && let Some(sig) = file.as_ref().and_then(|f| f.definitions().get(&symbol))
+            && let Some(file) = file
+            && let Some(sig) = file.definitions().get(&symbol).cloned().or_else(|| {
+                let line = source.lines().nth(declaration? as usize)?.trim();
+                hex_core::SecretRedactor::new()
+                    .inspect_workspace_source(line)
+                    .ok()?;
+                Some(line.chars().take(200).collect())
+            })
         {
-            definitions.push((other.to_owned(), sig.clone()));
+            definitions.push((other.to_owned(), sig));
         }
         true
     });
@@ -350,13 +368,15 @@ fn lexical(
     if matches!(kind, lsp::Query::Hover) {
         let mut current = repo::IndexPolicy::new(&fd)?;
         let mut contents = Vec::new();
+        definitions.sort_by_key(|(file, _)| file != rel);
         for (file, sig) in definitions {
             require(current.allows(root, &file) && fs_walk::verify_regular_nofollow(&fd, &file))?;
             contents.push(sig);
         }
         return Ok(json!({"contents":contents,"range":selection}));
     }
-    Ok(serde_json::Value::Array(hits))
+    local.extend(hits);
+    Ok(serde_json::Value::Array(local))
 }
 
 #[derive(Default)]
@@ -537,4 +557,48 @@ impl Edit {
         })?;
         Ok((body, stop))
     }
+}
+
+#[test]
+fn inv_v410_sec6_01_03_lexical_iife_utf16() -> Result<()> {
+    use lsp::Query::*;
+    let tmp = tempfile::tempdir_in("/tmp")?;
+    let root = tmp.path().canonicalize()?;
+    let mut lines = vec![""; 63];
+    lines[1] = "const Fourier = (() => {";
+    lines[6] = "  const rotate = ([x,y], angle) => [x,y];";
+    lines[9] = "  function sample(stroke) {}";
+    lines[34] = "    /*🐟*/          rotate(sample(x));";
+    lines[43] = "  return {rotate};";
+    lines[44] = "})();";
+    lines[62] = "                                                Fourier;";
+    std::fs::write(root.join("core.js"), lines.join("\n"))?;
+    std::fs::write(root.join("a.js"), "function a(){ const rotate = 1; }")?;
+    let lang = repo::language("core.js").ok_or(Error::Invalid)?.1;
+    let query = |line, character, kind| {
+        lexical(
+            &root,
+            "core.js",
+            lang,
+            LspPosition { line, character },
+            kind,
+        )
+    };
+    for (line, col, row, start) in [(35, 21, 7, 9), (35, 28, 10, 12), (63, 49, 2, 7)] {
+        let hit = query(line - 1, col - 1, Definition)?;
+        assert_eq!(hit[0]["uri"], lsp::uri(&root.join("core.js"))?);
+        assert_eq!(
+            hit[0]["range"]["start"],
+            serde_json::json!({"line":row-1,"character":start-1})
+        );
+    }
+    let refs = query(34, 20, ReferencesOnly)?;
+    assert_eq!(refs.as_array().ok_or(Error::Invalid)?.len(), 2);
+    assert_eq!(refs[0]["range"]["start"]["line"], 34);
+    assert_eq!(refs[1]["range"]["start"]["line"], 43);
+    let hover = query(34, 20, Hover)?;
+    assert_eq!(hover["range"]["start"]["character"], 20);
+    assert_eq!(hover["range"]["end"]["character"], 26);
+    assert_eq!(hover["contents"][0], lines[6].trim());
+    Ok(())
 }

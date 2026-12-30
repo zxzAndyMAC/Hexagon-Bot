@@ -446,10 +446,36 @@ pub(in crate::transport::wire::turns::live) fn settled_receipts_for_turn(
     Ok(receipts)
 }
 
+impl LiveTicket {
+    fn matches_grant(
+        &self,
+        id: &str,
+        session: &SessionId,
+        turn: &TurnSummary,
+        scope: &WorkspaceScopeId,
+        generation: &str,
+        policy: (AutonomyTier, SessionGrantBucket),
+    ) -> bool {
+        let (tier, bucket) = policy;
+        self.grant_bucket == Some(bucket)
+            && self.generation.as_deref() == Some(generation)
+            && self.entry.workspace_scope_id.as_ref() == Some(scope)
+            && self.entry.bot_id.as_ref() == Some(&turn.bot_id)
+            && self.turn.bot_id == turn.bot_id
+            && !turn.backend_id.as_str().is_empty()
+            && self.turn.backend_id == turn.backend_id
+            && matches!(
+                &self.entry.detail,
+                NeedsYouDetail::ToolApproval { session_id, approval_id, tier: tr, .. }
+                    if session_id == session && approval_id.as_str() == id && *tr == tier
+            )
+    }
+}
+
 pub(in crate::transport::wire::turns::live) fn find_reusable_session_grant(
     db: &Connection,
     session_id: &SessionId,
-    bot_id: &BotId,
+    turn: &TurnSummary,
     scope_id: &WorkspaceScopeId,
     generation: &str,
     tier: AutonomyTier,
@@ -482,17 +508,14 @@ pub(in crate::transport::wire::turns::live) fn find_reusable_session_grant(
         let Ok(t) = decode::<LiveTicket>(raw_body) else {
             continue;
         };
-        if t.grant_bucket == Some(bucket)
-            && t.generation.as_deref() == Some(generation)
-            && t.entry.workspace_scope_id.as_ref() == Some(scope_id)
-            && t.entry.bot_id.as_ref() == Some(bot_id)
-            && t.turn.bot_id == *bot_id
-            && matches!(
-                &t.entry.detail,
-                NeedsYouDetail::ToolApproval { session_id: s, approval_id, tier: tr, .. }
-                    if s == session_id && approval_id.as_str() == raw_id && *tr == tier
-            )
-        {
+        if t.matches_grant(
+            &raw_id,
+            session_id,
+            turn,
+            scope_id,
+            generation,
+            (tier, bucket),
+        ) {
             return Ok(Some(ToolApprovalId::from(raw_id)));
         }
     }
@@ -596,6 +619,63 @@ mod tests {
     }
 
     type TestRes = std::result::Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn inv_v410_sec7_07_grant_is_bound_to_the_dispatch() -> TestRes {
+        let sid = SessionId::new("s");
+        let scope = WorkspaceScopeId::new("w");
+        let bucket = SessionGrantBucket::WorkspaceSafeCommand;
+        let mut t = sample_ticket(&sid, &TurnId::new("t"), "a", "c", "run_shell", "ls", None);
+        t.entry.workspace_scope_id = Some(scope.clone());
+        t.generation = Some("g".into());
+        t.grant_bucket = Some(bucket);
+        let mut next = t.turn.clone();
+        next.turn_id = TurnId::new("next");
+        let accepts =
+            |s: &SessionId, turn: &TurnSummary, w: &WorkspaceScopeId, generation: &str, tier, b| {
+                t.matches_grant("a", s, turn, w, generation, (tier, b))
+            };
+        use AutonomyTier::{L1, L2};
+        assert!(accepts(&sid, &next, &scope, "g", L1, bucket));
+        assert!(!accepts(
+            &SessionId::new("x"),
+            &next,
+            &scope,
+            "g",
+            L1,
+            bucket
+        ));
+        assert!(!accepts(
+            &sid,
+            &next,
+            &WorkspaceScopeId::new("x"),
+            "g",
+            L1,
+            bucket
+        ));
+        assert!(!accepts(&sid, &next, &scope, "other", L1, bucket));
+        assert!(!accepts(&sid, &next, &scope, "g", L2, bucket));
+        assert!(!accepts(
+            &sid,
+            &next,
+            &scope,
+            "g",
+            L1,
+            SessionGrantBucket::WorkspaceWriteNonDestructive
+        ));
+        next.bot_id = BotId::new("other");
+        assert!(!accepts(&sid, &next, &scope, "g", L1, bucket));
+        next.bot_id = t.turn.bot_id.clone();
+        next.backend_id = BackendId::new("codex");
+        assert!(!accepts(&sid, &next, &scope, "g", L1, bucket));
+        let mut legacy = serde_json::to_value(&t)?;
+        legacy["turn"]
+            .as_object_mut()
+            .ok_or("turn")?
+            .remove("backend_id");
+        assert!(serde_json::from_value::<LiveTicket>(legacy).is_err());
+        Ok(())
+    }
 
     #[test]
     fn legacy_live_ticket_without_guardian_deserializes_cleanly() -> TestRes {

@@ -105,6 +105,66 @@ impl BrowserSession {
         })
     }
 
+    pub fn drag(&mut self, id: FrameId, points: &[ImagePoint]) -> Result<()> {
+        if !(2..=64).contains(&points.len()) {
+            return Err(Error::InvalidInput);
+        }
+        let vertices = points
+            .iter()
+            .map(|p| p.css(self.viewport))
+            .collect::<Result<Vec<_>>>()?;
+        let (x, y) = vertices[0];
+        let mut path = vec![(x, y)];
+        // Reserve a move for each vertex, then divide spare moves by segment length.
+        let lengths: Vec<_> = vertices
+            .windows(2)
+            .map(|pair| {
+                let [(a, b), (c, d)] = [pair[0], pair[1]];
+                ((c - a) as f64).hypot((d - b) as f64)
+            })
+            .collect();
+        let total = lengths.iter().sum::<f64>();
+        if total == 0.0 {
+            return Err(Error::InvalidInput);
+        }
+        let spare = 125 - lengths.len();
+        for (pair, length) in vertices.windows(2).zip(lengths) {
+            let (a, b) = pair[0];
+            let (c, d) = pair[1];
+            let cap = 1 + (spare as f64 * length / total).floor() as i64;
+            let steps = ((length / 10.0).round() as i64).clamp(1, cap);
+            for i in 1..=steps {
+                path.push((a + (c - a) * i / steps, b + (d - b) * i / steps));
+            }
+        }
+        let obs = self.validate(id)?;
+        for &(px, py) in &path {
+            self.hit_at(&obs, px, py)?;
+        }
+        self.validate(id)?;
+        let epoch = Some(obs.epoch);
+        let method = "Input.dispatchMouseEvent";
+        self.write(
+            method,
+            json!({"type":"mouseMoved","x":x,"y":y,"buttons":0}),
+            epoch,
+        )?;
+        let send = |this: &mut Self| -> Result<()> {
+            this.write(method,json!({"type":"mousePressed","x":x,"y":y,"button":"left","buttons":1,"clickCount":1}),epoch)?;
+            for &(x, y) in &path[1..] {
+                this.write(
+                    method,
+                    json!({"type":"mouseMoved","x":x,"y":y,"button":"left","buttons":1}),
+                    epoch,
+                )?;
+            }
+            let (x, y) = path[path.len() - 1];
+            this.write(method,json!({"type":"mouseReleased","x":x,"y":y,"button":"left","buttons":0,"clickCount":1}),epoch)?;
+            Ok(())
+        };
+        send(self).or_else(|_| self.unknown())
+    }
+
     pub fn click(&mut self, id: FrameId, point: ImagePoint) -> Result<()> {
         let (x, y) = point.css(self.viewport)?;
         let obs = self.validate(id)?;

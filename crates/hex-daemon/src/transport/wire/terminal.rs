@@ -354,11 +354,73 @@ impl Log {
 
 #[derive(Default)]
 struct PendingLine {
+    published: usize,
     text: String,
     markers: Vec<(usize, Event)>,
     lost: usize,
 }
+// A partial token can be shorter than the threshold in SecretRedactor.
+// Retain the full logical line for inspection across all idle boundaries.
+fn risky_tail(text: &str) -> bool {
+    let trimmed = text.trim_end();
+    let tail = trimmed
+        .rsplit(|c: char| !c.is_ascii_alphanumeric() && !"-_.".contains(c))
+        .next()
+        .unwrap_or("");
+    !tail.is_empty()
+        && (tail.len() >= 12
+            || [
+                "sk-",
+                "AIza",
+                "github_pat_",
+                "ghp_",
+                "gho_",
+                "ghs_",
+                "ghu_",
+                "ghr_",
+                "xox",
+                "glpat-",
+                "AKIA",
+                "ASIA",
+                "eyJ",
+                "Bearer",
+                "Basic",
+                "-----BEGIN",
+            ]
+            .iter()
+            .any(|key| key.starts_with(tail) || tail.starts_with(key)))
+        || trimmed
+            .split_ascii_whitespace()
+            .rev()
+            .take(2)
+            .any(|s| s.eq_ignore_ascii_case("bearer") || s.eq_ignore_ascii_case("basic"))
+}
 impl PendingLine {
+    fn idle(
+        &mut self,
+        out: &mut Log,
+        id: &PtySessionId,
+        redact: &hex_core::SecretRedactor,
+    ) -> Result<bool> {
+        if self.text.len() <= self.published || self.lost != 0 {
+            return Ok(false);
+        }
+        let plain = crate::pty::strip_ansi_escapes(&self.text);
+        if redact.inspect(&self.text).is_err()
+            || redact.inspect(&plain).is_err()
+            || risky_tail(&plain)
+        {
+            return Ok(false);
+        }
+        for (offset, event) in self.markers.drain(..) {
+            out.text(id, &self.text[self.published..offset], 0)?;
+            self.published = offset;
+            out.osc(id, event, redact)?;
+        }
+        out.text(id, &self.text[self.published..], 0)?;
+        self.published = self.text.len();
+        Ok(true)
+    }
     fn feed(
         &mut self,
         text: &str,
@@ -387,7 +449,7 @@ impl PendingLine {
             if !visible && self.lost == 0 {
                 ready.push_str("[redacted]\n");
             }
-            let mut start = 0;
+            let mut start = std::mem::take(&mut self.published);
             for (offset, e) in self.markers.drain(..) {
                 if visible {
                     ready.push_str(&self.text[start..offset]);
@@ -427,7 +489,14 @@ fn monitor(
             } else {
                 match p.next_frame(Duration::from_millis(50)) {
                     Ok(f) => f,
-                    Err(Error::Timeout) => continue,
+                    Err(Error::Timeout) => {
+                        let mut out = log.lock().map_err(|_| Error::Stopped)?;
+                        if line.idle(&mut out, &id, &redact)? {
+                            drop(out);
+                            changes.notify();
+                        }
+                        continue;
+                    }
                     Err(_) => None,
                 }
             };
@@ -599,7 +668,9 @@ impl Kernel {
                 } else {
                     Terminal::managed(&cwd, dimensions)?
                 };
-                let title = initial_label.or_else(|| Some(terminal.shell_name().to_owned()));
+                let title = initial_label
+                    .filter(|s| s != "interactive")
+                    .or_else(|| Some(terminal.shell_name().to_owned()));
                 let pty = PtySessionSummary {
                     pty_session_id: id.clone(),
                     session_id,
@@ -1203,6 +1274,36 @@ impl Kernel {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+    #[test]
+    fn inv_v410_sec10_ansi_and_idle_boundaries() -> Result<()> {
+        let guard = hex_core::SecretRedactor::new();
+        for secret in [
+            "sk-abc\x1b[31mdefghijk",
+            "ghp_123456789abc",
+            "AKIA123456789abc",
+            "github_pat_123456789",
+            "Bearer aBcDeFgH123456789",
+        ] {
+            for split in 1..secret.len() {
+                let mut line = PendingLine::default();
+                let id = PtySessionId::new("test");
+                let mut log = Log::default();
+                let mut ready = String::new();
+                line.feed(&secret[..split], false, &mut ready, &mut log, &id, &guard)?;
+                assert!(!line.idle(&mut log, &id, &guard)?, "{secret} {split}");
+                line.feed(
+                    &format!("{}\n", &secret[split..]),
+                    false,
+                    &mut ready,
+                    &mut log,
+                    &id,
+                    &guard,
+                )?;
+                assert_eq!(ready, "[redacted]\n");
+            }
+        }
+        Ok(())
+    }
     proptest! {
         #![proptest_config(ProptestConfig {
             cases: 48,

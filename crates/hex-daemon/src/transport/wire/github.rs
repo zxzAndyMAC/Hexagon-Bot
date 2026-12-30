@@ -816,6 +816,8 @@ mod ade_p0_tests {
             remote_name: "origin".into(),
         };
         let tree = WorktreeSummary {
+            is_main: None,
+            is_current: None,
             worktree_id: wt.clone(),
             workspace_scope_id: ws.clone(),
             kind: CheckoutKind::ManagedWorktree,
@@ -984,6 +986,8 @@ mod ade_p0_tests {
         let wt = WorktreeId::new(fresh());
         let remote = scm::resolve_origin_remote(&repo_dir)?.ok_or("missing remote")?;
         let tree = WorktreeSummary {
+            is_main: None,
+            is_current: None,
             worktree_id: wt.clone(),
             workspace_scope_id: ws.clone(),
             kind: CheckoutKind::ManagedWorktree,

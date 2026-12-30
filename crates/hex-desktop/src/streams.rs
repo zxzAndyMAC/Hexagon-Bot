@@ -34,7 +34,7 @@ type Emit = Arc<dyn Fn(&ServerFrame) -> Result<()> + Send + Sync>;
 pub type Receipt = tokio::sync::mpsc::Receiver<bool>;
 type Submit = Arc<dyn Fn(&ServerFrame) -> Result<Option<Receipt>> + Send + Sync>;
 
-pub(crate) const MAX_STREAMS: usize = 12;
+pub(crate) const MAX_STREAMS: usize = 20;
 
 pub struct Streams {
     registry: Arc<Mutex<Registry>>,
@@ -249,10 +249,13 @@ impl Streams {
             }
             let (cancel, rx) = oneshot::channel();
             let (progress, phase) = watch::channel(Phase::Live);
+            let permit = peer.links.reserve_socket()?;
             let stream = Subscription {
                 id: id.clone(),
                 topic: topic.clone(),
                 cursor: since,
+                backend: None,
+                done: false,
                 document: document.clone(),
                 emit,
             };
@@ -269,7 +272,9 @@ impl Streams {
                         _ = document.changed() => (),
                     }
                 };
-                let mut end = stream.run(&bound, cancel, &progress, &sockets).await;
+                let mut end = stream
+                    .run(&bound, cancel, &progress, &sockets, permit)
+                    .await;
                 // Remove only this task, after its synchronous terminal emit.
                 // The notification and registry update share one lock so a
                 // woken waiter cannot reuse an ID before retirement.
@@ -431,6 +436,8 @@ struct Subscription {
     id: SubscriptionId,
     topic: StreamTopic,
     cursor: Option<SafeU64>,
+    backend: Option<hex_protocol::BackendId>,
+    done: bool,
     document: watch::Receiver<u64>,
     emit: Submit,
 }
@@ -473,6 +480,7 @@ impl Subscription {
         cancel: impl Future<Output = ()>,
         progress: &watch::Sender<Phase>,
         sockets: &Semaphore,
+        mut permit: tokio::sync::OwnedSemaphorePermit,
     ) -> Phase {
         tokio::pin!(cancel);
         let Ok(_slot) = (tokio::select! {
@@ -482,25 +490,40 @@ impl Subscription {
         }) else {
             return Phase::Done;
         };
-        let terminal = tokio::select! {
-            biased;
-            _ = &mut cancel => return Phase::Done,
-            _ = peer.ended() => Err(unavailable()),
-            result = self.open(peer) => match self.transport(peer, result) {
-                Ok(mut io) => tokio::select! {
-                    biased;
-                    _ = &mut cancel => {
-                        let frame = ClientFrame::Unsubscribe{subscription_id:self.id.clone()};
-                        if let Ok(result) = timeout(Duration::from_millis(150),peer.send_stream(&io,&frame)).await {
-                            let _ = self.transport(peer, result);
+        let terminal = loop {
+            let result = tokio::select! {
+                biased;
+                _ = &mut cancel => return Phase::Done,
+                _ = peer.ended() => Err(unavailable()),
+                result = self.open(peer) => match self.transport(peer, result) {
+                    Ok(mut io) => tokio::select! {
+                        biased;
+                        _ = &mut cancel => {
+                            let frame = ClientFrame::Unsubscribe{subscription_id:self.id.clone()};
+                            if let Ok(result) = timeout(Duration::from_millis(150),peer.send_stream(&io,&frame)).await {
+                                let _ = self.transport(peer, result);
+                            }
+                            return Phase::Done;
                         }
-                        return Phase::Done;
-                    }
-                    _ = peer.ended() => Err(unavailable()),
-                    response = self.pump(&mut io,peer) => response,
-                },
-                Err(e) => Err(e),
+                        _ = peer.ended() => Err(unavailable()),
+                        response = self.pump(&mut io,peer) => response,
+                    },
+                    Err(e) => Err(e),
+                }
+            };
+            // The descriptor has closed. Lock/sleep can now borrow its permit.
+            drop(permit);
+            match result {
+                Ok(None) => {}
+                Ok(Some(frame)) => break Ok(frame),
+                Err(e) => break Err(e),
             }
+            permit = tokio::select! {
+                biased;
+                _=&mut cancel=>return Phase::Done,
+                _=peer.ended()=>break Err(unavailable()),
+                result=peer.links.wait_socket()=>match result {Ok(p)=>p,Err(e)=>break Err(e)},
+            };
         };
         if self.document.has_changed().unwrap_or(true) {
             return Phase::Done;
@@ -538,14 +561,17 @@ impl Subscription {
         }
     }
 
-    async fn pump(&mut self, io: &mut UnixStream, peer: &Peer) -> Result<ServerFrame> {
-        let mut backend = None;
-        let mut done = false;
+    async fn pump(&mut self, io: &mut UnixStream, peer: &Peer) -> Result<Option<ServerFrame>> {
         let mut modal_depth = crate::native::modal_depth();
         loop {
             // A buffered old tail can run before select! polls cancellation
             // again. It must not revoke the shared peer on EOF or wrong epoch.
-            let frame = wire::receive(io).await;
+            // Only yield between acknowledged events. Reopen from the last delivered cursor.
+            let frame = tokio::select! {
+                biased;
+                _=peer.links.yield_stream.notified()=>return Ok(None),
+                result=wire::receive(io)=>result,
+            };
             let frame = self.transport(peer, frame)?;
             match &frame {
                 ServerFrame::StreamEvent {
@@ -581,16 +607,19 @@ impl Subscription {
                         return Err(invalid());
                     }
                     if let StreamPayload::BackendUpdateProgress { event } = payload {
-                        if done
-                            || backend.as_ref().is_some_and(|b| b != &event.backend_id)
+                        if self.done
+                            || self
+                                .backend
+                                .as_ref()
+                                .is_some_and(|b| b != &event.backend_id)
                             || peer
                                 .plan(&event.plan_id)
                                 .is_some_and(|p| p.backend_id != event.backend_id)
                         {
                             return Err(invalid());
                         }
-                        backend = Some(event.backend_id.clone());
-                        done = event.done;
+                        self.backend = Some(event.backend_id.clone());
+                        self.done = event.done;
                     }
                     // One outstanding evaluation per paced stream. Await off
                     // AppKit, inside the cancellation and generation barriers.
@@ -608,7 +637,7 @@ impl Subscription {
                 }
                 ServerFrame::ResyncRequired {
                     subscription_id, ..
-                } if subscription_id == &self.id => return Ok(frame),
+                } if subscription_id == &self.id => return Ok(Some(frame)),
                 ServerFrame::Error {
                     request_id: None,
                     subscription_id: Some(id),
@@ -1005,6 +1034,8 @@ mod tests {
                         draft_id: "requested".into(),
                     },
                     cursor: None,
+                    backend: None,
+                    done: false,
                     emit: Arc::new(move |f| {
                         tx.try_send(f.clone())
                             .map(|()| None)

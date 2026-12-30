@@ -51,7 +51,7 @@ async fn full_registry_reopens_immediately_then_drains_without_another_invoke() 
     let m = mock()?;
     let d = desktop(&m);
     let mut old = Vec::new();
-    for n in 0..12 {
+    for n in 0..crate::streams::MAX_STREAMS {
         let topic = match n % 3 {
             0 => browser(),
             1 => pty(),
@@ -68,7 +68,7 @@ async fn full_registry_reopens_immediately_then_drains_without_another_invoke() 
     d.navigate();
     // The first admission must not wait for any task to reap the old map.
     let mut new = Vec::new();
-    for n in 0..12 {
+    for n in 0..crate::streams::MAX_STREAMS {
         let topic = if n % 2 == 0 { browser() } else { pty() };
         let id = format!("new-{n}");
         let mut pipe = Pipe::open(&m, &d, topic.clone(), &id, None).await?;

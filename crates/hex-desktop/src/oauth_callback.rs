@@ -11,7 +11,10 @@ use hex_protocol::{
 use std::{
     collections::HashMap,
     fmt,
-    sync::{Mutex, OnceLock, atomic::{AtomicU64, Ordering}},
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use tauri::{Manager, WebviewWindow};
@@ -72,7 +75,13 @@ impl fmt::Debug for OAuthCallbackPayload {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OAuthCallbackError {
-    InvalidRequest, StateMismatch, IssuerMismatch, UpstreamError(String), Timeout, Cancelled, TooLarge,
+    InvalidRequest,
+    StateMismatch,
+    IssuerMismatch,
+    UpstreamError(String),
+    Timeout,
+    Cancelled,
+    TooLarge,
 }
 
 /// Bounded active OAuth listener table (`<= 4` global cap; same `server_id` cancels & replaces).
@@ -83,7 +92,9 @@ pub struct OAuthListenerRegistry {
 }
 
 impl OAuthListenerRegistry {
-    fn lock_active(&self) -> std::sync::MutexGuard<'_, HashMap<McpServerId, (u64, watch::Sender<bool>)>> {
+    fn lock_active(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<McpServerId, (u64, watch::Sender<bool>)>> {
         self.active.lock().unwrap_or_else(|p| p.into_inner())
     }
 
@@ -130,7 +141,11 @@ async fn wait_true(rx: &mut watch::Receiver<bool>) {
 }
 
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b.iter()).fold(0u8, |acc, (&x, &y)| acc | (x ^ y)) == 0
+    a.len() == b.len()
+        && a.iter()
+            .zip(b.iter())
+            .fold(0u8, |acc, (&x, &y)| acc | (x ^ y))
+            == 0
 }
 
 const fn hex_nibble(b: u8) -> Option<u8> {
@@ -146,28 +161,44 @@ fn percent_decode(input: &str) -> Option<String> {
     let (bytes, mut out, mut i) = (input.as_bytes(), Vec::with_capacity(input.len()), 0);
     while i < bytes.len() {
         match bytes[i] {
-            b'+' => { out.push(b' '); i += 1; }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
             b'%' if i + 2 < bytes.len() => {
                 out.push((hex_nibble(bytes[i + 1])? << 4) | hex_nibble(bytes[i + 2])?);
                 i += 3;
             }
             b'%' => return None,
-            b => { out.push(b); i += 1; }
+            b => {
+                out.push(b);
+                i += 1;
+            }
         }
-        if out.len() > MAX_OAUTH_PARAM_BYTES { return None; }
+        if out.len() > MAX_OAUTH_PARAM_BYTES {
+            return None;
+        }
     }
     String::from_utf8(out).ok()
 }
 
 fn safe_oauth_param(s: &str) -> bool {
-    !s.is_empty() && s.len() <= MAX_OAUTH_PARAM_BYTES && s.bytes().all(|b| (0x21..=0x7E).contains(&b))
+    !s.is_empty()
+        && s.len() <= MAX_OAUTH_PARAM_BYTES
+        && s.bytes().all(|b| (0x21..=0x7E).contains(&b))
 }
 
 fn parse_request_line(raw: &[u8]) -> Option<(&str, &str)> {
-    let line = std::str::from_utf8(raw).ok()?.lines().next()?.trim_end_matches('\r');
+    let line = std::str::from_utf8(raw)
+        .ok()?
+        .lines()
+        .next()?
+        .trim_end_matches('\r');
     let mut parts = line.split_whitespace();
     match (parts.next(), parts.next(), parts.next(), parts.next()) {
-        (Some(method), Some(target), Some(ver), None) if ver.starts_with("HTTP/1.") => Some((method, target)),
+        (Some(method), Some(target), Some(ver), None) if ver.starts_with("HTTP/1.") => {
+            Some((method, target))
+        }
         _ => None,
     }
 }
@@ -183,16 +214,22 @@ pub fn parse_callback_request(
     let Some(("GET", target)) = parse_request_line(raw) else {
         return Err(OAuthCallbackError::InvalidRequest);
     };
-    let (path, query) = target.split_once('?').ok_or(OAuthCallbackError::InvalidRequest)?;
+    let (path, query) = target
+        .split_once('?')
+        .ok_or(OAuthCallbackError::InvalidRequest)?;
     if path != CALLBACK_PATH {
         return Err(OAuthCallbackError::InvalidRequest);
     }
     let (mut code, mut state, mut issuer, mut err_code) = (None, None, None, None);
     for pair in query.split('&').filter(|p| !p.is_empty()) {
-        let (k, v) = pair.split_once('=').ok_or(OAuthCallbackError::InvalidRequest)?;
+        let (k, v) = pair
+            .split_once('=')
+            .ok_or(OAuthCallbackError::InvalidRequest)?;
         let decoded = percent_decode(v).ok_or(OAuthCallbackError::InvalidRequest)?;
         match k {
-            "code" if code.is_none() && safe_oauth_param(&decoded) => code = Some(Zeroizing::new(decoded)),
+            "code" if code.is_none() && safe_oauth_param(&decoded) => {
+                code = Some(Zeroizing::new(decoded))
+            }
             "state" if state.is_none() && safe_oauth_param(&decoded) => state = Some(decoded),
             "iss" if issuer.is_none() && safe_oauth_param(&decoded) => issuer = Some(decoded),
             "error" if err_code.is_none() && safe_oauth_param(&decoded) => err_code = Some(decoded),
@@ -201,17 +238,23 @@ pub fn parse_callback_request(
         }
     }
     let supplied_state = state.ok_or(OAuthCallbackError::StateMismatch)?;
-    if !safe_oauth_param(expected_state) || !ct_eq(supplied_state.as_bytes(), expected_state.as_bytes()) {
+    if !safe_oauth_param(expected_state)
+        || !ct_eq(supplied_state.as_bytes(), expected_state.as_bytes())
+    {
         return Err(OAuthCallbackError::StateMismatch);
     }
     if let Some(expected_iss) = expected_issuer {
-        let supplied_iss = issuer.as_deref().ok_or(OAuthCallbackError::IssuerMismatch)?;
+        let supplied_iss = issuer
+            .as_deref()
+            .ok_or(OAuthCallbackError::IssuerMismatch)?;
         if !ct_eq(supplied_iss.as_bytes(), expected_iss.as_bytes()) {
             return Err(OAuthCallbackError::IssuerMismatch);
         }
     }
     if let Some(err) = err_code {
-        return Err(OAuthCallbackError::UpstreamError(err.chars().take(64).collect()));
+        return Err(OAuthCallbackError::UpstreamError(
+            err.chars().take(64).collect(),
+        ));
     }
     Ok(OAuthCallbackPayload {
         code: code.ok_or(OAuthCallbackError::InvalidRequest)?,
@@ -227,38 +270,61 @@ pub struct OAuthCallbackListener {
 
 impl OAuthCallbackListener {
     pub async fn bind() -> Result<Self> {
-        let listener = TcpListener::bind("127.0.0.1:0").await.map_err(|_| unavailable())?;
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|_| unavailable())?;
         let port = listener.local_addr().map_err(|_| unavailable())?.port();
         Ok(Self { listener, port })
     }
 
     #[cfg(test)]
     #[must_use]
-    pub fn port(&self) -> u16 { self.port }
+    pub fn port(&self) -> u16 {
+        self.port
+    }
 
     #[must_use]
-    pub fn redirect_uri(&self) -> String { format!("http://127.0.0.1:{}{}", self.port, CALLBACK_PATH) }
+    pub fn redirect_uri(&self) -> String {
+        format!("http://127.0.0.1:{}{}", self.port, CALLBACK_PATH)
+    }
 
     #[cfg(test)]
     pub async fn wait_once(
-        self, expected_state: String, expected_issuer: Option<String>,
-        timeout_dur: Duration, cancel: watch::Receiver<bool>,
+        self,
+        expected_state: String,
+        expected_issuer: Option<String>,
+        timeout_dur: Duration,
+        cancel: watch::Receiver<bool>,
     ) -> std::result::Result<OAuthCallbackPayload, OAuthCallbackError> {
         let (_tx, never_close) = watch::channel(false);
         self.wait_once_with_shutdown(
-            expected_state, expected_issuer, timeout_dur, OAUTH_CONN_READ_TIMEOUT, cancel, never_close,
-        ).await
+            expected_state,
+            expected_issuer,
+            timeout_dur,
+            OAUTH_CONN_READ_TIMEOUT,
+            cancel,
+            never_close,
+        )
+        .await
     }
 
     pub async fn wait_once_with_shutdown(
-        self, expected_state: String, expected_issuer: Option<String>,
-        timeout_dur: Duration, conn_read_timeout: Duration,
-        mut cancel: watch::Receiver<bool>, mut closing: watch::Receiver<bool>,
+        self,
+        expected_state: String,
+        expected_issuer: Option<String>,
+        timeout_dur: Duration,
+        conn_read_timeout: Duration,
+        mut cancel: watch::Receiver<bool>,
+        mut closing: watch::Receiver<bool>,
     ) -> std::result::Result<OAuthCallbackPayload, OAuthCallbackError> {
         let (deadline, mut attempts) = (Instant::now() + timeout_dur, 0usize);
         loop {
-            if *cancel.borrow() || *closing.borrow() { return Err(OAuthCallbackError::Cancelled); }
-            if attempts >= MAX_CALLBACK_ATTEMPTS { return Err(OAuthCallbackError::InvalidRequest); }
+            if *cancel.borrow() || *closing.borrow() {
+                return Err(OAuthCallbackError::Cancelled);
+            }
+            if attempts >= MAX_CALLBACK_ATTEMPTS {
+                return Err(OAuthCallbackError::InvalidRequest);
+            }
             let (mut stream, _) = tokio::select! {
                 biased;
                 () = wait_true(&mut cancel) => return Err(OAuthCallbackError::Cancelled),
@@ -300,7 +366,9 @@ impl OAuthCallbackListener {
                 }
             }
             let res = parse_callback_request(slice, &expected_state, expected_issuer.as_deref());
-            let _ = stream.write_all(if res.is_ok() { HTML_OK } else { HTML_BAD }.as_bytes()).await;
+            let _ = stream
+                .write_all(if res.is_ok() { HTML_OK } else { HTML_BAD }.as_bytes())
+                .await;
             let _ = stream.shutdown().await;
             return res;
         }
@@ -310,21 +378,35 @@ impl OAuthCallbackListener {
 #[derive(serde::Serialize)]
 enum PrivateOAuthRequest<'a> {
     CompleteMcpOAuthCallback {
-        server_id: &'a McpServerId, state: &'a str, code: &'a str,
-        issuer: Option<&'a str>, redirect_uri: &'a str,
+        server_id: &'a McpServerId,
+        state: &'a str,
+        code: &'a str,
+        issuer: Option<&'a str>,
+        redirect_uri: &'a str,
     },
 }
 
 #[derive(serde::Deserialize)]
-enum PrivateOAuthReply { Ok, Unsupported, Rejected }
+enum PrivateOAuthReply {
+    Ok,
+    Unsupported,
+    Rejected,
+}
 
 pub async fn forward_callback_to_daemon(
-    peer: &Peer, server_id: &McpServerId, redirect_uri: &str, payload: OAuthCallbackPayload,
+    peer: &Peer,
+    server_id: &McpServerId,
+    redirect_uri: &str,
+    payload: OAuthCallbackPayload,
 ) -> Result<()> {
+    let _socket = peer.links.reserve_socket()?;
     let mut io = peer.connect().await?;
     let frame = PrivateOAuthRequest::CompleteMcpOAuthCallback {
-        server_id, state: &payload.state, code: payload.code.as_str(),
-        issuer: payload.issuer.as_deref(), redirect_uri,
+        server_id,
+        state: &payload.state,
+        code: payload.code.as_str(),
+        issuer: payload.issuer.as_deref(),
+        redirect_uri,
     };
     let mut encoded = Zeroizing::new(crate::wire::encode(&frame)?);
     let send_res = peer.send_bytes(&io, &encoded).await;
@@ -332,20 +414,25 @@ pub async fn forward_callback_to_daemon(
     drop(payload);
     send_res?;
     let raw = tokio::time::timeout(crate::wire::LIMIT, crate::wire::read(&mut io))
-        .await.map_err(|_| unavailable())??;
+        .await
+        .map_err(|_| unavailable())??;
     match serde_json::from_slice::<PrivateOAuthReply>(&raw).map_err(|_| invalid())? {
         PrivateOAuthReply::Ok => Ok(()),
         PrivateOAuthReply::Unsupported => Err(ProtocolError::new(
-            ErrorCode::Unsupported, "MCP OAuth callback completion is not enabled in Stage 1",
+            ErrorCode::Unsupported,
+            "MCP OAuth callback completion is not enabled in Stage 1",
         )),
         PrivateOAuthReply::Rejected => Err(denied()),
     }
 }
 
 pub(crate) async fn start_mcp_oauth(
-    view: WebviewWindow, page: u64, args: OAuthStartArgs,
+    view: WebviewWindow,
+    page: u64,
+    args: OAuthStartArgs,
 ) -> Result<OAuthStartOutcome> {
-    if !crate::v3::id(args.server_id.as_str()) || args.server_id.as_str().len() > 128
+    if !crate::v3::id(args.server_id.as_str())
+        || args.server_id.as_str().len() > 128
         || args.extra_scopes.len() > hex_protocol::MAX_OAUTH_SCOPES
         || args.extra_scopes.iter().any(|s| !safe_oauth_param(s))
     {
@@ -369,7 +456,10 @@ pub(crate) async fn start_mcp_oauth(
         },
     };
     let start = match crate::bridge::Lane::Command.call(&peer, &frame).await? {
-        ServerFrame::CommandAck { result: CommandResponse::McpOAuthStarted { result }, .. } => result,
+        ServerFrame::CommandAck {
+            result: CommandResponse::McpOAuthStarted { result },
+            ..
+        } => result,
         ServerFrame::Error { error, .. } => return Err(error),
         _ => return Err(invalid()),
     };
@@ -379,14 +469,25 @@ pub(crate) async fn start_mcp_oauth(
     let url = crate::invoke::validate_external_https_url(&start.authorize_url)?;
     let closing_rx = state.host.closing_receiver();
     let (peer_bg, sid_bg, state_bg, iss_bg, redir_bg) = (
-        peer.clone(), start.server_id.clone(), start.state.clone(),
-        start.expected_issuer.clone(), redirect_uri.clone(),
+        peer.clone(),
+        start.server_id.clone(),
+        start.state.clone(),
+        start.expected_issuer.clone(),
+        redirect_uri.clone(),
     );
     drop(tokio::spawn(async move {
         let _guard = guard;
-        if let Ok(payload) = listener.wait_once_with_shutdown(
-            state_bg, iss_bg, OAUTH_CALLBACK_TIMEOUT, OAUTH_CONN_READ_TIMEOUT, cancel_rx, closing_rx,
-        ).await {
+        if let Ok(payload) = listener
+            .wait_once_with_shutdown(
+                state_bg,
+                iss_bg,
+                OAUTH_CALLBACK_TIMEOUT,
+                OAUTH_CONN_READ_TIMEOUT,
+                cancel_rx,
+                closing_rx,
+            )
+            .await
+        {
             let _ = forward_callback_to_daemon(&peer_bg, &sid_bg, &redir_bg, payload).await;
         }
     }));
@@ -394,15 +495,21 @@ pub(crate) async fn start_mcp_oauth(
     {
         let target = url.to_string();
         let _ = crate::files::blocking(move || {
-            let _ = std::process::Command::new("/usr/bin/open").args(["--", &target])
-                .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null()).status();
-        }).await;
+            let _ = std::process::Command::new("/usr/bin/open")
+                .args(["--", &target])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        })
+        .await;
     }
     #[cfg(not(target_os = "macos"))]
     let _ = url;
     Ok(OAuthStartOutcome {
-        server_id: start.server_id, authorize_url: start.authorize_url,
-        redirect_uri, expires_at_ms: start.expires_at_ms,
+        server_id: start.server_id,
+        authorize_url: start.authorize_url,
+        redirect_uri,
+        expires_at_ms: start.expires_at_ms,
     })
 }

@@ -1195,6 +1195,8 @@ async fn ade_p0_create_pr_rejects_inactive_headless_or_same_branch_worktree() ->
         let intent = approval::intent("hex_native_command", &body)
             .map_err(|e| format!("intent failed for {label}: {e:?}"))?;
         let summary = WorktreeSummary {
+            is_main: None,
+            is_current: None,
             worktree_id: worktree_id.clone(),
             workspace_scope_id: scope.clone(),
             kind: CheckoutKind::ManagedWorktree,
