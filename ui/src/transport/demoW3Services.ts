@@ -28,7 +28,7 @@ import type {
   TurnDiffSnapshot,
 } from '@hexagon/protocol-ts'
 import { ProtocolErrorException } from './client'
-import { makeDemoModelDescriptors, makeDemoTurnDiff } from './demoW3Seed'
+import { DEMO_GITHUB_AVATAR_HASH, makeDemoModelDescriptors, makeDemoTurnDiff } from './demoW3Seed'
 import {
   demoListWorkspaceFiles,
   demoReadWorkspaceFile,
@@ -157,6 +157,15 @@ export function handleDemoW3ServiceQuery(ctx: DemoW3ServicesContext, req: QueryR
 
     case 'list_connectors':
       return { op: 'connector_list', connectors: ctx.connectors.map((c) => ({ ...c, scopes: [...c.scopes] })) }
+
+    case 'read_avatar':
+      if (
+        req.avatar_hash === DEMO_GITHUB_AVATAR_HASH &&
+        !ctx.connectors.some((c) => c.avatar_hash === req.avatar_hash)
+      ) {
+        fail('not_found', `Avatar ${req.avatar_hash} not found`)
+      }
+      return null
 
     case 'list_look_around_suggestions':
       return {
@@ -451,13 +460,15 @@ export function handleDemoW3ServiceCommand(
     case 'complete_connector_auth': {
       const plan = ctx.connectorPlans.get(req.challenge_id)
       let conn = ctx.connectors.find((c) => c.id === req.connector_id)
+      const isGithub = (conn?.kind ?? plan?.kind) === 'github'
       if (!conn) {
         conn = {
           id: req.connector_id,
           kind: plan?.kind ?? 'custom_mcp',
           display_name: plan?.kind ?? 'Connector',
           status: 'connected',
-          account_display: '@demo-user',
+          account_display: isGithub ? '@hexagon-dev' : '@demo-user',
+          avatar_hash: isGithub ? DEMO_GITHUB_AVATAR_HASH : null,
           scopes: plan?.requested_scopes ?? [],
           brand_key: plan?.kind ?? 'mcp',
           rev: 1,
@@ -465,7 +476,8 @@ export function handleDemoW3ServiceCommand(
         ctx.connectors.push(conn)
       } else {
         conn.status = 'connected'
-        conn.account_display = conn.account_display ?? '@demo-user'
+        conn.account_display = conn.account_display ?? (isGithub ? '@hexagon-dev' : '@demo-user')
+        conn.avatar_hash = isGithub ? DEMO_GITHUB_AVATAR_HASH : null
         conn.rev += 1
       }
       ctx.connectorPlans.delete(req.challenge_id)
@@ -477,6 +489,7 @@ export function handleDemoW3ServiceCommand(
       if (conn) {
         conn.status = 'disconnected'
         conn.account_display = null
+        conn.avatar_hash = null
         conn.rev += 1
       }
       return { op: 'connector_disconnected', connector_id: req.connector_id }

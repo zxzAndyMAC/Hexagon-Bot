@@ -1142,6 +1142,7 @@ export type ConnectorView = {
 	display_name: string,
 	status: ConnectorStatus,
 	account_display?: string | null,
+	avatar_hash?: Sha256Hex | null,
 	scopes: string[],
 	brand_key: string,
 	rev: SafeU64,

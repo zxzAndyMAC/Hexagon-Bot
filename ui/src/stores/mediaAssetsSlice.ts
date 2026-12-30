@@ -369,7 +369,8 @@ export function createMediaAssetsSlice<T extends W3Slice & W3SliceHost>(
             const after = get()
             const stillReferenced =
               after.bots.some((b) => b.avatar?.hash === prevHash) ||
-              after.groups.some((g) => g.avatar?.hash === prevHash)
+              after.groups.some((g) => g.avatar?.hash === prevHash) ||
+              after.connectors.some((c) => c.avatar_hash === prevHash)
             if (!stillReferenced) {
               get().revokeCachedAvatarUrl(prevHash)
             }
@@ -410,7 +411,8 @@ export function createMediaAssetsSlice<T extends W3Slice & W3SliceHost>(
             const after = get()
             const stillReferenced =
               after.bots.some((b) => b.avatar?.hash === prevHash) ||
-              after.groups.some((g) => g.avatar?.hash === prevHash)
+              after.groups.some((g) => g.avatar?.hash === prevHash) ||
+              after.connectors.some((c) => c.avatar_hash === prevHash)
             if (!stillReferenced) {
               get().revokeCachedAvatarUrl(prevHash)
             }
@@ -455,7 +457,8 @@ export function createMediaAssetsSlice<T extends W3Slice & W3SliceHost>(
             const after = get()
             const stillReferenced =
               after.bots.some((b) => b.avatar?.hash === prevHash) ||
-              after.groups.some((g) => g.avatar?.hash === prevHash)
+              after.groups.some((g) => g.avatar?.hash === prevHash) ||
+              after.connectors.some((c) => c.avatar_hash === prevHash)
             if (!stillReferenced) {
               get().revokeCachedAvatarUrl(prevHash)
             }

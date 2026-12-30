@@ -12,6 +12,7 @@ import { StyledSelect } from '@/components/ui/native-select'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Dot } from '@/components/ui/dot'
+import { GitHubAvatar } from '@/components/ui/GitHubAvatar'
 import { toastError, toastOk } from '@/toast'
 
 export function BotCapabilitiesTab({
@@ -280,12 +281,31 @@ export function BotCapabilitiesTab({
             <span className="text-[12px] text-ink-3">{t('connectors.empty')}</span>
           ) : (
             <>
-              {connectors.map((c) => (
-                <Badge key={c.id} variant="neutral">
-                  <Dot tone={c.status === 'connected' ? 'on' : 'off'} />
-                  <span>{c.display_name}</span>
-                </Badge>
-              ))}
+              {connectors.map((c) => {
+                const isConnectedGitHub = c.kind === 'github' && c.status === 'connected'
+                return (
+                  <Badge
+                    key={c.id}
+                    variant="neutral"
+                    data-bot-connector-badge={c.kind}
+                    className={isConnectedGitHub ? 'pl-0.5' : undefined}
+                    title={isConnectedGitHub ? (c.account_display ?? c.display_name) : undefined}
+                  >
+                    {isConnectedGitHub ? (
+                      <GitHubAvatar
+                        size={20}
+                        avatarHash={c.avatar_hash}
+                        handle={c.account_display}
+                        title={c.account_display ?? c.display_name}
+                      />
+                    ) : (
+                      <Dot tone={c.status === 'connected' ? 'on' : 'off'} />
+                    )}
+                    <span>{c.display_name}</span>
+                    {isConnectedGitHub && <Dot tone="on" />}
+                  </Badge>
+                )
+              })}
               {mcpServers.map((m) => (
                 <Badge key={m.server_id} variant="neutral">
                   <Dot tone={m.enabled ? 'on' : 'off'} />

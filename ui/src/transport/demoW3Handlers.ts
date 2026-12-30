@@ -35,6 +35,7 @@ import {
   type UpgradeStatusSnapshot,
 } from '@hexagon/protocol-ts'
 import {
+  DEMO_GITHUB_AVATAR_HASH,
   applyDemoDispatchReadiness,
   applyDemoPromptCacheDefaults,
   applyDemoSteerCapabilityDefaults,
@@ -166,6 +167,7 @@ export class DemoW3Controller {
     })
     const seedPreviewHash = demoSha256Hex('demo-preview-png')
     this.previewBlobs.set(seedPreviewHash, { mimeType: 'image/png', bytes: host.demoPngBytes })
+    this.avatarBlobs.set(DEMO_GITHUB_AVATAR_HASH, { mimeType: 'image/png', bytes: host.demoPngBytes })
   }
 
   setBackendSteerCapability(backendId: BackendId, capability: SteerCapability): void {

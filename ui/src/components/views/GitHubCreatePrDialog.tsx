@@ -16,6 +16,7 @@ import { isComposingEvent } from '@/keymap'
 import { Icon } from '@/components/Icon'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
+import { GitHubAvatar } from '@/components/ui/GitHubAvatar'
 import { Input } from '@/components/ui/input'
 import { StyledSelect } from '@/components/ui/native-select'
 import { Switch } from '@/components/ui/switch'
@@ -72,6 +73,7 @@ export function GitHubCreatePrDialog({
 }: GitHubCreatePrDialogProps) {
   const { t } = useTranslation()
   const clientMode = useAppStore((s) => s.client.mode)
+  const connectors = useAppStore((s) => s.connectors)
   const createGitHubPullRequest = useAppStore((s) => s.createGitHubPullRequest)
 
   const [prWorktreeId, setPrWorktreeId] = useState('')
@@ -119,6 +121,7 @@ export function GitHubCreatePrDialog({
   }
 
   const repoSlug = resolvedRemote ? `${resolvedRemote.owner}/${resolvedRemote.repo}` : null
+  const connectedGitHub = connectors.find((c) => c.kind === 'github' && c.status === 'connected') ?? null
   const preferredPrWorktree =
     activeWorktrees.find((w) => w.branch_name !== prBaseBranch.trim()) ?? activeWorktrees[0]
   const effectivePrWorktreeId =
@@ -206,8 +209,26 @@ export function GitHubCreatePrDialog({
           </DialogIcon>
           <div className="min-w-0 flex-1">
             <DialogTitle>{t('git.createPrDialogTitle')}</DialogTitle>
-            <DialogDescription>
-              {repoSlug ? t('git.createPrDialogDesc', { repo: repoSlug }) : t('git.noRemoteTitle')}
+            <DialogDescription className="flex flex-wrap items-center gap-1.5">
+              <span>
+                {repoSlug ? t('git.createPrDialogDesc', { repo: repoSlug }) : t('git.noRemoteTitle')}
+              </span>
+              {connectedGitHub && (
+                <span
+                  data-github-create-pr-account
+                  className="inline-flex min-w-0 items-center gap-1 text-[11.5px] text-ink-2"
+                >
+                  <GitHubAvatar
+                    size={20}
+                    avatarHash={connectedGitHub.avatar_hash}
+                    handle={connectedGitHub.account_display}
+                    title={connectedGitHub.account_display ?? connectedGitHub.display_name}
+                  />
+                  {connectedGitHub.account_display && (
+                    <span className="truncate font-mono text-[11px]">{connectedGitHub.account_display}</span>
+                  )}
+                </span>
+              )}
             </DialogDescription>
           </div>
         </DialogHeader>
