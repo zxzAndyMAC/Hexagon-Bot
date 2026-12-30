@@ -144,6 +144,13 @@ export function RichToolReceiptCard({
     isApprovedThenFailed &&
     (receipt.tool_name === 'native_command' || payload?.tool_name === 'native_command')
 
+  const isCommandReceipt =
+    receipt.tool_name === 'native_command' || receipt.tool_name === 'run_shell'
+  const cleanedAffectedTarget = receipt.affected_target
+    ? cleanAffectedTargetSummary(receipt.affected_target) || receipt.affected_target
+    : ''
+  const commandDisplayTarget = cleanedAffectedTarget.replace(/^\$\s+/, '')
+
   const headerIcon =
     payload?.kind === 'explore'
       ? 'search'
@@ -248,22 +255,30 @@ export function RichToolReceiptCard({
             />
           ) : (
             <>
-              {receipt.affected_target && (
-                <div className="mb-1 flex items-center gap-1.5 font-mono text-[11.5px]">
-                  <FileTypeIcon name={cleanAffectedTargetSummary(receipt.affected_target) || receipt.affected_target} kind="file" size={13} />
-                  {onOpenFile ? (
-                    <button
-                      type="button"
-                      onClick={() => onOpenFile(cleanAffectedTargetSummary(receipt.affected_target!) || receipt.affected_target!)}
-                      className="hx-focus cursor-pointer text-left underline decoration-line hover:text-ink"
-                    >
-                      {cleanAffectedTargetSummary(receipt.affected_target) || receipt.affected_target}
-                    </button>
-                  ) : (
-                    <span>{cleanAffectedTargetSummary(receipt.affected_target) || receipt.affected_target}</span>
-                  )}
-                </div>
-              )}
+              {receipt.affected_target &&
+                (isCommandReceipt ? (
+                  <code
+                    data-tool-command-target
+                    className="mb-1.5 block break-all rounded-[var(--r-xs)] bg-page px-2 py-1 font-mono text-[11.5px] text-ink"
+                  >
+                    $ {commandDisplayTarget}
+                  </code>
+                ) : (
+                  <div className="mb-1 flex items-center gap-1.5 font-mono text-[11.5px]">
+                    <FileTypeIcon name={cleanedAffectedTarget} kind="file" size={13} />
+                    {onOpenFile ? (
+                      <button
+                        type="button"
+                        onClick={() => onOpenFile(cleanedAffectedTarget)}
+                        className="hx-focus cursor-pointer text-left underline decoration-line hover:text-ink"
+                      >
+                        {cleanedAffectedTarget}
+                      </button>
+                    ) : (
+                      <span>{cleanedAffectedTarget}</span>
+                    )}
+                  </div>
+                ))}
               <div className="text-[12px] leading-relaxed text-ink-2">
                 {systemRejection
                   ? systemRejection.reason

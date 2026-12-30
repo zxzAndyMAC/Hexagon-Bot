@@ -1539,7 +1539,9 @@
     "searchTruncated": "Truncated",
     "aiStreamingBusyBanner": "AI is actively streaming in this workspace. Wait for it to pause or finish before creating, renaming, or saving files.",
     "aiStreamingBusyActionHint": "Paused while AI is streaming output in this workspace",
-    "aiStreamingBusySaveHint": "Cannot save while AI is actively streaming in this workspace. Your unsaved edits are kept in the editor."
+    "aiStreamingBusySaveHint": "Cannot save while AI is actively streaming in this workspace. Your unsaved edits are kept in the editor.",
+    "aiSiblingBusyWhileApprovalBanner": "This chat is waiting for your approval, while another session or specialist is still running in this workspace. Creating, renaming, deleting, and saving files will unlock once it pauses or finishes.",
+    "aiSiblingBusyWhileApprovalBannerNamed": "This chat is waiting for your approval, while another session ({{sessions}}) is still running in this workspace. Creating, renaming, deleting, and saving files will unlock once it pauses or finishes."
   },
   "keepAwake": {
     "title": "Keep Awake",

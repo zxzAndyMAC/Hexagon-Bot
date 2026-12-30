@@ -92,6 +92,10 @@ const EXIT_CODE_RE =
 const EXIT_CODE_GLOBAL_RE =
   /exit(?:ed)?(?:[\s_-]+with)?(?:[\s_-]+(?:status|code))?\s*[:=]?\s*-?\d+/gi
 const NATIVE_CMD_FAILED_RE = /native\s+command\s+failed(?:\s*\([^)]*\))?\s*[:：\-—]?\s*/gi
+const NATIVE_CMD_FAILED_WITH_TAIL_RE =
+  /^\s*native\s+command\s+failed(?:\s*\([^)]*\))?\s*[:：\-—]\s*([\s\S]+)$/i
+const LEADING_NATIVE_CMD_WRAPPER_RE =
+  /^(?:native\s+command\s+failed(?:\s*\([^)]*\))?\s*[:：\-—]?\s*)+/i
 const COMMAND_EXITED_WITH_RE = /\bcommand\b[^.\n]*?\bexited\s+with\b[^.\n]*\.?/gi
 const NO_OUTPUT_FROM_RE = /\bno\s+output\s+from\b[^.\n]*\.?/gi
 const ORPHAN_COMMAND_RE = /(?:^|[\s:：\-—])command\s*\.(?=\s|$)/gi
@@ -265,6 +269,16 @@ export function extractToolExitCode(raw?: string | null): number | null {
   return Number.isFinite(code) ? code : null
 }
 
+function extractPreservedNativeCommandTail(raw: string): string | null {
+  const match = NATIVE_CMD_FAILED_WITH_TAIL_RE.exec(raw)
+  if (!match) return null
+  const tail = match[1].replace(LEADING_NATIVE_CMD_WRAPPER_RE, '').trim()
+  if (!tail) return null
+  // Only treat the tail as empty if it consists solely of empty-output / exit-code boilerplate.
+  if (!stripCommandFailureBoilerplate(tail)) return null
+  return tail
+}
+
 function stripCommandFailureBoilerplate(raw: string): string {
   return raw
     .replace(NATIVE_CMD_FAILED_RE, '')
@@ -330,20 +344,21 @@ export function localizeToolReceiptSummary(
     return i18n.t('toolCard.commandExecutionFailed')
   }
   if (opts?.failed) {
+    const preservedTail = extractPreservedNativeCommandTail(cleaned)
     const exitCode = extractToolExitCode(cleaned)
     if (exitCode !== null && exitCode !== 0) {
-      const strippedDetail = stripCommandFailureBoilerplate(cleaned)
+      const detail = preservedTail ?? stripCommandFailureBoilerplate(cleaned)
       if (opts.omitExitCodePrefix) {
-        return strippedDetail || i18n.t('toolCard.noCommandOutput')
+        return detail || i18n.t('toolCard.noCommandOutput')
       }
       const prefix = i18n.t('toolCard.executionFailedExitCode', { code: exitCode })
-      return strippedDetail
-        ? `${prefix} — ${strippedDetail}`
+      return detail
+        ? `${prefix} — ${detail}`
         : `${prefix} — ${i18n.t('toolCard.noCommandOutput')}`
     }
     if (/\bno\s+output\s+from\b/i.test(cleaned) || /\bnative\s+command\s+failed\b/i.test(cleaned)) {
-      const strippedDetail = stripCommandFailureBoilerplate(cleaned)
-      return strippedDetail || i18n.t('toolCard.noCommandOutput')
+      const detail = preservedTail ?? stripCommandFailureBoilerplate(cleaned)
+      return detail || i18n.t('toolCard.noCommandOutput')
     }
   }
   return cleaned

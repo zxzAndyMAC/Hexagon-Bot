@@ -410,6 +410,9 @@ describe('V49-UI-FINAL (§7 U1-TAIL + 4.9.0): INV-V48-SEC7-01..07', () => {
       isActiveTurnRunning: true,
       isApprovalWaitOnly: true,
       isAiStreamingOutput: false,
+      currentSessionWaitingApproval: false,
+      siblingBusySessionNames: [],
+      siblingBusySessionCount: 0,
     })
 
     // NeedsYou pending approval -> approval-wait-only
@@ -426,6 +429,9 @@ describe('V49-UI-FINAL (§7 U1-TAIL + 4.9.0): INV-V48-SEC7-01..07', () => {
       isActiveTurnRunning: true,
       isApprovalWaitOnly: true,
       isAiStreamingOutput: false,
+      currentSessionWaitingApproval: false,
+      siblingBusySessionNames: [],
+      siblingBusySessionCount: 0,
     })
 
     // Mixed concurrent runs on same scope (one waiting approval + one streaming) -> MUST be streaming busy!
@@ -445,6 +451,9 @@ describe('V49-UI-FINAL (§7 U1-TAIL + 4.9.0): INV-V48-SEC7-01..07', () => {
       isActiveTurnRunning: true,
       isApprovalWaitOnly: false,
       isAiStreamingOutput: true,
+      currentSessionWaitingApproval: false,
+      siblingBusySessionNames: [],
+      siblingBusySessionCount: 0,
     })
   })
 

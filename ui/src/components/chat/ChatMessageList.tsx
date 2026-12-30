@@ -19,8 +19,10 @@ import type {
 } from '@hexagon/protocol-ts'
 import type { CustomAvatarMeta } from '@/components/ui/BotAvatarWithPresence'
 import {
+  captureVirtualizedTopAnchor,
   clearUnclampedForwardHeight,
   getSessionScrollAnchor,
+  hasRealVirtualizedItemGeometry,
   recordSessionScrollAnchor,
   syncScrollBottomOnLayout,
   type SessionScrollAnchor,
@@ -50,7 +52,7 @@ export const CHAT_VIRTUALIZE_CHAR_THRESHOLD = 16_000
 const VIRTUAL_INITIAL_ITEM_CAP = 24
 const AT_BOTTOM_THRESHOLD_PX = 48
 const VIRTUOSO_RESTORE_MAX_ATTEMPTS = 6
-const VIRTUOSO_RESTORE_TIMEOUT_MS = 650
+const VIRTUOSO_RESTORE_TIMEOUT_MS = 1500
 
 type VirtuosoRestoreMode = 'none' | 'anchor' | 'bottom'
 
@@ -145,6 +147,20 @@ function findScrollParent(node: HTMLElement | null): HTMLElement | undefined {
   return undefined
 }
 
+function getAnchoredItemDriftPx(
+  scroller: HTMLElement,
+  targetIdx: number,
+  targetOffsetPx: number,
+): number | null {
+  const itemEl = scroller.querySelector<HTMLElement>(`[data-index="${targetIdx}"]`)
+  if (!itemEl) return null
+  const scrollerRect = scroller.getBoundingClientRect()
+  if (scrollerRect.height <= 0) return null
+  const itemRect = itemEl.getBoundingClientRect()
+  if (itemRect.height <= 0 && itemRect.top === 0 && itemRect.bottom === 0) return null
+  return itemRect.top - scrollerRect.top - targetOffsetPx
+}
+
 function resolveRestoreTargetIdx(
   savedAnchor: SessionScrollAnchor | null,
   rows: ReadonlyArray<{ entry: TimelineEntry }>,
@@ -235,16 +251,21 @@ export function ChatMessageList({
   const programmaticClampTopRef = useRef<number | null>(null)
   const hostIsAtBottomRef = useRef<boolean | undefined>(hostIsAtBottom)
   const prevSessionIdRef = useRef<SessionId | null>(sessionId)
+  const currentSessionIdRef = useRef<SessionId | null>(sessionId)
   const prevVisibleCountRef = useRef<number>(0)
   const visibleRowCountRef = useRef<number>(0)
   const positionedStateRef = useRef<{ sessionId: SessionId | null; virtualized: boolean } | null>(null)
   const restoreModeRef = useRef<VirtuosoRestoreMode>('none')
   const restoringSessionRef = useRef<SessionId | null>(null)
   const restoreTargetIdxRef = useRef<number | null>(null)
+  const restoreTargetOffsetPxRef = useRef<number>(0)
+  const restoreFallbackScrollTopRef = useRef<number | null>(null)
   const restoreAttemptsRef = useRef<number>(0)
+  const lastVirtuosoRangeRef = useRef<{ startIndex: number; endIndex: number } | null>(null)
   const restoreTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const restoreRafRef = useRef<number | null>(null)
   const restoreConfirmRafRef = useRef<number | null>(null)
+  const rangeCaptureRafRef = useRef<number | null>(null)
   const prevHadLiveTurnRef = useRef(false)
   const clampRafRef = useRef<number | null>(null)
   const [scrollHost, setScrollHost] = useState<{ resolved: boolean; el: HTMLElement | undefined }>({
@@ -392,13 +413,35 @@ export function ChatMessageList({
 
   useLayoutEffect(() => {
     hostIsAtBottomRef.current = hostIsAtBottom
-  }, [hostIsAtBottom])
+    currentSessionIdRef.current = sessionId
+  }, [hostIsAtBottom, sessionId])
 
   // Standalone scroll containers (e.g. SplitChatPane without ChatView's useStickToBottom) track
   // at-bottom state directly with directional upward-wheel protection and zero smooth-scroll loops.
   useEffect(() => {
     if (!scrollParent || hostProvidesScrollPill) return
     prevScrollTopRef.current = scrollParent.scrollTop
+    const recordStandaloneAnchor = (atBottom: boolean) => {
+      const sid = currentSessionIdRef.current
+      if (!sid || restoreModeRef.current !== 'none') return
+      if (hasRealVirtualizedItemGeometry(scrollParent)) {
+        const captured = captureVirtualizedTopAnchor(scrollParent)
+        if (captured) {
+          recordSessionScrollAnchor(sid, {
+            scrollTop: scrollParent.scrollTop,
+            isAtBottom: atBottom,
+            topIndex: captured.topIndex,
+            topSeq: captured.topSeq,
+            topSeqOffsetPx: captured.topSeqOffsetPx,
+          })
+          return
+        }
+      }
+      recordSessionScrollAnchor(sid, {
+        scrollTop: scrollParent.scrollTop,
+        isAtBottom: atBottom,
+      })
+    }
     const syncAtBottom = () => {
       if (restoreModeRef.current === 'anchor') return
       if (programmaticClampTopRef.current !== null) {
@@ -427,12 +470,14 @@ export function ChatMessageList({
           setIsAtBottom(false)
         }
         prevScrollTopRef.current = scrollParent.scrollTop
+        recordStandaloneAnchor(isAtBottomRef.current)
         return
       }
       const near = distance <= AT_BOTTOM_THRESHOLD_PX
       isAtBottomRef.current = near
       setIsAtBottom(near)
       prevScrollTopRef.current = scrollParent.scrollTop
+      recordStandaloneAnchor(near)
     }
     const handleWheel = (e: WheelEvent) => {
       programmaticClampTopRef.current = null
@@ -442,6 +487,7 @@ export function ChatMessageList({
         userScrolledUpRef.current = true
         isAtBottomRef.current = false
         setIsAtBottom(false)
+        recordStandaloneAnchor(false)
       }
     }
     const clearProgrammatic = () => {
@@ -472,13 +518,20 @@ export function ChatMessageList({
       cancelAnimationFrame(restoreConfirmRafRef.current)
       restoreConfirmRafRef.current = null
     }
+    if (rangeCaptureRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(rangeCaptureRafRef.current)
+      rangeCaptureRafRef.current = null
+    }
   }, [])
 
   const clearVirtuosoRestoreGuard = useCallback(() => {
     restoreModeRef.current = 'none'
     restoringSessionRef.current = null
     restoreTargetIdxRef.current = null
+    restoreTargetOffsetPxRef.current = 0
+    restoreFallbackScrollTopRef.current = null
     restoreAttemptsRef.current = 0
+    lastVirtuosoRangeRef.current = null
     if (restoreTimerRef.current !== null) {
       clearTimeout(restoreTimerRef.current)
       restoreTimerRef.current = null
@@ -486,11 +539,27 @@ export function ChatMessageList({
     cancelRestoreRafs()
   }, [cancelRestoreRafs])
 
+  const runRestoreTickRef = useRef<((expectedSessionId: SessionId) => void) | null>(null)
+
   const scheduleAnchorStabilityClear = useCallback(
     (expectedSessionId: SessionId) => {
       if (restoreConfirmRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
         cancelAnimationFrame(restoreConfirmRafRef.current)
         restoreConfirmRafRef.current = null
+      }
+      const needsReconverge = (): boolean => {
+        const curScroller = scrollParentRef.current
+        const targetIdx = restoreTargetIdxRef.current
+        if (
+          !curScroller ||
+          targetIdx === null ||
+          restoreAttemptsRef.current >= VIRTUOSO_RESTORE_MAX_ATTEMPTS ||
+          !hasRealVirtualizedItemGeometry(curScroller)
+        ) {
+          return false
+        }
+        const drift = getAnchoredItemDriftPx(curScroller, targetIdx, restoreTargetOffsetPxRef.current)
+        return drift === null || Math.abs(drift) > 2
       }
       if (typeof requestAnimationFrame !== 'function') {
         if (restoringSessionRef.current === expectedSessionId && restoreModeRef.current === 'anchor') {
@@ -503,16 +572,196 @@ export function ChatMessageList({
         if (restoringSessionRef.current !== expectedSessionId || restoreModeRef.current !== 'anchor') {
           return
         }
+        if (needsReconverge()) {
+          runRestoreTickRef.current?.(expectedSessionId)
+          return
+        }
         restoreConfirmRafRef.current = requestAnimationFrame(() => {
           restoreConfirmRafRef.current = null
-          if (restoringSessionRef.current === expectedSessionId && restoreModeRef.current === 'anchor') {
-            clearVirtuosoRestoreGuard()
+          if (restoringSessionRef.current !== expectedSessionId || restoreModeRef.current !== 'anchor') {
+            return
           }
+          if (needsReconverge()) {
+            runRestoreTickRef.current?.(expectedSessionId)
+            return
+          }
+          clearVirtuosoRestoreGuard()
         })
       })
     },
     [clearVirtuosoRestoreGuard],
   )
+
+  const scheduleAnchorRestoreTick = useCallback(
+    (expectedSessionId: SessionId) => {
+      if (restoreModeRef.current === 'none' || restoringSessionRef.current !== expectedSessionId) {
+        return
+      }
+      const runTick = () => {
+        restoreRafRef.current = null
+        const mode = restoreModeRef.current
+        if (mode === 'none' || restoringSessionRef.current !== expectedSessionId) {
+          return
+        }
+        const curScroller = scrollParentRef.current
+        const hasMountedItems = Boolean(curScroller?.querySelector('[data-index]'))
+        const hasScrollableHeight = Boolean(
+          !curScroller || curScroller.scrollHeight > curScroller.clientHeight + 1,
+        )
+        // Gate attempt count on mounted `[data-index]` AND scrollable height (bounded by 1500ms timeout / 0ms user input).
+        if (!hasMountedItems || !hasScrollableHeight) {
+          if (typeof requestAnimationFrame === 'function') {
+            restoreRafRef.current = requestAnimationFrame(runTick)
+          }
+          return
+        }
+
+        if (mode === 'anchor') {
+          const targetIdx = restoreTargetIdxRef.current
+          const fallbackScrollTop = restoreFallbackScrollTopRef.current
+
+          // Defensive B3 fallback: restore scrollTop when topIndex & topSeq are both null.
+          if (targetIdx === null) {
+            if (fallbackScrollTop === null || fallbackScrollTop <= 0 || !curScroller) {
+              clearVirtuosoRestoreGuard()
+              return
+            }
+            const maxTop = Math.max(0, curScroller.scrollHeight - curScroller.clientHeight)
+            const desiredTop = Math.min(fallbackScrollTop, maxTop)
+            if (
+              Math.abs(curScroller.scrollTop - desiredTop) <= 2 &&
+              curScroller.scrollHeight >= fallbackScrollTop + curScroller.clientHeight - 2
+            ) {
+              scheduleAnchorStabilityClear(expectedSessionId)
+              return
+            }
+            if (restoreAttemptsRef.current >= VIRTUOSO_RESTORE_MAX_ATTEMPTS) {
+              scheduleAnchorStabilityClear(expectedSessionId)
+              return
+            }
+            if (restoreConfirmRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+              cancelAnimationFrame(restoreConfirmRafRef.current)
+              restoreConfirmRafRef.current = null
+            }
+            restoreAttemptsRef.current += 1
+            curScroller.scrollTop = desiredTop
+            prevScrollTopRef.current = curScroller.scrollTop
+            if (
+              Math.abs(curScroller.scrollTop - fallbackScrollTop) <= 2 ||
+              restoreAttemptsRef.current >= VIRTUOSO_RESTORE_MAX_ATTEMPTS
+            ) {
+              scheduleAnchorStabilityClear(expectedSessionId)
+            } else if (typeof requestAnimationFrame === 'function') {
+              restoreRafRef.current = requestAnimationFrame(runTick)
+            }
+            return
+          }
+
+          const targetOffsetPx = restoreTargetOffsetPxRef.current
+          const hasRealGeom = hasRealVirtualizedItemGeometry(curScroller)
+
+          if (hasRealGeom && curScroller) {
+            const drift = getAnchoredItemDriftPx(curScroller, targetIdx, targetOffsetPx)
+            if (drift !== null && Math.abs(drift) <= 2) {
+              scheduleAnchorStabilityClear(expectedSessionId)
+              return
+            }
+            if (restoreAttemptsRef.current >= VIRTUOSO_RESTORE_MAX_ATTEMPTS) {
+              scheduleAnchorStabilityClear(expectedSessionId)
+              return
+            }
+            if (restoreConfirmRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+              cancelAnimationFrame(restoreConfirmRafRef.current)
+              restoreConfirmRafRef.current = null
+            }
+            restoreAttemptsRef.current += 1
+            if (drift !== null && Math.abs(drift) < curScroller.clientHeight) {
+              const beforeTop = curScroller.scrollTop
+              curScroller.scrollTop = Math.max(0, beforeTop + drift)
+              prevScrollTopRef.current = curScroller.scrollTop
+              const afterDrift = getAnchoredItemDriftPx(curScroller, targetIdx, targetOffsetPx)
+              if (
+                (afterDrift !== null && Math.abs(afterDrift) <= 2) ||
+                Math.abs(curScroller.scrollTop - beforeTop) < 0.5
+              ) {
+                scheduleAnchorStabilityClear(expectedSessionId)
+              } else if (typeof requestAnimationFrame === 'function') {
+                restoreRafRef.current = requestAnimationFrame(runTick)
+              }
+              return
+            }
+            virtuosoRef.current?.scrollToIndex({
+              index: targetIdx,
+              align: 'start',
+              ...(targetOffsetPx !== 0 ? { offset: -targetOffsetPx } : {}),
+              behavior: 'auto',
+            })
+            if (typeof requestAnimationFrame === 'function') {
+              restoreRafRef.current = requestAnimationFrame(runTick)
+            }
+            return
+          }
+
+          // Legacy flat-mock DOM fallback (V47 tests where `hasRealVirtualizedItemGeometry` is false).
+          const lastRange = lastVirtuosoRangeRef.current
+          if (lastRange !== null && Math.abs(lastRange.startIndex - targetIdx) <= 1) {
+            scheduleAnchorStabilityClear(expectedSessionId)
+            return
+          }
+          if (restoreAttemptsRef.current >= VIRTUOSO_RESTORE_MAX_ATTEMPTS) {
+            scheduleAnchorStabilityClear(expectedSessionId)
+            return
+          }
+          if (restoreConfirmRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+            cancelAnimationFrame(restoreConfirmRafRef.current)
+            restoreConfirmRafRef.current = null
+          }
+          restoreAttemptsRef.current += 1
+          virtuosoRef.current?.scrollToIndex({
+            index: targetIdx,
+            align: 'start',
+            ...(targetOffsetPx !== 0 ? { offset: -targetOffsetPx } : {}),
+            behavior: 'auto',
+          })
+          return
+        }
+
+        // 'bottom' mode: drive scrollToIndex to last row + sync scroll element to bottom.
+        const curLastIdx = Math.max(0, visibleRowCountRef.current - 1)
+        const lastRange = lastVirtuosoRangeRef.current
+        if (
+          (lastRange !== null && lastRange.endIndex >= visibleRowCountRef.current - 2) ||
+          restoreAttemptsRef.current >= VIRTUOSO_RESTORE_MAX_ATTEMPTS
+        ) {
+          clearVirtuosoRestoreGuard()
+          return
+        }
+        restoreAttemptsRef.current += 1
+        virtuosoRef.current?.scrollToIndex({
+          index: curLastIdx,
+          align: 'end',
+          behavior: 'auto',
+        })
+        if (curScroller) {
+          advanceScrollElementToBottom(curScroller, true)
+          prevScrollTopRef.current = curScroller.scrollTop
+        }
+      }
+
+      if (typeof requestAnimationFrame === 'function') {
+        if (restoreRafRef.current === null) {
+          restoreRafRef.current = requestAnimationFrame(runTick)
+        }
+      } else {
+        runTick()
+      }
+    },
+    [clearVirtuosoRestoreGuard, scheduleAnchorStabilityClear],
+  )
+
+  useLayoutEffect(() => {
+    runRestoreTickRef.current = scheduleAnchorRestoreTick
+  }, [scheduleAnchorRestoreTick])
 
   useEffect(() => {
     if (!scrollParent) return
@@ -560,13 +809,24 @@ export function ChatMessageList({
       if (isVirtualized && sessionId && visibleRows.length > 0 && highlightedSeq == null) {
         const savedAnchor = getSessionScrollAnchor(sessionId)
         const restoreScrolledUp = Boolean(savedAnchor && !savedAnchor.isAtBottom)
-        const targetIdx = restoreScrolledUp
-          ? resolveRestoreTargetIdx(savedAnchor, visibleRows)
-          : visibleRows.length - 1
-        if (targetIdx !== null) {
-          restoreModeRef.current = restoreScrolledUp ? 'anchor' : 'bottom'
+        if (restoreScrolledUp) {
+          const targetIdx = resolveRestoreTargetIdx(savedAnchor, visibleRows)
+          const fallbackTop =
+            targetIdx === null && savedAnchor && savedAnchor.scrollTop > 0 ? savedAnchor.scrollTop : null
+          if (targetIdx !== null || fallbackTop !== null) {
+            restoreModeRef.current = 'anchor'
+            restoringSessionRef.current = sessionId
+            restoreTargetIdxRef.current = targetIdx
+            restoreTargetOffsetPxRef.current = savedAnchor?.topSeqOffsetPx ?? 0
+            restoreFallbackScrollTopRef.current = fallbackTop
+            restoreAttemptsRef.current = 0
+          }
+        } else {
+          restoreModeRef.current = 'bottom'
           restoringSessionRef.current = sessionId
-          restoreTargetIdxRef.current = targetIdx
+          restoreTargetIdxRef.current = visibleRows.length - 1
+          restoreTargetOffsetPxRef.current = 0
+          restoreFallbackScrollTopRef.current = null
           restoreAttemptsRef.current = 0
         }
       }
@@ -593,25 +853,31 @@ export function ChatMessageList({
       if (isVirtualized && visibleRows.length > 0 && highlightedSeq == null) {
         if (restoreScrolledUp) {
           const targetIdx = resolveRestoreTargetIdx(savedAnchor, visibleRows)
-          if (targetIdx !== null) {
-            if (sessionId) {
-              restoreModeRef.current = 'anchor'
-              restoringSessionRef.current = sessionId
-              restoreTargetIdxRef.current = targetIdx
-              restoreAttemptsRef.current = 0
-              restoreTimerRef.current = setTimeout(() => {
-                if (restoringSessionRef.current === sessionId && restoreModeRef.current !== 'none') {
-                  clearVirtuosoRestoreGuard()
-                }
-              }, VIRTUOSO_RESTORE_TIMEOUT_MS)
-            }
+          const fallbackTop =
+            targetIdx === null && savedAnchor && savedAnchor.scrollTop > 0 ? savedAnchor.scrollTop : null
+          if ((targetIdx !== null || fallbackTop !== null) && sessionId) {
+            restoreModeRef.current = 'anchor'
+            restoringSessionRef.current = sessionId
+            restoreTargetIdxRef.current = targetIdx
+            restoreTargetOffsetPxRef.current = savedAnchor?.topSeqOffsetPx ?? 0
+            restoreFallbackScrollTopRef.current = fallbackTop
+            restoreAttemptsRef.current = 0
+            restoreTimerRef.current = setTimeout(() => {
+              if (restoringSessionRef.current === sessionId && restoreModeRef.current !== 'none') {
+                clearVirtuosoRestoreGuard()
+              }
+            }, VIRTUOSO_RESTORE_TIMEOUT_MS)
+            // Actively schedule restore tick here (eliminates B4a child-before-parent restoreRafRef suicide).
+            scheduleAnchorRestoreTick(sessionId)
           }
-        } else {
+        } else if (!hostProvidesScrollPill || hostIsAtBottomRef.current !== false) {
           const lastIdx = visibleRows.length - 1
           if (sessionId) {
             restoreModeRef.current = 'bottom'
             restoringSessionRef.current = sessionId
             restoreTargetIdxRef.current = lastIdx
+            restoreTargetOffsetPxRef.current = 0
+            restoreFallbackScrollTopRef.current = null
             restoreAttemptsRef.current = 0
             restoreTimerRef.current = setTimeout(() => {
               if (restoringSessionRef.current === sessionId && restoreModeRef.current !== 'none') {
@@ -634,6 +900,9 @@ export function ChatMessageList({
       const follow = hostProvidesScrollPill
         ? hostIsAtBottom === true
         : isAtBottomRef.current && !userScrolledUpRef.current
+      if (!follow && restoreModeRef.current === 'bottom') {
+        clearVirtuosoRestoreGuard()
+      }
       if (follow && visibleRows.length > 0) {
         virtuosoRef.current?.scrollToIndex({
           index: visibleRows.length - 1,
@@ -712,6 +981,7 @@ export function ChatMessageList({
     liveTurnReasoning,
     liveTurnReceiptsLen,
     clearVirtuosoRestoreGuard,
+    scheduleAnchorRestoreTick,
   ])
 
   // Preserve divider scroll anchor on expand/collapse so viewport does not jump.
@@ -918,7 +1188,11 @@ export function ChatMessageList({
       const rotationId = entry.kind.kind === 'context_epoch_divider' ? entry.kind.rotation_id : ''
 
       return (
-        <div id={regionId ?? `timeline-row-${entry.seq}`} className={`min-w-0 w-full flow-root ${rowPaddingClass}`}>
+        <div
+          id={regionId ?? `timeline-row-${entry.seq}`}
+          data-row-seq={entry.seq}
+          className={`min-w-0 w-full flow-root ${rowPaddingClass}`}
+        >
           <ChatMessageItem
             entry={entry}
             sessionId={sessionId}
@@ -1049,6 +1323,7 @@ export function ChatMessageList({
   const handleVirtuosoRangeChanged = useCallback(
     (range: { startIndex: number; endIndex: number }) => {
       if (!sessionId) return
+      lastVirtuosoRangeRef.current = range
       // INV-V47-TAIL-02 & INV-V47-SEC3/SEC4: Catch child-before-parent rangeChanged on
       // session switch, initial mount, or cold hydration (`0 -> N`) before useLayoutEffect runs.
       if (
@@ -1064,77 +1339,41 @@ export function ChatMessageList({
         const pendingSaved = getSessionScrollAnchor(sessionId)
         if (pendingSaved && !pendingSaved.isAtBottom) {
           const pendingIdx = resolveRestoreTargetIdx(pendingSaved, visibleRows)
-          if (pendingIdx !== null) {
+          const pendingFallbackTop =
+            pendingIdx === null && pendingSaved.scrollTop > 0 ? pendingSaved.scrollTop : null
+          if (pendingIdx !== null || pendingFallbackTop !== null) {
             restoreModeRef.current = 'anchor'
             restoringSessionRef.current = sessionId
             restoreTargetIdxRef.current = pendingIdx
+            restoreTargetOffsetPxRef.current = pendingSaved.topSeqOffsetPx ?? 0
+            restoreFallbackScrollTopRef.current = pendingFallbackTop
             restoreAttemptsRef.current = 0
           }
         } else {
           restoreModeRef.current = 'bottom'
           restoringSessionRef.current = sessionId
           restoreTargetIdxRef.current = visibleRows.length - 1
+          restoreTargetOffsetPxRef.current = 0
+          restoreFallbackScrollTopRef.current = null
           restoreAttemptsRef.current = 0
         }
       }
 
-      // Drive scrollToIndex from rangeChanged (when react-virtuoso's windowViewportRect is
-      // guaranteed populated so Xe never drops Commit 1 calls), and NEVER call
-      // recordSessionScrollAnchor while restoreModeRef is active.
+      // Drive restore tick while restoreModeRef is active, and NEVER call
+      // recordSessionScrollAnchor with overscan rangeChanged while restoring.
       if (restoreModeRef.current !== 'none') {
         if (restoringSessionRef.current !== sessionId) {
           return
         }
         if (restoreModeRef.current === 'anchor') {
-          const targetIdx = restoreTargetIdxRef.current
-          if (targetIdx === null) {
+          if (restoreTargetIdxRef.current === null && restoreFallbackScrollTopRef.current === null) {
             clearVirtuosoRestoreGuard()
             return
           }
-          if (
-            Math.abs(range.startIndex - targetIdx) > 1 &&
-            restoreAttemptsRef.current < VIRTUOSO_RESTORE_MAX_ATTEMPTS
-          ) {
-            if (restoreConfirmRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
-              cancelAnimationFrame(restoreConfirmRafRef.current)
-              restoreConfirmRafRef.current = null
-            }
-            const issueScrollToTarget = () => {
-              restoreRafRef.current = null
-              if (restoreModeRef.current !== 'anchor' || restoringSessionRef.current !== sessionId) {
-                return
-              }
-              if (restoreAttemptsRef.current >= VIRTUOSO_RESTORE_MAX_ATTEMPTS) return
-              const curScroller = scrollParentRef.current
-              if (curScroller && curScroller.scrollHeight <= curScroller.clientHeight + 1) {
-                // Commit 1 0px collapse: defer until Virtuoso expands scrollHeight (bounded by timeout/user input).
-                if (typeof requestAnimationFrame === 'function') {
-                  restoreRafRef.current = requestAnimationFrame(issueScrollToTarget)
-                }
-                return
-              }
-              restoreAttemptsRef.current += 1
-              virtuosoRef.current?.scrollToIndex({
-                index: targetIdx,
-                align: 'start',
-                behavior: 'auto',
-              })
-            }
-            if (typeof requestAnimationFrame === 'function') {
-              if (restoreRafRef.current === null) {
-                restoreRafRef.current = requestAnimationFrame(issueScrollToTarget)
-              }
-            } else {
-              issueScrollToTarget()
-            }
-            return
-          }
-          // Hit target within <= 1 or exhausted attempts: wait 2 consecutive rAFs confirming stability.
-          scheduleAnchorStabilityClear(sessionId)
+          scheduleAnchorRestoreTick(sessionId)
           return
         }
 
-        // 'bottom' mode: drive scrollToIndex to last row + sync scroll element to bottom.
         const lastIdx = visibleRows.length - 1
         if (lastIdx < 0) {
           clearVirtuosoRestoreGuard()
@@ -1147,41 +1386,49 @@ export function ChatMessageList({
           clearVirtuosoRestoreGuard()
           return
         }
-        const issueScrollToBottom = () => {
-          restoreRafRef.current = null
-          if (restoreModeRef.current !== 'bottom' || restoringSessionRef.current !== sessionId) {
-            return
-          }
-          if (restoreAttemptsRef.current >= VIRTUOSO_RESTORE_MAX_ATTEMPTS) return
-          const curScroller = scrollParentRef.current
-          if (curScroller && curScroller.scrollHeight <= curScroller.clientHeight + 1) {
-            if (typeof requestAnimationFrame === 'function') {
-              restoreRafRef.current = requestAnimationFrame(issueScrollToBottom)
-            }
-            return
-          }
-          restoreAttemptsRef.current += 1
-          const curLastIdx = Math.max(0, visibleRowCountRef.current - 1)
-          virtuosoRef.current?.scrollToIndex({
-            index: curLastIdx,
-            align: 'end',
-            behavior: 'auto',
+        scheduleAnchorRestoreTick(sessionId)
+        return
+      }
+
+      // Real DOM geometry: record true viewport top item (immune to increaseViewportBy.top = 320 overscan),
+      // and schedule a post-commit rAF capture so fast jumps reflect Virtuoso's committed `[data-index]` & `paddingTop`.
+      const scroller = scrollParentRef.current
+      if (hasRealVirtualizedItemGeometry(scroller)) {
+        const captured = captureVirtualizedTopAnchor(scroller)
+        if (captured) {
+          recordSessionScrollAnchor(sessionId, {
+            scrollTop: scroller!.scrollTop,
+            topIndex: captured.topIndex,
+            topSeq: captured.topSeq,
+            topSeqOffsetPx: captured.topSeqOffsetPx,
           })
-          if (curScroller) {
-            advanceScrollElementToBottom(curScroller, true)
-            prevScrollTopRef.current = curScroller.scrollTop
-          }
         }
         if (typeof requestAnimationFrame === 'function') {
-          if (restoreRafRef.current === null) {
-            restoreRafRef.current = requestAnimationFrame(issueScrollToBottom)
+          if (rangeCaptureRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+            cancelAnimationFrame(rangeCaptureRafRef.current)
           }
-        } else {
-          issueScrollToBottom()
+          const expectedSid = sessionId
+          rangeCaptureRafRef.current = requestAnimationFrame(() => {
+            rangeCaptureRafRef.current = null
+            if (restoreModeRef.current !== 'none' || currentSessionIdRef.current !== expectedSid) {
+              return
+            }
+            const curScroller = scrollParentRef.current
+            const postCaptured = captureVirtualizedTopAnchor(curScroller)
+            if (postCaptured && curScroller) {
+              recordSessionScrollAnchor(expectedSid, {
+                scrollTop: curScroller.scrollTop,
+                topIndex: postCaptured.topIndex,
+                topSeq: postCaptured.topSeq,
+                topSeqOffsetPx: postCaptured.topSeqOffsetPx,
+              })
+            }
+          })
         }
         return
       }
 
+      // Legacy flat-mock fallback (preserves 100% compatibility with V47 jsdom/HappyDOM tests).
       const topRow = visibleRows[range.startIndex]
       if (!topRow) return
       recordSessionScrollAnchor(sessionId, {
@@ -1195,7 +1442,7 @@ export function ChatMessageList({
       visibleRows,
       highlightedSeq,
       clearVirtuosoRestoreGuard,
-      scheduleAnchorStabilityClear,
+      scheduleAnchorRestoreTick,
     ],
   )
 
@@ -1222,6 +1469,7 @@ export function ChatMessageList({
         isAtBottom: true,
         topIndex: visibleRows.length > 0 ? lastIdx : null,
         topSeq: visibleRows[lastIdx]?.entry.seq ?? null,
+        topSeqOffsetPx: null,
       })
     }
   }

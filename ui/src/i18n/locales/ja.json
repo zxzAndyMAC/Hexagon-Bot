@@ -1538,8 +1538,10 @@
     "searchTabTitle": "検索",
     "searchTruncated": "一部省略",
     "aiStreamingBusyBanner": "AI がこのワークスペースで出力中です。ファイルの作成・名前変更・保存の前に一時停止または完了をお待ちください。",
-    "aiStreamingBusyActionHint": "AI の出力中は作成・名前変更できません",
-    "aiStreamingBusySaveHint": "AI の出力中は保存できません。未保存の編集内容はエディタに保持されています。"
+    "aiStreamingBusyActionHint": "AI の出力中は作成・名前変更・削除できません",
+    "aiStreamingBusySaveHint": "AI の出力中は保存できません。未保存の編集内容はエディタに保持されています。",
+    "aiSiblingBusyWhileApprovalBanner": "このチャットは承認待ちですが、同じワークスペースで別のセッションまたは担当が実行中です。ファイルの作成・名前変更・削除・保存は一時停止または完了後に再開できます。",
+    "aiSiblingBusyWhileApprovalBannerNamed": "このチャットは承認待ちですが、同じワークスペースで別のセッション（{{sessions}}）が実行中です。ファイルの作成・名前変更・削除・保存は一時停止または完了後に再開できます。"
   },
   "keepAwake": {
     "title": "スリープ防止",

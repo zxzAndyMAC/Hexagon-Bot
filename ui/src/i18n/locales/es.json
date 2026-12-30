@@ -1539,7 +1539,9 @@
     "searchTruncated": "Truncado",
     "aiStreamingBusyBanner": "La IA está generando salida en este espacio de trabajo. Espera a que se pause o termine antes de crear, renombrar o guardar archivos.",
     "aiStreamingBusyActionHint": "Pausado mientras la IA genera salida en este espacio de trabajo",
-    "aiStreamingBusySaveHint": "No se puede guardar mientras la IA genera salida en este espacio de trabajo. Tus cambios sin guardar se conservan en el editor."
+    "aiStreamingBusySaveHint": "No se puede guardar mientras la IA genera salida en este espacio de trabajo. Tus cambios sin guardar se conservan en el editor.",
+    "aiSiblingBusyWhileApprovalBanner": "Esta conversación está esperando tu aprobación, pero otra sesión o especialista sigue ejecutándose en este espacio de trabajo. Crear, renombrar, eliminar y guardar archivos se desbloqueará cuando se pause o termine.",
+    "aiSiblingBusyWhileApprovalBannerNamed": "Esta conversación está esperando tu aprobación, pero otra sesión ({{sessions}}) sigue ejecutándose en este espacio de trabajo. Crear, renombrar, eliminar y guardar archivos se desbloqueará cuando se pause o termine."
   },
   "keepAwake": {
     "title": "Mantener despierto",

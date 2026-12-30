@@ -141,6 +141,7 @@ export default function IdeEditorPane() {
   const worktreesByScope = useAppStore((s) => s.worktreesByScope)
   const turnDiffBySession = useAppStore((s) => s.turnDiffBySession)
   const liveTurns = useAppStore((s) => s.liveTurns)
+  const liveTurnsBySession = useAppStore((s) => s.liveTurnsBySession)
   const activeRuns = useAppStore((s) => s.activeRuns)
   const needsYouEntries = useAppStore((s) => s.needsYouEntries)
   const sidecarOpen = useAppStore((s) => s.sidecarOpen)
@@ -595,19 +596,37 @@ export default function IdeEditorPane() {
   const diagWarningCount =
     diagnosticsSnapshot?.warning_count ??
     (diagnosticsSnapshot?.diagnostics?.filter((d) => d.severity === 'warning').length ?? 0)
-  // B5 + R3-N1 + D8.2: Distinguish active AI streaming output vs approval-wait-only pause.
-  const { isActiveTurnRunning, isAiStreamingOutput } = useMemo(
+  // B5 + R3-N1 + D8.2 + V49 §5B: Distinguish active AI streaming output vs approval-wait-only pause,
+  // and detect sibling active sessions/specialists while current session is waiting approval.
+  const {
+    isActiveTurnRunning,
+    isAiStreamingOutput,
+    currentSessionWaitingApproval,
+    siblingBusySessionNames,
+  } = useMemo(
     () =>
       deriveWorkspaceTurnActivityState({
         scopeId,
+        activeSessionId,
         sessions,
         snapshots,
         liveTurns,
+        liveTurnsBySession,
         activeRuns,
         needsYouEntries,
         worktreesByScope,
       }),
-    [scopeId, sessions, snapshots, liveTurns, activeRuns, needsYouEntries, worktreesByScope],
+    [
+      scopeId,
+      activeSessionId,
+      sessions,
+      snapshots,
+      liveTurns,
+      liveTurnsBySession,
+      activeRuns,
+      needsYouEntries,
+      worktreesByScope,
+    ],
   )
   const hasUnsavedIdeDrafts = useMemo(
     () =>
@@ -1200,6 +1219,10 @@ export default function IdeEditorPane() {
             : '.'
       void openWorkspaceInTerminal(activeSessionId, scopeId, termTarget)
     } else if (action === 'trash') {
+      if (isAiStreamingOutput) {
+        pushToast({ tone: 'err', text: t('ide.aiStreamingBusyActionHint'), code: 'conflict' })
+        return
+      }
       const info = await inspectWorkspaceEntryForTrash(activeSessionId, scopeId, target.relPath)
       if (info && mountedRef.current) {
         setTrashConfirm({ info, trashing: false })
@@ -1209,6 +1232,11 @@ export default function IdeEditorPane() {
 
   const handleConfirmTrash = async () => {
     if (!trashConfirm || !activeSessionId || !scopeId) return
+    if (isAiStreamingOutput) {
+      setTrashConfirm(null)
+      pushToast({ tone: 'err', text: t('ide.aiStreamingBusyActionHint'), code: 'conflict' })
+      return
+    }
     setTrashConfirm((prev) => (prev ? { ...prev, trashing: true } : null))
     try {
       await trashWorkspaceEntry(activeSessionId, scopeId, trashConfirm.info.rel_path)
@@ -1571,14 +1599,23 @@ export default function IdeEditorPane() {
         </div>
       </div>
 
-      {/* D8.2 AI Streaming Busy Banner (hidden during approval-wait-only pauses) */}
+      {/* D8.2 + V49 §5B AI Streaming Busy Banner (hidden during single-session approval-wait-only pauses) */}
       {isAiStreamingOutput && (
         <div
           role="status"
           data-ide-ai-busy-banner
+          data-ide-busy-reason={currentSessionWaitingApproval ? 'sibling_active' : 'streaming'}
           className="flex items-center gap-2 border-b border-line border-l-2 border-l-[var(--orange)] bg-inset px-3 py-1.5 text-[12px] text-ink"
         >
-          <span className="min-w-0 flex-1">{t('ide.aiStreamingBusyBanner')}</span>
+          <span className="min-w-0 flex-1">
+            {currentSessionWaitingApproval
+              ? siblingBusySessionNames.length > 0
+                ? t('ide.aiSiblingBusyWhileApprovalBannerNamed', {
+                    sessions: siblingBusySessionNames.slice(0, 2).join(' · '),
+                  })
+                : t('ide.aiSiblingBusyWhileApprovalBanner')
+              : t('ide.aiStreamingBusyBanner')}
+          </span>
         </div>
       )}
 

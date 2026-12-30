@@ -1538,8 +1538,10 @@
     "searchTabTitle": "搜尋",
     "searchTruncated": "已截斷",
     "aiStreamingBusyBanner": "AI 正在目前工作區串流輸出，請等待暫停或完成後再新建、重新命名或儲存檔案。",
-    "aiStreamingBusyActionHint": "AI 正在串流輸出，暫不可新建或重新命名",
-    "aiStreamingBusySaveHint": "AI 正在目前工作區串流輸出，暫不可儲存；編輯器中的未儲存修改已保留。"
+    "aiStreamingBusyActionHint": "AI 正在串流輸出，暫不可新建、重新命名或刪除",
+    "aiStreamingBusySaveHint": "AI 正在目前工作區串流輸出，暫不可儲存；編輯器中的未儲存修改已保留。",
+    "aiSiblingBusyWhileApprovalBanner": "目前會話正在等待你的核准，但同一工作區另有其他會話或專員正在執行；待其暫停或完成後自動恢復新建、重新命名、刪除與儲存。",
+    "aiSiblingBusyWhileApprovalBannerNamed": "目前會話正在等待你的核准，但同一工作區另有會話（{{sessions}}）正在執行；待其暫停或完成後自動恢復新建、重新命名、刪除與儲存。"
   },
   "keepAwake": {
     "title": "防休眠守護",

@@ -94,8 +94,8 @@ export function IdeTreeContextMenu({
     }
     const protectedEntry = isProtectedTreeRelPath(target.relPath)
     const protectedHint = protectedEntry ? t('ide.protectedEntryHint') : undefined
-    const renameDisabled = protectedEntry || aiBusy
-    const renameHint = protectedEntry ? protectedHint : busyHint
+    const mutatingDisabled = protectedEntry || aiBusy
+    const mutatingHint = protectedEntry ? protectedHint : busyHint
 
     if (target.kind === 'file') {
       return [
@@ -107,8 +107,8 @@ export function IdeTreeContextMenu({
           action: 'rename',
           label: t('ide.ctxRename'),
           icon: Pencil,
-          disabled: renameDisabled,
-          disabledHint: renameHint,
+          disabled: mutatingDisabled,
+          disabledHint: mutatingHint,
         },
         { type: 'item', action: 'copy_rel_path', label: t('ide.ctxCopyRelPath'), icon: Copy },
         { type: 'item', action: 'copy_abs_path', label: t('ide.ctxCopyAbsPath'), icon: Copy },
@@ -122,8 +122,8 @@ export function IdeTreeContextMenu({
           label: t('ide.ctxMoveToTrash'),
           icon: Trash2,
           danger: true,
-          disabled: protectedEntry,
-          disabledHint: protectedHint,
+          disabled: mutatingDisabled,
+          disabledHint: mutatingHint,
         },
       ]
     }
@@ -138,8 +138,8 @@ export function IdeTreeContextMenu({
         action: 'rename',
         label: t('ide.ctxRename'),
         icon: Pencil,
-        disabled: renameDisabled,
-        disabledHint: renameHint,
+        disabled: mutatingDisabled,
+        disabledHint: mutatingHint,
       },
       { type: 'item', action: 'copy_rel_path', label: t('ide.ctxCopyRelPath'), icon: Copy },
       { type: 'item', action: 'copy_abs_path', label: t('ide.ctxCopyAbsPath'), icon: Copy },
@@ -153,8 +153,8 @@ export function IdeTreeContextMenu({
         label: t('ide.ctxMoveToTrash'),
         icon: Trash2,
         danger: true,
-        disabled: protectedEntry,
-        disabledHint: protectedHint,
+        disabled: mutatingDisabled,
+        disabledHint: mutatingHint,
       },
     ]
   }, [target, t, aiBusy, aiBusyHint])

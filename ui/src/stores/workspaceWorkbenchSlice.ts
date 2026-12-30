@@ -216,25 +216,42 @@ export interface WorkspaceTurnActivityState {
   isActiveTurnRunning: boolean
   isApprovalWaitOnly: boolean
   isAiStreamingOutput: boolean
+  currentSessionWaitingApproval: boolean
+  siblingBusySessionNames: string[]
+  siblingBusySessionCount: number
+}
+
+export interface LiveTurnActivitySlot {
+  turn_id: string
+  tool_receipts: readonly ToolReceiptSummary[]
+  status?: string
 }
 
 export interface WorkspaceTurnActivityInput {
   scopeId: WorkspaceScopeId | null
+  activeSessionId?: SessionId | null
   sessions: readonly SessionSummary[]
   snapshots: Readonly<Record<SessionId, CanonicalSessionSnapshot>>
-  liveTurns: Readonly<
-    Record<
-      SessionId,
-      { turn_id: string; tool_receipts: readonly ToolReceiptSummary[]; status?: string } | undefined
-    >
+  liveTurns: Readonly<Record<SessionId, LiveTurnActivitySlot | undefined>>
+  liveTurnsBySession?: Readonly<
+    Record<SessionId, Readonly<Record<string, LiveTurnActivitySlot | undefined>> | undefined>
   >
   activeRuns: readonly ActiveRunEntry[]
   needsYouEntries: readonly NeedsYouEntry[]
   worktreesByScope: Readonly<Record<WorkspaceScopeId, readonly WorktreeSummary[]>>
 }
 
+const LEGACY_OFFLINE_DEMO_SESSION_TITLE_RE = /^offline\s+demo$/i
+const RAW_UUID_SESSION_TITLE_RE =
+  /^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{6,}(?:-[0-9a-f]{2,})+)$/i
+
 function isApprovalWaitPhase(phase: string): boolean {
   return phase === 'waiting_approval' || phase === 'awaiting_approval'
+}
+
+function isLiveTurnSlotActive(slot: LiveTurnActivitySlot | undefined): slot is LiveTurnActivitySlot {
+  if (!slot) return false
+  return slot.status !== 'completed' && slot.status !== 'failed' && slot.status !== 'cancelled'
 }
 
 function hasPendingLiveApproval(
@@ -247,16 +264,34 @@ function hasPendingLiveApproval(
   )
 }
 
+function sanitizeBusySessionDisplayName(candidates: ReadonlyArray<string | null | undefined>): string | null {
+  let sawLegacyOfflineDemo = false
+  for (const raw of candidates) {
+    const trimmed = (raw ?? '').trim()
+    if (!trimmed) continue
+    if (RAW_UUID_SESSION_TITLE_RE.test(trimmed)) continue
+    if (LEGACY_OFFLINE_DEMO_SESSION_TITLE_RE.test(trimmed)) {
+      sawLegacyOfflineDemo = true
+      continue
+    }
+    return trimmed
+  }
+  return sawLegacyOfflineDemo ? i18n.t('sidebar.newChat') : null
+}
+
 /**
  * Derives whether a workspace scope has active turns, whether ALL active turns on that scope
- * are paused awaiting human approval (`isApprovalWaitOnly`), and whether any turn is actively
- * streaming output (`isAiStreamingOutput = isActiveTurnRunning && !isApprovalWaitOnly`).
+ * are paused awaiting human approval (`isApprovalWaitOnly`), whether any turn is actively
+ * streaming output (`isAiStreamingOutput = isActiveTurnRunning && !isApprovalWaitOnly`), and
+ * whether the current session is waiting approval while sibling sessions/specialists run.
  */
 export function deriveWorkspaceTurnActivityState({
   scopeId,
+  activeSessionId = null,
   sessions,
   snapshots,
   liveTurns,
+  liveTurnsBySession,
   activeRuns,
   needsYouEntries,
   worktreesByScope,
@@ -266,6 +301,9 @@ export function deriveWorkspaceTurnActivityState({
       isActiveTurnRunning: false,
       isApprovalWaitOnly: false,
       isAiStreamingOutput: false,
+      currentSessionWaitingApproval: false,
+      siblingBusySessionNames: [],
+      siblingBusySessionCount: 0,
     }
   }
 
@@ -279,39 +317,87 @@ export function deriveWorkspaceTurnActivityState({
 
   let activeSessionCount = 0
   let allActiveSessionsWaitingApproval = true
+  let currentSessionWaitingApproval = false
+  let siblingBusySessionCount = 0
+  const siblingBusySessionNames: string[] = []
+  const seenSiblingNames = new Set<string>()
 
   for (const s of sessions) {
     const ws = snapshots[s.session_id]?.summary.workspace ?? s.workspace
     if (ws.kind === 'unbound' || ws.scope_id !== scopeId) continue
-    const live = liveTurns[s.session_id]
+
+    const liveByTurnId = new Map<string, LiveTurnActivitySlot>()
+    const sessionLiveMap = liveTurnsBySession?.[s.session_id]
+    if (sessionLiveMap) {
+      for (const slot of Object.values(sessionLiveMap)) {
+        if (isLiveTurnSlotActive(slot)) {
+          liveByTurnId.set(slot.turn_id, slot)
+        }
+      }
+    }
+    const primaryLive = liveTurns[s.session_id]
+    if (isLiveTurnSlotActive(primaryLive) && !liveByTurnId.has(primaryLive.turn_id)) {
+      liveByTurnId.set(primaryLive.turn_id, primaryLive)
+    }
+
     const runs = activeRuns.filter((r) => r.session_id === s.session_id)
     const snapRunning = Boolean(snapshots[s.session_id]?.summary.is_running)
     const sessRunning = Boolean(s.is_running)
-    if (!live && runs.length === 0 && !snapRunning && !sessRunning) continue
+    if (liveByTurnId.size === 0 && runs.length === 0 && !snapRunning && !sessRunning) continue
 
     activeSessionCount += 1
-    let sessionWaitingApproval = false
-    if (runs.length > 0) {
-      sessionWaitingApproval = runs.every(
-        (run) =>
-          isApprovalWaitPhase(run.phase) ||
-          (live?.turn_id === run.turn_id && hasPendingLiveApproval(live)) ||
-          hasPendingNeedsYouApproval(s.session_id, run.turn_id),
-      )
+
+    const turnIds = new Set<string>()
+    for (const run of runs) turnIds.add(run.turn_id)
+    for (const tid of liveByTurnId.keys()) turnIds.add(tid)
+
+    let sessionAllWaitingApproval = false
+    let sessionHasAnyWaitingApproval = false
+
+    if (turnIds.size > 0) {
+      let allWaiting = true
+      let anyWaiting = false
+      for (const tid of turnIds) {
+        const run = runs.find((r) => r.turn_id === tid)
+        const lt = liveByTurnId.get(tid)
+        const waiting = Boolean(
+          (run && isApprovalWaitPhase(run.phase)) ||
+            hasPendingLiveApproval(lt) ||
+            hasPendingNeedsYouApproval(s.session_id, tid),
+        )
+        if (waiting) anyWaiting = true
+        else allWaiting = false
+      }
+      sessionAllWaitingApproval = allWaiting
+      sessionHasAnyWaitingApproval = anyWaiting
     } else {
-      sessionWaitingApproval =
-        hasPendingLiveApproval(live) || hasPendingNeedsYouApproval(s.session_id, live?.turn_id)
+      sessionAllWaitingApproval = hasPendingNeedsYouApproval(s.session_id, undefined)
+      sessionHasAnyWaitingApproval = sessionAllWaitingApproval
     }
-    if (!sessionWaitingApproval) {
+
+    if (!sessionAllWaitingApproval) {
       allActiveSessionsWaitingApproval = false
+    }
+
+    if (activeSessionId && s.session_id === activeSessionId) {
+      currentSessionWaitingApproval = sessionHasAnyWaitingApproval
+    } else if (activeSessionId && !sessionAllWaitingApproval) {
+      siblingBusySessionCount += 1
+      const displayName = sanitizeBusySessionDisplayName([
+        snapshots[s.session_id]?.summary.title,
+        s.title,
+        ...runs.map((r) => r.session_title),
+      ])
+      if (displayName && !seenSiblingNames.has(displayName)) {
+        seenSiblingNames.add(displayName)
+        siblingBusySessionNames.push(displayName)
+      }
     }
   }
 
   const scopeWorktrees = worktreesByScope[scopeId] ?? []
   const hasWorktreeTurn = scopeWorktrees.some(
-    (w) =>
-      w.lifecycle.kind === 'active' &&
-      ((w.active_turn_count ?? 0) > 0 || Boolean(w.destructive_git_blocked)),
+    (w) => w.lifecycle.kind === 'active' && (w.active_turn_count ?? 0) > 0,
   )
 
   const isActiveTurnRunning = activeSessionCount > 0 || hasWorktreeTurn
@@ -323,6 +409,9 @@ export function deriveWorkspaceTurnActivityState({
     isActiveTurnRunning,
     isApprovalWaitOnly,
     isAiStreamingOutput,
+    currentSessionWaitingApproval,
+    siblingBusySessionNames,
+    siblingBusySessionCount,
   }
 }
 

@@ -1539,7 +1539,9 @@
     "searchTruncated": "Tronqué",
     "aiStreamingBusyBanner": "L’IA génère activement une réponse dans cet espace de travail. Attendez qu’elle se mette en pause ou termine avant de créer, renommer ou enregistrer des fichiers.",
     "aiStreamingBusyActionHint": "Suspendu pendant que l’IA génère une réponse dans cet espace de travail",
-    "aiStreamingBusySaveHint": "Impossible d’enregistrer pendant que l’IA génère une réponse dans cet espace de travail. Vos modifications non enregistrées sont conservées dans l’éditeur."
+    "aiStreamingBusySaveHint": "Impossible d’enregistrer pendant que l’IA génère une réponse dans cet espace de travail. Vos modifications non enregistrées sont conservées dans l’éditeur.",
+    "aiSiblingBusyWhileApprovalBanner": "Cette conversation attend votre approbation, mais une autre session ou un autre spécialiste s’exécute encore dans cet espace de travail. La création, le renommage, la suppression et l’enregistrement des fichiers seront déverrouillés dès qu’il se mettra en pause ou terminera.",
+    "aiSiblingBusyWhileApprovalBannerNamed": "Cette conversation attend votre approbation, mais une autre session ({{sessions}}) s’exécute encore dans cet espace de travail. La création, le renommage, la suppression et l’enregistrement des fichiers seront déverrouillés dès qu’elle se mettra en pause ou terminera."
   },
   "keepAwake": {
     "title": "Empêcher la veille",
