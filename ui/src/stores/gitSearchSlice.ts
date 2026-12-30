@@ -34,7 +34,7 @@ import {
 } from '@/transport/client'
 import { requireNativeCommand } from '@/transport/nativeCommandRouting'
 import { upsertRecordWithLru } from './streamDeltaCoalescer'
-import type { IdeWorkspaceSlice } from './ideWorkspaceSlice'
+import { computeWorkspaceCheckoutSig, type IdeWorkspaceSlice } from './ideWorkspaceSlice'
 import type { WorktreeGitHubSlice } from './worktreeGitHubSlice'
 import type { WorkbenchIdeExtensions } from './workbenchSlice'
 import type { W3Slice, W3SliceHost } from './w3Types'
@@ -682,6 +682,10 @@ export function createGitSearchSlice<T extends GitSearchSliceHost>(
             get().refreshGitWorkingStatus(scopeId),
             refreshLoadedWorkingDiffs(scopeId, relPaths),
           ])
+          await get().reconcileIdeTabsForCheckout(scopeId, computeWorkspaceCheckoutSig(scopeId, get()), {
+            reason: 'checkout_changed',
+            force: true,
+          })
           get().pushToast({ tone: 'ok', text: i18n.t('git.scDiscardedToast', { count: relPaths.length }) })
           return true
         } catch (err) {
@@ -765,6 +769,10 @@ export function createGitSearchSlice<T extends GitSearchSliceHost>(
             get().listGitStashes(scopeId),
             refreshLoadedWorkingDiffs(scopeId),
           ])
+          await get().reconcileIdeTabsForCheckout(scopeId, computeWorkspaceCheckoutSig(scopeId, get()), {
+            reason: 'checkout_changed',
+            force: true,
+          })
           get().pushToast({ tone: 'ok', text: i18n.t('git.scStashDoneToast') })
           return true
         } catch (err) {
@@ -807,6 +815,10 @@ export function createGitSearchSlice<T extends GitSearchSliceHost>(
             get().loadGitCommitLog(scopeId),
             refreshLoadedWorkingDiffs(scopeId),
           ])
+          await get().reconcileIdeTabsForCheckout(scopeId, computeWorkspaceCheckoutSig(scopeId, get()), {
+            reason: 'checkout_changed',
+            force: op.kind === 'pull',
+          })
           get().pushToast({ tone: 'ok', text: res.summary || i18n.t('git.scSyncDoneToast') })
           return true
         } catch (err) {
@@ -871,6 +883,11 @@ export function createGitSearchSlice<T extends GitSearchSliceHost>(
             get().refreshWorktrees(scopeId),
             refreshLoadedWorkingDiffs(scopeId),
           ])
+          await get().reconcileIdeTabsForCheckout(scopeId, computeWorkspaceCheckoutSig(scopeId, get()), {
+            reason: 'branch_changed',
+            force: true,
+            sessionId,
+          })
           get().pushToast({
             tone: 'ok',
             text: res.result.stash_ref
@@ -944,6 +961,13 @@ export function createGitSearchSlice<T extends GitSearchSliceHost>(
             get().listGitBranches(scopeId),
             refreshLoadedWorkingDiffs(scopeId),
           ])
+          if (checkout) {
+            await get().reconcileIdeTabsForCheckout(scopeId, computeWorkspaceCheckoutSig(scopeId, get()), {
+              reason: 'branch_changed',
+              force: true,
+              sessionId,
+            })
+          }
           get().pushToast({ tone: 'ok', text: i18n.t('git.branchCreatedToast', { branch: res.branch.name }) })
           return res.branch
         } catch (err) {

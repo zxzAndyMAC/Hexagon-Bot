@@ -18,7 +18,7 @@ import type {
   WorkspaceEntryKind,
 } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
-import { readExplicitStoredIdeTreeCollapsed } from '@/stores/ideWorkspaceSlice'
+import { computeWorkspaceCheckoutSig, readExplicitStoredIdeTreeCollapsed } from '@/stores/ideWorkspaceSlice'
 import { selectGitSearchBucket } from '@/stores/gitSearchSlice'
 import { deriveWorkspaceTurnActivityState } from '@/stores/workspaceWorkbenchSlice'
 import { bindingFor, formatBinding, isComposingEvent, isIdeWorkbenchSearchFocus, isMac, matches } from '@/keymap'
@@ -46,6 +46,7 @@ import { IdeDropConflictModal, IdeTrashConfirmModal } from './ide/IdeDropConflic
 import { RepoMapDrawer } from '@/components/ide/RepoMapDrawer'
 import { LspSymbolHoverPopover } from '@/components/ide/LspSymbolHoverPopover'
 import { Button } from '@/components/ui/button'
+import { ExpandableIconButton } from '@/components/ui/expandable-icon-button'
 import { IconButton } from '@/components/ui/icon-button'
 import { Input } from '@/components/ui/input'
 import { Badge } from '@/components/ui/badge'
@@ -120,6 +121,7 @@ export default function IdeEditorPane() {
   const ideByteLengthByPath = useAppStore((s) => s.ideByteLengthByPath)
   const ideConflictByPath = useAppStore((s) => s.ideConflictByPath)
   const ideCandidateBackupByPath = useAppStore((s) => s.ideCandidateBackupByPath)
+  const ideCheckoutWarningByPath = useAppStore((s) => s.ideCheckoutWarningByPath)
   const ideFileErrorByPath = useAppStore((s) => s.ideFileErrorByPath)
   const ideTruncatedByPath = useAppStore((s) => s.ideTruncatedByPath)
   const ideLoadingPath = useAppStore((s) => s.ideLoadingPath)
@@ -139,6 +141,7 @@ export default function IdeEditorPane() {
   const ideWorkingDiffByKey = useAppStore((s) => s.ideWorkingDiffByKey)
   const gitSearchByScope = useAppStore((s) => s.gitSearchByScope)
   const worktreesByScope = useAppStore((s) => s.worktreesByScope)
+  const boundWorkspaces = useAppStore((s) => s.boundWorkspaces)
   const turnDiffBySession = useAppStore((s) => s.turnDiffBySession)
   const liveTurns = useAppStore((s) => s.liveTurns)
   const liveTurnsBySession = useAppStore((s) => s.liveTurnsBySession)
@@ -182,6 +185,7 @@ export default function IdeEditorPane() {
   const requestIdeWorkspaceSearch = useAppStore((s) => s.requestIdeWorkspaceSearch)
   const requestIdeQuickOpen = useAppStore((s) => s.requestIdeQuickOpen)
   const loadIdeGitStatus = useAppStore((s) => s.loadIdeGitStatus)
+  const reconcileIdeTabsForCheckout = useAppStore((s) => s.reconcileIdeTabsForCheckout)
   const refreshGitWorkingStatus = useAppStore((s) => s.refreshGitWorkingStatus)
   const loadIdeWorkingDiff = useAppStore((s) => s.loadIdeWorkingDiff)
   const createWorkspaceEntry = useAppStore((s) => s.createWorkspaceEntry)
@@ -373,10 +377,32 @@ export default function IdeEditorPane() {
         ({ kind: 'unbound' as const }))
     : ({ kind: 'unbound' as const })
   const scopeId = workspace.kind !== 'unbound' ? workspace.scope_id : null
+  const activeWorktreeId = scopeId ? (worktreesByScope[scopeId]?.[0]?.worktree_id ?? '') : ''
+  const checkoutSig = scopeId
+    ? computeWorkspaceCheckoutSig(scopeId, {
+        worktreesByScope,
+        ideGitStatusByScope,
+        boundWorkspaces,
+        workspace,
+      })
+    : null
+  const scopedPathKey = useCallback(
+    (relPath: string) => `${scopeId ?? 'virtual'}:${activeWorktreeId}:${relPath}`,
+    [scopeId, activeWorktreeId],
+  )
   const workspaceRootDisplay = workspace.kind !== 'unbound' ? workspace.display_name : ''
   const isGitWorkspace = workspace.kind === 'git_repo' || Boolean(ideGitStatusByScope[scopeId ?? '']?.branch)
   const treeScopeKey = activeSessionId && scopeId ? `${activeSessionId}:${scopeId}` : ''
   const workspaceTreeVersion = scopeId ? (workspaceTreeVersionByScope[scopeId] ?? 0) : 0
+
+  const hasLoadedGitStatus = Boolean(scopeId && scopeId in ideGitStatusByScope)
+  useEffect(() => {
+    if (!scopeId || !checkoutSig) return
+    if (isGitWorkspace && !hasLoadedGitStatus) return
+    const recorded = useAppStore.getState().ideCheckoutSigByScope[scopeId] ?? null
+    if (recorded === checkoutSig) return
+    void reconcileIdeTabsForCheckout(scopeId, checkoutSig, { sessionId: activeSessionId })
+  }, [scopeId, checkoutSig, isGitWorkspace, hasLoadedGitStatus, activeSessionId, reconcileIdeTabsForCheckout])
 
   useEffect(() => {
     if (!activeSessionId || !scopeId) {
@@ -453,6 +479,7 @@ export default function IdeEditorPane() {
       ideDraftsByPath[effectiveActivePath] !== ideContentByPath[effectiveActivePath],
   )
   const conflictMsg = effectiveActivePath ? ideConflictByPath[effectiveActivePath] : null
+  const checkoutWarning = effectiveActivePath ? (ideCheckoutWarningByPath[effectiveActivePath] ?? null) : null
   const candidateBackup = effectiveActivePath ? (ideCandidateBackupByPath[effectiveActivePath] ?? null) : null
   const fileErrorMsg = effectiveActivePath ? (ideFileErrorByPath[effectiveActivePath] ?? null) : null
   const isTruncated = Boolean(effectiveActivePath && ideTruncatedByPath[effectiveActivePath])
@@ -464,7 +491,9 @@ export default function IdeEditorPane() {
   )
   const isMarkdownFile = Boolean(effectiveActivePath && isMarkdownPath(effectiveActivePath))
   const activeMarkdownMode: 'preview' | 'source' =
-    effectiveActivePath && isMarkdownFile ? (markdownModeByPath[effectiveActivePath] ?? 'preview') : 'source'
+    effectiveActivePath && isMarkdownFile
+      ? (markdownModeByPath[scopedPathKey(effectiveActivePath)] ?? 'preview')
+      : 'source'
   const isMarkdownPreview = isMarkdownFile && activeMarkdownMode === 'preview' && !ideDiffMode
   const isTargetLoading = Boolean(effectiveActivePath && ideLoadingPath === effectiveActivePath)
   const isNonEditablePlaceholder = Boolean(
@@ -737,8 +766,12 @@ export default function IdeEditorPane() {
   ])
 
   const effectiveCursorPos = useMemo(
-    () => clampCursorToContent(effectiveActivePath ? cursorPosByPath[effectiveActivePath] : undefined, activeContent),
-    [effectiveActivePath, cursorPosByPath, activeContent],
+    () =>
+      clampCursorToContent(
+        effectiveActivePath ? cursorPosByPath[scopedPathKey(effectiveActivePath)] : undefined,
+        activeContent,
+      ),
+    [effectiveActivePath, cursorPosByPath, scopedPathKey, activeContent],
   )
   // V43-TRACK-C (INV-V43-10): Stable memoized LspPosition eliminates infinite lsp_hover refetch loop.
   const lspPosition = useMemo(
@@ -958,10 +991,11 @@ export default function IdeEditorPane() {
     if (!ideJumpTarget || !effectiveActivePath || !isMarkdownFile) return
     if (ideJumpTarget.path !== effectiveActivePath || ideJumpTarget.nonce === lastHandledJumpNonceRef.current) return
     lastHandledJumpNonceRef.current = ideJumpTarget.nonce
+    const key = scopedPathKey(ideJumpTarget.path)
     setMarkdownModeByPath((prev) =>
-      prev[ideJumpTarget.path] === 'source' ? prev : { ...prev, [ideJumpTarget.path]: 'source' },
+      prev[key] === 'source' ? prev : { ...prev, [key]: 'source' },
     )
-  }, [ideJumpTarget, effectiveActivePath, isMarkdownFile])
+  }, [ideJumpTarget, effectiveActivePath, isMarkdownFile, scopedPathKey])
 
   // Auto-focus inline input and select filename stem (without extension) on rename.
   const inlineEditMode = inlineEdit?.mode ?? null
@@ -984,7 +1018,8 @@ export default function IdeEditorPane() {
 
   const setActiveMarkdownMode = (mode: 'preview' | 'source') => {
     if (!effectiveActivePath) return
-    setMarkdownModeByPath((prev) => ({ ...prev, [effectiveActivePath]: mode }))
+    const key = scopedPathKey(effectiveActivePath)
+    setMarkdownModeByPath((prev) => ({ ...prev, [key]: mode }))
     if (mode === 'preview') setSelectedSnippet(null)
   }
 
@@ -1008,10 +1043,17 @@ export default function IdeEditorPane() {
 
   const handleCloseTab = (path: string) => {
     setPendingFocusTarget((prev) => (prev?.path === path ? null : prev))
+    const key = scopedPathKey(path)
     setMarkdownModeByPath((prev) => {
-      if (!(path in prev)) return prev
+      if (!(key in prev)) return prev
       const next = { ...prev }
-      delete next[path]
+      delete next[key]
+      return next
+    })
+    setCursorPosByPath((prev) => {
+      if (!(key in prev)) return prev
+      const next = { ...prev }
+      delete next[key]
       return next
     })
     closeIdeTab(path)
@@ -1525,61 +1567,53 @@ export default function IdeEditorPane() {
             </div>
           )}
           {activeSelectedSnippet && !ideDiffMode && (
-            <Button size="xs" variant="default" data-ide-quote-btn onClick={handleQuoteSelection}>
-              <MessageSquareQuote className="size-3" />
-              {t('ide.quoteSelection')}
-            </Button>
+            <ExpandableIconButton
+              size="xs"
+              variant="default"
+              label={t('ide.quoteSelection')}
+              icon={<MessageSquareQuote className="size-[13px]" />}
+              data-ide-quote-btn
+              onClick={handleQuoteSelection}
+            />
           )}
           {activeSessionId && scopeId && (
             <>
-              <Button
+              <ExpandableIconButton
                 size="xs"
                 variant="ghost"
                 data-ide-open-dir-editor-btn
-                aria-label={t('projects.openInEditor')}
-                title={t('projects.openInEditor')}
+                label={t('projects.openInEditor')}
+                icon={<ExternalLink className="size-[13px] shrink-0" />}
                 onClick={() => void openWorkspaceInEditor(activeSessionId, scopeId, '.')}
-              >
-                <ExternalLink className="size-3 shrink-0" />
-                <span className="hidden @[560px]:inline">{t('projects.openInEditor')}</span>
-              </Button>
-              <Button
+              />
+              <ExpandableIconButton
                 size="xs"
                 variant="ghost"
                 data-ide-open-terminal-btn
-                aria-label={t('projects.openInTerminal')}
-                title={t('projects.openInTerminal')}
+                label={t('projects.openInTerminal')}
+                icon={<Terminal className="size-[13px] shrink-0" />}
                 onClick={() => void openWorkspaceInTerminal(activeSessionId, scopeId, '.')}
-              >
-                <Terminal className="size-3 shrink-0" />
-                <span className="hidden @[560px]:inline">{t('projects.openInTerminal')}</span>
-              </Button>
+              />
             </>
           )}
           {effectiveActivePath && !isVirtual && activeSessionId && scopeId && (
             <>
-              <Button
+              <ExpandableIconButton
                 size="xs"
                 variant="ghost"
                 data-ide-reveal-finder-btn
-                aria-label={t('ide.revealInFinder')}
-                title={t('ide.revealInFinder')}
+                label={t('ide.revealInFinder')}
+                icon={<FolderOpen className="size-[13px] shrink-0" />}
                 onClick={() => void revealWorkspaceFile(activeSessionId, scopeId, effectiveActivePath)}
-              >
-                <FolderOpen className="size-3 shrink-0" />
-                <span className="hidden @[560px]:inline">{t('ide.revealInFinder')}</span>
-              </Button>
-              <Button
+              />
+              <ExpandableIconButton
                 size="xs"
                 variant="ghost"
                 data-ide-open-with-btn
-                aria-label={t('ide.openWith')}
-                title={t('ide.openWith')}
+                label={t('ide.openWith')}
+                icon={<ExternalLink className="size-[13px] shrink-0" />}
                 onClick={() => void openWorkspaceFileWith(activeSessionId, scopeId, effectiveActivePath)}
-              >
-                <ExternalLink className="size-3 shrink-0" />
-                <span className="hidden @[560px]:inline">{t('ide.openWith')}</span>
-              </Button>
+              />
             </>
           )}
           {effectiveActivePath && !isVirtual && (
@@ -1641,6 +1675,46 @@ export default function IdeEditorPane() {
         </div>
       )}
 
+      {/* V49 §7 Cross-Worktree / Branch-Changed Draft Warning Banner (Save disabled fail-closed) */}
+      {checkoutWarning && effectiveActivePath && (
+        <div
+          role="alert"
+          data-ide-checkout-warning-banner
+          data-ide-checkout-warning-reason={checkoutWarning.reason}
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-line border-l-2 border-l-[var(--orange)] bg-inset px-3 py-2 text-[12px] text-ink"
+        >
+          <span className="min-w-0 flex-1">
+            {checkoutWarning.missingInCheckout
+              ? t('ide.checkoutChangedMissingDraftNotice', {
+                  branch: checkoutWarning.branch || t('common.unknown'),
+                })
+              : checkoutWarning.reason === 'worktree_changed'
+                ? t('ide.checkoutChangedWorktreeDraftNotice', {
+                    branch: checkoutWarning.branch || t('common.unknown'),
+                  })
+                : t('ide.checkoutChangedBranchDraftNotice', {
+                    branch: checkoutWarning.branch || t('common.unknown'),
+                  })}
+          </span>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Button size="xs" variant="default" data-ide-checkout-copy-draft onClick={() => void handleCopyCandidate()}>
+              <Copy className="size-3" />
+              {t('ide.copyCandidate')}
+            </Button>
+            {!checkoutWarning.missingInCheckout && (
+              <Button size="xs" variant="default" data-ide-checkout-reload onClick={() => void handleReloadFromDisk()}>
+                <RefreshCw className="size-3" />
+                {t('ide.reloadDisk')}
+              </Button>
+            )}
+            <Button size="xs" variant="ghost" data-ide-checkout-close-tab onClick={() => handleCloseTab(effectiveActivePath)}>
+              <X className="size-3" />
+              {t('common.close')}
+            </Button>
+          </div>
+        </div>
+      )}
+
       {/* INV-ADE-27 Conflict Recovery Bar */}
       {conflictMsg && (
         <div
@@ -1667,7 +1741,7 @@ export default function IdeEditorPane() {
       )}
 
       {/* Preserved Candidate Backup Bar */}
-      {!conflictMsg && effectiveActivePath && candidateBackup !== null && (
+      {!conflictMsg && !checkoutWarning && effectiveActivePath && candidateBackup !== null && (
         <div
           role="status"
           data-ide-candidate-backup-bar
@@ -2070,7 +2144,7 @@ export default function IdeEditorPane() {
                 >
                   <IdeCodeSurface
                     ref={surfaceRef}
-                    scopeKey={scopeId ?? 'virtual'}
+                    scopeKey={scopeId ? `${scopeId}:${activeWorktreeId}` : 'virtual'}
                     relPath={effectiveActivePath}
                     value={activeContent}
                     byteLength={isDirty ? undefined : activeByteLength}
@@ -2087,10 +2161,11 @@ export default function IdeEditorPane() {
                     onCursorChange={(pos) => {
                       if (!effectiveActivePath) return
                       const clamped = clampCursorToContent(pos, activeContent)
+                      const key = scopedPathKey(effectiveActivePath)
                       setCursorPosByPath((prev) => {
-                        const cur = prev[effectiveActivePath]
+                        const cur = prev[key]
                         if (cur && cur.line === clamped.line && cur.col === clamped.col) return prev
-                        return { ...prev, [effectiveActivePath]: clamped }
+                        return { ...prev, [key]: clamped }
                       })
                     }}
                     onGuardChange={setLargeFileGuardActive}

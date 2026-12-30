@@ -14,6 +14,7 @@ import { formatBranchSwitchError, formatProtocolErrorMessage } from '@/lib/forma
 import type { ToastTone } from '@/components/ui/sonner'
 import { normalizeProtocolError, type HexClient } from '@/transport'
 import type { GitSearchScopeBucket } from './gitSearchSlice'
+import { computeWorkspaceCheckoutSig, type IdeWorkspaceSlice } from './ideWorkspaceSlice'
 
 export interface GitHubPrWatchState {
   repository: string; prNumber: SafeU64; autoFixMaxAttempts: number; attemptsUsed: number
@@ -88,6 +89,7 @@ export interface WorktreeGitHubHostState extends WorktreeGitHubSlice {
     scopeId: WorkspaceScopeId,
     opts?: { cursor?: string | null; limit?: number | null; append?: boolean },
   ) => Promise<unknown>
+  reconcileIdeTabsForCheckout?: IdeWorkspaceSlice['reconcileIdeTabsForCheckout']
 }
 
 export function checkLogCacheKey(repository: string, runId: SafeU64): string {
@@ -230,6 +232,13 @@ export function createWorktreeGitHubSlice<T extends WorktreeGitHubHostState>(
           host.listGitBranches?.(workspaceScopeId),
           host.loadGitCommitLog?.(workspaceScopeId, { limit: 15 }),
         ])
+        if (nextWorktrees[0]?.worktree_id === worktreeId || res.worktree.kind === 'shared_checkout') {
+          await host.reconcileIdeTabsForCheckout?.(
+            workspaceScopeId,
+            computeWorkspaceCheckoutSig(workspaceScopeId, get()),
+            { reason: 'branch_changed', force: true },
+          )
+        }
         return res.worktree
       } catch (err) {
         if (get().client === client) {

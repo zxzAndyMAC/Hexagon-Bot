@@ -2378,6 +2378,7 @@ export const useAppStore = create<AppState>((set, get) => {
               : s.boundWorkspaces,
           debugLogStatus: debugRes && debugRes.op === 'debug_log_status' ? debugRes.status : s.debugLogStatus,
         }))
+        await get().onLinkedWorktreeBound(scope.scope_id)
       }
       set({ pickingWorkspace: false })
       return result

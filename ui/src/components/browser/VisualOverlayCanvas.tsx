@@ -26,6 +26,7 @@ import {
 } from '@/stores/visualOverlaySlice'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { ExpandableIconButton } from '@/components/ui/expandable-icon-button'
 import { Input } from '@/components/ui/input'
 
 export type OverlayTool = 'select' | 'freehand' | 'rectangle' | 'arrow' | 'text'
@@ -431,78 +432,81 @@ export function VisualOverlayCanvas({
     <div
       data-slot="visual-overlay-canvas"
       data-auto-send="false"
-      className="flex flex-col gap-2 rounded-[var(--r-card)] bg-surface p-2.5 shadow-[var(--shadow-card)]"
+      className="@container flex flex-col gap-2 rounded-[var(--r-card)] bg-surface p-2.5 shadow-[var(--shadow-card)]"
     >
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-1" role="toolbar" aria-label={t('p2b.overlayToolbar')}>
-          <Button
+      <div className="flex items-center justify-between gap-2 @max-[359px]:flex-wrap">
+        <div className="flex items-center gap-1 @max-[359px]:flex-wrap" role="toolbar" aria-label={t('p2b.overlayToolbar')}>
+          <ExpandableIconButton
             size="xs"
-            variant={tool === 'select' ? 'primary' : 'default'}
+            variant="default"
+            active={tool === 'select'}
+            label={t('p2b.toolSelect')}
+            icon={<MousePointerClick className="size-[13px]" />}
+            countBadge={
+              pickedElements.length > 0
+                ? `${pickedElements.length}/${MAX_MULTI_SELECTED_ELEMENTS}`
+                : null
+            }
             data-overlay-tool="select"
             onClick={() => setTool('select')}
-          >
-            <MousePointerClick className="size-3" />
-            {t('p2b.toolSelect')} ({pickedElements.length}/{MAX_MULTI_SELECTED_ELEMENTS})
-          </Button>
-          <Button
+          />
+          <ExpandableIconButton
             size="xs"
-            variant={tool === 'freehand' ? 'primary' : 'default'}
+            variant="default"
+            active={tool === 'freehand'}
+            label={t('p2b.toolFreehand')}
+            icon={<Pencil className="size-[13px]" />}
             data-overlay-tool="freehand"
             onClick={() => setTool('freehand')}
-          >
-            <Pencil className="size-3" />
-            {t('p2b.toolFreehand')}
-          </Button>
-          <Button
+          />
+          <ExpandableIconButton
             size="xs"
-            variant={tool === 'rectangle' ? 'primary' : 'default'}
+            variant="default"
+            active={tool === 'rectangle'}
+            label={t('p2b.toolRect')}
+            icon={<Square className="size-[13px]" />}
             data-overlay-tool="rectangle"
             onClick={() => setTool('rectangle')}
-          >
-            <Square className="size-3" />
-            {t('p2b.toolRect')}
-          </Button>
-          <Button
+          />
+          <ExpandableIconButton
             size="xs"
-            variant={tool === 'arrow' ? 'primary' : 'default'}
+            variant="default"
+            active={tool === 'arrow'}
+            label={t('p2b.toolArrow')}
+            icon={<ArrowRight className="size-[13px]" />}
             data-overlay-tool="arrow"
             onClick={() => setTool('arrow')}
-          >
-            <ArrowRight className="size-3" />
-            {t('p2b.toolArrow')}
-          </Button>
-          <Button
+          />
+          <ExpandableIconButton
             size="xs"
-            variant={tool === 'text' ? 'primary' : 'default'}
+            variant="default"
+            active={tool === 'text'}
+            label={t('p2b.toolText')}
+            icon={<Type className="size-[13px]" />}
             data-overlay-tool="text"
             onClick={() => setTool('text')}
-          >
-            <Type className="size-3" />
-            {t('p2b.toolText')}
-          </Button>
+          />
         </div>
 
-        <div className="flex items-center gap-1.5">
-          <Button
+        <div className="flex shrink-0 items-center gap-1.5 @max-[359px]:flex-wrap">
+          <ExpandableIconButton
             size="xs"
             variant="ghost"
             disabled={brushStrokes.length === 0}
+            label={t('p2b.undoStroke')}
+            icon={<Undo2 className="size-[13px]" />}
             data-overlay-undo-btn
             onClick={undoBrushStroke}
-          >
-            <Undo2 className="size-3" />
-            {t('p2b.undoStroke')}
-          </Button>
-          <Button
+          />
+          <ExpandableIconButton
             size="xs"
             variant="ghost"
             disabled={brushStrokes.length === 0}
+            label={t('p2b.clearStrokes')}
+            icon={<Eraser className="size-[13px]" />}
             data-overlay-clear-btn
             onClick={clearBrushStrokes}
-          >
-            <Eraser className="size-3" />
-            {t('p2b.clearStrokes')}
-          </Button>
+          />
           <Button
             size="xs"
             variant="primary"

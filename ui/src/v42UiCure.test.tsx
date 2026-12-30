@@ -887,8 +887,12 @@ describe('V42-CURE-UI Regression Suite', () => {
     )
     expect(diffEl.querySelector('[data-slot="ide-diff-surface"]')?.className).toContain('@container')
     expect(diffEl.querySelector('[data-slot="ide-diff-toolbar"]')?.className).toContain('flex-wrap')
-    expect(diffEl.querySelector('[data-ide-diff-ask-ai]')?.innerHTML).toContain('@[380px]:inline')
-    expect(diffEl.querySelector('[data-ide-diff-layout-btn="inline"]')?.innerHTML).toContain('@[420px]:inline')
+    expect(diffEl.querySelector('[data-ide-diff-ask-ai]')?.getAttribute('data-slot')).toBe('expandable-icon-button')
+    expect(diffEl.querySelector('[data-ide-diff-ask-ai] .hx-expand-track')).not.toBeNull()
+    expect(diffEl.querySelector('[data-ide-diff-layout-btn="inline"]')?.getAttribute('data-slot')).toBe(
+      'expandable-icon-button',
+    )
+    expect(diffEl.querySelector('[data-ide-diff-layout-btn="inline"] .hx-expand-track')).not.toBeNull()
 
     await unmountNode()
     const headerEl = await mountNode(

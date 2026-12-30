@@ -435,7 +435,12 @@ describe('4. Diff Surface (⌥⌘D): Inline/Split, <760px downgrade, Empty State
         }
       })
       expect(diffRoot.getAttribute('data-ide-diff-layout')).toBe('inline')
-      expect(el.querySelector<HTMLButtonElement>('[data-ide-diff-layout-btn="split"]')!.disabled).toBe(true)
+      const splitBtn = el.querySelector<HTMLButtonElement>('[data-ide-diff-layout-btn="split"]')!
+      expect(splitBtn.getAttribute('aria-disabled')).toBe('true')
+      await act(async () => {
+        splitBtn.click()
+      })
+      expect(diffRoot.getAttribute('data-ide-diff-layout')).toBe('inline')
     } finally {
       globalThis.ResizeObserver = OrigRO
     }

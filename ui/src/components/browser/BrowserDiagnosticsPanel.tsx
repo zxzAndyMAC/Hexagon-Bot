@@ -16,6 +16,7 @@ import { Icon } from '@/components/Icon'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Dot } from '@/components/ui/dot'
+import { ExpandableIconButton } from '@/components/ui/expandable-icon-button'
 import { IconButton } from '@/components/ui/icon-button'
 import { Segmented, SegmentedItem } from '@/components/ui/toggle-group'
 
@@ -187,16 +188,15 @@ export function BrowserDiagnosticsPanel({
         </Segmented>
 
         <div className="flex items-center gap-1">
-          <Button
+          <ExpandableIconButton
             size="xs"
             variant="default"
             disabled={totalDiagCount === 0}
+            label={t('browser.attachDiagnosticsToDraft')}
+            icon={<Icon name="clip" size={12} />}
             data-browser-attach-diagnostics-btn
             onClick={handleAttachAllToDraft}
-          >
-            <Icon name="clip" size={11} />
-            {t('browser.attachDiagnosticsToDraft')}
-          </Button>
+          />
           <IconButton label={t('common.refresh')} size="sm" disabled={!isReady} onClick={onRefresh}>
             <Icon name="refresh" size={13} />
           </IconButton>

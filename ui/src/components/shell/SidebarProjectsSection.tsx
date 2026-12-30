@@ -3,6 +3,7 @@ import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { ChevronDown, ChevronRight, Plus } from 'lucide-react'
 import { useAppStore } from '@/store'
+import { detectRecognizedLinkedWorktree } from '@/stores/ideWorkspaceSlice'
 import { buildUnifiedProjectItems, type UnifiedProjectItem } from '@/lib/projectsModel'
 import { formatPreferredEditorName } from '@/lib/projectIdeActions'
 import { readableWorkspaceDisplayName, readableWorkspaceName } from '@/lib/workspaceScope'
@@ -56,16 +57,31 @@ export function SidebarProjectsSection() {
     if (adding) return
     setAdding(true)
     try {
+      const prevWorktreesByScope = useAppStore.getState().worktreesByScope
       const picked = await pickAndBindWorkspace(null, { registerOnly: true })
       if (picked && picked.status === 'bound' && picked.scope.kind !== 'unbound') {
         const pickedScope = picked.scope
-        const existing = useAppStore
-          .getState()
-          .projects.find((p) => !p.archived && p.workspace.kind !== 'unbound' && p.workspace.scope_id === pickedScope.scope_id)
+        const stateAfter = useAppStore.getState()
+        const existing = stateAfter.projects.find(
+          (p) => !p.archived && p.workspace.kind !== 'unbound' && p.workspace.scope_id === pickedScope.scope_id,
+        )
         if (existing) {
           setSidebarProjectFilterScopeId(pickedScope.scope_id)
           const safeName = readableWorkspaceDisplayName(existing.display_name, readableWorkspaceName(pickedScope, t('chat.workspaceBoundLabel')))
-          toastInfo(t('projects.alreadyExistsHint', { name: safeName }))
+          const { recognized, activeBranch } = detectRecognizedLinkedWorktree(
+            prevWorktreesByScope[pickedScope.scope_id] ?? [],
+            stateAfter.worktreesByScope[pickedScope.scope_id] ?? [],
+          )
+          if (recognized) {
+            const branch =
+              activeBranch ||
+              (pickedScope.kind === 'git_repo' ? pickedScope.branch : null) ||
+              stateAfter.ideGitStatusByScope[pickedScope.scope_id]?.branch ||
+              t('common.unknown')
+            toastInfo(t('projects.worktreeRecognizedHint', { name: safeName, branch }))
+          } else {
+            toastInfo(t('projects.alreadyExistsHint', { name: safeName }))
+          }
         } else {
           await addProject(pickedScope, {
             display_name: readableWorkspaceName(pickedScope, t('chat.workspaceBoundLabel')),
