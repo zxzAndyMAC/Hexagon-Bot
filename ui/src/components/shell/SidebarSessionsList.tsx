@@ -295,53 +295,56 @@ export function SidebarSessionsList() {
 
   return (
     <div className="mt-3 flex min-h-0 flex-1 flex-col border-t border-line-soft pt-2.5">
-      <div className="flex items-center gap-1 px-2 pb-2">
+      <div data-slot="sidebar-search-row" className="flex items-center gap-1 px-2 pb-2">
         <div className="min-w-0 flex-1">
           <Input
+            data-sidebar-search-input
             value={sessionSearch}
             onChange={(e) => setSessionSearch(e.target.value)}
-            placeholder={t('sidebar.searchSessions')}
+            placeholder={t('sidebar.searchSessionsPlaceholder')}
             aria-label={t('sidebar.searchSessions')}
             leading={<Icon name="search" size={13} className="text-ink-3" />}
-            className="h-7 text-[12px]"
+            className="h-7 gap-1.5 px-2 text-[12px] [&_svg]:size-3.5"
           />
         </div>
-        <button
-          type="button"
-          data-global-search-trigger
-          aria-label={t('search.title')}
-          title={`${t('search.title')} · ${formatBinding(bindingFor('searchHistory'))}`}
-          onClick={() => setSearchModalOpen(true)}
-          className="hx-focus inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-sm)] text-ink-2 transition-colors hover:bg-hover hover:text-ink"
-        >
-          <Search className="size-3.5" />
-        </button>
-        <button
-          type="button"
-          data-create-instant-session-btn
-          aria-label={t('sessions.newInstant')}
-          title={t('sessions.newInstant')}
-          onClick={() => void createNewSession(undefined, { kind: 'unbound' }, t('sessions.instantTitle'), { isInstant: true })}
-          className="hx-focus inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-sm)] text-ink-2 transition-colors hover:bg-hover hover:text-ink"
-        >
-          <Zap className="size-3.5" />
-        </button>
-        <button
-          ref={sortAnchorRef}
-          type="button"
-          data-session-sort-trigger
-          aria-label={t('sessions.sortLabel')}
-          title={t('sessions.sortLabel')}
-          onClick={() => setSortOpen((v) => !v)}
-          className={[
-            'hx-focus inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-sm)] text-ink-2 transition-colors',
-            sortOpen || sessionSortMode !== 'recent' || includeArchivedSessions
-              ? 'bg-hover-2 text-ink'
-              : 'hover:bg-hover hover:text-ink',
-          ].join(' ')}
-        >
-          <ArrowUpDown className="size-3.5" />
-        </button>
+        <div data-slot="sidebar-search-actions" className="flex shrink-0 items-center gap-0.5">
+          <button
+            type="button"
+            data-global-search-trigger
+            aria-label={t('search.title')}
+            title={`${t('search.title')} · ${formatBinding(bindingFor('searchHistory'))}`}
+            onClick={() => setSearchModalOpen(true)}
+            className="hx-focus inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-sm)] text-ink-2 transition-colors hover:bg-hover hover:text-ink"
+          >
+            <Search className="size-3.5" />
+          </button>
+          <button
+            type="button"
+            data-create-instant-session-btn
+            aria-label={t('sessions.newInstant')}
+            title={t('sessions.newInstant')}
+            onClick={() => void createNewSession(undefined, { kind: 'unbound' }, t('sessions.instantTitle'), { isInstant: true })}
+            className="hx-focus inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-sm)] text-ink-2 transition-colors hover:bg-hover hover:text-ink"
+          >
+            <Zap className="size-3.5" />
+          </button>
+          <button
+            ref={sortAnchorRef}
+            type="button"
+            data-session-sort-trigger
+            aria-label={t('sessions.sortLabel')}
+            title={t('sessions.sortLabel')}
+            onClick={() => setSortOpen((v) => !v)}
+            className={[
+              'hx-focus inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-sm)] text-ink-2 transition-colors',
+              sortOpen || sessionSortMode !== 'recent' || includeArchivedSessions
+                ? 'bg-hover-2 text-ink'
+                : 'hover:bg-hover hover:text-ink',
+            ].join(' ')}
+          >
+            <ArrowUpDown className="size-3.5" />
+          </button>
+        </div>
       </div>
 
       {activeProjectFilter && (

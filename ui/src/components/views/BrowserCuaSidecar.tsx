@@ -8,7 +8,7 @@
 //   `<img data-browser-frame-img>`, with 1:1 CSS viewport `<svg data-slot="browser-overlay">` projection.
 // - Never renders hardcoded demo checkout previews in real Tauri mode or when session is closed/errored.
 // - Optional secondary Git & PR tab ONLY when workspace.kind === 'git_repo' (100% hidden otherwise).
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import type {
   BrowserAnnotationDraft,
@@ -26,8 +26,10 @@ import { bindingFor, isComposingEvent } from '@/keymap'
 import { toastOk } from '@/toast'
 import {
   DEFAULT_BROWSER_VIEWPORT,
+  downsampleDragPoints,
   frameCssDimensions,
   mapOverlayClickToCssPixel,
+  mapOverlayPointToImagePointClamped,
 } from '@/lib/browserViewport'
 import { readableWorkspaceName } from '@/lib/workspaceScope'
 import { formatProtocolErrorMessage, isFileUrlString } from '@/lib/formatProtocolError'
@@ -230,13 +232,22 @@ export function BrowserCuaSidecar({ isVisible = true }: { isVisible?: boolean } 
   const [note, setNote] = useState('')
   const annotateNoteRef = useRef<HTMLInputElement | null>(null)
   const frameStageRef = useRef<HTMLDivElement | null>(null)
+  const browserFrameRef = useRef(browserFrame)
+  useLayoutEffect(() => {
+    browserFrameRef.current = browserFrame
+  }, [browserFrame])
   const lastWheelDispatchAtRef = useRef<number>(0)
   const liveOverlayDragRef = useRef<{
     pointerId: number
     startX: number
     startY: number
     moved: boolean
+    startDocumentEpoch: number
+    startTargetGeneration: number
+    imagePoints: ImagePoint[]
+    overlayPoints: Array<{ x: number; y: number }>
   } | null>(null)
+  const [liveDragPreviewPoints, setLiveDragPreviewPoints] = useState<Array<{ x: number; y: number }>>([])
   const suppressNextOverlayClickRef = useRef(false)
   const [pageInputDraft, setPageInputDraft] = useState('')
   const [replayCursorIdx, setReplayCursorIdx] = useState(0)
@@ -355,7 +366,12 @@ export function BrowserCuaSidecar({ isVisible = true }: { isVisible?: boolean } 
     setPendingDraft(null)
     setSelectedEl(null)
     setNote('')
+    setLiveDragPreviewPoints([])
   }
+
+  useEffect(() => {
+    liveOverlayDragRef.current = null
+  }, [frameResetKey, annotateMode])
 
   useEffect(() => {
     if (devToolsOpen && activeSessionId && browserLifecycle === 'ready') {
@@ -494,20 +510,58 @@ export function BrowserCuaSidecar({ isVisible = true }: { isVisible?: boolean } 
     ])
   }
 
+  const releaseOverlayPointerCapture = (target: SVGSVGElement, pointerId: number) => {
+    try {
+      if (!target.hasPointerCapture || target.hasPointerCapture(pointerId)) {
+        target.releasePointerCapture?.(pointerId)
+      }
+    } catch {
+      // Synthetic PointerEvents in test DOM may not track active pointer capture.
+    }
+  }
+
   const handleOverlayPointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
     if (annotateMode) return
     suppressNextOverlayClickRef.current = false
     if (e.button !== 0) {
       liveOverlayDragRef.current = null
+      setLiveDragPreviewPoints([])
       return
     }
     e.preventDefault()
+    const frame = browserFrameRef.current
+    if (!activeSessionId || !isReady || !frame) {
+      liveOverlayDragRef.current = null
+      setLiveDragPreviewPoints([])
+      return
+    }
+    const startPoint = mapOverlayPointToImagePointClamped(
+      e.clientX,
+      e.clientY,
+      e.currentTarget.getBoundingClientRect(),
+      { width: viewportWidth, height: viewportHeight },
+    )
+    if (!startPoint) {
+      liveOverlayDragRef.current = null
+      setLiveDragPreviewPoints([])
+      return
+    }
+    try {
+      e.currentTarget.setPointerCapture?.(e.pointerId)
+    } catch {
+      // Synthetic PointerEvents in test DOM may not support active pointer capture.
+    }
     liveOverlayDragRef.current = {
       pointerId: e.pointerId,
       startX: e.clientX,
       startY: e.clientY,
       moved: false,
+      startDocumentEpoch: frame.frame_id.document_epoch,
+      startTargetGeneration: frame.frame_id.target_generation,
+      imagePoints: [startPoint],
+      overlayPoints: [{ x: Math.floor(startPoint.x ?? 0), y: Math.floor(startPoint.y ?? 0) }],
     }
+    setLiveDragPreviewPoints([])
   }
 
   const handleOverlayPointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
@@ -518,13 +572,65 @@ export function BrowserCuaSidecar({ isVisible = true }: { isVisible?: boolean } 
       drag.moved = true
       suppressNextOverlayClickRef.current = true
     }
+    if (!drag.moved) return
+    const pt = mapOverlayPointToImagePointClamped(
+      e.clientX,
+      e.clientY,
+      e.currentTarget.getBoundingClientRect(),
+      { width: viewportWidth, height: viewportHeight },
+    )
+    if (!pt) return
+    const last = drag.imagePoints[drag.imagePoints.length - 1]
+    if (!last || last.x !== pt.x || last.y !== pt.y || last.width !== pt.width || last.height !== pt.height) {
+      drag.imagePoints.push(pt)
+      drag.overlayPoints.push({ x: Math.floor(pt.x ?? 0), y: Math.floor(pt.y ?? 0) })
+      setLiveDragPreviewPoints([...drag.overlayPoints])
+    }
   }
 
-  const handleOverlayPointerEnd = (e: React.PointerEvent<SVGSVGElement>) => {
+  const handleOverlayPointerUp = (e: React.PointerEvent<SVGSVGElement>) => {
     const drag = liveOverlayDragRef.current
-    if (drag && drag.pointerId === e.pointerId) {
-      liveOverlayDragRef.current = null
+    if (!drag || drag.pointerId !== e.pointerId) return
+    liveOverlayDragRef.current = null
+    setLiveDragPreviewPoints([])
+    releaseOverlayPointerCapture(e.currentTarget, e.pointerId)
+    if (annotateMode || !drag.moved) return
+
+    suppressNextOverlayClickRef.current = true
+    const latestFrame = browserFrameRef.current
+    if (!activeSessionId || !isReady || !latestFrame) return
+    if (
+      latestFrame.frame_id.document_epoch !== drag.startDocumentEpoch ||
+      latestFrame.frame_id.target_generation !== drag.startTargetGeneration
+    ) {
+      return
     }
+    const endPoint = mapOverlayPointToImagePointClamped(
+      e.clientX,
+      e.clientY,
+      e.currentTarget.getBoundingClientRect(),
+      { width: viewportWidth, height: viewportHeight },
+    )
+    if (endPoint) {
+      drag.imagePoints.push(endPoint)
+    }
+    const points = downsampleDragPoints(drag.imagePoints)
+    if (points.length < 2) return
+    frameStageRef.current?.focus({ preventScroll: true })
+    void dispatchBrowserInput(activeSessionId, {
+      kind: 'drag',
+      frame_id: latestFrame.frame_id,
+      points,
+    })
+  }
+
+  const handleOverlayPointerCancel = (e: React.PointerEvent<SVGSVGElement>) => {
+    const drag = liveOverlayDragRef.current
+    if (!drag || drag.pointerId !== e.pointerId) return
+    liveOverlayDragRef.current = null
+    suppressNextOverlayClickRef.current = false
+    setLiveDragPreviewPoints([])
+    releaseOverlayPointerCapture(e.currentTarget, e.pointerId)
   }
 
   const handleOverlayClick = async (e: React.MouseEvent<SVGSVGElement>) => {
@@ -1385,14 +1491,27 @@ export function BrowserCuaSidecar({ isVisible = true }: { isVisible?: boolean } 
                         onDragStart={(e) => e.preventDefault()}
                         onPointerDown={handleOverlayPointerDown}
                         onPointerMove={handleOverlayPointerMove}
-                        onPointerUp={handleOverlayPointerEnd}
-                        onPointerCancel={handleOverlayPointerEnd}
+                        onPointerUp={handleOverlayPointerUp}
+                        onPointerCancel={handleOverlayPointerCancel}
                         onClick={(e) => void handleOverlayClick(e)}
                         className={[
                           'absolute inset-0 h-full w-full select-none touch-none',
                           annotateMode ? 'z-20 cursor-crosshair' : 'z-10 cursor-pointer',
                         ].join(' ')}
                       >
+                        {!annotateMode && liveDragPreviewPoints.length >= 2 && (
+                          <polyline
+                            data-live-drag-preview
+                            points={liveDragPreviewPoints.map((p) => `${p.x},${p.y}`).join(' ')}
+                            fill="none"
+                            stroke="var(--accent)"
+                            strokeWidth={2}
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            strokeOpacity={0.75}
+                            pointerEvents="none"
+                          />
+                        )}
                         {pins.map((pin) => (
                           <g
                             key={pin.id}

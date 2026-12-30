@@ -104,7 +104,11 @@ export function BranchWorktreePopover({
   const isDestructiveGitBlocked = useMemo(
     () =>
       isActiveTurnRunning ||
-      scopeWorktrees.some((w) => (w.active_turn_count ?? 0) > 0 || Boolean(w.destructive_git_blocked)),
+      scopeWorktrees.some(
+        (w, idx) =>
+          (w.is_current ?? idx === 0) &&
+          ((w.active_turn_count ?? 0) > 0 || Boolean(w.destructive_git_blocked)),
+      ),
     [isActiveTurnRunning, scopeWorktrees],
   )
 
@@ -148,20 +152,33 @@ export function BranchWorktreePopover({
         )
       : []
 
-    for (const wt of scopeWorktrees) {
-      const boundMatch =
-        sameRepoBound.find(
-          (bw) =>
-            bw.scope_id === wt.worktree_id ||
-            (wt.kind === 'shared_checkout' && bw.scope_id === scopeId) ||
-            bw.display_name === wt.display_label,
-        ) ??
-        (wt.kind === 'shared_checkout' && workspace.kind === 'git_repo' ? workspace : null)
+    const seenWorktreeIds = new Set<string>()
+    for (const [idx, wt] of scopeWorktrees.entries()) {
+      if (seenWorktreeIds.has(wt.worktree_id)) continue
+      seenWorktreeIds.add(wt.worktree_id)
+      const isCurrentWt =
+        wt.is_current != null
+          ? Boolean(wt.is_current)
+          : wt.worktree_id === scopeId || (wt.kind === 'shared_checkout' && idx === 0)
+      const boundMatch = isCurrentWt
+        ? (sameRepoBound.find((bw) => bw.scope_id === scopeId) ??
+          (workspace.kind === 'git_repo' ? workspace : null))
+        : (sameRepoBound.find(
+            (bw) =>
+              bw.scope_id !== scopeId &&
+              !seenIds.has(bw.scope_id) &&
+              (bw.scope_id === wt.worktree_id ||
+                (Boolean(bw.branch) && bw.branch === wt.branch_name) ||
+                bw.display_name === wt.display_label),
+          ) ?? null)
 
-      const itemId = boundMatch ? boundMatch.scope_id : `unbound:${wt.worktree_id}`
-      if (seenIds.has(itemId)) continue
-      seenIds.add(itemId)
-      const isCurrent = Boolean(boundMatch && boundMatch.scope_id === scopeId)
+      const itemId = isCurrentWt
+        ? (boundMatch?.scope_id ?? scopeId)
+        : boundMatch
+          ? boundMatch.scope_id
+          : `unbound:${wt.worktree_id}`
+      if (boundMatch) seenIds.add(boundMatch.scope_id)
+      const isCurrent = isCurrentWt || Boolean(boundMatch && boundMatch.scope_id === scopeId)
       const wtBucket = boundMatch ? gitSearchByScope[boundMatch.scope_id] : undefined
       const isDirty = isCurrent
         ? isWorkingTreeDirty || hasUnsavedIdeDrafts

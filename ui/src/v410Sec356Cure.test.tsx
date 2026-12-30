@@ -11,7 +11,7 @@
 //     renders localized 7-locale rawDetails with verbatim diagnostic tokens on the next line.
 //   - 07: Restrained 7-locale assistant-tools-only-note renders ONLY for committed, non-folded,
 //     non-failed, empty-text, no-thinking, all-committed receipt rows.
-//   - 08/09: 7-locale exact key & {{placeholder}} parity (3,111 keys each), 0 FORBIDDEN_RE /
+//   - 08/09: 7-locale exact key & {{placeholder}} parity (3,114 keys each), 0 FORBIDDEN_RE /
 //     jargon hits, 0 Latin-locale CJK leaks.
 // - §6 (INV-V410-SEC6-03..07):
 //   - 03: Exact { anchor: colPos, head: colPos } column positioning preserved (not lineObj.to).
@@ -711,10 +711,10 @@ describe('V410 §5 (INV-V410-SEC5-04..09): Deadlock break, 7-locale details, too
     expect(directEl.querySelector('[data-slot="assistant-tools-only-note"]')).toBeNull()
   })
 
-  it('INV-V410-SEC5-08 & 09: enforces 7-locale exact key & placeholder symmetry (3,111 keys each), 0 FORBIDDEN_RE / jargon hits, and 0 Latin CJK leaks', () => {
+  it('INV-V410-SEC5-08 & 09: enforces 7-locale exact key & placeholder symmetry (3,114 keys each), 0 FORBIDDEN_RE / jargon hits, and 0 Latin CJK leaks', () => {
     const enFlat = flattenKeys(enLocale)
     const enKeyList = Object.keys(enFlat).sort()
-    expect(enKeyList).toHaveLength(3111)
+    expect(enKeyList).toHaveLength(3114)
 
     const newKeys = ['errors.turnFailedModifiedWorkspaceDetail', 'chat.toolsCompletedSummary'] as const
     for (const key of newKeys) {
@@ -724,7 +724,7 @@ describe('V410 §5 (INV-V410-SEC5-04..09): Deadlock break, 7-locale details, too
     for (const [locale, data] of Object.entries(ALL_LOCALES) as Array<[LocaleCode, typeof enLocale]>) {
       const flat = flattenKeys(data)
       const keys = Object.keys(flat).sort()
-      expect(keys, `key count mismatch for ${locale}`).toHaveLength(3111)
+      expect(keys, `key count mismatch for ${locale}`).toHaveLength(3114)
       expect(keys, `key set mismatch for ${locale}`).toEqual(enKeyList)
 
       for (const key of newKeys) {

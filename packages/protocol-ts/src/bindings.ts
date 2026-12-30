@@ -593,7 +593,7 @@ export type BrowserInputAction = { kind: "click"; frame_id: FrameId; point: Imag
  *  Plain, non-sensitive text insertion into a focused text/search control.
  *  Host re-validates and fails closed on sensitive inputs or credential patterns.
  */
-{ kind: "insert_text"; frame_id: FrameId; text: string } | { kind: "scroll"; frame_id: FrameId; point: ImagePoint; delta_x: number; delta_y: number } | { kind: "key_press"; frame_id: FrameId; key: BrowserNavKey };
+{ kind: "insert_text"; frame_id: FrameId; text: string } | { kind: "scroll"; frame_id: FrameId; point: ImagePoint; delta_x: number; delta_y: number } | { kind: "key_press"; frame_id: FrameId; key: BrowserNavKey } | { kind: "drag"; frame_id: FrameId; points: ImagePoint[] };
 
 export type BrowserNavKey = "arrow_down" | "arrow_up" | "arrow_left" | "arrow_right" | "enter" | "escape" | "tab" | "space" | "backspace";
 
@@ -4074,4 +4074,8 @@ export type WorktreeSummary = {
 	destructive_git_blocked: boolean,
 	active_leases: WorktreeLeaseSummary[],
 	account_scope?: ScmAccountScope | null,
+	/**  `true` for the repository's primary checkout (`.git` directory), `false` for linked worktrees. */
+	is_main?: boolean | null,
+	/**  `true` when this worktree matches the currently bound workspace checkout directory. */
+	is_current?: boolean | null,
 };

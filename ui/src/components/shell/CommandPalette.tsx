@@ -330,7 +330,7 @@ export function CommandPalette() {
                     if (ptyDrawerOpen) {
                       setPtyDrawerOpen(false)
                     } else if (!ptySession || ptySession.state !== 'running') {
-                      void startPtySession({ cols: 100, rows: 24 })
+                      void startPtySession({ cols: 100, rows: 24 }, 'interactive')
                     } else {
                       setPtyDrawerOpen(true)
                     }

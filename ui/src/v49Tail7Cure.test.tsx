@@ -1253,10 +1253,10 @@ describe('V49-UI-FINAL (§7 U1-TAIL + 4.9.0): INV-V48-SEC7-01..07', () => {
     }
   })
 
-  it('7-locale parity, 0 FORBIDDEN_RE, 0 Latin CJK leaks, and 4.10.0 version parity across package.json & appVersion.ts', () => {
-    expect(DEFAULT_APP_VERSION).toBe('4.10.0')
-    expect(APP_VERSION).toBe('4.10.0')
-    expect(uiPackageJson.version).toBe('4.10.0')
+  it('7-locale parity, 0 FORBIDDEN_RE, 0 Latin CJK leaks, and 4.11.0 version parity across package.json & appVersion.ts', () => {
+    expect(DEFAULT_APP_VERSION).toBe('4.11.0')
+    expect(APP_VERSION).toBe('4.11.0')
+    expect(uiPackageJson.version).toBe('4.11.0')
 
     const locales: Record<string, Record<string, Record<string, string>>> = {
       en: enLocale as unknown as Record<string, Record<string, string>>,
