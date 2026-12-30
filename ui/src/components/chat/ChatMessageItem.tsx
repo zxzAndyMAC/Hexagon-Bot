@@ -93,6 +93,7 @@ export interface ChatMessageItemProps {
   spacingClass: string
   spacingKind: 'cross' | 'same' | 'first'
   retryPrompt: string | null
+  hasTurnFailureNotice?: boolean
   liveTurnActive: boolean
   switched: boolean
   bots: Bot[]
@@ -198,6 +199,8 @@ function SystemNoticeMessageItem({
   const k = entry.kind
   const backends = useAppStore((s) => s.backends)
   const snapshotEntries = useAppStore((s) => (sessionId ? s.snapshots[sessionId]?.entries : undefined))
+  const snapshotTruncated = useAppStore((s) => (sessionId ? s.snapshots[sessionId]?.truncated === true : false))
+  const snapshotHeadSeq = useAppStore((s) => (sessionId ? (s.snapshots[sessionId]?.head_seq ?? null) : null))
   const sessionArchived = useAppStore((s) => {
     if (!sessionId) return false
     const snap = s.snapshots[sessionId]?.summary
@@ -230,11 +233,20 @@ function SystemNoticeMessageItem({
   const isRetrying = useAppStore((s) => Boolean(sessionId && s.sessionDeepOpPending === `retry:${sessionId}`))
 
   if (isStructuredSystemNoticeError(k.code, k.message)) {
-    const activeSessionError =
+    const isResolvedUnknownSideEffect =
       rawSessionError?.error.code === 'unknown_side_effect_in_flight' && !hasUnresolvedRecovery
-        ? undefined
-        : rawSessionError
-    if (shouldSuppressSystemNoticeEntry({ entry, snapshotEntries, activeSessionError, botDisplayName: botName })) {
+    const activeSessionError = isResolvedUnknownSideEffect ? undefined : rawSessionError
+    if (
+      shouldSuppressSystemNoticeEntry({
+        entry,
+        snapshotEntries,
+        activeSessionError,
+        botDisplayName: botName,
+        snapshotTruncated,
+        snapshotHeadSeq,
+        isResolvedUnknownSideEffect,
+      })
+    ) {
       return null
     }
     const { botLabel, cleanMessage } = extractBotPrefixFromNotice(k.message)
@@ -401,6 +413,7 @@ export const ChatMessageItem = memo(function ChatMessageItem({
   spacingClass,
   spacingKind,
   retryPrompt,
+  hasTurnFailureNotice = false,
   liveTurnActive,
   switched,
   bots,
@@ -857,6 +870,21 @@ export const ChatMessageItem = memo(function ChatMessageItem({
             onOpenFile={onOpenFile}
             onResolveApproval={onResolveApproval}
           />
+          {!fold &&
+            !hasTurnFailureNotice &&
+            k.text.trim() === '' &&
+            displayAssistantText.trim() === '' &&
+            k.tool_receipts.length > 0 &&
+            k.tool_receipts.every(
+              (r) => r.status === 'committed' && r.tool_name !== 'native_permission_denied',
+            ) && (
+              <p
+                data-slot="assistant-tools-only-note"
+                className="text-[12px] leading-relaxed text-ink-3"
+              >
+                {t('chat.toolsCompletedSummary', { count: k.tool_receipts.length })}
+              </p>
+            )}
           {receiptArtifacts.filter((art) => !dedupedReceipts[art.id]).map((art) => (
             <InlineArtifactPreviewCard
               key={art.id}

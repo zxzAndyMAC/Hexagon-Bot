@@ -7,17 +7,38 @@ import type { KeepAwakeMode } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
 import { APP_VERSION } from '@/lib/appVersion'
 import { Icon } from '@/components/Icon'
+import {
+  evaluateLiveRatePhase,
+  formatLiveRateText,
+  formatLiveTtftMs,
+  ingestLiveRateSample,
+  type LiveRateCompletionFallback,
+  type LiveRateSample,
+} from '@/lib/liveRateTail'
 import { partitionQuotaWindows } from '@/lib/quotaWindows'
 import { computeUpwardPopoverStyle } from './popoverPosition'
 import { KeepAwakeMenuPortal, QuickMenuPortal, QuotaHoverCardPortal } from './SidebarFooterPopovers'
 
 type FooterMenuKind = 'awake' | 'quick' | null
 
+function extractCompletionFallback(st: ReturnType<typeof useAppStore.getState>): LiveRateCompletionFallback {
+  const activeTurn = st.activeSessionId ? st.liveTurns[st.activeSessionId] : undefined
+  const matchedTurn =
+    activeTurn?.live_tok_per_sec != null && activeTurn.live_tok_per_sec > 0
+      ? activeTurn
+      : Object.values(st.liveTurns).find((turn) => turn.live_tok_per_sec != null && turn.live_tok_per_sec > 0)
+  const avgTtft = st.usageReport?.kpi.avg_ttft_ms
+  return {
+    tokPerSec: matchedTurn?.live_tok_per_sec ?? null,
+    ttftMs: avgTtft != null && avgTtft > 0 ? avgTtft : null,
+    turnKey: matchedTurn ? `${matchedTurn.session_id}:${matchedTurn.turn_id}` : null,
+  }
+}
+
 export function SidebarFooterDock({ collapsed }: { collapsed: boolean }) {
   const { t } = useTranslation()
   const clientMode = useAppStore((s) => s.client.mode)
   const backends = useAppStore((s) => s.backends)
-  const usageMicroCard = useAppStore((s) => s.usageMicroCard)
   const usageReport = useAppStore((s) => s.usageReport)
   const lastBackendModelUsageReport = useAppStore((s) => s.lastBackendModelUsageReport)
   const usageDimension = useAppStore((s) => s.usageDimension)
@@ -52,6 +73,52 @@ export function SidebarFooterDock({ collapsed }: { collapsed: boolean }) {
   const [awakeTipPos, setAwakeTipPos] = useState<CSSProperties | null>(null)
   const [menuPos, setMenuPos] = useState<CSSProperties | null>(null)
   const [nowMs, setNowMs] = useState(() => Date.now())
+  const [rateState, setRateState] = useState<{ sample: LiveRateSample | null; nowMs: number }>(() => {
+    const now = Date.now()
+    const st = useAppStore.getState()
+    return {
+      sample: ingestLiveRateSample(null, st.usageMicroCard, extractCompletionFallback(st), now),
+      nowMs: now,
+    }
+  })
+
+  useEffect(() => {
+    const syncFromStore = (st: ReturnType<typeof useAppStore.getState>) => {
+      const now = Date.now()
+      setRateState((prev) => {
+        const nextSample = ingestLiveRateSample(
+          prev.sample,
+          st.usageMicroCard,
+          extractCompletionFallback(st),
+          now,
+        )
+        if (
+          prev.sample === nextSample ||
+          (prev.sample != null &&
+            nextSample != null &&
+            prev.sample.tokPerSec === nextSample.tokPerSec &&
+            prev.sample.measurementSource === nextSample.measurementSource &&
+            prev.sample.observedAtMs === nextSample.observedAtMs &&
+            prev.sample.ttftMs === nextSample.ttftMs &&
+            prev.sample.turnKey === nextSample.turnKey)
+        ) {
+          return prev
+        }
+        return { sample: nextSample, nowMs: now }
+      })
+    }
+    return useAppStore.subscribe(syncFromStore)
+  }, [])
+
+  const rateView = evaluateLiveRatePhase(rateState.sample, rateState.nowMs)
+
+  useEffect(() => {
+    if (rateView.nextTransitionMs == null) return
+    const id = setTimeout(() => {
+      setRateState((prev) => ({ ...prev, nowMs: Date.now() }))
+    }, rateView.nextTransitionMs)
+    return () => clearTimeout(id)
+  }, [rateState.sample?.observedAtMs, rateView.phase, rateView.nextTransitionMs])
 
   useEffect(() => {
     if (activeRuns.length === 0 || (!awakeTipOpen && openMenu !== 'awake')) return
@@ -90,6 +157,7 @@ export function SidebarFooterDock({ collapsed }: { collapsed: boolean }) {
     if (quotaVisible) return
     hoverOpenTimerRef.current = setTimeout(() => {
       hoverOpenTimerRef.current = null
+      setNowMs(Date.now())
       setQuotaHoverOpen(true)
     }, 180)
   }
@@ -166,11 +234,9 @@ export function SidebarFooterDock({ collapsed }: { collapsed: boolean }) {
     }
   }, [openMenu, quotaPinned])
 
-  const isEstimated = usageMicroCard?.measurement_source === 'estimated'
-  const tokPerSec =
-    usageMicroCard?.live_tok_per_sec != null
-      ? `${isEstimated ? '~' : ''}${usageMicroCard.live_tok_per_sec.toFixed(1)} tok/s`
-      : t('sidebar.usageCardIdle')
+  const tokPerSec = formatLiveRateText(rateView, t('sidebar.usageCardIdle'))
+  const ttftLabel = rateView.phase !== 'idle' ? formatLiveTtftMs(rateView.ttftMs) : null
+  const rateAriaTitle = ttftLabel ? `${tokPerSec} · ${t('quota.ttftShort', { ms: ttftLabel })}` : tokPerSec
   const awakeMode: KeepAwakeMode = keepAwakeState?.mode ?? 'auto_while_active'
   const awakeAutoPulse = activeRuns.length > 0 && awakeMode === 'auto_while_active'
   const awakeActive = Boolean(keepAwakeState?.active_assertion || awakeMode === 'always_on' || awakeAutoPulse)
@@ -189,6 +255,7 @@ export function SidebarFooterDock({ collapsed }: { collapsed: boolean }) {
 
   const handleTogglePin = () => {
     clearQuotaTimers()
+    setNowMs(Date.now())
     setQuotaPinned((p) => {
       const next = !p
       setQuotaHoverOpen(next)
@@ -226,14 +293,20 @@ export function SidebarFooterDock({ collapsed }: { collapsed: boolean }) {
             type="button"
             data-slot="usage-micro-card"
             data-quota-pinned={quotaPinned ? 'true' : 'false'}
-            aria-label={tokPerSec}
-            title={tokPerSec}
+            data-live-rate-phase={rateView.phase}
+            data-live-rate-source={rateView.measurementSource}
+            aria-label={rateAriaTitle}
+            title={rateAriaTitle}
             onMouseEnter={handleQuotaEnter}
             onMouseLeave={handleQuotaLeave}
             onClick={handleTogglePin}
             className={[
               'hx-focus relative inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-sm)] transition-colors',
-              quotaPinned ? 'bg-hover-2 text-ink ring-1 ring-line-strong' : 'text-ink-2 hover:bg-hover hover:text-ink',
+              quotaPinned
+                ? 'bg-hover-2 text-ink ring-1 ring-line-strong'
+                : rateView.phase === 'active'
+                  ? 'text-ink hover:bg-hover'
+                  : 'text-ink-3 hover:bg-hover hover:text-ink',
             ].join(' ')}
           >
             <Zap className="size-3.5" />
@@ -248,6 +321,9 @@ export function SidebarFooterDock({ collapsed }: { collapsed: boolean }) {
             type="button"
             data-slot="usage-micro-card"
             data-quota-pinned={quotaPinned ? 'true' : 'false'}
+            data-live-rate-phase={rateView.phase}
+            data-live-rate-source={rateView.measurementSource}
+            title={rateAriaTitle}
             onMouseEnter={handleQuotaEnter}
             onMouseLeave={handleQuotaLeave}
             onClick={handleTogglePin}
@@ -258,7 +334,19 @@ export function SidebarFooterDock({ collapsed }: { collapsed: boolean }) {
                 : 'bg-inset text-ink ring-1 ring-line-soft hover:bg-hover',
             ].join(' ')}
           >
-            <span className="truncate font-mono font-medium tabular-nums">{tokPerSec}</span>
+            <span className="flex min-w-0 items-baseline gap-1.5 truncate">
+              <span
+                data-live-rate-value
+                className={`truncate font-mono tabular-nums ${rateView.phase === 'active' ? 'font-medium text-ink' : 'font-normal text-ink-3'}`}
+              >
+                {tokPerSec}
+              </span>
+              {ttftLabel && (
+                <span data-live-rate-ttft className="shrink-0 font-mono text-[10px] tabular-nums text-ink-3">
+                  {ttftLabel}
+                </span>
+              )}
+            </span>
             <span
               data-slot="usage-micro-card-dot"
               className={`size-1.5 shrink-0 rounded-full ${globalSpendWarn ? 'bg-orange' : 'bg-ink-3'}`}
@@ -326,6 +414,8 @@ export function SidebarFooterDock({ collapsed }: { collapsed: boolean }) {
         pos={quotaPos}
         popRef={quotaPopRef}
         tokPerSec={tokPerSec}
+        liveRatePhase={rateView.phase}
+        liveTtftMs={rateView.ttftMs}
         quotaPinned={quotaPinned}
         clientMode={clientMode}
         backends={backends}
@@ -335,7 +425,11 @@ export function SidebarFooterDock({ collapsed }: { collapsed: boolean }) {
         vendorWindows={vendorWindows}
         globalSpendWarn={globalSpendWarn}
         quotaRefreshing={quotaRefreshing}
-        onRefreshQuota={() => void refreshQuotaWindows(null, { forceRefresh: true })}
+        nowMs={nowMs}
+        onRefreshQuota={() => {
+          setNowMs(Date.now())
+          void refreshQuotaWindows(null, { forceRefresh: true })
+        }}
         onOpenEngines={() => {
           setQuotaPinned(false)
           setQuotaHoverOpen(false)

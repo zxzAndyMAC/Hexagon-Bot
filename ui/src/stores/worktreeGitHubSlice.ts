@@ -192,12 +192,15 @@ export function createWorktreeGitHubSlice<T extends WorktreeGitHubHostState>(
         const prevWorktrees = get().worktreesByScope[workspaceScopeId] ?? []
         const prevHeadOid = selectActiveWorktreeHeadOid(prevWorktrees)
         const nextWorktrees = prevWorktrees.map((w) => (w.worktree_id === worktreeId ? res.worktree : w))
-        const nextHeadOid = selectActiveWorktreeHeadOid(nextWorktrees, res.worktree.branch_name)
+        const isCurrentCheckout = res.worktree.is_current ?? prevWorktrees[0]?.worktree_id === worktreeId
+        const nextHeadOid = isCurrentCheckout
+          ? selectActiveWorktreeHeadOid(nextWorktrees, res.worktree.branch_name)
+          : selectActiveWorktreeHeadOid(nextWorktrees)
         set((s) => {
           const patch: Partial<T> = {
             worktreesByScope: { ...s.worktreesByScope, [workspaceScopeId]: nextWorktrees },
           } as Partial<T>
-          if (res.worktree.kind === 'shared_checkout' && res.worktree.branch_name) {
+          if (isCurrentCheckout && res.worktree.branch_name) {
             const bucket = s.gitSearchByScope?.[workspaceScopeId]
             if (bucket?.gitStatus) {
               patch.gitSearchByScope = {
@@ -218,11 +221,11 @@ export function createWorktreeGitHubSlice<T extends WorktreeGitHubHostState>(
           }
           return patch
         })
-        if (nextHeadOid && prevHeadOid && nextHeadOid !== prevHeadOid) {
+        if (isCurrentCheckout && nextHeadOid && prevHeadOid && nextHeadOid !== prevHeadOid) {
           const remote = get().gitRemoteByScope[workspaceScopeId]
           const repoSlug = remote ? `${remote.owner}/${remote.repo}` : null
           get().invalidateGitHubCheckState(workspaceScopeId, nextHeadOid, repoSlug)
-        } else if (nextHeadOid && !prevHeadOid) {
+        } else if (isCurrentCheckout && nextHeadOid && !prevHeadOid) {
           set((s) => ({ githubHeadShaByScope: { ...s.githubHeadShaByScope, [workspaceScopeId]: nextHeadOid } }) as Partial<T>)
         }
         get().pushToast({ tone: 'ok', text: i18n.t('git.worktreeSwitchedToast', { branch: res.worktree.branch_name }) })
@@ -232,7 +235,7 @@ export function createWorktreeGitHubSlice<T extends WorktreeGitHubHostState>(
           host.listGitBranches?.(workspaceScopeId),
           host.loadGitCommitLog?.(workspaceScopeId, { limit: 15 }),
         ])
-        if (nextWorktrees[0]?.worktree_id === worktreeId || res.worktree.kind === 'shared_checkout') {
+        if (isCurrentCheckout) {
           await host.reconcileIdeTabsForCheckout?.(
             workspaceScopeId,
             computeWorkspaceCheckoutSig(workspaceScopeId, get()),

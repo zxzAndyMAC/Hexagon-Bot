@@ -24,6 +24,79 @@ import { Badge } from '@/components/ui/badge'
 import { Dot } from '@/components/ui/dot'
 import { Input } from '@/components/ui/input'
 
+const FALLBACK_TERMINAL_MONO_FONT =
+  '"JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace'
+
+function readCssTokenRaw(el: HTMLElement | null, tokenName: string): string {
+  if (typeof window === 'undefined') return ''
+  if (el) {
+    const localVal = window.getComputedStyle(el).getPropertyValue(tokenName).trim()
+    if (localVal) return localVal
+  }
+  if (typeof document !== 'undefined' && document.documentElement) {
+    return window.getComputedStyle(document.documentElement).getPropertyValue(tokenName).trim()
+  }
+  return ''
+}
+
+function resolveCssColorToConcrete(el: HTMLElement | null, tokenName: string): string | undefined {
+  const raw = readCssTokenRaw(el, tokenName)
+  if (!raw || raw.includes('var(')) return undefined
+  if (/^(#[0-9a-f]{3,8}|rgba?\()/i.test(raw)) return raw
+  if (typeof window === 'undefined' || typeof document === 'undefined') return raw
+  const parent = el ?? document.body
+  if (parent) {
+    const probe = document.createElement('span')
+    probe.style.position = 'fixed'
+    probe.style.visibility = 'hidden'
+    probe.style.pointerEvents = 'none'
+    probe.style.color = raw
+    parent.appendChild(probe)
+    const computed = window.getComputedStyle(probe).color.trim()
+    probe.remove()
+    if (computed && !computed.includes('var(')) {
+      if (/^(#[0-9a-f]{3,8}|rgba?\()/i.test(computed)) return computed
+      try {
+        const canvas = document.createElement('canvas')
+        canvas.width = 1
+        canvas.height = 1
+        const ctx = canvas.getContext('2d')
+        if (ctx) {
+          ctx.fillStyle = computed
+          ctx.fillRect(0, 0, 1, 1)
+          const px = ctx.getImageData(0, 0, 1, 1).data
+          if (px && px.length >= 3) return `rgb(${px[0]}, ${px[1]}, ${px[2]})`
+        }
+      } catch {
+        // Fallback below if canvas readback is unavailable.
+      }
+      return computed
+    }
+  }
+  return raw
+}
+
+function resolveTerminalFontFamily(el: HTMLElement | null): string {
+  const raw = readCssTokenRaw(el, '--mono')
+  if (raw && !raw.includes('var(')) return raw
+  return FALLBACK_TERMINAL_MONO_FONT
+}
+
+function resolveTerminalTheme(el: HTMLElement | null): {
+  background?: string
+  foreground?: string
+  cursor?: string
+} {
+  const background = resolveCssColorToConcrete(el, '--page')
+  const foreground = resolveCssColorToConcrete(el, '--ink')
+  const cursor = resolveCssColorToConcrete(el, '--ink-2')
+  return {
+    ...(background ? { background } : {}),
+    ...(foreground ? { foreground } : {}),
+    ...(cursor ? { cursor } : {}),
+  }
+}
+
 function isXtermCanvasSupported(): boolean {
   if (typeof window === 'undefined' || typeof document === 'undefined') return false
   if (typeof navigator !== 'undefined' && /HappyDOM|jsdom/i.test(navigator.userAgent)) return false
@@ -91,7 +164,15 @@ export function PtyDrawer() {
   const [cmdInput, setCmdInput] = useState('')
   const [xtermMounted, setXtermMounted] = useState(false)
   const xtermHostRef = useRef<HTMLDivElement | null>(null)
-  const xtermTermRef = useRef<{ write: (s: string) => void; reset: () => void; dispose: () => void } | null>(null)
+  const xtermTermRef = useRef<{
+    write: (s: string) => void
+    reset: () => void
+    dispose: () => void
+    refresh: (start: number, end: number) => void
+    cols: number
+    rows: number
+  } | null>(null)
+  const xtermFitRef = useRef<(() => void) | null>(null)
   const writtenTotalChunksRef = useRef(0)
   const writtenTabIdRef = useRef<string | null>(null)
   const sanitizerRef = useRef(new StreamingPtySanitizer())
@@ -116,11 +197,13 @@ export function PtyDrawer() {
     if (!host) return
 
     let disposed = false
+    let mountRafId: number | null = null
     let term: {
       open: (el: HTMLElement) => void
       write: (s: string) => void
       reset: () => void
       dispose: () => void
+      refresh: (start: number, end: number) => void
       loadAddon: (addon: unknown) => void
       onData: (cb: (data: string) => void) => { dispose: () => void }
       registerLinkProvider: (provider: {
@@ -148,33 +231,21 @@ export function PtyDrawer() {
         ])
         if (disposed || !xtermHostRef.current) return
 
-        const readTerminalTheme = () => {
-          const el = xtermHostRef.current
-          const cs = el && typeof window !== 'undefined' ? window.getComputedStyle(el) : null
-          const bgToken = cs?.getPropertyValue('--page').trim()
-          const fgToken = cs?.getPropertyValue('--ink').trim()
-          const cursorToken = cs?.getPropertyValue('--ink-2').trim()
-          return {
-            background: bgToken || undefined,
-            foreground: fgToken || undefined,
-            ...(cursorToken ? { cursor: cursorToken } : {}),
-          }
-        }
+        const hostEl = xtermHostRef.current
         const instance = new Terminal({
           convertEol: true,
           cursorBlink: false,
-          fontFamily: 'var(--mono)',
+          fontFamily: resolveTerminalFontFamily(hostEl),
           fontSize: 12,
           lineHeight: 1.45,
           scrollback: 5000,
-          theme: readTerminalTheme(),
+          theme: resolveTerminalTheme(hostEl),
         })
         const fitAddon = new FitAddon()
         instance.loadAddon(fitAddon)
-        instance.open(xtermHostRef.current)
+        instance.open(hostEl)
         fitAddon.fit()
 
-        const hostEl = xtermHostRef.current
         const syncCursorBlink = () => {
           if (disposed) return
           const focused =
@@ -208,17 +279,55 @@ export function PtyDrawer() {
         if (typeof MutationObserver !== 'undefined' && typeof document !== 'undefined') {
           themeObs = new MutationObserver(() => {
             if (disposed || !xtermHostRef.current) return
-            instance.options.theme = readTerminalTheme()
+            instance.options.theme = resolveTerminalTheme(xtermHostRef.current)
+            instance.options.fontFamily = resolveTerminalFontFamily(xtermHostRef.current)
           })
           themeObs.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme', 'class'] })
         }
 
+        let lastCols = instance.cols
+        let lastRows = instance.rows
+        const fitAndSyncPty = (forceResizeSync = false) => {
+          if (disposed || !xtermHostRef.current) return
+          try {
+            fitAddon.fit()
+            instance.refresh(0, Math.max(0, instance.rows - 1))
+            const runningPty = useAppStore.getState().ptySession
+            if (
+              instance.cols > 0 &&
+              instance.rows > 0 &&
+              (forceResizeSync || instance.cols !== lastCols || instance.rows !== lastRows)
+            ) {
+              lastCols = instance.cols
+              lastRows = instance.rows
+              if (
+                runningPty?.state === 'running' &&
+                (runningPty.dimensions.cols !== instance.cols || runningPty.dimensions.rows !== instance.rows)
+              ) {
+                void useAppStore.getState().resizePtySession({ cols: instance.cols, rows: instance.rows })
+              }
+            }
+          } catch {
+            // Ignore resize race during unmount
+          }
+        }
+
         term = instance as unknown as typeof term
         xtermTermRef.current = instance
+        xtermFitRef.current = () => fitAndSyncPty(true)
         writtenTabIdRef.current = null
         writtenTotalChunksRef.current = 0
         sanitizerRef.current.reset()
         setXtermMounted(true)
+
+        if (typeof requestAnimationFrame === 'function') {
+          mountRafId = requestAnimationFrame(() => {
+            mountRafId = null
+            fitAndSyncPty(true)
+          })
+        } else {
+          fitAndSyncPty(true)
+        }
 
         dataDisp = instance.onData((data: string) => {
           void useAppStore.getState().writePtyInput(data, 'standard')
@@ -246,25 +355,11 @@ export function PtyDrawer() {
           },
         })
 
-        let lastCols = instance.cols
-        let lastRows = instance.rows
         if (typeof ResizeObserver !== 'undefined') {
           resizeObs = new ResizeObserver(() => {
-            if (disposed) return
-            try {
-              fitAddon.fit()
-              if (instance.cols !== lastCols || instance.rows !== lastRows) {
-                lastCols = instance.cols
-                lastRows = instance.rows
-                if (useAppStore.getState().ptySession?.state === 'running') {
-                  void useAppStore.getState().resizePtySession({ cols: instance.cols, rows: instance.rows })
-                }
-              }
-            } catch {
-              // Ignore resize race during unmount
-            }
+            fitAndSyncPty(false)
           })
-          resizeObs.observe(xtermHostRef.current)
+          resizeObs.observe(hostEl)
         }
       } catch {
         if (!disposed) setXtermMounted(false)
@@ -273,6 +368,9 @@ export function PtyDrawer() {
 
     return () => {
       disposed = true
+      if (mountRafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(mountRafId)
+      }
       removeFocusListeners?.()
       removeFocusListeners = null
       resizeObs?.disconnect()
@@ -281,11 +379,24 @@ export function PtyDrawer() {
       linkDisp?.dispose()
       term?.dispose()
       xtermTermRef.current = null
+      xtermFitRef.current = null
       setXtermMounted(false)
     }
   }, [open])
 
   const xtermReady = open && xtermMounted
+
+  useEffect(() => {
+    if (!xtermReady) return
+    const sync = xtermFitRef.current
+    if (!sync) return
+    if (typeof requestAnimationFrame === 'function') {
+      const id = requestAnimationFrame(() => sync())
+      return () => cancelAnimationFrame(id)
+    }
+    sync()
+    return undefined
+  }, [xtermReady, activePtyTabId, ptySession?.pty_session_id])
 
   useEffect(() => {
     const term = xtermTermRef.current
@@ -337,11 +448,16 @@ export function PtyDrawer() {
   const handleRun = async () => {
     const line = cmdInput.trim()
     if (!line) return
-    if (!ptySession || ptySession.state !== 'running') {
-      await startPtySession({ cols: 100, rows: 24 })
+    let targetPtyId = ptySession?.state === 'running' ? ptySession.pty_session_id : undefined
+    if (!targetPtyId) {
+      const started = await startPtySession({ cols: 100, rows: 24 }, 'interactive')
+      if (!started || started.state !== 'running') return
+      targetPtyId = started.pty_session_id
     }
-    await writePtyInput(`${line}\n`, 'standard')
-    setCmdInput('')
+    const ok = await writePtyInput(`${line}\r`, 'standard', targetPtyId)
+    if (ok === true) {
+      setCmdInput('')
+    }
   }
 
   return (
@@ -397,7 +513,7 @@ export function PtyDrawer() {
                   </div>
                 )
               })}
-              <IconButton label={t('pty.newTab')} size="sm" data-pty-new-tab-btn onClick={() => void startPtySession({ cols: 100, rows: 24 })}>
+              <IconButton label={t('pty.newTab')} size="sm" data-pty-new-tab-btn onClick={() => void startPtySession({ cols: 100, rows: 24 }, 'interactive')}>
                 <Plus className="size-3.5" />
               </IconButton>
             </div>
@@ -459,7 +575,7 @@ export function PtyDrawer() {
 
         <div className="flex shrink-0 items-center gap-1">
           {!isRunning ? (
-            <Button size="xs" variant="primary" data-pty-start-btn onClick={() => void startPtySession({ cols: 100, rows: 24 })}>
+            <Button size="xs" variant="primary" data-pty-start-btn onClick={() => void startPtySession({ cols: 100, rows: 24 }, 'interactive')}>
               {t('pty.startSession')}
             </Button>
           ) : (
@@ -540,7 +656,7 @@ export function PtyDrawer() {
         <div
           ref={xtermHostRef}
           data-slot="pty-xterm-host"
-          className={xtermReady ? 'min-h-0 flex-1 overflow-hidden px-2 py-1' : 'hidden'}
+          className={xtermReady ? 'min-h-0 flex-1 overflow-hidden px-2 py-1' : 'invisible absolute inset-0 overflow-hidden px-2 py-1'}
         />
 
         {!xtermReady && (

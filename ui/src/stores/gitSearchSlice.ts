@@ -1182,8 +1182,24 @@ export function createGitSearchSlice<T extends GitSearchSliceHost>(
       const safeCol = col !== undefined && Number.isFinite(col) ? Math.max(1, Math.trunc(col)) : undefined
       // B2: Exit Diff mode before opening so the jump always lands visibly in the code editor.
       get().setIdeDiffMode(false)
-      const ok = await get().openWorkspaceFile(sessionId, scopeId, relPath)
-      if (!ok || get().client !== client) return false
+      const cur = get()
+      const curSessionWs =
+        (cur.activeSessionId ? cur.snapshots[cur.activeSessionId]?.summary.workspace : undefined) ??
+        cur.sessions.find((s) => s.session_id === sessionId)?.workspace
+      const inferredScopeId =
+        cur.ideActiveScopeId ??
+        (curSessionWs && curSessionWs.kind !== 'unbound' ? curSessionWs.scope_id : null)
+      const alreadyLoadedActive =
+        inferredScopeId === scopeId &&
+        cur.ideActivePath === relPath &&
+        cur.ideLoadingPath !== relPath &&
+        Object.prototype.hasOwnProperty.call(cur.ideContentByPath, relPath) &&
+        !cur.ideFileErrorByPath[relPath] &&
+        cur.ideCheckoutWarningByPath[relPath]?.missingInCheckout !== true
+      if (!alreadyLoadedActive) {
+        const ok = await cur.openWorkspaceFile(sessionId, scopeId, relPath)
+        if (!ok || get().client !== client) return false
+      }
       set((s) => {
         const nonce = nextJumpNonce(s.ideJumpTarget?.nonce, s.ideJumpColTarget?.nonce)
         return {

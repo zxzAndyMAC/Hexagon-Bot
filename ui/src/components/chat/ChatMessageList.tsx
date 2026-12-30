@@ -27,7 +27,10 @@ import {
   syncScrollBottomOnLayout,
   type SessionScrollAnchor,
 } from '@/hooks/useStickToBottom'
-import { hasModifiedWorkspaceFailure } from '@/lib/formatProtocolError'
+import {
+  hasModifiedWorkspaceFailure,
+  isStructuredSystemNoticeError,
+} from '@/lib/formatProtocolError'
 import { useAppStore } from '@/store'
 import { selectSessionContextEpochBucket, type ContextEpochPendingTransition } from '@/stores/sessionEpochSlice'
 import { ChatMessageItem, LiveTurnMessageItem } from './ChatMessageItem'
@@ -1109,12 +1112,16 @@ export function ChatMessageList({
     return ids
   }, [entries])
 
-  // Precompute previous user prompt per entry in O(N) so virtualized item rendering stays O(1).
+  // Precompute previous user prompt and turn-failure assistant indices per entry in O(N) so
+  // virtualized item rendering stays O(1).
   // INV-V46-SEC3-05 / INV-V48-SEC6-04: Suppress blind retry on any assistant_message row followed in the
   // same turn (before the next user_message or context_epoch_divider) by a workspace-modified failure
   // or unknown_side_effect_in_flight system_notice.
-  const retryPrompts = useMemo(() => {
+  // INV-V410-SEC5-07: Mark any assistant_message followed in the same turn by a failure system_notice
+  // so failed recovery rows never show the tools-completed summary note.
+  const { retryPrompts, failedTurnAssistantIndices } = useMemo(() => {
     const out: Array<string | null> = new Array(entries.length).fill(null)
+    const failed = new Set<number>()
     let lastUserPrompt: string | null = null
     let turnAssistantIndices: number[] = []
     for (let i = 0; i < entries.length; i += 1) {
@@ -1129,17 +1136,27 @@ export function ChatMessageList({
       } else if (k.kind === 'assistant_message') {
         out[i] = lastUserPrompt
         turnAssistantIndices.push(i)
-      } else if (
-        k.kind === 'system_notice' &&
-        (k.code === 'unknown_side_effect_in_flight' || hasModifiedWorkspaceFailure(k.message))
-      ) {
-        for (const idx of turnAssistantIndices) {
-          out[idx] = null
+      } else if (k.kind === 'system_notice') {
+        const blocksBlindRetry =
+          k.code === 'unknown_side_effect_in_flight' || hasModifiedWorkspaceFailure(k.message)
+        const isFailureNotice =
+          blocksBlindRetry ||
+          k.severity === 'alert' ||
+          isStructuredSystemNoticeError(k.code, k.message)
+        if (isFailureNotice) {
+          for (const idx of turnAssistantIndices) {
+            failed.add(idx)
+          }
         }
-        turnAssistantIndices = []
+        if (blocksBlindRetry) {
+          for (const idx of turnAssistantIndices) {
+            out[idx] = null
+          }
+          turnAssistantIndices = []
+        }
       }
     }
-    return out
+    return { retryPrompts: out, failedTurnAssistantIndices: failed }
   }, [entries])
 
   const computeItemKey = useCallback((idx: number, row?: { entry?: TimelineEntry }) => {
@@ -1201,6 +1218,7 @@ export function ChatMessageList({
             spacingClass=""
             spacingKind={spacingKind}
             retryPrompt={retryPrompts[origIdx] ?? null}
+            hasTurnFailureNotice={failedTurnAssistantIndices.has(origIdx)}
             liveTurnActive={hasLiveTurn}
             switched={switched}
             bots={bots}
@@ -1236,6 +1254,7 @@ export function ChatMessageList({
       visibleRows,
       switchoverTurnIds,
       retryPrompts,
+      failedTurnAssistantIndices,
       sessionId,
       isGroupChat,
       hasLiveTurn,

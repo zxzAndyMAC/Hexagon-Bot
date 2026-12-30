@@ -23,6 +23,7 @@ import { rollbackBotChainMutation, saveBotFallbackSlots } from '@/lib/botRoutePe
 import { dedupeFallbackSlots } from '@/lib/fallbackSlotHelpers'
 import {
   hasModifiedWorkspaceFailure,
+  isInlineSessionErrorVisibleInChat,
   isNonRetryableErrorCode,
   isStructuredSystemNoticeError,
   parseStructuredChatError,
@@ -317,14 +318,15 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
     rawInlineError?.error.code === 'unknown_side_effect_in_flight' &&
     recoveryQueue !== null &&
     !hasUnresolvedRecoveryForSession
-  const inlineError =
-    isResolvedUnknownInlineError ||
-    (rawInlineError &&
-      rawInlineError.turn_id &&
-      !hasUnansweredLastUser &&
-      rawInlineError.error.code !== 'unknown_side_effect_in_flight')
-      ? null
-      : rawInlineError
+  const inlineError = isInlineSessionErrorVisibleInChat({
+    activeSessionError: rawInlineError,
+    entries,
+    snapshotTruncated: snapshot?.truncated === true,
+    snapshotHeadSeq: snapshot?.head_seq ?? null,
+    isResolvedUnknownSideEffect: isResolvedUnknownInlineError,
+  })
+    ? rawInlineError
+    : null
   const inlineErrorModel = useMemo(
     () =>
       inlineError

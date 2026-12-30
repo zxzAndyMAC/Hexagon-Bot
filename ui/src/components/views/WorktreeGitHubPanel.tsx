@@ -352,24 +352,40 @@ export function WorktreeGitHubPanel({
           </div>
         ) : (
           <div className="flex flex-col gap-1.5">
-            {worktrees.map((wt) => {
-              const isPrimary = wt.kind === 'shared_checkout'
+            {worktrees.map((wt, index) => {
+              const isManaged = wt.kind === 'managed_worktree'
+              const isPrimary = wt.kind === 'shared_checkout' && wt.is_main !== false
+              const isCurrent = wt.is_current ?? (index === 0)
+              const canReclaim = isManaged && !isCurrent && !wt.destructive_git_blocked
+              const roleLabel = isManaged
+                ? t('git.worktreeManaged')
+                : isPrimary
+                  ? t('git.worktreePrimary')
+                  : t('git.worktreeLinked')
               const isSwitching = switchingId === wt.worktree_id
               return (
                 <div
                   key={wt.worktree_id}
                   data-worktree-row={wt.worktree_id}
                   data-worktree-kind={wt.kind}
+                  data-worktree-role={isManaged ? 'managed' : isPrimary ? 'primary' : 'linked'}
+                  data-worktree-current={isCurrent ? 'true' : 'false'}
                   className="flex flex-col gap-1.5 rounded-[var(--r-sm)] bg-inset px-2.5 py-2 shadow-[inset_0_0_0_1px_var(--line-soft)]"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-1.5">
                     <div className="flex min-w-0 items-center gap-1.5">
                       <Icon name="branch" size={12} className="shrink-0 text-ink-2" />
                       <span className="truncate font-mono text-[12px] font-medium text-ink">{wt.branch_name}</span>
-                      <Badge variant="neutral">
-                        <Dot tone={isPrimary ? 'off' : 'info'} />
-                        {isPrimary ? t('git.worktreePrimary') : t('git.worktreeManaged')}
+                      <Badge variant="neutral" data-worktree-role-badge={wt.worktree_id}>
+                        <Dot tone={isManaged ? 'info' : 'off'} />
+                        {roleLabel}
                       </Badge>
+                      {isCurrent && (
+                        <Badge variant="neutral" data-worktree-current-badge={wt.worktree_id}>
+                          <Dot tone="on" />
+                          {t('git.worktreeCurrent')}
+                        </Badge>
+                      )}
                     </div>
                     <div className="flex shrink-0 items-center gap-1">
                       <Button
@@ -384,17 +400,19 @@ export function WorktreeGitHubPanel({
                       >
                         {t('git.switchBranch')}
                       </Button>
-                      <Button
-                        size="xs"
-                        variant="ghost"
-                        className="text-red-ink"
-                        data-worktree-reclaim-btn={wt.worktree_id}
-                        loading={Boolean(reclaimingWorktreeIds[wt.worktree_id])}
-                        disabled={Boolean(reclaimingWorktreeIds[wt.worktree_id])}
-                        onClick={() => void reclaimManagedWorktree(wt.worktree_id, scopeId)}
-                      >
-                        {t('git.reclaimAction')}
-                      </Button>
+                      {canReclaim && (
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          className="text-red-ink"
+                          data-worktree-reclaim-btn={wt.worktree_id}
+                          loading={Boolean(reclaimingWorktreeIds[wt.worktree_id])}
+                          disabled={Boolean(reclaimingWorktreeIds[wt.worktree_id])}
+                          onClick={() => void reclaimManagedWorktree(wt.worktree_id, scopeId)}
+                        >
+                          {t('git.reclaimAction')}
+                        </Button>
+                      )}
                     </div>
                   </div>
 

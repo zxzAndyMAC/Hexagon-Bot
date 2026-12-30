@@ -2,7 +2,7 @@
 // - INV-V49-SEC10-01: RESTART_NOTICE and all `code: None` historical English SystemNotices render localized across 7 locales with 0 leak, 0 snapshot mutation, and retry bar intact.
 // - INV-V49-SEC10-02: Reloaded `code: Some(...)` historical English SystemNotice variants render fully localized across 7 locales with structured actions intact.
 // - INV-V49-SEC10-03: CommandPalette (⌘K) search "新会话" / "rotate" / "new epoch" / "轮换会话" hits data-cmd-rotate-context-epoch without colliding with data-cmd-new-chat, works across non-chat views & full-width sidecar in <= 2 steps, and hides when no/archived session.
-// - INV-V49-SEC10-04: 7-locale (incl. pt.json) +12-key parity, 0 FORBIDDEN_RE, 0 Latin-locale CJK leaks, and 4.10.0 version parity.
+// - INV-V49-SEC10-04: 7-locale (incl. pt.json) +12-key parity, 0 FORBIDDEN_RE, 0 Latin-locale CJK leaks, and 4.11.0 version parity.
 import { act, type ReactNode } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -666,7 +666,7 @@ describe('INV-V49-SEC10-03: CommandPalette (⌘K) search & <= 2-step rotation vi
   })
 })
 
-describe('INV-V49-SEC10-04: 7-locale (incl. pt.json) +12-key parity, 0 FORBIDDEN_RE, 0 Latin CJK leaks, and 4.10.0 version parity', () => {
+describe('INV-V49-SEC10-04: 7-locale (incl. pt.json) +12-key parity, 0 FORBIDDEN_RE, 0 Latin CJK leaks, and 4.11.0 version parity', () => {
   const NEW_12_KEYS: ReadonlyArray<readonly ['chat' | 'palette', string]> = [
     ['chat', 'systemNoticeDaemonRestart'],
     ['chat', 'systemNoticeHumanReviewSealed'],
@@ -686,11 +686,11 @@ describe('INV-V49-SEC10-04: 7-locale (incl. pt.json) +12-key parity, 0 FORBIDDEN
     return [...s.matchAll(/\{\{\s*([\w.-]+)\s*\}\}/g)].map((m) => m[1]!).sort()
   }
 
-  it('verifies all +12 keys across all 7 locales (incl. pt.json) have parity, matching placeholders, 0 FORBIDDEN_RE, 0 Latin CJK leaks, and 4.10.0 version parity', () => {
+  it('verifies all +12 keys across all 7 locales (incl. pt.json) have parity, matching placeholders, 0 FORBIDDEN_RE, 0 Latin CJK leaks, and 4.11.0 version parity', () => {
     expect(NEW_12_KEYS).toHaveLength(12)
-    expect(DEFAULT_APP_VERSION).toBe('4.10.0')
-    expect(APP_VERSION).toBe('4.10.0')
-    expect(uiPackageJson.version).toBe('4.10.0')
+    expect(DEFAULT_APP_VERSION).toBe('4.11.0')
+    expect(APP_VERSION).toBe('4.11.0')
+    expect(uiPackageJson.version).toBe('4.11.0')
 
     for (const [ns, key] of NEW_12_KEYS) {
       const enVal = (enLocale[ns] as Record<string, string>)[key]

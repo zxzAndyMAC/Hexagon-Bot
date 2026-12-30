@@ -84,6 +84,8 @@ afterEach(async () => {
     activeView: 'chat',
     sidebarProjectFilterScopeId: null,
     editingProjectId: null,
+    projectsActiveTab: 'saved',
+    projectsTabUserSelected: false,
   })
 })
 
@@ -368,7 +370,10 @@ describe('Defect 3: Sidebar Projects section & unified bound workspace managemen
     expect(commandSpy.mock.calls.some(([req]) => req.op === 'remove_project')).toBe(true)
     expect(commandSpy.mock.calls.some(([req]) => req.op === 'unbind_workspace')).toBe(false)
 
-    // ProjectsView displays unsaved bound workspaces with real Save as Project & Unbind actions
+    // ProjectsView displays unsaved bound workspaces under Bound tab with real Save as Project & Unbind actions
+    await act(async () => {
+      el.querySelector<HTMLButtonElement>('[data-projects-tab="bound"]')!.click()
+    })
     const boundSec = el.querySelector<HTMLElement>('[data-slot="bound-workspaces-section"]')!
     expect(boundSec).not.toBeNull()
     await act(async () => {
@@ -384,6 +389,9 @@ describe('Defect 3: Sidebar Projects section & unified bound workspace managemen
     })
     expect(useAppStore.getState().sidebarProjectFilterScopeId).toBe(firstScopeId)
     commandSpy.mockClear()
+    await act(async () => {
+      el.querySelector<HTMLButtonElement>('[data-projects-tab="bound"]')!.click()
+    })
     const unbindBtn = el.querySelector<HTMLButtonElement>(`[data-bound-workspace-unbind="${firstScopeId}"]`)!
     expect(unbindBtn).not.toBeNull()
     await act(async () => {

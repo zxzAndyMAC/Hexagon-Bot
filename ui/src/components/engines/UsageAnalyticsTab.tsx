@@ -1,15 +1,18 @@
 // Usage & Cost Analytics Tab (P0-3): 5h/7d dual-window subscription cards, 4 KPI cards,
 // single-hue stacked AreaChart, and 3-dimension attribution table with click-to-jump.
-import { useMemo } from 'react'
+import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Area, AreaChart, CartesianGrid, XAxis, YAxis } from 'recharts'
-import type { UsageAttributionDimension, UsageWindow } from '@hexagon/protocol-ts'
+import type { MeasurementSource, UsageAttributionDimension, UsageWindow } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
 import { readableWorkspaceDisplayName } from '@/lib/workspaceScope'
 import {
   buildHonestQuotaCards,
+  formatBurnRateEta,
   formatHonestPaygText,
+  formatObservedAge,
   formatQuotaResetCountdown,
+  isQuotaWindowStale,
   partitionQuotaWindows,
 } from '@/lib/quotaWindows'
 import { toastOk } from '@/toast'
@@ -44,6 +47,7 @@ export function UsageAnalyticsTab() {
   const quotaRefreshing = useAppStore((s) => s.quotaRefreshing)
   const refreshQuotaWindows = useAppStore((s) => s.refreshQuotaWindows)
   const setEnginesActiveTab = useAppStore((s) => s.setEnginesActiveTab)
+  const usageMicroCard = useAppStore((s) => s.usageMicroCard)
   const usageWindow = useAppStore((s) => s.usageWindow)
   const usageDimension = useAppStore((s) => s.usageDimension)
   const usageReport = useAppStore((s) => s.usageReport)
@@ -54,6 +58,7 @@ export function UsageAnalyticsTab() {
   const setActiveView = useAppStore((s) => s.setActiveView)
   const selectSession = useAppStore((s) => s.selectSession)
 
+  const [nowMs, setNowMs] = useState(() => Date.now())
   const { vendorWindows } = useMemo(() => partitionQuotaWindows(quotaWindows), [quotaWindows])
 
   const honestQuotaCards = useMemo(
@@ -64,8 +69,9 @@ export function UsageAnalyticsTab() {
         usageReport,
         lastBackendModelUsageReport,
         usageDimension,
+        nowMs,
       ),
-    [backends, vendorWindows, usageReport, lastBackendModelUsageReport, usageDimension],
+    [backends, vendorWindows, usageReport, lastBackendModelUsageReport, usageDimension, nowMs],
   )
 
   const handleExport = async (format: 'csv' | 'json') => {
@@ -99,6 +105,13 @@ export function UsageAnalyticsTab() {
   const kpi = usageReport?.kpi ?? null
   const sparkPoints = (kpi?.live_tok_per_sec_sparkline ?? []).filter((v): v is number => v != null)
   const sparkMax = Math.max(1, ...sparkPoints)
+  const kpiRateSource: MeasurementSource = useMemo(() => {
+    if (usageMicroCard != null) return usageMicroCard.measurement_source
+    const speedRows = (usageReport?.attribution ?? []).filter((r) => r.avg_tok_per_sec != null)
+    if (speedRows.length > 0 && speedRows.every((r) => r.source === 'estimated')) return 'estimated'
+    return 'exact'
+  }, [usageMicroCard, usageReport])
+  const kpiRatePrefix = kpiRateSource === 'estimated' ? '~' : ''
 
   return (
     <section aria-label={t('engines.sectionUsage')} className="flex flex-col gap-4" data-slot="usage-analytics-tab">
@@ -112,7 +125,10 @@ export function UsageAnalyticsTab() {
               variant="ghost"
               loading={quotaRefreshing}
               data-quota-refresh-btn
-              onClick={() => void refreshQuotaWindows(null, { forceRefresh: true })}
+              onClick={() => {
+                setNowMs(Date.now())
+                void refreshQuotaWindows(null, { forceRefresh: true })
+              }}
             >
               <Icon name="refresh" size={12} />
               <span>{t('common.refresh')}</span>
@@ -141,9 +157,15 @@ export function UsageAnalyticsTab() {
                     <Badge variant="neutral">
                       {t(`quota.trust.${card.windows[0]?.trust_tier ?? 'authoritative'}`)}
                     </Badge>
+                  ) : card.state === 'stale_cached' ? (
+                    <Badge variant="neutral" data-quota-stale-badge>
+                      {t('quota.staleBadge')}
+                    </Badge>
                   ) : card.state === 'payg' ? (
                     <Badge variant="neutral">{t('quota.paygBadge')}</Badge>
-                  ) : card.state === 'unsupported_local' ? (
+                  ) : card.state === 'awaiting_observation' ||
+                    card.state === 'opt_in_status_line' ||
+                    card.state === 'unsupported_local' ? (
                     <Badge variant="neutral">
                       <span className="size-1.5 shrink-0 rounded-full bg-green" aria-hidden="true" />
                       <span className="truncate">{t('engines.stateReady')}</span>
@@ -156,7 +178,7 @@ export function UsageAnalyticsTab() {
                   )}
                 </div>
 
-                {card.state === 'verified_live' && (
+                {(card.state === 'verified_live' || card.state === 'stale_cached') && (
                   <div className="flex flex-col gap-2.5">
                     {card.windows.map((w) => {
                       const pct =
@@ -165,15 +187,33 @@ export function UsageAnalyticsTab() {
                           : null
                       if (pct == null) return null
                       const est = w.trust_tier === 'estimated'
+                      const durationLabel = formatWindowDuration(w)
+                      const stale = isQuotaWindowStale(w, nowMs)
+                      const burnEta = formatBurnRateEta(w.burn_rate_eta_s)
                       return (
-                        <div key={`${w.backend_id}-${w.window_id}`} className="flex flex-col gap-1">
+                        <div
+                          key={`${w.backend_id}-${w.window_id}`}
+                          data-quota-window-row={w.window_id}
+                          data-quota-window-stale={stale ? 'true' : 'false'}
+                          className="flex flex-col gap-1"
+                        >
                           <div className="flex items-center justify-between text-[11.5px]">
-                            <span className="font-mono text-ink-2">{formatWindowDuration(w)}</span>
+                            <span className="flex items-center gap-1.5 font-mono text-ink-2">
+                              <span data-quota-window-duration>{durationLabel}</span>
+                              {stale && (
+                                <span
+                                  data-quota-window-stale-badge
+                                  className="rounded-[4px] bg-inset px-1 py-0.5 font-sans text-[10px] text-ink-3 ring-1 ring-line-soft"
+                                >
+                                  {t('quota.staleBadge')}
+                                </span>
+                              )}
+                            </span>
                             <span className="font-mono tabular-nums text-ink">
                               {`${est ? '~' : ''}${pct}%`}
                               {w.reset_at_ms != null && (
                                 <span className="ml-1.5 text-[10.5px] text-ink-3">
-                                  {formatQuotaResetCountdown(w.reset_at_ms)}
+                                  {formatQuotaResetCountdown(w.reset_at_ms, nowMs)}
                                 </span>
                               )}
                             </span>
@@ -183,14 +223,29 @@ export function UsageAnalyticsTab() {
                             aria-valuenow={pct}
                             aria-valuemin={0}
                             aria-valuemax={100}
+                            aria-label={`${card.displayName} ${durationLabel}`}
                             className="h-[3px] w-full overflow-hidden rounded-full bg-hover-2"
                           >
                             <div
                               data-quota-fill-bar
-                              className={`h-full rounded-full transition-[width] duration-200 ${quotaBarToneClass(pct)}`}
+                              className={`h-full rounded-full transition-[width] duration-200 ${quotaBarToneClass(pct)} ${stale ? 'opacity-65' : ''}`}
                               style={{ width: `${pct}%` }}
                             />
                           </div>
+                          {(stale || burnEta) && (
+                            <div className="flex flex-wrap items-center justify-between gap-1 text-[10.5px] text-ink-3">
+                              {stale && (
+                                <span data-quota-observed-at className="font-mono tabular-nums">
+                                  {t('quota.observedAgo', { age: formatObservedAge(w.observed_at_ms, nowMs) })}
+                                </span>
+                              )}
+                              {burnEta && (
+                                <span data-quota-burn-rate-eta className="ml-auto font-mono tabular-nums">
+                                  {t('quota.burnRateEta', { eta: burnEta })}
+                                </span>
+                              )}
+                            </div>
+                          )}
                         </div>
                       )
                     })}
@@ -215,10 +270,32 @@ export function UsageAnalyticsTab() {
                   </div>
                 )}
 
+                {card.state === 'awaiting_observation' && (
+                  <div data-quota-awaiting-observation className="flex items-center justify-between gap-2 text-[11.5px] text-ink-3">
+                    <span>{t('quota.awaitingTelemetryHint')}</span>
+                    <button
+                      type="button"
+                      data-quota-awaiting-refresh
+                      onClick={() => void refreshQuotaWindows(null, { forceRefresh: true })}
+                      className="hx-focus shrink-0 cursor-pointer font-medium text-accent-ink hover:underline"
+                    >
+                      {t('common.refresh')}
+                    </button>
+                  </div>
+                )}
+
+                {card.state === 'opt_in_status_line' && (
+                  <div data-quota-claude-statusline-hint className="text-[11.5px] leading-snug text-ink-3">
+                    {t('quota.claudeStatusLineHint')}
+                  </div>
+                )}
+
                 {card.state === 'unsupported_local' && (
                   <div data-quota-unsupported-block className="flex flex-col gap-1.5">
                     <div className="text-[11.5px] text-ink-3">
-                      {t('quota.cliQueryUnsupportedHint')}
+                      {card.hintKind === 'local_usage_only'
+                        ? t('quota.localUsageOnlyHint')
+                        : t('quota.cliQueryUnsupportedHint')}
                     </div>
                   </div>
                 )}
@@ -283,8 +360,14 @@ export function UsageAnalyticsTab() {
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4" data-slot="usage-kpis">
           <Card className="gap-2 p-4">
             <span className="text-[12px] text-ink-3">{t('engines.kpiThroughput')}</span>
-            <div className="font-mono text-[22px] font-semibold tracking-[-.02em] text-ink tabular-nums">
-              {kpi.live_tok_per_sec != null ? `${kpi.live_tok_per_sec.toFixed(1)} tok/s` : '—'}
+            <div
+              data-kpi-throughput-value
+              data-measurement-source={kpiRateSource}
+              className="font-mono text-[22px] font-semibold tracking-[-.02em] text-ink tabular-nums"
+            >
+              {kpi.live_tok_per_sec != null
+                ? `${kpiRatePrefix}${kpi.live_tok_per_sec.toFixed(1)} tok/s`
+                : '—'}
             </div>
             {sparkPoints.length > 0 && (
               <div className="flex h-6 items-end gap-0.5" aria-hidden>
@@ -341,8 +424,10 @@ export function UsageAnalyticsTab() {
             <div className="font-mono text-[22px] font-semibold tracking-[-.02em] text-ink tabular-nums">
               {kpi.cache_hit_ratio != null ? `${Math.round(kpi.cache_hit_ratio * 100)}%` : '—'}
             </div>
-            <span className="font-mono text-[12px] text-ink-3 tabular-nums">
-              {t('engines.kpiAvgTtft', { ms: kpi.avg_ttft_ms })}
+            <span className="font-mono text-[12px] text-ink-3 tabular-nums" data-kpi-avg-ttft>
+              {kpi.avg_ttft_ms > 0
+                ? t('engines.kpiAvgTtft', { ms: Math.round(kpi.avg_ttft_ms) })
+                : t('engines.kpiAvgTtftEmpty')}
             </span>
             <span className="font-mono text-[11px] text-ink-3 tabular-nums" data-kpi-cache-tokens>
               {t('engines.kpiCacheTokens', {

@@ -374,12 +374,31 @@ export function quotaBarToneClass(remainingPct: number): string {
 }
 
 export function formatWindowDuration(w: QuotaWindow): string {
-  if (w.duration_s != null) {
-    const hours = Math.round(w.duration_s / 3600)
-    if (hours >= 24 && hours % 24 === 0) return `${hours / 24}d`
-    if (hours >= 1) return `${hours}h`
+  if (w.duration_s != null && Number.isFinite(w.duration_s) && w.duration_s > 0) {
+    if (w.duration_s >= 86_400) {
+      return `${Math.max(1, Math.round(w.duration_s / 86_400))}d`
+    }
+    if (w.duration_s >= 3_600) {
+      return `${Math.max(1, Math.round(w.duration_s / 3_600))}h`
+    }
+    return `${Math.max(1, Math.round(w.duration_s / 60))}m`
   }
-  if (w.window_id.includes('5h')) return '5h'
-  if (w.window_id.includes('7d')) return '7d'
+  const id = w.window_id.trim().toLowerCase()
+  if (id === 'five_hour' || id === '5h' || id.includes('five_hour') || id.includes('5h')) return '5h'
+  if (
+    id === 'seven_day' ||
+    id === '7d' ||
+    id.includes('seven_day') ||
+    id.includes('7d') ||
+    id === 'weekly' ||
+    id.includes('weekly')
+  ) {
+    return '7d'
+  }
+  if (id === 'one_hour' || id === '1h' || id.includes('one_hour')) return '1h'
+  if (id === 'one_day' || id === '24h' || id === '1d' || id === 'daily') return '1d'
+  if (id === 'thirty_day' || id === '30d' || id === 'monthly') return '30d'
+  const compact = id.match(/^(\d+)\s*(d|h|m)$/)
+  if (compact) return `${compact[1]}${compact[2]}`
   return w.window_id
 }

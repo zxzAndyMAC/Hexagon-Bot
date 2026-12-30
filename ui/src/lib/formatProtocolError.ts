@@ -67,15 +67,43 @@ const READ_ONLY_PLAN_DENIED_RE =
   /\bread[_\s-]?only[_\s-]?plan(?:[_\s-]?denied)?\b|blocked\s+in\s+read-only\s+plan\s+mode/i
 const PROTECTED_PATH_DENIED_RE =
   /(?:protected[_\s-]?path[_\s-]?denied\s*[:：]\s*|protected\s+path\s+[`'"‘“]?)([^\s`'"’”,;()]+)?/i
+const PROTECTED_PATH_FULL_TAIL_RE =
+  /(?:protected[_\s-]?path[_\s-]?denied\s*[:：]\s*|protected\s+path\s+)(.+)/i
 const COMMAND_POLICY_DENIED_RE =
   /(?:command[_\s-]?policy[_\s-]?denied\s*[:：]?\s*)(.*)/i
 const NATIVE_PERMISSION_DENIED_RE = /\bnative[_\s-]?permission[_\s-]?denied\b/i
 const NATIVE_PERMISSION_DENIED_PREFIX_RE = /^\s*native[_\s-]?permission[_\s-]?denied\s*[:：]\s*/i
+const DENIED_BY_POLICY_RE = /^denied\s+by\s+policy\s*[:：]\s*(.*)$/i
 const POLICY_DENIED_RE =
   /(?:\bpolicy[_\s-]?denied(?:\s*[:：]\s*|\s*$)|blocked\s+by\s+(?:workspace\s+|host\s+)?policy\s*[:：]?\s*)(.*)/i
 const SCHEMA_REJECTED_RE =
-  /(?:schema[_\s-]?rejected\s*[:：]\s*|tool\s+schema\s+rejected(?:\s+for)?\s*[:：]?\s*)([^\s,;()]+)?/i
-const WORKSPACE_MODIFIED_FAILURE_RE = /Turn failed after modifying workspace files \((\d+)\):\s*(.+)/i
+  /(?:schema[_\s-]?rejected\s*[:：]\s*|tool\s+schema\s+rejected(?:\s+for)?\s*[:：]?\s*)([^\n]*)/i
+const HOST_ROOT_PATH_RE =
+  /(?:^|[\s:'"`=(])(?:\/Users\/|\/home\/|\/etc\/|\/var\/|\/tmp\/|\/private\/|\/root\/)/i
+const ABS_OR_HOME_OR_WIN_PATH_RE = /^(?:\/|~(?:[\\/]|$)|[a-z]:[\\/])/i
+const SENSITIVE_PATH_SEGMENT_RE =
+  /(?:^|[\\/])(?:\.env(?:\.[^\\/\s]*)?|\.ssh|\.aws|\.gnupg|\.npmrc|\.netrc|id_rsa(?:\.[^\\/\s]*)?|id_ed25519(?:\.[^\\/\s]*)?)(?:$|[\\/])|\bcredentials\b|\.(?:pem|key)(?:$|[\\/])/i
+const SECRET_PREFIX_RE =
+  /(?:^|[\s:'"`=/])(?:sk-[A-Za-z0-9_-]*|gh[pousr]_[A-Za-z0-9_]*|glpat-[A-Za-z0-9_-]*|xox[baprs]-[A-Za-z0-9_-]*|AKIA[0-9A-Z]*|Bearer(?:\s+|$))/i
+const GENERIC_SCHEMA_TARGET_RE =
+  /^(?:native|tool|missing|unknown|invalid|error|failed|none|null|undefined|item|codex)$/i
+const VALID_TOOL_IDENTIFIER_RE = /^[a-z][a-z0-9_.-]{1,63}$/i
+const MISSING_CODEX_ITEM_RE = /missing\s+codex\s+item/i
+const COMMAND_TIMED_OUT_RE = /^command\s+timed\s+out\s+after\s+(\d+)\s*ms\.?$/i
+const EXITED_WITH_CODE_EXACT_RE = /^exited\s+with\s+code\s+(-?\d+)\.?$/i
+const NATIVE_OBSERVATION_RE =
+  /^native\s+observation\s*:\s*([a-z_ -]+?)\.\s*no\s+verified\s+effect\s+receipt\.?$/i
+const TOOL_APPROVED_SESSION_RE = /^([a-z0-9_.-]+)\s+approved\s*\(session\)\.?$/i
+const TOOL_APPROVED_RE = /^([a-z0-9_.-]+)\s+approved\.?$/i
+const TOOL_DENIED_RE = /^([a-z0-9_.-]+)\s+(?:\(denied\)|denied)\.?$/i
+const DENIED_READ_ONLY_AUTONOMY_RE =
+  /^denied\s+by\s+read-only\s+autonomy\s+policy(?:\s*\(l0\))?(?:\s*[:：].*)?$/i
+const DENIED_REQUIRES_SETTINGS_RE =
+  /^denied\s*:\s*.+\s+requires?\s+human\s+confirmation\s+in\s+settings\s+ui\.?$/i
+const GUARDIAN_TIMEOUT_DYNAMIC_RE = /^guardian\s+(?:exceeded\s+)?\d+\s*ms\s+timeout\b/i
+const WORKSPACE_MODIFIED_FAILURE_RE = /Turn failed after modifying workspace files \((\d+)\):(?:\s*(.*))?/i
+const MACHINE_DIAGNOSTIC_TOKEN_RE =
+  /\[cause=[^\]]+\]|\bbackend_transient:[^\s,;\]]+|\bcommitted_tools:[^\s,;\]]+/gi
 const FILE_URL_BLOCKED_RE =
   /(?:file:\/\/[\s\S]{0,80}(?:blocked|not\s+allowed|forbidden|unsupported|security|127\.0\.0\.1)|(?:blocked|not\s+allowed|forbidden|unsupported|built-in\s+browser)[\s\S]{0,80}file:\/\/)/i
 const UNEXPECTED_PROTOCOL_FRAME_RE = /unexpected\s+protocol\s+frame/i
@@ -151,6 +179,192 @@ const TOOL_ACTION_NAME_KEYS: Readonly<Record<string, string>> = {
   run_shell: 'toolCard.actionRunCommand',
   apply_patch: 'toolCard.actionApplyPatch',
   mcp_invoke: 'toolCard.actionMcpInvoke',
+}
+
+const RECEIPT_BUILTIN_TOOL_LABEL_KEYS: Readonly<Record<string, string>> = {
+  native_permission_denied: 'toolCard.nativePermissionDeniedLabel',
+  native_write: 'toolCard.actionWriteFile',
+  write_file: 'toolCard.actionWriteFile',
+  edit_file: 'toolCard.actionEditFile',
+  replace_file_content: 'toolCard.actionEditFile',
+  native_command: 'toolCard.actionRunCommand',
+  run_shell: 'toolCard.actionRunCommand',
+  run_command: 'toolCard.actionRunCommand',
+  bash: 'toolCard.actionRunCommand',
+  shell: 'toolCard.actionRunCommand',
+  exec: 'toolCard.actionRunCommand',
+  apply_patch: 'toolCard.actionApplyPatch',
+  mcp_invoke: 'toolCard.actionExternalTool',
+  proc_start: 'toolCard.actionBackgroundProcess',
+  read_file: 'toolCard.actionReadFile',
+  list_files: 'toolCard.actionListFiles',
+  glob: 'toolCard.actionListFiles',
+  grep: 'toolCard.actionSearchFiles',
+  grep_files: 'toolCard.actionSearchFiles',
+  propose_plan: 'toolCard.actionProposePlan',
+  run_look_around: 'toolCard.actionLookAround',
+  native_unknown: 'toolCard.actionNativeOperation',
+}
+
+const POLICY_DENIED_DETAIL_KEYS: Readonly<Record<string, string>> = {
+  'workspace permission boundary': 'errors.policyDeniedWorkspaceBoundary',
+  'outside workspace root': 'errors.policyDeniedWorkspaceBoundary',
+  'read-only linked workspace': 'errors.policyDeniedReadOnlyLinkedWorkspace',
+  'read-only linked repo': 'errors.policyDeniedReadOnlyLinkedWorkspace',
+  'linked repo is read-only': 'errors.policyDeniedReadOnlyLinkedWorkspace',
+  'unverified native action': 'errors.policyDeniedUnverifiedNativeAction',
+  'uncorrelated tool result': 'errors.policyDeniedUncorrelatedToolResult',
+  'conflicting command scope': 'errors.policyDeniedConflictingCommandScope',
+  'invalid action or read-only linked workspace':
+    'errors.policyDeniedInvalidActionOrReadOnlyLinked',
+  'invalid scope, escalation or read-only mode':
+    'errors.policyDeniedInvalidScopeEscalationOrReadOnly',
+  'only workspace reads can be granted': 'errors.policyDeniedOnlyWorkspaceReads',
+  'hook denied the request': 'errors.policyDeniedHookDenied',
+  'approval expired': 'errors.policyDeniedApprovalExpired',
+}
+
+const GUARDIAN_RISK_NOTE_KEYS: Readonly<Record<string, string>> = {
+  'unknown native action': 'toolCard.guardianNoteUnknownNativeAction',
+  'workspace file patch requires human approval': 'toolCard.guardianNoteFilePatchApproval',
+  'managed background process requires approval': 'toolCard.guardianNoteBackgroundProcApproval',
+  'mutations forbidden in readonlyplan': 'toolCard.guardianNotePlanModeMutation',
+  'shell execution forbidden in readonlyplan': 'toolCard.guardianNotePlanModeShell',
+  'readonlyplan denies exec': 'toolCard.guardianNotePlanModeExec',
+  'reused approved session grant for workspace write':
+    'toolCard.guardianNoteReusedSessionGrantWrite',
+  'allowlisted read-only or full-autonomy workspace command':
+    'toolCard.guardianNoteAllowedWorkspaceCommand',
+  'mcp_invoke requires a bound workspace and sufficient permissions':
+    'toolCard.guardianNoteMcpRequiresWorkspace',
+  'mcp tool requires human host approval': 'toolCard.guardianNoteMcpHostApproval',
+  'mcp tool requires scoped approval': 'toolCard.guardianNoteMcpScopedApproval',
+  'requires host approval receipt': 'toolCard.guardianNoteRequiresHostReceipt',
+  'target escapes authorized workspace': 'toolCard.guardianNoteTargetEscapesWorkspace',
+  'read-only built-in tool in workspace': 'toolCard.guardianNoteReadOnlyBuiltin',
+  'safe read-only or local test command': 'toolCard.guardianNoteSafeReadOrTest',
+  'empty or invalid tool invocation': 'toolCard.guardianNoteInvalidInvocation',
+  'full autonomy workspace': 'toolCard.guardianNoteFullAutonomyWorkspace',
+  'credential path': 'toolCard.guardianNoteCredentialPath',
+  'privilege command': 'toolCard.guardianNotePrivilegeCommand',
+  'destructive command': 'toolCard.guardianNoteDestructiveCommand',
+  'path traversal or system path': 'toolCard.guardianNotePathTraversalOrSystem',
+  'parent turn cancelled before guardian review': 'toolCard.guardianNoteCancelledBeforeReview',
+  'parent turn cancelled during guardian review': 'toolCard.guardianNoteCancelledDuringReview',
+  'guardian unavailable or timed out': 'toolCard.guardianNoteUnavailableOrTimedOut',
+  'guardian exceeded 400ms timeout': 'toolCard.guardianNoteTimeout',
+  'guardian reply malformed or oversized': 'toolCard.guardianNoteMalformedReply',
+  'approval review': 'toolCard.guardianNoteApprovalReview',
+}
+
+const OUTCOME_UNKNOWN_SUMMARY_KEYS: Readonly<Record<string, string>> = {
+  'read-only reconciliation required': 'toolCard.summaryReconciliationRequired',
+  'unverified native turn completion - read-only reconciliation required':
+    'toolCard.summaryUnverifiedTurnCompletion',
+  'unverified native write/command outcome - read-only reconciliation required':
+    'toolCard.summaryUnverifiedWriteOutcome',
+  'native process group cleanup unconfirmed - read-only reconciliation required':
+    'toolCard.summaryProcessCleanupUnconfirmed',
+}
+
+const STATIC_TOOL_RECEIPT_SUMMARY_KEYS: Readonly<Record<string, string>> = {
+  'native action failed': 'toolCard.summaryNativeActionFailed',
+  'invalid exit_code': 'toolCard.summaryInvalidExitCode',
+  'execution failed': 'toolCard.summaryExecutionFailed',
+  'read-only proposal not dispatched': 'toolCard.summaryReadOnlyProposalNotDispatched',
+  'this turn already has a plan': 'toolCard.summaryTurnAlreadyHasPlan',
+  'plan submitted for review': 'toolCard.summaryPlanSubmittedForReview',
+  'local look-around completed': 'toolCard.summaryLocalLookAroundCompleted',
+  'denied by read-only autonomy policy (l0)': 'toolCard.summaryDeniedReadOnlyAutonomy',
+  'denied by read-only autonomy policy': 'toolCard.summaryDeniedReadOnlyAutonomy',
+  'denied by workspace privacy/containment policy': 'toolCard.summaryDeniedWorkspacePrivacy',
+  'command denied by workspace privacy policy': 'toolCard.summaryCommandDeniedWorkspacePrivacy',
+  'replacement denied by privacyshield': 'toolCard.summaryReplacementDeniedPrivacy',
+  'workspace privacy changed before execution': 'toolCard.summaryWorkspacePrivacyChanged',
+  'denied: mcp_invoke requires a bound workspace': 'toolCard.summaryDeniedMcpRequiresWorkspace',
+}
+
+const OBSERVATION_PHASE_KEYS: Readonly<Record<string, string>> = {
+  started: 'toolCard.observationPhaseStarted',
+  updated: 'toolCard.observationPhaseUpdated',
+  completed: 'toolCard.observationPhaseCompleted',
+  failed: 'toolCard.observationPhaseFailed',
+}
+
+function normalizeClosedSetPhrase(raw: string): string {
+  return stripJsonRpcErrorCode(raw)
+    .trim()
+    .replace(/^[`'"‘“]+|[`'"’”]+$/g, '')
+    .replace(/[.。!！;；:：]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .toLowerCase()
+}
+
+function matchPolicyDeniedDetailKey(rawDetail: string): string | null {
+  const norm = normalizeClosedSetPhrase(rawDetail)
+  if (!norm) return null
+  return POLICY_DENIED_DETAIL_KEYS[norm] ?? null
+}
+
+function matchGuardianRiskNoteKey(rawNote: string): string | null {
+  const norm = normalizeClosedSetPhrase(rawNote)
+  if (!norm) return null
+  const direct = GUARDIAN_RISK_NOTE_KEYS[norm]
+  if (direct) return direct
+  if (GUARDIAN_TIMEOUT_DYNAMIC_RE.test(norm)) {
+    return 'toolCard.guardianNoteTimeout'
+  }
+  return null
+}
+
+function matchOutcomeUnknownSummaryKey(rawSummary: string): string | null {
+  const norm = normalizeClosedSetPhrase(rawSummary).replace(/\s*(?:—|–|\s-\s)\s*/g, ' - ')
+  if (!norm) return null
+  return OUTCOME_UNKNOWN_SUMMARY_KEYS[norm] ?? null
+}
+
+function localizeReceiptToolLabel(toolName: string): string {
+  const norm = toolName.trim().toLowerCase()
+  const key = RECEIPT_BUILTIN_TOOL_LABEL_KEYS[norm]
+  return key ? i18n.t(key) : toolName.trim()
+}
+
+function shouldRedactProtectedPath(rawPath: string, fullTail = ''): boolean {
+  const cleaned = rawPath.trim().replace(/^[`'"‘“]+|[`'"’”]+$/g, '')
+  const tailCleaned = fullTail.trim()
+  if (!cleaned) return true
+  if (/^\[?redacted\]?$/i.test(cleaned)) return true
+  if (ABS_OR_HOME_OR_WIN_PATH_RE.test(cleaned)) return true
+  if (HOST_ROOT_PATH_RE.test(cleaned) || HOST_ROOT_PATH_RE.test(tailCleaned)) return true
+  if (SENSITIVE_PATH_SEGMENT_RE.test(cleaned) || SENSITIVE_PATH_SEGMENT_RE.test(tailCleaned)) {
+    return true
+  }
+  if (SECRET_PREFIX_RE.test(cleaned) || SECRET_PREFIX_RE.test(tailCleaned)) return true
+  return false
+}
+
+function extractSafeSchemaToolName(rawTail: string): string {
+  const cleaned = stripJsonRpcErrorCode(rawTail)
+    .trim()
+    .replace(/^[`'"‘“]+|[`'"’”]+$/g, '')
+    .replace(/[.。!！;；:：]+$/g, '')
+    .trim()
+  if (!cleaned) return ''
+  if (MISSING_CODEX_ITEM_RE.test(cleaned)) return ''
+  if (/\s/.test(cleaned)) return ''
+  if (!VALID_TOOL_IDENTIFIER_RE.test(cleaned)) return ''
+  if (GENERIC_SCHEMA_TARGET_RE.test(cleaned)) return ''
+  if (shouldRedactProtectedPath(cleaned, cleaned)) return ''
+  return cleaned
+}
+
+/**
+ * Closed-set 7-locale translator for `AcpRejectionReason::PolicyDenied` details.
+ * Fail-closed: any unknown or unmatched detail NEVER echoes `rawDetail`; returns `errors.policyDeniedHint`.
+ */
+export function localizePolicyDeniedDetail(rawDetail: string): string {
+  const key = matchPolicyDeniedDetailKey(rawDetail)
+  return i18n.t(key ?? 'errors.policyDeniedHint')
 }
 
 /** Strips trailing `[call_id/gen]` / `[sha256:.../gen]` metadata and leading `edit`/`write` verb from targets. */
@@ -434,12 +648,67 @@ export function localizeToolReceiptSummary(
   if (TURN_NOT_COMPLETED_RE.test(cleaned)) {
     return i18n.t('errors.turnNotCompletedTitle')
   }
+  const guardianKey = matchGuardianRiskNoteKey(cleaned)
+  if (guardianKey) {
+    return i18n.t(guardianKey)
+  }
+  const outcomeUnknownKey = matchOutcomeUnknownSummaryKey(cleaned)
+  if (outcomeUnknownKey) {
+    return i18n.t(outcomeUnknownKey)
+  }
+  const nativeObsMatch = NATIVE_OBSERVATION_RE.exec(cleaned)
+  if (nativeObsMatch) {
+    const phaseNorm = nativeObsMatch[1].trim().toLowerCase()
+    const phaseKey = OBSERVATION_PHASE_KEYS[phaseNorm] ?? 'toolCard.observationPhaseUnknown'
+    return i18n.t('toolCard.summaryNativeObservation', { phase: i18n.t(phaseKey) })
+  }
+  const staticKey = STATIC_TOOL_RECEIPT_SUMMARY_KEYS[normalizeClosedSetPhrase(cleaned)]
+  if (staticKey) {
+    return i18n.t(staticKey)
+  }
+  if (DENIED_READ_ONLY_AUTONOMY_RE.test(cleaned)) {
+    return i18n.t('toolCard.summaryDeniedReadOnlyAutonomy')
+  }
+  if (DENIED_REQUIRES_SETTINGS_RE.test(cleaned)) {
+    return i18n.t('toolCard.summaryDeniedRequiresSettingsConfirmation')
+  }
+  const timeoutMatch = COMMAND_TIMED_OUT_RE.exec(cleaned)
+  if (timeoutMatch) {
+    return i18n.t('toolCard.summaryCommandTimedOut', { ms: Number(timeoutMatch[1]) })
+  }
+  const exactExitMatch = EXITED_WITH_CODE_EXACT_RE.exec(cleaned)
+  if (exactExitMatch) {
+    const code = Number.parseInt(exactExitMatch[1], 10)
+    if (Number.isFinite(code)) {
+      if (code === 0) return i18n.t('toolCard.summaryExitedZero')
+      if (opts?.omitExitCodePrefix) return i18n.t('toolCard.noCommandOutput')
+      return i18n.t('toolCard.summaryExitedCode', { code })
+    }
+  }
   const sys = matchSystemRejectionMessage(cleaned)
   if (sys) {
     return sys.reason ? `${sys.title} ${sys.reason}` : sys.title
   }
   if (cleaned === 'User denied tool execution') {
     return i18n.t('toolCard.rejectedByUser')
+  }
+  const approvedSessionMatch = TOOL_APPROVED_SESSION_RE.exec(cleaned)
+  if (approvedSessionMatch) {
+    return i18n.t('toolCard.summaryToolApprovedSession', {
+      tool: localizeReceiptToolLabel(approvedSessionMatch[1]),
+    })
+  }
+  const approvedMatch = TOOL_APPROVED_RE.exec(cleaned)
+  if (approvedMatch) {
+    return i18n.t('toolCard.summaryToolApproved', {
+      tool: localizeReceiptToolLabel(approvedMatch[1]),
+    })
+  }
+  const deniedToolMatch = TOOL_DENIED_RE.exec(cleaned)
+  if (deniedToolMatch) {
+    return i18n.t('toolCard.summaryToolDenied', {
+      tool: localizeReceiptToolLabel(deniedToolMatch[1]),
+    })
   }
   const nativeEditMatch = NATIVE_WORKSPACE_EDIT_RE.exec(cleaned)
   if (nativeEditMatch) {
@@ -641,6 +910,38 @@ export function extractBotPrefixFromNotice(message: string): {
   return { botLabel: label, cleanMessage: match[2] }
 }
 
+export function isInlineSessionErrorVisibleInChat(params: {
+  activeSessionError:
+    | { turn_id?: string | null; bot_id?: string | null; error: { code?: string | null } }
+    | null
+    | undefined
+  entries: readonly TimelineEntry[] | undefined
+  snapshotTruncated?: boolean
+  snapshotHeadSeq?: number | null
+  isResolvedUnknownSideEffect?: boolean
+}): boolean {
+  const {
+    activeSessionError,
+    entries,
+    snapshotTruncated = false,
+    snapshotHeadSeq = null,
+    isResolvedUnknownSideEffect = false,
+  } = params
+  if (!activeSessionError) return false
+  const code = activeSessionError.error.code ?? null
+  if (isResolvedUnknownSideEffect) return false
+  if (code === 'unknown_side_effect_in_flight') return true
+  if (!activeSessionError.turn_id) return true
+  if (!entries || entries.length === 0) return false
+  if (snapshotTruncated) return false
+  if (snapshotHeadSeq != null && snapshotHeadSeq > entries[entries.length - 1].seq) {
+    return false
+  }
+  const lastUserIdx = findLastUserIndexInActiveEpoch(entries)
+  if (lastUserIdx < 0) return false
+  return !entries.slice(lastUserIdx + 1).some((e) => e.kind.kind === 'assistant_message')
+}
+
 export function shouldSuppressSystemNoticeEntry(params: {
   entry: TimelineEntry
   snapshotEntries: readonly TimelineEntry[] | undefined
@@ -649,8 +950,19 @@ export function shouldSuppressSystemNoticeEntry(params: {
     | null
     | undefined
   botDisplayName?: (botId: string) => string
+  snapshotTruncated?: boolean
+  snapshotHeadSeq?: number | null
+  isResolvedUnknownSideEffect?: boolean
 }): boolean {
-  const { entry, snapshotEntries, activeSessionError, botDisplayName } = params
+  const {
+    entry,
+    snapshotEntries,
+    activeSessionError,
+    botDisplayName,
+    snapshotTruncated = false,
+    snapshotHeadSeq = null,
+    isResolvedUnknownSideEffect = false,
+  } = params
   if (entry.kind.kind !== 'system_notice') return false
   const code = entry.kind.code ?? null
   const parsed = extractBotPrefixFromNotice(entry.kind.message)
@@ -672,20 +984,24 @@ export function shouldSuppressSystemNoticeEntry(params: {
   }
 
   if (code && activeSessionError?.error.code === code) {
-    const hasCompletedUnrelatedAnswer = trailing.some(
-      (e) =>
-        e.kind.kind === 'assistant_message' &&
-        e.kind.turn_id !== activeSessionError.turn_id &&
-        (code !== 'unknown_side_effect_in_flight' ||
-          !activeSessionError.bot_id ||
-          e.kind.bot_id === activeSessionError.bot_id) &&
-        !e.kind.tool_receipts.some((r) => r.status === 'outcome_unknown'),
-    )
+    const inlineVisible = isInlineSessionErrorVisibleInChat({
+      activeSessionError,
+      entries: snapshotEntries,
+      snapshotTruncated,
+      snapshotHeadSeq,
+      isResolvedUnknownSideEffect,
+    })
+    if (!inlineVisible) {
+      return false
+    }
     const activeBotLabel = activeSessionError.bot_id
       ? (botDisplayName?.(activeSessionError.bot_id) ?? activeSessionError.bot_id)
       : null
     if (parsed.botLabel && activeBotLabel && parsed.botLabel !== activeBotLabel) {
       return false
+    }
+    if (!snapshotEntries || snapshotEntries.length === 0) {
+      return true
     }
     const matchingTrailing = trailing.filter((e) => {
       if (e.kind.kind !== 'system_notice' || e.kind.code !== code) return false
@@ -694,11 +1010,17 @@ export function shouldSuppressSystemNoticeEntry(params: {
       return !p.botLabel || p.botLabel === activeBotLabel
     })
     const latestMatching = matchingTrailing[matchingTrailing.length - 1]
-    if (
-      !snapshotEntries ||
-      snapshotEntries.length === 0 ||
-      (isInTrailing && !hasCompletedUnrelatedAnswer && latestMatching?.seq === entry.seq)
-    ) {
+    if (isInTrailing && latestMatching?.seq === entry.seq) {
+      if (code === 'unknown_side_effect_in_flight') {
+        const hasCompletedUnrelatedAnswer = trailing.some(
+          (e) =>
+            e.kind.kind === 'assistant_message' &&
+            e.kind.turn_id !== activeSessionError.turn_id &&
+            (!activeSessionError.bot_id || e.kind.bot_id === activeSessionError.bot_id) &&
+            !e.kind.tool_receipts.some((r) => r.status === 'outcome_unknown'),
+        )
+        if (hasCompletedUnrelatedAnswer) return false
+      }
       return true
     }
   }
@@ -757,6 +1079,7 @@ export function isStructuredSystemNoticeError(
     GROUP_OPERATION_DENIED_RE.test(msg) ||
     APPROVAL_CLOSED_WITHOUT_AUTH_RE.test(msg) ||
     TURN_NOT_COMPLETED_RE.test(msg) ||
+    DENIED_BY_POLICY_RE.test(msg) ||
     POLICY_DENIED_RE.test(msg) ||
     SCHEMA_REJECTED_RE.test(msg) ||
     REJECTED_ACTION_RE.test(msg) ||
@@ -780,6 +1103,18 @@ export function matchSystemRejectionMessage(
   const unprefixed = normalized.replace(NATIVE_PERMISSION_DENIED_PREFIX_RE, '').trim()
   const matchTarget = unprefixed || normalized
 
+  const deniedByPolicyMatch = DENIED_BY_POLICY_RE.exec(matchTarget)
+  if (deniedByPolicyMatch) {
+    const title = i18n.t('errors.policyDeniedTitle')
+    const rawDetail = stripJsonRpcErrorCode(deniedByPolicyMatch[1] ?? '').trim()
+    const guardianKey = matchGuardianRiskNoteKey(rawDetail)
+    const reason = guardianKey ? i18n.t(guardianKey) : localizePolicyDeniedDetail(rawDetail)
+    return {
+      title,
+      reason: reason === title ? '' : reason,
+      rawCode: 'policy_hard_refusal',
+    }
+  }
   if (READ_ONLY_PLAN_DENIED_RE.test(matchTarget)) {
     return {
       title: i18n.t('errors.readOnlyPlanDeniedTitle'),
@@ -789,10 +1124,13 @@ export function matchSystemRejectionMessage(
   }
   if (/protected[_\s-]?path[_\s-]?denied|protected\s+path\b/i.test(matchTarget)) {
     const m = PROTECTED_PATH_DENIED_RE.exec(matchTarget)
+    const tailMatch = PROTECTED_PATH_FULL_TAIL_RE.exec(matchTarget)
     const relPath = m?.[1]?.replace(/[.。]+$/, '') ?? ''
+    const fullTail = tailMatch?.[1] ?? relPath
+    const safePath = shouldRedactProtectedPath(relPath, fullTail) ? '' : relPath
     return {
-      title: relPath
-        ? i18n.t('errors.protectedPathDeniedTitle', { path: relPath })
+      title: safePath
+        ? i18n.t('errors.protectedPathDeniedTitle', { path: safePath })
         : i18n.t('errors.protectedPathDeniedGenericTitle'),
       reason: i18n.t('errors.protectedPathDeniedHint'),
       rawCode: 'policy_hard_refusal',
@@ -807,7 +1145,7 @@ export function matchSystemRejectionMessage(
   }
   const schemaMatch = SCHEMA_REJECTED_RE.exec(matchTarget)
   if (schemaMatch) {
-    const tool = schemaMatch[1]?.replace(/[.。]+$/, '') ?? ''
+    const tool = extractSafeSchemaToolName(schemaMatch[1] ?? '')
     return {
       title: tool
         ? i18n.t('errors.schemaRejectedTitle', { tool })
@@ -834,8 +1172,7 @@ export function matchSystemRejectionMessage(
   if (policyMatch) {
     const title = i18n.t('errors.policyDeniedTitle')
     const rawDetail = stripJsonRpcErrorCode(policyMatch[1] ?? '').trim()
-    const detail = rawDetail && rawDetail !== title ? rawDetail : ''
-    const reason = detail || i18n.t('errors.policyDeniedHint')
+    const reason = localizePolicyDeniedDetail(rawDetail)
     return {
       title,
       reason: reason === title ? '' : reason,
@@ -914,6 +1251,68 @@ export function enrichTurnFailedProtocolError(
   return { ...error, details: [baseDetails, ...tokens].filter(Boolean).join(' ') }
 }
 
+function extractAndStripMachineDiagnosticTokens(text: string): {
+  stripped: string
+  tokens: string[]
+} {
+  const tokens: string[] = []
+  const seen = new Set<string>()
+  const stripped = text
+    .replace(MACHINE_DIAGNOSTIC_TOKEN_RE, (match) => {
+      const trimmed = match.trim()
+      if (trimmed && !seen.has(trimmed)) {
+        seen.add(trimmed)
+        tokens.push(trimmed)
+      }
+      return ' '
+    })
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/\s+([,，;；.。])/g, '$1')
+    .trim()
+  return { stripped, tokens }
+}
+
+function parseWorkspaceModifiedFailure(
+  message: string,
+  details: string,
+): { count: number; files: string; diagnosticTokens: string[] } | null {
+  const msgClean = extractAndStripMachineDiagnosticTokens(message)
+  const detailsClean = extractAndStripMachineDiagnosticTokens(details)
+  const wsModifiedMatch =
+    WORKSPACE_MODIFIED_FAILURE_RE.exec(msgClean.stripped) ??
+    WORKSPACE_MODIFIED_FAILURE_RE.exec(detailsClean.stripped)
+  if (!wsModifiedMatch) return null
+  const parsedCount = Number.parseInt(wsModifiedMatch[1], 10)
+  const count = Number.isFinite(parsedCount) ? parsedCount : 1
+  const files = (wsModifiedMatch[2] ?? '')
+    .trim()
+    .replace(/^[,，;；\s]+|[,，;；\s]+$/g, '')
+  const diagnosticTokens = [...msgClean.tokens]
+  for (const token of detailsClean.tokens) {
+    if (!diagnosticTokens.includes(token)) {
+      diagnosticTokens.push(token)
+    }
+  }
+  return { count, files, diagnosticTokens }
+}
+
+function formatWorkspaceModifiedDetailLines(parsed: {
+  count: number
+  files: string
+  diagnosticTokens: string[]
+}): string {
+  const rawLocalized = i18n.t('errors.turnFailedModifiedWorkspaceDetail', {
+    count: parsed.count,
+    files: parsed.files,
+  })
+  const summaryLine = parsed.files
+    ? rawLocalized
+    : rawLocalized.replace(/\s*[:：]\s*$/, '').trim()
+  return parsed.diagnosticTokens.length > 0
+    ? `${summaryLine}\n${parsed.diagnosticTokens.join(' ')}`
+    : summaryLine
+}
+
 export function parseStructuredChatError(input: {
   code?: ErrorCode | string | null
   message?: string | null
@@ -940,21 +1339,24 @@ export function parseStructuredChatError(input: {
   const isUnknownSideEffect =
     code === 'unknown_side_effect_in_flight' || action?.kind === 'inspect_unknown_side_effect'
   if (!isUnknownSideEffect) {
-    const wsModifiedMatch =
-      WORKSPACE_MODIFIED_FAILURE_RE.exec(message) ?? WORKSPACE_MODIFIED_FAILURE_RE.exec(details)
-    if (wsModifiedMatch) {
-      const count = Number.parseInt(wsModifiedMatch[1], 10)
-      const paths = wsModifiedMatch[2].trim()
+    const wsModified = parseWorkspaceModifiedFailure(message, details)
+    if (wsModified) {
+      const rawReason = i18n.t('errors.turnFailedModifiedWorkspaceDesc', {
+        paths: wsModified.files,
+      })
+      const reason = wsModified.files
+        ? rawReason
+        : rawReason.replace(/\s*[:：]\s*$/, '').trim()
       return {
         category: 'generic',
         title: i18n.t('errors.turnFailedModifiedWorkspaceTitle', {
-          count: Number.isFinite(count) ? count : 1,
+          count: wsModified.count,
         }),
-        reason: i18n.t('errors.turnFailedModifiedWorkspaceDesc', { paths }),
+        reason,
         primaryAction: null,
         secondaryAction: null,
         rawCode: code ?? 'internal',
-        rawDetails,
+        rawDetails: formatWorkspaceModifiedDetailLines(wsModified),
       }
     }
   }
@@ -1345,14 +1747,11 @@ export function formatProtocolErrorMessage(error: ProtocolError): string {
     error.code !== 'unknown_side_effect_in_flight' &&
     error.recovery_action?.kind !== 'inspect_unknown_side_effect'
   ) {
-    const wsModifiedToastMatch =
-      WORKSPACE_MODIFIED_FAILURE_RE.exec(msgPart) ?? WORKSPACE_MODIFIED_FAILURE_RE.exec(detailsPart)
-    if (wsModifiedToastMatch) {
-      const count = Number.parseInt(wsModifiedToastMatch[1], 10)
-      const paths = wsModifiedToastMatch[2].trim()
+    const wsModifiedToast = parseWorkspaceModifiedFailure(msgPart, detailsPart)
+    if (wsModifiedToast) {
       return i18n.t('errors.turnFailedModifiedWorkspaceToast', {
-        count: Number.isFinite(count) ? count : 1,
-        paths,
+        count: wsModifiedToast.count,
+        paths: wsModifiedToast.files,
       })
     }
   }

@@ -54,10 +54,10 @@ export function IdeStatusBar({
   return (
     <div
       data-slot="ide-status-bar"
-      className="flex h-6 shrink-0 items-center justify-between gap-2 border-t border-line-soft bg-inset px-2.5 text-[11px] text-ink-3 select-none"
+      className="@container flex h-6 shrink-0 items-center justify-between gap-2 overflow-hidden border-t border-line-soft bg-inset px-2.5 text-[11px] text-ink-3 select-none"
     >
       {/* Left: Git Branch / Worktree switcher + Problems toggle */}
-      <div className="flex min-w-0 items-center gap-2">
+      <div className="flex min-w-0 items-center gap-2 overflow-hidden">
         {branchSlot ? (
           branchSlot
         ) : isGitRepo && branchLabel ? (
@@ -66,7 +66,7 @@ export function IdeStatusBar({
               <span
                 data-ide-status-branch
                 tabIndex={0}
-                className="inline-flex h-[22px] max-w-[200px] items-center gap-1 rounded-[var(--r-xs)] px-1.5 text-ink-2"
+                className="inline-flex h-[22px] min-w-0 max-w-[200px] items-center gap-1 rounded-[var(--r-xs)] px-1.5 text-ink-2"
               >
                 <GitBranch className="size-3 shrink-0 text-ink-3" aria-hidden="true" />
                 <span className="truncate font-mono">{branchLabel}</span>
@@ -80,7 +80,7 @@ export function IdeStatusBar({
             <TooltipContent side="top">{branchLabel}</TooltipContent>
           </Tooltip>
         ) : (
-          <span data-ide-status-non-git className="inline-flex items-center gap-1 px-1 text-ink-3">
+          <span data-ide-status-non-git className="inline-flex min-w-0 items-center gap-1 px-1 text-ink-3">
             <GitBranch className="size-3 shrink-0 opacity-60" aria-hidden="true" />
             <span className="truncate">{t('ide.nonGitRepo')}</span>
           </span>
@@ -94,7 +94,7 @@ export function IdeStatusBar({
             aria-label={t('ide.problemsToggleAria', { errors: errorCount, warnings: warningCount })}
             onClick={onToggleProblems}
             className={[
-              'hx-focus inline-flex h-[20px] cursor-pointer items-center gap-1.5 rounded-[4px] px-1.5 font-mono text-[11px] tabular-nums transition-colors hover:bg-hover',
+              'hx-focus inline-flex h-[20px] shrink-0 cursor-pointer items-center gap-1.5 rounded-[4px] px-1.5 font-mono text-[11px] tabular-nums transition-colors hover:bg-hover',
               problemsOpen
                 ? 'bg-hover-2 text-ink'
                 : totalProblems > 0
@@ -115,7 +115,7 @@ export function IdeStatusBar({
           totalProblems > 0 && (
             <span
               data-ide-status-problems
-              className="inline-flex items-center gap-1 font-mono tabular-nums text-ink-2"
+              className="inline-flex shrink-0 items-center gap-1 font-mono tabular-nums text-ink-2"
             >
               <AlertTriangle className="size-3 shrink-0" aria-hidden="true" />
               <span>{totalProblems}</span>
@@ -148,13 +148,13 @@ export function IdeStatusBar({
                 type="button"
                 data-ide-status-cursor
                 onClick={onOpenGotoLine}
-                className="hx-focus cursor-pointer rounded-[4px] px-1 hover:bg-hover hover:text-ink"
+                className="hx-focus shrink-0 cursor-pointer rounded-[4px] px-1 hover:bg-hover hover:text-ink"
               >
                 {t('ide.statusCursor', { line: cursorLine, col: cursorCol })}
               </button>
             )}
-            <span className="hidden sm:inline">{t('ide.statusSpaces', { count: 2 })}</span>
-            <span className="hidden sm:inline">UTF-8</span>
+            <span className="hidden @[520px]:inline">{t('ide.statusSpaces', { count: 2 })}</span>
+            <span className="hidden @[420px]:inline">UTF-8</span>
             <button
               type="button"
               data-ide-status-wrap

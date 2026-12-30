@@ -103,6 +103,9 @@ export type SessionSortMode = 'recent' | 'category' | 'project' | 'status'
 export type EnginesSubTab = 'usage' | 'engines'
 export type EnginesFilterKey = 'all' | 'ready' | 'action_needed' | 'acp' | 'cli' | 'direct'
 export type EnginesViewMode = 'grid' | 'list'
+export type ProjectsActiveTab = 'saved' | 'bound' | 'sets'
+export type ProjectsViewMode = 'list' | 'grid'
+export type ProjectsSortMode = 'recent' | 'name' | 'sessions'
 export type WorkbenchTabKind = 'launcher' | 'ide' | 'diff' | 'browser' | 'worktree' | 'terminal' | 'artifact'
 export type SettingsTab =
   | 'providers'
@@ -400,6 +403,10 @@ export interface UiPrefsSlice {
   nativePromptPendingCount: number
   sidebarProjectFilterScopeId: WorkspaceScopeId | null
   editingProjectId: ProjectId | null
+  projectsActiveTab: ProjectsActiveTab
+  projectsTabUserSelected: boolean
+  projectsViewMode: ProjectsViewMode
+  projectsSortMode: ProjectsSortMode
 
   setSessionSortMode: (mode: SessionSortMode) => void
   togglePinSession: (sessionId: string) => void
@@ -418,6 +425,9 @@ export interface UiPrefsSlice {
   endNativePrompt: () => void
   setSidebarProjectFilterScopeId: (scopeId: WorkspaceScopeId | null) => void
   setEditingProjectId: (projectId: ProjectId | null) => void
+  setProjectsActiveTab: (tab: ProjectsActiveTab) => void
+  setProjectsViewMode: (mode: ProjectsViewMode) => void
+  setProjectsSortMode: (mode: ProjectsSortMode) => void
 }
 
 export interface AppSettingsSlice {

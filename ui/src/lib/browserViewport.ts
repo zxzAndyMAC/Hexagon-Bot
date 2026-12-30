@@ -9,6 +9,7 @@ export const MIN_BROWSER_CSS_WIDTH = 320
 export const MIN_BROWSER_CSS_HEIGHT = 240
 export const MIN_BROWSER_DPR_MILLI = 500
 export const MAX_BROWSER_DPR_MILLI = 4000
+export const MAX_BROWSER_DRAG_POINTS = 64
 
 export const DEFAULT_BROWSER_VIEWPORT: BrowserViewport = {
   width: 1280,
@@ -200,4 +201,106 @@ export function mapOverlayClickToImagePoint(
     width: hit.width,
     height: hit.height,
   }
+}
+
+/**
+ * Projects a pointer coordinate onto valid integer CSS pixel indices clamped to the rendered
+ * `object-fit: contain` frame rectangle (`[0, viewportWidth - 1] × [0, viewportHeight - 1]`),
+ * so pointer-capture drags that cross the stage edge never lose their endpoint.
+ */
+export function mapOverlayPointToCssPixelClamped(
+  clientX: number,
+  clientY: number,
+  rect: { left: number; top: number; width: number; height: number },
+  viewport: { width: number; height: number },
+): OverlayCssPixelHit | null {
+  const viewportWidth = Math.round(viewport.width)
+  const viewportHeight = Math.round(viewport.height)
+  if (
+    !Number.isFinite(clientX) ||
+    !Number.isFinite(clientY) ||
+    !Number.isFinite(viewportWidth) ||
+    !Number.isFinite(viewportHeight) ||
+    viewportWidth <= 0 ||
+    viewportHeight <= 0 ||
+    !Number.isFinite(rect.left) ||
+    !Number.isFinite(rect.top) ||
+    !Number.isFinite(rect.width) ||
+    !Number.isFinite(rect.height)
+  ) {
+    return null
+  }
+
+  if (rect.width === 0 && rect.height === 0) {
+    const cssX = Math.max(0, Math.min(viewportWidth - 1, Math.floor(clientX)))
+    const cssY = Math.max(0, Math.min(viewportHeight - 1, Math.floor(clientY)))
+    return { cssX, cssY, width: viewportWidth, height: viewportHeight }
+  }
+
+  if (rect.width <= 0 || rect.height <= 0) {
+    return null
+  }
+
+  const scale = Math.min(rect.width / viewportWidth, rect.height / viewportHeight)
+  if (!Number.isFinite(scale) || scale <= 0) {
+    return null
+  }
+
+  const contentW = viewportWidth * scale
+  const contentH = viewportHeight * scale
+  const contentLeft = rect.left + (rect.width - contentW) / 2
+  const contentTop = rect.top + (rect.height - contentH) / 2
+  const clampedX = Math.max(0, Math.min(contentW, clientX - contentLeft))
+  const clampedY = Math.max(0, Math.min(contentH, clientY - contentTop))
+
+  const cssX = Math.max(0, Math.min(viewportWidth - 1, Math.floor((clampedX / contentW) * viewportWidth)))
+  const cssY = Math.max(0, Math.min(viewportHeight - 1, Math.floor((clampedY / contentH) * viewportHeight)))
+  return { cssX, cssY, width: viewportWidth, height: viewportHeight }
+}
+
+/**
+ * Clamped variant of `mapOverlayClickToImagePoint` returning pixel-center wire `ImagePoint`
+ * coordinates guaranteed within valid integer image bounds.
+ */
+export function mapOverlayPointToImagePointClamped(
+  clientX: number,
+  clientY: number,
+  rect: { left: number; top: number; width: number; height: number },
+  viewport: { width: number; height: number },
+): ImagePoint | null {
+  const hit = mapOverlayPointToCssPixelClamped(clientX, clientY, rect, viewport)
+  if (!hit) return null
+  return {
+    x: hit.cssX + 0.5,
+    y: hit.cssY + 0.5,
+    width: hit.width,
+    height: hit.height,
+  }
+}
+
+/**
+ * Uniformly downsamples a drag polyline to at most `maxPoints` (default 64) while strictly
+ * preserving both first and last endpoints and deduplicating adjacent identical pixels.
+ */
+export function downsampleDragPoints(
+  points: readonly ImagePoint[],
+  maxPoints: number = MAX_BROWSER_DRAG_POINTS,
+): ImagePoint[] {
+  const deduped: ImagePoint[] = []
+  for (const pt of points) {
+    const prev = deduped[deduped.length - 1]
+    if (!prev || prev.x !== pt.x || prev.y !== pt.y || prev.width !== pt.width || prev.height !== pt.height) {
+      deduped.push(pt)
+    }
+  }
+  const limit = Math.max(2, Math.floor(maxPoints))
+  if (deduped.length <= limit) return deduped
+
+  const sampled: ImagePoint[] = []
+  const lastIndex = deduped.length - 1
+  for (let i = 0; i < limit; i += 1) {
+    const idx = i === limit - 1 ? lastIndex : Math.round((i * lastIndex) / (limit - 1))
+    sampled.push(deduped[idx])
+  }
+  return sampled
 }

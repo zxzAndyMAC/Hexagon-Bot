@@ -2172,9 +2172,14 @@ describe('W15-W2A-UI (Wave 1.5 + Wave 2A · 5 Super-Subsystems Behavioral Covera
     await flush()
     expect(cmdSpy.mock.calls.some(([c]) => c.op === 'switch_worktree_branch' && c.branch_name === 'feat/w2a-browser-v2')).toBe(true)
 
-    // Reclaim primary SharedCheckout -> refused with calm localized human explanation (zero raw SharedCheckout jargon)
+    // Reclaim primary SharedCheckout -> red reclaim button is hidden in UI, and store/backend call still refuses fail-closed with calm localized human explanation (zero raw SharedCheckout jargon)
+    expect(gitPanel.querySelector<HTMLButtonElement>('[data-worktree-reclaim-btn="wt-shared-main"]')).toBeNull()
+    const demoRepoScope = useAppStore.getState().snapshots['sess-demo-repo']?.summary.workspace
+    expect(demoRepoScope?.kind).toBe('git_repo')
     await act(async () => {
-      gitPanel.querySelector<HTMLButtonElement>('[data-worktree-reclaim-btn="wt-shared-main"]')!.click()
+      if (demoRepoScope && demoRepoScope.kind === 'git_repo') {
+        await useAppStore.getState().reclaimManagedWorktree('wt-shared-main', demoRepoScope.scope_id)
+      }
     })
     await flush()
     const reclaimNotice = gitPanel.querySelector('[data-slot="worktree-reclaim-notice"]')!
@@ -3281,9 +3286,10 @@ describe('W2-QA-FIX-UI Regressions (Defects 1-6 + B1/B2/B4 Alignment)', () => {
       ),
     ).toBe(true)
 
-    // Reclaiming primary shared checkout -> rejected_shared_checkout renders protected notice (NOT unauthorized)
+    // Reclaiming primary shared checkout -> UI hides reclaim button, and store/backend call returns rejected_shared_checkout protected notice (NOT unauthorized)
+    expect(el.querySelector<HTMLButtonElement>(`[data-worktree-reclaim-btn="${wtIdB}"]`)).toBeNull()
     await act(async () => {
-      el.querySelector<HTMLButtonElement>(`[data-worktree-reclaim-btn="${wtIdB}"]`)!.click()
+      await useAppStore.getState().reclaimManagedWorktree(wtIdB, repoB.scope_id)
     })
     await flush()
     const reclaimBanner = el.querySelector('[data-slot="worktree-reclaim-notice"]')!
