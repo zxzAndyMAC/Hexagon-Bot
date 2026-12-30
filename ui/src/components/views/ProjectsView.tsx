@@ -512,6 +512,7 @@ export function ProjectsView() {
         value={nameDraft}
         onChange={(e) => setNameDraft(e.target.value)}
         placeholder={t('projects.namePlaceholder')}
+        aria-label={t('projects.namePlaceholder')}
         className="h-8 text-[12.5px]"
       />
       <StyledSelect
@@ -519,6 +520,7 @@ export function ProjectsView() {
         value={botDraft}
         onValueChange={setBotDraft}
         placeholder={t('projects.defaultBotNone')}
+        aria-label={t('projects.defaultBotNone')}
         options={[
           { value: '', label: t('projects.defaultBotNone') },
           ...bots.map((b) => ({ value: b.bot_id, label: b.display_name })),
@@ -529,6 +531,7 @@ export function ProjectsView() {
         value={rulesDraft}
         onChange={(e) => setRulesDraft(e.target.value)}
         placeholder={t('projects.rulesPlaceholder')}
+        aria-label={t('projects.rulesPlaceholder')}
         className="font-mono text-[11.5px]"
       />
       <div className="flex justify-end gap-1.5">
@@ -1334,9 +1337,8 @@ export function ProjectsView() {
   }
 
   return (
-    <section
+    <div
       data-slot="projects-view"
-      aria-label={t('projects.title')}
       className="flex h-full min-w-0 flex-1 flex-col overflow-hidden bg-[var(--app-main)]"
     >
       <header className="shrink-0 border-b border-line-soft bg-[var(--app-main)] px-6 py-4 sm:px-8">
@@ -1480,6 +1482,6 @@ export function ProjectsView() {
       </div>
 
       <SafeCloneDialog />
-    </section>
+    </div>
   )
 }

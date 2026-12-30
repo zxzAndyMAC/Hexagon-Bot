@@ -208,13 +208,15 @@ export function WorkspaceSetPanel({
     <section
       id="workspace-set-panel"
       data-slot="workspace-set-panel"
-      aria-label={t('p2b.workspaceSetTitle')}
+      aria-labelledby="workspace-set-panel-heading"
       className="flex flex-col gap-3 rounded-[var(--r-card)] bg-surface p-4 shadow-[var(--shadow-card)]"
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <FolderGit2 className="size-4 shrink-0 text-ink-2" />
-          <h3 className="text-[13.5px] font-semibold text-ink">{t('p2b.workspaceSetTitle')}</h3>
+          <FolderGit2 className="size-4 shrink-0 text-ink-2" aria-hidden="true" />
+          <h3 id="workspace-set-panel-heading" className="text-[13.5px] font-semibold text-ink">
+            {t('p2b.workspaceSetTitle')}
+          </h3>
           <Badge variant="neutral">
             {t('p2b.workspaceSetLimitBadge', { max: MAX_LINKED_WORKSPACE_ROOTS })}
           </Badge>
@@ -253,15 +255,30 @@ export function WorkspaceSetPanel({
       </div>
 
       {showCreateForm && (
-        <>
+        <form
+          aria-labelledby="workspace-set-panel-heading"
+          className="flex flex-col gap-3"
+          onSubmit={(e) => {
+            e.preventDefault()
+            void handleSaveSet()
+          }}
+        >
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-            <Input
-              value={displayName}
-              onChange={(e) => setDisplayName(e.target.value)}
-              placeholder={t('p2b.workspaceSetNamePlaceholder')}
-              aria-label={t('p2b.workspaceSetNamePlaceholder')}
-              data-ws-set-name-input
-            />
+            <div>
+              <label htmlFor="workspace-set-name-input" className="sr-only">
+                {t('p2b.workspaceSetNamePlaceholder')}
+              </label>
+              <Input
+                id="workspace-set-name-input"
+                type="text"
+                value={displayName}
+                onChange={(e) => setDisplayName(e.target.value)}
+                placeholder={t('p2b.workspaceSetNamePlaceholder')}
+                aria-label={t('p2b.workspaceSetNamePlaceholder')}
+                aria-describedby="workspace-set-error"
+                data-ws-set-name-input
+              />
+            </div>
             <Select
               value={effectivePrimary}
               onValueChange={(nextPrimary) => {
@@ -293,14 +310,22 @@ export function WorkspaceSetPanel({
 
           <div className="flex flex-col gap-2 rounded-[var(--r-sm)] bg-inset p-2.5">
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-[120px_1fr_auto_auto]">
-              <Input
-                value={newAlias}
-                onChange={(e) => setNewAlias(e.target.value)}
-                placeholder={t('p2b.workspaceSetAliasPlaceholder')}
-                aria-label={t('p2b.workspaceSetAliasPlaceholder')}
-                data-ws-set-alias-input
-                className="font-mono text-[12px]"
-              />
+              <div>
+                <label htmlFor="workspace-set-alias-input" className="sr-only">
+                  {t('p2b.workspaceSetAliasPlaceholder')}
+                </label>
+                <Input
+                  id="workspace-set-alias-input"
+                  type="text"
+                  value={newAlias}
+                  onChange={(e) => setNewAlias(e.target.value)}
+                  placeholder={t('p2b.workspaceSetAliasPlaceholder')}
+                  aria-label={t('p2b.workspaceSetAliasPlaceholder')}
+                  aria-describedby="workspace-set-error"
+                  data-ws-set-alias-input
+                  className="font-mono text-[12px]"
+                />
+              </div>
               <Select value={newLinkedScopeId} onValueChange={setNewLinkedScopeId}>
                 <SelectTrigger aria-label={t('p2b.workspaceSetLinkedScopeLabel')} data-ws-set-linked-select>
                   <SelectValue placeholder={t('p2b.workspaceSetLinkedScopeLabel')} />
@@ -390,9 +415,10 @@ export function WorkspaceSetPanel({
                       <Button
                         size="xs"
                         variant="ghost"
+                        aria-label={t('common.remove')}
                         onClick={() => setLinkedRoots((prev) => prev.filter((_, i) => i !== idx))}
                       >
-                        <Trash2 className="size-3" />
+                        <Trash2 className="size-3" aria-hidden="true" />
                       </Button>
                     </div>
                   </div>
@@ -402,7 +428,7 @@ export function WorkspaceSetPanel({
           </div>
 
           {(hasDuplicatePrimaryLinked || localError || workbenchP2Error) && (
-            <p role="alert" data-ws-set-error className="text-[12px] text-red-ink">
+            <p id="workspace-set-error" role="alert" data-ws-set-error className="text-[12px] text-red-ink">
               {hasDuplicatePrimaryLinked
                 ? t('p2b.workspaceSetDistinctScopeRequired')
                 : (localError ?? (workbenchP2Error ? formatProtocolErrorMessage(workbenchP2Error) : ''))}
@@ -423,17 +449,17 @@ export function WorkspaceSetPanel({
               </Button>
             )}
             <Button
+              type="submit"
               size="sm"
               variant="primary"
               disabled={!displayName.trim() || !effectivePrimary || hasDuplicatePrimaryLinked}
               data-ws-set-save-btn
-              onClick={() => void handleSaveSet()}
             >
-              <Link2 className="size-3.5" />
+              <Link2 className="size-3.5" aria-hidden="true" />
               {t('p2b.workspaceSetSave')}
             </Button>
           </div>
-        </>
+        </form>
       )}
 
       {filteredWorkspaceSets.length > 0 && (
@@ -477,10 +503,11 @@ export function WorkspaceSetPanel({
                   <Button
                     size="xs"
                     variant="ghost"
+                    aria-label={t('common.delete')}
                     data-ws-set-delete-btn={wsSet.set_id}
                     onClick={() => void deleteWorkspaceSet(wsSet.set_id)}
                   >
-                    <Trash2 className="size-3" />
+                    <Trash2 className="size-3" aria-hidden="true" />
                   </Button>
                 </div>
                 <div className="flex flex-wrap items-center gap-1.5">

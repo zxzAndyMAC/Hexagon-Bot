@@ -664,4 +664,119 @@ describe('ProjectsView Three-Section UX Redesign (item:963)', () => {
       }
     }
   })
+
+  it('7. INV-V410-WS-A11Y: ProjectsView uses DIV container + labeled inline edit controls, and WorkspaceSetPanel exposes accessible form, labels, error link, and button names', async () => {
+    const wsPrimary = makeGitWs('aa1122', 'AxPrimaryRepo', 'main', 0)
+    const wsLinked = makeGitWs('bb3344', 'AxLinkedRepo', 'main', 0)
+    const wsSet: WorkspaceSetView = {
+      set_id: 'set-ax-1',
+      display_name: 'AX Suite',
+      primary_scope_id: wsPrimary.scope_id,
+      linked_roots: [
+        { alias: 'linked', workspace_scope_id: wsLinked.scope_id, display_name: 'AxLinkedRepo', read_only: true },
+      ],
+    }
+
+    await act(async () => {
+      useAppStore.setState({
+        projects: [makeProject('proj-ax', wsPrimary)],
+        boundWorkspaces: [wsPrimary, wsLinked],
+        workspaceSets: [wsSet],
+        sessions: [],
+        editingProjectId: 'proj-ax',
+      })
+    })
+    vi.spyOn(useAppStore.getState(), 'refreshWorkspaceSets').mockImplementation(
+      async () => useAppStore.getState().workspaceSets,
+    )
+
+    const el = await mountNode(<ProjectsView />)
+
+    // 1. ProjectsView outer container is DIV (never a named <section> that collapses WKWebView AX children)
+    const pv = el.querySelector<HTMLElement>('[data-slot="projects-view"]')!
+    expect(pv).not.toBeNull()
+    expect(pv.tagName).toBe('DIV')
+    expect(pv.getAttribute('aria-label')).toBeNull()
+
+    // 2. Inline edit controls carry expected non-empty aria-labels
+    const card = el.querySelector<HTMLElement>('[data-project-card="proj-ax"]')!
+    const nameInput = card.querySelector<HTMLInputElement>('input')!
+    const botSelect = card.querySelector<HTMLButtonElement>('[data-slot="styled-select"]')!
+    const rulesTextarea = card.querySelector<HTMLTextAreaElement>('textarea')!
+    expect(nameInput.getAttribute('aria-label')).toBe(i18n.t('projects.namePlaceholder'))
+    expect(botSelect.getAttribute('aria-label')).toBe(i18n.t('projects.defaultBotNone'))
+    expect(rulesTextarea.getAttribute('aria-label')).toBe(i18n.t('projects.rulesPlaceholder'))
+
+    // 3. WorkspaceSetPanel semantic landmark, heading, form, labeled inputs, error id, and every button accessible name
+    vi.spyOn(demo, 'pickAndBindWorkspace').mockResolvedValueOnce({
+      status: 'bound',
+      scope: makeGitWs('cc5566', 'PickedLinkedRepo', 'main', 0),
+    })
+    const panelHost = await mountNode(<WorkspaceSetPanel />)
+
+    const section = panelHost.querySelector<HTMLElement>('#workspace-set-panel[data-slot="workspace-set-panel"]')!
+    expect(section).not.toBeNull()
+    expect(section.tagName).toBe('SECTION')
+    expect(section.getAttribute('aria-labelledby')).toBe('workspace-set-panel-heading')
+
+    const heading = section.querySelector<HTMLHeadingElement>('h3#workspace-set-panel-heading')!
+    expect(heading).not.toBeNull()
+    expect(heading.textContent?.trim()).toBe(i18n.t('p2b.workspaceSetTitle'))
+
+    const form = section.querySelector<HTMLFormElement>('form[aria-labelledby="workspace-set-panel-heading"]')!
+    expect(form).not.toBeNull()
+
+    const wsNameInput = form.querySelector<HTMLInputElement>('[data-ws-set-name-input]')!
+    const wsAliasInput = form.querySelector<HTMLInputElement>('[data-ws-set-alias-input]')!
+    for (const input of [wsNameInput, wsAliasInput]) {
+      expect(input.type).toBe('text')
+      expect(input.id.trim().length).toBeGreaterThan(0)
+      expect(input.getAttribute('aria-label')?.trim().length).toBeGreaterThan(0)
+      expect(input.getAttribute('aria-describedby')).toBe('workspace-set-error')
+      const matchingLabel = form.querySelector<HTMLLabelElement>(`label[for="${input.id}"]`)
+      expect(matchingLabel).not.toBeNull()
+      expect(matchingLabel!.textContent?.trim().length).toBeGreaterThan(0)
+    }
+
+    // Add a draft linked root so the draft remove Trash2 button is mounted too, and trigger an error to verify #workspace-set-error
+    await act(async () => {
+      form.querySelector<HTMLButtonElement>('[data-ws-set-pick-linked-btn]')!.click()
+    })
+    await act(async () => {
+      form.querySelector<HTMLButtonElement>('[data-ws-set-add-linked-btn]')!.click()
+    })
+    const errEl = section.querySelector<HTMLElement>('#workspace-set-error[data-ws-set-error]')!
+    expect(errEl).not.toBeNull()
+    expect(errEl.getAttribute('role')).toBe('alert')
+
+    // Every <button> inside WorkspaceSetPanel must have a non-empty accessible name (aria-label or textContent)
+    const buttons = Array.from(section.querySelectorAll<HTMLButtonElement>('button'))
+    expect(buttons.length).toBeGreaterThanOrEqual(7)
+    for (const btn of buttons) {
+      const ariaLabel = btn.getAttribute('aria-label')?.trim() ?? ''
+      const text = btn.textContent?.trim() ?? ''
+      expect(ariaLabel.length > 0 || text.length > 0, `button missing accessible name: ${btn.outerHTML}`).toBe(true)
+    }
+
+    // Both Trash2 icon-only buttons carry expected aria-labels and aria-hidden="true" icons
+    const draftRemoveBtn = section.querySelector<HTMLButtonElement>(
+      `[data-ws-set-draft-linked-list] button[aria-label="${i18n.t('common.remove')}"]`,
+    )!
+    expect(draftRemoveBtn).not.toBeNull()
+    expect(draftRemoveBtn.querySelector('svg')?.getAttribute('aria-hidden')).toBe('true')
+
+    const deleteSetBtn = section.querySelector<HTMLButtonElement>('[data-ws-set-delete-btn="set-ax-1"]')!
+    expect(deleteSetBtn.getAttribute('aria-label')).toBe(i18n.t('common.delete'))
+    expect(deleteSetBtn.querySelector('svg')?.getAttribute('aria-hidden')).toBe('true')
+
+    // Form submit triggers upsertWorkspaceSet cleanly once (zero double-submit)
+    const upsertSpy = vi.spyOn(useAppStore.getState(), 'upsertWorkspaceSet').mockResolvedValue(wsSet)
+    await act(async () => {
+      setInputValue(wsNameInput, 'Submitted Set')
+    })
+    await act(async () => {
+      form.querySelector<HTMLButtonElement>('[data-ws-set-save-btn]')!.click()
+    })
+    expect(upsertSpy).toHaveBeenCalledTimes(1)
+  })
 })
