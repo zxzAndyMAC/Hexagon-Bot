@@ -103,7 +103,9 @@ const DENIED_REQUIRES_SETTINGS_RE =
 const GUARDIAN_TIMEOUT_DYNAMIC_RE = /^guardian\s+(?:exceeded\s+)?\d+\s*ms\s+timeout\b/i
 const WORKSPACE_MODIFIED_FAILURE_RE = /Turn failed after modifying workspace files \((\d+)\):(?:\s*(.*))?/i
 const MACHINE_DIAGNOSTIC_TOKEN_RE =
-  /\[cause=[^\]]+\]|\bbackend_transient:[^\s,;\]]+|\bcommitted_tools:[^\s,;\]]+/gi
+  /\[cause=[^\]]+\]|\b(?:native_blocked|backend_blocked|cli_unauthenticated|workspace_required|backend_transient|committed_tools):[^\s,;)\]]+|(?<![A-Za-z0-9_./\\-])StaleAttemptEpoch(?![A-Za-z0-9_./\\-])/gi
+const STALE_ATTEMPT_BOILERPLATE_RE =
+  /^this\s+turn\s+attempt\s+is\s+no\s+longer\s+current\.(?:\s*check\s+its\s+results\s+before\s+retrying\.?)?$/i
 const FILE_URL_BLOCKED_RE =
   /(?:file:\/\/[\s\S]{0,80}(?:blocked|not\s+allowed|forbidden|unsupported|security|127\.0\.0\.1)|(?:blocked|not\s+allowed|forbidden|unsupported|built-in\s+browser)[\s\S]{0,80}file:\/\/)/i
 const UNEXPECTED_PROTOCOL_FRAME_RE = /unexpected\s+protocol\s+frame/i
@@ -1317,6 +1319,79 @@ function formatWorkspaceModifiedDetailLines(parsed: {
     : summaryLine
 }
 
+const TECHNICAL_DETAILS_BOILERPLATE_PATTERNS: readonly RegExp[] = [
+  /^this\s+native\s+engine\s+cannot\s+run(?:\s+with\s+the\s+current\s+local\s+login\s+or\s+permissions)?\.?$/i,
+  SIGN_IN_ENGINE_AGAIN_RE,
+  /^bind\s+a\s+workspace\s+to\s+use\s+this\s+operation\.?$/i,
+  ENGINE_TEMP_UNAVAILABLE_RE,
+  ENGINE_NO_QUOTA_RE,
+  STALE_ATTEMPT_BOILERPLATE_RE,
+  /^the\s+current\s+permissions\s+do\s+not\s+allow\s+this\s+operation\.?$/i,
+  TURN_NOT_COMPLETED_RE,
+  /^requested\s+action\s+was\s+rejected\.?$/i,
+  /^approval\s+closed\s+without\s+authorization\.?$/i,
+  /^group\s+operation\s+denied\.?$/i,
+  /^no\s+ready\s+(?:llm|ai)\s+engine(?:\s+route)?\s+(?:is\s+)?available\.?$/i,
+  /^keychain\s+storage\s+unavailable\.?$/i,
+  /^unexpected\s+protocol\s+frame\.?$/i,
+  UNVERIFIED_NATIVE_ACTION_RE,
+  GROUP_LOOP_STOPPED_RE,
+  GROUP_HANDOFF_UNAVAILABLE_RE,
+  SPEND_LIMIT_STOPPED_RE,
+  SPEND_LIMIT_APPROACHING_RE,
+]
+
+function isTechnicalDetailsBoilerplateLine(line: string): boolean {
+  const cleaned = stripJsonRpcErrorCode(line).trim()
+  if (!cleaned) return true
+  if (BARE_ENUM_RE.test(cleaned)) return true
+  if (TECHNICAL_DETAILS_BOILERPLATE_PATTERNS.some((re) => re.test(cleaned))) return true
+  return matchSystemRejectionMessage(cleaned) !== null
+}
+
+/**
+ * Strips known backend English boilerplate sentences (all 8 `TurnFailureDiagnostic::new`
+ * messages in `handoff.rs` plus closed-set system sentinels) from technical details while
+ * preserving all machine diagnostic tokens and non-boilerplate details verbatim.
+ */
+export function sanitizeTechnicalDetails(
+  details: string | null | undefined,
+  message: string | null | undefined,
+): string | null {
+  const sources = [details?.trim() ?? '', message?.trim() ?? ''].filter(Boolean)
+  if (sources.length === 0) return null
+
+  const keptLines: string[] = []
+  const seenLines = new Set<string>()
+  const preservedTokens: string[] = []
+  const seenTokens = new Set<string>()
+  const tokensInKeptLines = new Set<string>()
+
+  for (const source of sources) {
+    for (const rawLine of source.split(/\r?\n/)) {
+      const line = rawLine.trim()
+      if (!line) continue
+      const { stripped, tokens } = extractAndStripMachineDiagnosticTokens(line)
+      for (const token of tokens) {
+        if (!seenTokens.has(token)) {
+          seenTokens.add(token)
+          preservedTokens.push(token)
+        }
+      }
+      if (!stripped || isTechnicalDetailsBoilerplateLine(stripped)) continue
+      if (!seenLines.has(line)) {
+        seenLines.add(line)
+        keptLines.push(line)
+        for (const token of tokens) tokensInKeptLines.add(token)
+      }
+    }
+  }
+
+  const trailingTokens = preservedTokens.filter((token) => !tokensInKeptLines.has(token))
+  if (trailingTokens.length > 0) keptLines.push(trailingTokens.join(' '))
+  return keptLines.length > 0 ? keptLines.join('\n') : null
+}
+
 export function parseStructuredChatError(input: {
   code?: ErrorCode | string | null
   message?: string | null
@@ -1334,9 +1409,7 @@ export function parseStructuredChatError(input: {
   const combined =
     message && details && message !== details ? `${message}\n${details}` : message || details
   const action = input.recovery_action ?? null
-  const rawDetails = [details, message && message !== details ? message : null]
-    .filter(Boolean)
-    .join('\n') || null
+  const rawDetails = sanitizeTechnicalDetails(details, message)
 
   // INV-V46-SEC3-05: Hoist post-write failure above stale_attempt_epoch / backend_unavailable and all
   // other retryable branches (only below unknown_side_effect_in_flight) so blind retry is never offered.
