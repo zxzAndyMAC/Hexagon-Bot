@@ -1007,7 +1007,11 @@ describe('D78-UI-POLISH Zero-Defect Regression Suite', () => {
     const el2 = await mountNode(
       <RichToolReceiptCard receipt={emptyTargetReceipt} turnId="t-1" sessionId="s-1" />,
     )
-    expect(el2.textContent).toContain('native_write approved')
+    expect(el2.textContent).toContain(
+      i18n.t('toolCard.summaryToolApproved', { tool: i18n.t('toolCard.actionWriteFile') }),
+    )
+    expect(el2.textContent).not.toContain('approved')
+    expect(el2.textContent).not.toContain('native_write')
   })
 
   // -------------------------------------------------------------------------

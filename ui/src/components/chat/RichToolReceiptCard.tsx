@@ -279,15 +279,27 @@ export function RichToolReceiptCard({
                     )}
                   </div>
                 ))}
-              <div className="text-[12px] leading-relaxed text-ink-2">
-                {systemRejection
-                  ? systemRejection.reason
-                    ? `${systemRejection.title} ${systemRejection.reason}`
-                    : systemRejection.title
-                  : isApprovalClosedWithTurn
+              {systemRejection ? (
+                <div
+                  data-tool-system-rejection
+                  className="flex flex-col gap-1 text-[12px] leading-relaxed"
+                >
+                  <div data-tool-system-rejection-title className="font-medium text-ink">
+                    {systemRejection.title}
+                  </div>
+                  {systemRejection.reason && (
+                    <div data-tool-system-rejection-reason className="text-ink-2">
+                      {systemRejection.reason}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="text-[12px] leading-relaxed text-ink-2">
+                  {isApprovalClosedWithTurn
                     ? t('toolCard.approvalClosedWithTurnHint')
                     : localizedSummary}
-              </div>
+                </div>
+              )}
               {receipt.tool_name !== 'native_permission_denied' &&
                 (receipt.tool_name !== displayToolName ||
                   (receipt.affected_target && cleanAffectedTargetSummary(receipt.affected_target) !== receipt.affected_target.trim())) && (
@@ -644,7 +656,7 @@ function PayloadBody({
               )}
               {trailingMoreCount > 0 && (
                 <span data-approval-paths-more className="font-mono text-[10.5px] text-ink-3">
-                  (+{trailingMoreCount} more)
+                  {t('toolCard.morePathsCount', { count: trailingMoreCount })}
                 </span>
               )}
             </div>

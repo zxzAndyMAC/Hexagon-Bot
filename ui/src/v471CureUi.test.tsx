@@ -194,35 +194,40 @@ describe('V471-PREAUDIT-UI §1 B6: PolicyDenied precedence over native_permissio
       await i18n.changeLanguage('zh-CN')
     })
 
-    // 1. Prefixed native_permission_denied + PolicyDenied -> PolicyDenied wins & surfaces real detail
+    // 1. Prefixed native_permission_denied + PolicyDenied -> PolicyDenied wins & surfaces localized detail + safe next step
     const prefixed = matchSystemRejectionMessage(
       'native_permission_denied: PolicyDenied: Workspace permission boundary',
     )
     expect(prefixed).not.toBeNull()
     expect(prefixed!.title).toBe(zhCnLocale.errors.policyDeniedTitle)
-    expect(prefixed!.reason).toBe('Workspace permission boundary')
+    expect(prefixed!.reason).toBe(zhCnLocale.errors.policyDeniedWorkspaceBoundary)
+    expect(prefixed!.reason).not.toContain('Workspace permission boundary')
+    expect(prefixed!.reason).toContain('受控审批')
     expect(prefixed!.rawCode).toBe('policy_hard_refusal')
 
-    // 2. Lowercase snake_case prefixed policy_denied also surfaces detail
+    // 2. Lowercase snake_case prefixed policy_denied also surfaces localized detail
     const snakePrefixed = matchSystemRejectionMessage(
       'native_permission_denied: policy_denied: read-only linked repo',
     )
     expect(snakePrefixed).not.toBeNull()
     expect(snakePrefixed!.title).toBe(zhCnLocale.errors.policyDeniedTitle)
-    expect(snakePrefixed!.reason).toBe('read-only linked repo')
+    expect(snakePrefixed!.reason).toBe(zhCnLocale.errors.policyDeniedReadOnlyLinkedWorkspace)
+    expect(snakePrefixed!.reason).not.toContain('read-only linked repo')
 
     // 3. Unprefixed PolicyDenied & Blocked by workspace policy
     const unprefixed = matchSystemRejectionMessage('PolicyDenied: Linked repo is read-only')
     expect(unprefixed).not.toBeNull()
     expect(unprefixed!.title).toBe(zhCnLocale.errors.policyDeniedTitle)
-    expect(unprefixed!.reason).toBe('Linked repo is read-only')
+    expect(unprefixed!.reason).toBe(zhCnLocale.errors.policyDeniedReadOnlyLinkedWorkspace)
+    expect(unprefixed!.reason).not.toContain('Linked repo is read-only')
 
     const blockedByPolicy = matchSystemRejectionMessage(
       'native_permission_denied: Blocked by workspace policy: outside workspace root',
     )
     expect(blockedByPolicy).not.toBeNull()
     expect(blockedByPolicy!.title).toBe(zhCnLocale.errors.policyDeniedTitle)
-    expect(blockedByPolicy!.reason).toBe('outside workspace root')
+    expect(blockedByPolicy!.reason).toBe(zhCnLocale.errors.policyDeniedWorkspaceBoundary)
+    expect(blockedByPolicy!.reason).not.toContain('outside workspace root')
 
     // 4. Bare PolicyDenied without detail falls back to errors.policyDeniedHint
     const barePolicy = matchSystemRejectionMessage('native_permission_denied: PolicyDenied:')
@@ -249,16 +254,18 @@ describe('V471-PREAUDIT-UI §1 B6: PolicyDenied precedence over native_permissio
     )
     expect(rpcPrefixed).not.toBeNull()
     expect(rpcPrefixed!.title).toBe(zhCnLocale.errors.policyDeniedTitle)
-    expect(rpcPrefixed!.reason).toBe('Workspace permission boundary')
+    expect(rpcPrefixed!.reason).toBe(zhCnLocale.errors.policyDeniedWorkspaceBoundary)
     expect(rpcPrefixed!.reason).not.toContain('-32003')
+    expect(rpcPrefixed!.reason).not.toContain('Workspace permission boundary')
 
     const rpcInner = localizeToolReceiptSummary(
       'native_permission_denied: PolicyDenied: RPC error (-32603): Workspace permission boundary',
       { toolName: 'native_permission_denied', failed: true },
     )
     expect(rpcInner).toContain(zhCnLocale.errors.policyDeniedTitle)
-    expect(rpcInner).toContain('Workspace permission boundary')
+    expect(rpcInner).toContain(zhCnLocale.errors.policyDeniedWorkspaceBoundary)
     expect(rpcInner).not.toContain('-32603')
+    expect(rpcInner).not.toContain('Workspace permission boundary')
 
     // 7. parseStructuredChatError with identical message & details does not duplicate PolicyDenied detail
     const parsed = parseStructuredChatError({
@@ -267,9 +274,10 @@ describe('V471-PREAUDIT-UI §1 B6: PolicyDenied precedence over native_permissio
       details: 'native_permission_denied: PolicyDenied: Workspace permission boundary',
     })
     expect(parsed.title).toBe(zhCnLocale.errors.policyDeniedTitle)
-    expect(parsed.reason).toBe('Workspace permission boundary')
+    expect(parsed.reason).toBe(zhCnLocale.errors.policyDeniedWorkspaceBoundary)
+    expect(parsed.reason).not.toContain('Workspace permission boundary')
 
-    // 8. RichToolReceiptCard surfaces PolicyDenied title & detail instead of generic nativePermissionDeniedTitle
+    // 8. RichToolReceiptCard surfaces PolicyDenied title & localized guidance on separate lines instead of generic nativePermissionDeniedTitle
     const receipt: ToolReceiptSummary = {
       call_id: 'call-b6-1',
       tool_name: 'native_permission_denied',
@@ -282,8 +290,16 @@ describe('V471-PREAUDIT-UI §1 B6: PolicyDenied precedence over native_permissio
       <RichToolReceiptCard receipt={receipt} turnId="turn-b6" sessionId="sess-b6" forcedExpanded />,
     )
     expect(cardEl.textContent).toContain(zhCnLocale.errors.policyDeniedTitle)
-    expect(cardEl.textContent).toContain('Workspace permission boundary')
+    expect(cardEl.textContent).toContain(zhCnLocale.errors.policyDeniedWorkspaceBoundary)
+    expect(cardEl.textContent).not.toContain('Workspace permission boundary')
     expect(cardEl.textContent).not.toContain(zhCnLocale.errors.nativePermissionDeniedTitle)
+    expect(cardEl.querySelector('[data-tool-system-rejection-title]')?.textContent).toBe(
+      zhCnLocale.errors.policyDeniedTitle,
+    )
+    expect(cardEl.querySelector('[data-tool-system-rejection-reason]')?.textContent).toBe(
+      zhCnLocale.errors.policyDeniedWorkspaceBoundary,
+    )
+    expect(cardEl.querySelector('[data-slot="tool-technical-details"]')).toBeNull()
 
     // 9. Toast formatting keeps errors.policyDeniedTitle for prefixed PolicyDenied
     const toast = formatProtocolErrorMessage({
