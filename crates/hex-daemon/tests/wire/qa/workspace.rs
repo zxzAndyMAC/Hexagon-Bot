@@ -270,7 +270,7 @@ fn qa_skill_manifest_links_and_permissions() -> Test {
 }
 
 #[test]
-fn qa_skill_restart_requires_new_native_pick() -> Test {
+fn qa_skill_restart_requires_revalidated_native_pick() -> Test {
     let h = home()?;
     let main = repo(h.path())?;
     let d = desktop(h.path())?;
@@ -286,23 +286,41 @@ fn qa_skill_restart_requires_new_native_pick() -> Test {
         return Err("registry".into());
     };
     assert_eq!(workspaces, vec![w.clone()]);
-    let global = skills(&d, None, None)?;
-    assert_eq!(global.len(), 1);
-    assert_eq!(global[0].name, "qa-shared");
-    refused(
-        &d,
-        Q::ListSkills {
-            workspace_scope_id: Some(id.clone()),
-            bot_id: None,
-        },
-        ErrorCode::Unauthorized,
-    )?;
+    skill(&h.path().join("unpicked/.hexagon"), "qa-hidden")?;
+    let all = skills(&d, None, None)?;
+    assert_eq!(all.len(), 2);
+    assert!(all.iter().any(|m| m.name == "qa-shared"));
+    let local = all.iter().find(|m| m.name == "qa-local").ok_or("local")?;
+    let scoped = skills(&d, Some(id), None)?;
+    assert_eq!(scoped.len(), all.len());
+    assert!(all.iter().all(|m| scoped.contains(m)));
+    let bind = C::BindBotSkill {
+        bot_id: d.client()?.bots()?.remove(0).bot_id,
+        workspace_scope_id: Some(id.clone()),
+        skill_name: local.name.clone(),
+        content_digest: local.content_digest.clone(),
+        credential_ref: None,
+    };
+    let malformed = skill(&main.join(".hexagon"), "qa-malformed")?;
+    fs::write(&malformed, "missing YAML")?;
+    assert_eq!(skills(&d, None, None)?, all);
+    assert!(d.client()?.call(bind.clone())?.is_err());
+    fs::remove_file(malformed)?;
     assert_eq!(pick(&d, &main)?, w);
     for scope in [None, Some(id)] {
         let list = skills(&d, scope, None)?;
         assert_eq!(list.len(), 2);
         assert!(list.iter().any(|item| item.name == "qa-local"));
     }
+    d.stop()?;
+    fs::rename(&main, h.path().join("original"))?;
+    skill(&main.join(".hexagon"), "qa-impostor")?;
+    let d = desktop(h.path())?;
+    let visible = skills(&d, None, None)?;
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0].name, "qa-shared");
+    assert!(skills(&d, Some(id), None).is_err());
+    assert!(d.client()?.call(bind)?.is_err());
     d.stop()
 }
 

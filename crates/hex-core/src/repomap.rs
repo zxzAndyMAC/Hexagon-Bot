@@ -128,6 +128,291 @@ fn declares(lang: RepoLanguage, token: &str, prev: &str) -> Option<&'static str>
     words.split_ascii_whitespace().find(|&w| w == token)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LexicalBinding {
+    TopLevel,
+    Local { decl_index: usize },
+}
+
+pub struct ScopedOccurrence<'a> {
+    pub word: &'a str,
+    pub line: u32,
+    pub column: u32,
+    pub definition: bool,
+    pub binding: LexicalBinding,
+}
+
+#[derive(PartialEq, Eq)]
+enum ScopeKind {
+    Top,
+    Function,
+    Block,
+}
+
+struct Scope<'a> {
+    parent: usize,
+    kind: ScopeKind,
+    end: usize,
+    bindings: BTreeMap<&'a str, usize>,
+}
+
+struct Token<'a> {
+    text: &'a str,
+    line: u32,
+    col: u32,
+    word: bool,
+    next: usize,
+}
+
+// Split only on commas at the current pattern depth. Initializers and type
+// annotations can reference names, but cannot declare them as parameters.
+fn bind_patterns(
+    tokens: &[Token<'_>],
+    mut i: usize,
+    end: usize,
+    object: bool,
+    defs: &mut [Option<(usize, bool)>],
+    binding: (usize, bool),
+) {
+    while i < end {
+        if tokens[i].text == "," {
+            i += 1;
+            continue;
+        }
+        while i < end && matches!(tokens[i].text, "..." | "*" | "mut" | "&") {
+            i += 1;
+        }
+        if object && i + 1 < end && tokens[i + 1].text == ":" {
+            i += 2;
+        }
+        if i >= end {
+            break;
+        }
+        let t = &tokens[i];
+        if t.word {
+            defs[i] = Some(binding);
+        } else if matches!(t.text, "{" | "[") && t.next > i + 1 {
+            bind_patterns(tokens, i + 1, t.next - 1, t.text == "{", defs, binding);
+        }
+        while i < end && tokens[i].text != "," {
+            i = tokens[i].next;
+        }
+    }
+}
+
+impl RepoFile {
+    pub fn scan_scoped_occurrences<'a>(
+        path: &str,
+        lang: RepoLanguage,
+        mut s: &'a str,
+        shield: &PrivacyShield,
+    ) -> Option<Vec<ScopedOccurrence<'a>>> {
+        use RepoLanguage::*;
+        if s.len() > 256 * 1024 || s.contains('\0') || !shield.evaluate(path, false).is_allowed() {
+            return None;
+        }
+        let mut tokens: Vec<Token<'a>> = Vec::new();
+        let mut stack: Vec<usize> = vec![];
+        let (mut line, mut col) = (0, 0);
+        while !s.is_empty() {
+            let c = s.chars().next()?;
+            let ident = |ch: char| ch == '_' || ch == '$' || ch.is_alphanumeric();
+            let word = ident(c) && !c.is_ascii_digit();
+            let quote = quoted(s, lang, tokens.last().map_or("", |t| t.text));
+            let n = quote.unwrap_or_else(|| {
+                if word {
+                    s.find(|ch| !ident(ch)).unwrap_or(s.len())
+                } else if s.starts_with("...") {
+                    3
+                } else if s.starts_with("=>") || s.starts_with("->") {
+                    2
+                } else {
+                    c.len_utf8()
+                }
+            });
+            let (text, rest) = s.split_at(n);
+            if quote.is_none() && !c.is_whitespace() {
+                let i = tokens.len();
+                if matches!(c, '(' | '[' | '{') {
+                    if stack.len() >= 128 {
+                        return None;
+                    }
+                    stack.push(i);
+                } else if matches!(c, ')' | ']' | '}')
+                    && let Some(open) = stack.pop()
+                {
+                    tokens[open].next = i + 1;
+                }
+                tokens.push(Token {
+                    text,
+                    line,
+                    col,
+                    word,
+                    next: i + 1,
+                });
+            }
+            for ch in text.chars() {
+                if ch == '\n' {
+                    line += 1;
+                    col = 0;
+                } else {
+                    col += ch.len_utf16() as u32;
+                }
+            }
+            s = rest;
+        }
+        let n = tokens.len();
+        let at = |i: usize| tokens.get(i).map_or("", |t| t.text);
+        let mut defs = vec![None; n];
+        let mut functions = vec![None; n];
+        let mut body = vec![false; n];
+        for (i, t) in tokens.iter().enumerate() {
+            let prev = at(i.wrapping_sub(1));
+            if matches!(t.text, "let" | "const" | "var")
+                && prev != "."
+                && matches!(lang, JavaScript | TypeScript | Rust | Swift)
+            {
+                let mut end = i + 1;
+                while end < n
+                    && !matches!(at(end), ";" | "}" | ")")
+                    && (tokens[end].line == t.line || at(end.wrapping_sub(1)) == ",")
+                {
+                    end = tokens[end].next;
+                }
+                bind_patterns(
+                    &tokens,
+                    i + 1,
+                    end,
+                    false,
+                    &mut defs,
+                    (i, t.text == "var" && lang != Swift),
+                );
+            } else if t.word && declares(lang, prev, at(i.wrapping_sub(2))).is_some() {
+                defs[i].get_or_insert((i, false));
+            }
+            let single = t.word && at(i + 1) == "=>";
+            if !single
+                && (t.text != "("
+                    || t.next == i + 1
+                    || matches!(prev, "if" | "for" | "while" | "switch" | "with"))
+            {
+                continue;
+            }
+            let mut j = t.next;
+            let python = lang == Python && at(i.wrapping_sub(2)) == "def";
+            if (lang == TypeScript && at(j) == ":")
+                || (matches!(lang, Python | Rust) && at(j) == "->")
+            {
+                while j < n && !matches!(at(j), "{" | ";" | "=>" | ")") && !(python && at(j) == ":")
+                {
+                    j = tokens[j].next;
+                }
+            }
+            let arrow = at(j) == "=>";
+            if arrow {
+                j += 1;
+            }
+            let end = if python && at(j) == ":" {
+                let indent = tokens[i - 2].col;
+                j += 1;
+                while j < n && (tokens[j].line == t.line || tokens[j].col > indent) {
+                    j = tokens[j].next;
+                }
+                j
+            } else if at(j) == "{" && (arrow || !prev.is_empty()) {
+                body[j] = true;
+                tokens[j].next
+            } else if arrow {
+                let start = j;
+                while j < n
+                    && !matches!(at(j), "," | ";" | ")" | "]" | "}")
+                    && (tokens[j].line == tokens[start].line || matches!(at(j), "." | "+" | "-"))
+                {
+                    j = tokens[j].next;
+                }
+                j
+            } else {
+                continue;
+            };
+            functions[i] = Some(end);
+            if single {
+                defs[i] = Some((i, false));
+            } else {
+                bind_patterns(&tokens, i + 1, t.next - 1, false, &mut defs, (i, false));
+            }
+        }
+
+        let mut scopes = vec![Scope {
+            parent: 0,
+            kind: ScopeKind::Top,
+            end: n,
+            bindings: BTreeMap::new(),
+        }];
+        let mut current = 0;
+        let mut out = Vec::new();
+        let mut owners = Vec::new();
+        let mut locations = vec![0; n];
+        for (i, t) in tokens.iter().enumerate() {
+            while current != 0 && i >= scopes[current].end {
+                current = scopes[current].parent;
+            }
+            if functions[i].is_some() || (t.text == "{" && !body[i] && lang != Python) {
+                let (kind, end) = match functions[i] {
+                    Some(end) => (ScopeKind::Function, end),
+                    None => (ScopeKind::Block, t.next),
+                };
+                scopes.push(Scope {
+                    parent: current,
+                    kind,
+                    end,
+                    bindings: BTreeMap::new(),
+                });
+                current = scopes.len() - 1;
+            }
+            locations[i] = current;
+            if !t.word || matches!(at(i.wrapping_sub(1)), "." | "->") {
+                continue;
+            }
+            if defs[i].is_none() && at(i + 1) == ":" && matches!(at(i.wrapping_sub(1)), "{" | ",") {
+                continue;
+            }
+            if lang == Python
+                && at(i + 1) == "="
+                && at(i + 2) != "="
+                && (i == 0 || tokens[i - 1].line < t.line)
+            {
+                defs[i] = Some((i, false));
+            }
+            let mut owner = current;
+            if let Some((site, hoist)) = defs[i] {
+                owner = locations[site];
+                while scopes[owner].kind == ScopeKind::Block && hoist {
+                    owner = scopes[owner].parent;
+                }
+                scopes[owner].bindings.entry(t.text).or_insert(out.len());
+            }
+            owners.push(owner);
+            out.push(ScopedOccurrence {
+                word: t.text,
+                line: t.line,
+                column: t.col,
+                definition: defs[i].is_some(),
+                binding: LexicalBinding::TopLevel,
+            });
+        }
+        for (occ, mut scope) in out.iter_mut().zip(owners) {
+            while scope != 0 {
+                if let Some(&decl_index) = scopes[scope].bindings.get(occ.word) {
+                    occ.binding = LexicalBinding::Local { decl_index };
+                    break;
+                }
+                scope = scopes[scope].parent;
+            }
+        }
+        Some(out)
+    }
+}
+
 impl RepoFile {
     /// The host supplies a readable, no-follow, gitignore-filtered UTF-8 file.
     pub fn scan(path: &str, lang: RepoLanguage, s: &str, shield: &PrivacyShield) -> Option<Self> {
@@ -536,6 +821,50 @@ fn inv_v410_sec6_02_balanced_depth_seed_41006() -> Result<(), &'static str> {
         assert_eq!(names, ["local", "Top"], "{seed}");
         assert_eq!(file.definitions().len(), 1);
         assert!(file.definitions().contains_key("Top"));
+    }
+    Ok(())
+}
+
+#[test]
+fn inv_v411_sec11_scopes_seed_41111() -> Result<(), &'static str> {
+    use RepoLanguage::*;
+    let mut seed = 41111_u32;
+    for _ in 0..32 {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        for (lang, src) in [
+            (JavaScript, "const f = ({q: x = init}, [y]) => ({x}); x;"),
+            (
+                TypeScript,
+                "class A { draw(x: Type = init) { return x; } } x;",
+            ),
+            (JavaScript, "function f(){ if(true){var x = 1;} x; } x;"),
+            (JavaScript, "function f(){ {let x = 1; x;} } x;"),
+            (Python, "def f(x: Type = init):\n    return x\nx"),
+            (JavaScript, "const f = x => x; x;"),
+        ] {
+            let src = src.replace("x", &format!("x{seed}"));
+            let occ =
+                RepoFile::scan_scoped_occurrences("demo", lang, &src, &PrivacyShield::absent())
+                    .ok_or("scan")?;
+            let xs: Vec<_> = occ
+                .iter()
+                .enumerate()
+                .filter(|(_, o)| o.word.starts_with('x'))
+                .collect();
+            assert_eq!(xs.len(), 3, "{src}");
+            assert_eq!(
+                xs[0].1.binding,
+                LexicalBinding::Local {
+                    decl_index: xs[0].0
+                }
+            );
+            assert_eq!(xs[1].1.binding, xs[0].1.binding, "{src}");
+            assert_eq!(xs[2].1.binding, LexicalBinding::TopLevel);
+            assert!(
+                !occ.iter()
+                    .any(|o| matches!(o.word, "q" | "Type" | "init") && o.definition)
+            );
+        }
     }
     Ok(())
 }

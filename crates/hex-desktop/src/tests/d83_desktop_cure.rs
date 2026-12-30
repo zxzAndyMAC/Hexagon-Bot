@@ -441,7 +441,7 @@ fn inv_v410_sec7_01_to_05_static_modal_guards() -> Test {
         "mainWindow.screen",
         "NSEventTypeKeyDown",
         "NSEventTypeKeyUp",
-        "NSAlertSecondButtonReturn",
+        "NSModalResponseOK",
         "NSModalPanelRunLoopMode",
         "300000000",
         "250000000",
@@ -541,6 +541,8 @@ fn d83_p1_1_rpc_timeline_accepts_blank_assistant_message_with_tool_receipts() {
         session_id: SessionId::new("01960c1a-7b2e-7a11-8f30-aa2b3c4d5e02"),
         timestamp_ms: SafeU64::from_u32(1_700_000_000),
         kind: TimelineEntryKind::AssistantMessage {
+            full_text_bytes: None,
+            full_text_sha256: None,
             bot_id: BotId::new("01960c1a-7b2e-7a11-8f30-aa2b3c4d5e05"),
             turn_id: TurnId::new("01960c1a-7b2e-7a11-8f30-aa2b3c4d5e06"),
             attempt_epoch: SafeU64::from_u32(1),
@@ -572,4 +574,213 @@ fn d83_p1_1_rpc_timeline_accepts_blank_assistant_message_with_tool_receipts() {
         crate::rpc::timeline(&entry),
         "desktop rpc::timeline() must accept blank-text AssistantMessage carrying tool_receipts"
     );
+    let mut entry = entry;
+    if let TimelineEntryKind::AssistantMessage {
+        text,
+        full_text_bytes,
+        ..
+    } = &mut entry.kind
+    {
+        *text = "code();".into();
+        *full_text_bytes = Some(40_000.into());
+    }
+    assert!(!crate::rpc::timeline(&entry));
+    if let TimelineEntryKind::AssistantMessage {
+        full_text_sha256, ..
+    } = &mut entry.kind
+    {
+        *full_text_sha256 = Some("a".repeat(64).into());
+    }
+    assert!(crate::rpc::timeline(&entry));
+}
+
+#[test]
+fn inv_v411_sec3_modal_key_scope_and_observable_denial() -> Test {
+    use crate::native::{map_confirm_answer, text::Language::*};
+    let src = include_str!("../native.m");
+    let modal = src
+        .split_once("static int promptOnMain")
+        .ok_or("prompt")?
+        .1
+        .split_once("+ (int)prompt:")
+        .ok_or("end")?
+        .0;
+    let (before, after) = modal
+        .split_once("[NSApp runModalForWindow:window]")
+        .ok_or("modal")?;
+    for required in [
+        "NSEventMaskKeyDown | NSEventMaskKeyUp",
+        "inFlightKey = e;",
+        "CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes",
+        "if (inFlightKey == e) inFlightKey = nil;",
+        "CFRunLoopWakeUp(CFRunLoopGetMain())",
+        "NSSecureTextField",
+        "NSWindowDidBecomeKeyNotification",
+        "since = 0;",
+    ] {
+        assert!(before.contains(required), "{required}");
+    }
+    assert!(!modal.contains("currentEvent.type") && !modal.contains("dispatch_async("));
+    let (sample, cleanup) = after
+        .split_once("[NSEvent removeMonitor:keyMonitor]")
+        .ok_or("remove")?;
+    assert!(sample.contains("inFlightKey != nil && inFlightKey == NSApp.currentEvent"));
+    assert!(
+        cleanup
+            .trim_start_matches(';')
+            .trim_start()
+            .starts_with("inFlightKey = nil;")
+    );
+    assert!(cleanup.contains("!keyTriggered") && cleanup.contains("NSModalResponseCancel"));
+    for lang in [Hans, Hant, En, Ja, Es, Pt, Fr] {
+        assert_eq!(
+            map_confirm_answer(-1, lang)
+                .err()
+                .ok_or("unexpected approval")?
+                .code,
+            ErrorCode::Unauthorized
+        );
+        for n in [0, -2] {
+            assert_eq!(
+                map_confirm_answer(n, lang)
+                    .err()
+                    .ok_or("unexpected approval")?
+                    .code,
+                ErrorCode::UserCancelled
+            );
+        }
+        assert_eq!(map_confirm_answer(1, lang).ok(), Some(1));
+    }
+    Ok(())
+}
+
+#[test]
+fn inv_v411_sec8_desktop_chunk_pairing() {
+    use hex_protocol::{QueryRequest as Q, QueryResponse as R, SafeU64, SessionId};
+    let ask = |max_bytes: u32| Q::ReadTimelineEntryTextChunk {
+        session_id: SessionId::new("s"),
+        seq: 1.into(),
+        offset: 0.into(),
+        max_bytes: max_bytes.into(),
+    };
+    let reply = |text: &str, next: Option<u32>, done| R::TimelineEntryTextChunk {
+        session_id: SessionId::new("s"),
+        seq: 1.into(),
+        offset: 0.into(),
+        content_sha256: "a".repeat(64).into(),
+        total_bytes: 5.into(),
+        text_chunk: text.into(),
+        next_offset: next.map(SafeU64::from_u32),
+        done,
+    };
+    for max in [0, 1, 2, 3, 24577] {
+        assert!(!crate::rpc::valid_query(&ask(max)));
+    }
+    assert!(crate::rpc::query(&ask(4), &reply("🙂", Some(4), false)));
+    assert!(crate::rpc::query(&ask(24576), &reply("x+=1;", None, true)));
+    assert!(!crate::rpc::query(&ask(4), &reply("", Some(0), false)));
+    assert!(!crate::rpc::query(&ask(4), &reply("🙂", None, true)));
+    assert!(!crate::rpc::query(&ask(4), &reply("🙂", Some(3), false)));
+    assert!(!crate::rpc::query(&ask(5), &reply("AKIAx", None, true)));
+    assert!(!crate::rpc::query(&ask(4), &reply("🙂!", None, true)));
+    let mut wrong = reply("🙂", Some(4), false);
+    if let R::TimelineEntryTextChunk { content_sha256, .. } = &mut wrong {
+        *content_sha256 = "A".repeat(64).into();
+    }
+    assert!(!crate::rpc::query(&ask(4), &wrong));
+    for field in ["seq", "session_id", "offset"] {
+        let mut bad = reply("🙂", Some(4), false);
+        if let R::TimelineEntryTextChunk {
+            seq,
+            session_id,
+            offset,
+            ..
+        } = &mut bad
+        {
+            match field {
+                "seq" => *seq = 2.into(),
+                "session_id" => *session_id = SessionId::new("another"),
+                _ => *offset = 1.into(),
+            }
+        }
+        assert!(!crate::rpc::query(&ask(4), &bad));
+    }
+}
+
+#[test]
+fn inv_v411_sec10_fixed_modal_layout_and_teardown() -> Test {
+    let src = include_str!("../native.m");
+    for guard in [
+        "HexagonConfirmPanel : NSPanel",
+        "cancelOperation:",
+        "stopModalWithCode:NSModalResponseCancel",
+        "stopModalWithCode:NSModalResponseOK",
+    ] {
+        assert!(src.contains(guard), "{guard}");
+    }
+    let prompt = src
+        .split_once("static int promptOnMain")
+        .ok_or("prompt")?
+        .1
+        .split_once("+ (int)prompt:")
+        .ok_or("end")?
+        .0;
+    assert!(!prompt.contains("NSAlert"));
+    for guard in [
+        "NSAccessibilityDialogSubrole",
+        "accessibilityRoleDescription = @\"alert\"",
+        "NSUserInterfaceLayoutDirectionLeftToRight",
+        "480",
+        "NSScrollView",
+        "NSNoBorder",
+        "screen.visibleFrame.size.height * 0.55",
+        "hasVerticalScroller = YES",
+        "cancelBtn.frame = NSMakeRect(20,",
+        "confirmBtn.frame = NSMakeRect(246,",
+        "elapsed = since ?",
+        "NSModalResponseCancel ? 0 : -1",
+        "result = -2",
+    ] {
+        assert!(prompt.contains(guard), "{guard}");
+    }
+    let mut rest = prompt;
+    for step in [
+        "[NSApp runModalForWindow:window]",
+        "[window orderOut:nil]",
+        "postFocus = [HexagonNative focus]",
+        "reviewWindow = nil",
+        "focusIfReady();",
+    ] {
+        rest = rest.split_once(step).ok_or("modal teardown order")?.1;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn inv_v411_sec10_review_payload_matrix() -> Test {
+    use crate::native::{buffer, text::Language::*};
+    for lang in [Hans, Hant, En, Ja, Es, Pt, Fr] {
+        for label in [lang.cancel(), lang.confirm(), lang.secret()] {
+            assert!(buffer(label).is_some());
+        }
+        for lines in [1, 9, 15, 16, 60] {
+            for hashes in 0..=4 {
+                let mut body = format!(
+                    "{}{}{}",
+                    "موافقة\n".repeat(lines - 1),
+                    lang.confirm(),
+                    "a".repeat(64 * hashes)
+                );
+                body.push_str(&"x".repeat(4095 - body.len()));
+                let buf = buffer(&body).ok_or("review truncated")?;
+                assert_eq!(&buf[..4095], body.as_bytes());
+                assert_eq!(buf[4095], 0);
+                body.push('x');
+                assert!(buffer(&body).is_none());
+            }
+        }
+    }
+    assert!(buffer("x").is_some());
+    Ok(())
 }

@@ -266,6 +266,40 @@ fn animation_is_preserved_only_after_every_frame_validates() -> Test {
 mod fixtures;
 
 #[test]
+fn remote_avatar_is_private_square_png_without_source_metadata() -> Test {
+    use std::{os::unix::fs::PermissionsExt, time::Instant};
+    let root = tempfile::tempdir()?;
+    let store = AssetStore::open(root.path())?;
+    let import =
+        |bytes: &[u8]| store.import_remote_avatar(bytes, Instant::now() + Duration::from_secs(10));
+    assert!(store.import_remote_avatar(PNG, Instant::now()).is_err());
+    for bad in [b"<svg/>".as_slice(), b"GIF89a;", fixtures::WIDE, &PNG[..33]] {
+        assert!(import(bad).is_err());
+    }
+    let noise = fixtures::noise();
+    for input in [PNG, noise.as_slice()] {
+        let hash = import(input)?;
+        let path = root.path().join("avatars").join(hash.as_str());
+        assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+        let output = fs::read(path)?;
+        assert_eq!(hash.as_str(), hex_core::sha256(&output).to_hex());
+        assert!(output.len() <= 128 * 1024);
+        assert_eq!(&output[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(&output[16..24], &[0, 0, 0, 128, 0, 0, 0, 128]);
+        let mut chunks = &output[8..];
+        while !chunks.is_empty() {
+            let len = u32::from_be_bytes(chunks[..4].try_into()?) as usize;
+            assert!(matches!(
+                &chunks[4..8],
+                b"IHDR" | b"PLTE" | b"tRNS" | b"IDAT" | b"IEND"
+            ));
+            chunks = &chunks[12 + len..];
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn fitted_attachment_and_avatar_chunk_wire_budget() -> Test {
     let root = tempfile::tempdir()?;
     let s = AssetStore::open(root.path())?;

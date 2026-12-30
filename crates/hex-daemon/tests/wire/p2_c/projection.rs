@@ -79,7 +79,21 @@ fn responses_budget_includes_escaped_text_and_summary_and_settles_once() -> Test
         };
         assert!(serde_json::to_vec(last)?.len() <= 32 * 1024);
         assert!(text != &body || reason.summary_text != fold);
-        for (shown, original) in [(text, &body), (&reason.summary_text, &fold)] {
+        assert!(!text.is_empty() && body.starts_with(text));
+        if text != &body {
+            let TimelineEntryKind::AssistantMessage {
+                full_text_bytes: Some(bytes),
+                full_text_sha256: Some(hash),
+                ..
+            } = &last.kind
+            else {
+                return Err("missing full text metadata".into());
+            };
+            assert_eq!(bytes.get(), body.len() as u64);
+            assert_eq!(hash.as_str(), hex_core::sha256(body.as_bytes()).to_hex());
+        }
+        let (shown, original) = (&reason.summary_text, &fold);
+        {
             if shown != original {
                 let prefix = shown
                     .strip_suffix("… [truncated]")
@@ -492,5 +506,125 @@ fn interrupted_approval_does_not_finalize_a_partial_summary() -> Test {
             severity: NoticeSeverity::Warning,
         }
     );
+    d.stop()
+}
+
+#[test]
+fn inv_v411_sec8_fork_search_export_and_delete_use_complete_answer() -> Test {
+    let h = home()?;
+    let server = TcpListener::bind("127.0.0.1:0")?;
+    let mut route = metered(&server)?;
+    route["api"] = json!("responses");
+    let d = live::boot(h.path(), json!([route]))?;
+    let mut c = d.client()?;
+    let id = live::configure(&mut c, std::slice::from_ref(&route))?;
+    let mut stream = d.client()?;
+    stream.sub("full", timeline(&id), None)?;
+    c.chat(&id, "report")?;
+    let mut io = live::accept(&server)?;
+    live::headers(&mut io)?;
+    let page = "| 第十六节 | 🙂 |\n".repeat(600);
+    for _ in 0..6 {
+        answer(&mut io, &page)?;
+    }
+    answer(&mut io, "第二十节 tailkeyword")?;
+    complete(&mut io)?;
+    drop(io);
+    assert!(matches!(
+        stream.turn("full", 1)?.last(),
+        Some(StreamDeltaEvent::TurnCompleted { .. })
+    ));
+    let seq = c.load(&id)?.summary.last_seq;
+    let A::SessionForked { session, .. } = c.cmd(C::ForkSession {
+        command_id: uuid::Uuid::now_v7().to_string().into(),
+        source_session_id: id.clone(),
+        up_to_seq: seq,
+        title: None,
+    })?
+    else {
+        return Err("fork".into());
+    };
+    for sid in [id, session.session_id] {
+        let snapshot = c.load(&sid)?;
+        let TimelineEntryKind::AssistantMessage {
+            text,
+            full_text_sha256: Some(hash),
+            ..
+        } = &snapshot.entries.last().ok_or("missing")?.kind
+        else {
+            return Err("prefix".into());
+        };
+        let mut full = text.clone();
+        loop {
+            let R::TimelineEntryTextChunk {
+                content_sha256,
+                text_chunk,
+                done,
+                ..
+            } = c.query(Q::ReadTimelineEntryTextChunk {
+                session_id: sid.clone(),
+                seq,
+                offset: SafeU64::new(full.len() as u64)?,
+                max_bytes: 24576.into(),
+            })?
+            else {
+                return Err("chunk".into());
+            };
+            assert_eq!(&content_sha256, hash);
+            assert!(!text_chunk.is_empty());
+            full += &text_chunk;
+            if done {
+                break;
+            }
+        }
+        assert_eq!(full, format!("{}第二十节 tailkeyword", page.repeat(6)));
+        let R::HistorySearchResults { hits, .. } = c.query(Q::SearchHistory {
+            query: "tailkeyword".into(),
+            session_id: Some(sid.clone()),
+            workspace_scope_id: None,
+            include_archived: false,
+            limit: None,
+            offset: None,
+        })?
+        else {
+            return Err("search".into());
+        };
+        assert_eq!(hits.len(), 1);
+        let mut offset = None;
+        let mut markdown = String::new();
+        loop {
+            let R::SessionMarkdownChunk {
+                markdown_chunk,
+                next_offset,
+                done,
+                ..
+            } = c.query(Q::ExportSessionMarkdown {
+                session_id: sid.clone(),
+                include_tool_summaries: false,
+                offset,
+                max_bytes: Some(24576.into()),
+            })?
+            else {
+                return Err("export".into());
+            };
+            markdown += &markdown_chunk;
+            if done {
+                break;
+            }
+            offset = Some(next_offset.ok_or("progress")?);
+        }
+        assert!(markdown.contains("tailkeyword"));
+        c.cmd(C::DeleteSession {
+            session_id: sid.clone(),
+        })?;
+        let db = rusqlite::Connection::open_with_flags(
+            h.path().join(".hexagon/v2/db/main.sqlite"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        assert!(
+            !db.prepare("SELECT 1 FROM wire_records WHERE kind='AssistantFullText' AND id LIKE ?")?
+                .exists([format!("{sid}/%")])?
+        );
+    }
     d.stop()
 }

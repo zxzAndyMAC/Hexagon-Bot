@@ -49,10 +49,15 @@ pub(in crate::transport::wire) fn expire(
         "DELETE FROM tool_approvals WHERE resolution IS NULL
            AND (?1 IS NULL OR session IN (SELECT value FROM json_each(?1)))
            AND (?2 IS NULL OR json_extract(body,'$.entry.bot_id') IN (SELECT value FROM json_each(?2)))
-         RETURNING session",
+         RETURNING session, body",
     )?;
-    for id in pending.query_map(filter, |r| r.get::<_, String>(0))? {
-        affected.insert(id?.into());
+    for row in pending.query_map(filter, |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })? {
+        let (session, raw) = row?;
+        let sid = SessionId::new(session);
+        live::tools::approval_broker::publish_closed(db, &sid, raw)?;
+        affected.insert(sid);
     }
     db.execute(
         "UPDATE tool_approvals SET reusable=0 WHERE reusable=1

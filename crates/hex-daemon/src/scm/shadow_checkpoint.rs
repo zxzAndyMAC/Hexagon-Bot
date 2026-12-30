@@ -190,10 +190,13 @@ impl ShadowCheckpointStore {
         let (tree_oid, skipped_paths) = self
             .git
             .capture_workspace_tree(Some(tree), MAX_SHADOW_FILE_BYTES)?;
-        if tree_oid == pre.tree_oid && latest == pre.commit_oid {
+        if tree_oid == pre.tree_oid
+            && latest == pre.commit_oid
+            && previous.as_ref().is_none_or(|old| old == &latest)
+        {
             return Ok(ShadowPostTurnCapture {
-                changed: false,
-                turn_commit_oid: None,
+                changed: previous.is_some(),
+                turn_commit_oid: previous,
                 tree_oid,
                 skipped_paths,
             });
@@ -210,22 +213,19 @@ impl ShadowCheckpointStore {
         // tree. Intervening writes are now on both sides, never owned by the turn.
         let mut base = pre.commit_oid.clone();
         if let Some(previous) = previous.as_ref().filter(|_| latest == pre.commit_oid) {
-            let parent = self.git.rev_parse_required(&format!("{previous}^1"))?;
-            let index = super::shadow_git::TempIndex::new(&self.git.git_dir);
-            self.git.run(
-                &index.0,
-                &[
-                    "read-tree",
-                    "-i",
-                    "-m",
-                    "--aggressive",
-                    previous,
-                    &parent,
-                    &pre.commit_oid,
-                ],
-            )?;
-            // write-tree fails closed if a later writer touched an owned path.
-            let combined = self.git.run(&index.0, &["write-tree"])?;
+            let combined = self.git.combined_tree(previous, &pre.commit_oid)?;
+            if combined == tree_oid {
+                let remove =
+                    format!("delete {ref_name} {previous}\nverify {LATEST_REF} {latest}\n");
+                self.git
+                    .run_stdin(&idx, &["update-ref", "--stdin"], remove.as_bytes())?;
+                return Ok(ShadowPostTurnCapture {
+                    changed: false,
+                    turn_commit_oid: None,
+                    tree_oid,
+                    skipped_paths,
+                });
+            }
             base = self
                 .git
                 .run(&idx, &["commit-tree", &combined, "-m", "hex:pre-turn"])?;
@@ -433,8 +433,12 @@ fn intervening_overlapping_writer_cannot_be_attributed_to_resumed_turn() -> Resu
     std::fs::write(root.join("one"), "outside change")?;
     let second = store.capture_pre_turn()?;
     std::fs::write(root.join("two"), "mine")?;
-    assert!(store.capture_post_turn(&id, &second).is_err());
-    assert!(store.revert_turn_checkpoint(&id).is_err());
+    use std::os::unix::fs::MetadataExt;
+    let inode = root.join("one").metadata()?.ino();
+    assert!(store.capture_post_turn(&id, &second)?.changed);
+    assert_eq!(store.revert_turn_checkpoint(&id)?, ["two"]);
+    assert!(!root.join("two").exists());
+    assert_eq!(root.join("one").metadata()?.ino(), inode);
     assert_eq!(std::fs::read_to_string(root.join("one"))?, "outside change");
     Ok(())
 }

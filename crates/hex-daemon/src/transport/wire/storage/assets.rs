@@ -27,7 +27,7 @@ fn referenced_asset_tokens(db: &Connection) -> Result<HashSet<String>> {
     let mut stmt = db.prepare(
         "SELECT attachments_json FROM session_drafts
          UNION ALL SELECT body FROM wire_timeline
-         UNION ALL SELECT body FROM wire_records WHERE kind IN ('Bot','Group')",
+         UNION ALL SELECT body FROM wire_records WHERE kind IN ('Bot','Group','Connector')",
     )?;
     let mut rows = stmt.query([])?;
     let mut refs = HashSet::new();
@@ -79,11 +79,27 @@ pub(super) fn orphan_assets(k: &Kernel, root: &File, delete: bool) -> Result<Sta
             before.1.saturating_sub(after.1),
         ));
     }
+    let refs = k.store.db.call(|db| referenced_asset_tokens(db))?;
+    let uid = geteuid().as_raw();
+    if let Some(dir) = open_dir(root, "avatars") {
+        for name in list_names(&dir) {
+            if refs.contains(&name)
+                || name.bytes().any(|b| b.is_ascii_uppercase())
+                || name.parse::<hex_core::ContentDigest>().is_err()
+            {
+                continue;
+            }
+            if let Some((nix::sys::stat::SFlag::S_IFREG, bytes, owner, 1, _)) = lstat(&dir, &name)
+                && owner == uid
+                && (!delete || settings::avatars::reclaim_avatar(k, name.into())?)
+            {
+                acc.add(Stat(bytes, 1));
+            }
+        }
+    }
     let Some(dir) = open_dir(root, "assets") else {
         return Ok(acc);
     };
-    let refs = k.store.db.call(|db| referenced_asset_tokens(db))?;
-    let uid = geteuid().as_raw();
     for name in list_names(&dir) {
         let Some((nix::sys::stat::SFlag::S_IFREG, bytes, fuid, nlink, _)) = lstat(&dir, &name)
         else {

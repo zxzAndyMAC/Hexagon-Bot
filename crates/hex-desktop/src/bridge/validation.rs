@@ -1975,6 +1975,7 @@ impl Lane {
                 | Q::ListWorkspaceFiles { .. }
                 | Q::ReadAttachmentPreview { .. }
                 | Q::ReadAvatar { .. }
+                | Q::ReadTimelineEntryTextChunk { .. }
                 | Q::GetAppSettings
                 | Q::ReadWorkspaceFile { .. } => (Self::Query, request_id),
                 Q::ListGroupTasks {

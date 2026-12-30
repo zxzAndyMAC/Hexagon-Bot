@@ -7,6 +7,9 @@ use std::time::{Duration, UNIX_EPOCH};
 use tokio::sync::Mutex;
 use zeroize::Zeroizing;
 
+mod avatar;
+pub use avatar::{GitHubUser, fetch_authenticated_user, fetch_github_avatar, valid_avatar};
+
 #[derive(Default)]
 pub struct GitHubQuota {
     pub gate: QuotaReserveGate,

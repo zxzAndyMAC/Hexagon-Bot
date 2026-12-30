@@ -3887,6 +3887,8 @@ fn plan_update_step_b2_committed_receipt_and_cas_reopen_e2e() -> TestResult {
             session_id: sid.clone(),
             timestamp_ms: SafeU64::new(1_734_150_000_000)?,
             kind: TimelineEntryKind::AssistantMessage {
+                full_text_bytes: None,
+                full_text_sha256: None,
                 bot_id: bot_id.clone(),
                 turn_id: TurnId::new(Uuid::now_v7().to_string()),
                 attempt_epoch: SafeU64::from_u32(1),

@@ -155,7 +155,7 @@ fn read_recent_room_context(db: &Connection, sid: &SessionId) -> Result<Vec<Stri
     for raw in q.query_map(params![sid.as_str(), floor as i64], |r| {
         r.get::<_, String>(0)
     })? {
-        let entry: TimelineEntry = decode(raw?)?;
+        let entry = sessions::history_entry(db, sid, raw?)?;
         match entry.kind {
             TimelineEntryKind::WorkspaceChanged { .. } => break,
             TimelineEntryKind::UserMessage { text, .. } => {

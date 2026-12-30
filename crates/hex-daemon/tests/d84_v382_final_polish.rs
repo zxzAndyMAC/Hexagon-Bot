@@ -2872,10 +2872,28 @@ fn r5_clipped_mixed_body_and_approval_survive_success_and_eof() -> Test {
                     assert_eq!(tool_receipts[0].tool_name, "propose_plan");
                     approvals += 1;
                 } else {
-                    let prefix = text
-                        .strip_suffix("… [truncated]")
-                        .ok_or("missing clipping marker")?;
-                    assert!(prefix.len() > 16000 && body.starts_with(prefix));
+                    assert!(text.len() > 16000 && body.starts_with(&text));
+                    let mut full = text;
+                    while full.len() < body.len() {
+                        let R::TimelineEntryTextChunk {
+                            text_chunk, done, ..
+                        } = query(
+                            &mut h._daemon.client()?,
+                            Q::ReadTimelineEntryTextChunk {
+                                session_id: sid.clone(),
+                                seq: entry.seq,
+                                offset: hex_protocol::SafeU64::new(full.len() as u64)?,
+                                max_bytes: 24576.into(),
+                            },
+                        )?
+                        else {
+                            return Err("chunk".into());
+                        };
+                        assert!(!text_chunk.is_empty());
+                        full.push_str(&text_chunk);
+                        assert_eq!(done, full.len() == body.len());
+                    }
+                    assert_eq!(full, body);
                     bodies += 1;
                 }
             }
@@ -3134,7 +3152,21 @@ fn r6_double_long_fields_have_real_prefixes_and_complete_markers() -> Test {
                 return Err("missing summary".into());
             };
             assert!(text != &body || reason.summary_text != fold);
-            for (shown, original) in [(text, &body), (&reason.summary_text, &fold)] {
+            assert!(!text.is_empty() && body.starts_with(text));
+            if text != &body {
+                let TimelineEntryKind::AssistantMessage {
+                    full_text_bytes: Some(bytes),
+                    full_text_sha256: Some(hash),
+                    ..
+                } = &last.kind
+                else {
+                    return Err("missing full text metadata".into());
+                };
+                assert_eq!(bytes.get(), body.len() as u64);
+                assert_eq!(hash.as_str(), hex_core::sha256(body.as_bytes()).to_hex());
+            }
+            let (shown, original) = (&reason.summary_text, &fold);
+            {
                 if shown != original {
                     let prefix = shown
                         .strip_suffix("… [truncated]")

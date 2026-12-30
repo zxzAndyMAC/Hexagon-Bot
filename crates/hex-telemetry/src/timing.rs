@@ -22,6 +22,7 @@ pub enum Wait {
 pub enum Phase {
     FirstEvent,
     Generation,
+    Reasoning,
     /// First nonempty committed EmitVisibleText, even with no token counters.
     VisibleText,
     Visible(u64),
@@ -40,7 +41,8 @@ pub struct Metrics {
     pub wall_ms: u64,
     pub live_tok_s: Option<f64>,
     pub visible_tok_s: Option<f64>,
-    /// Request output deltas (including any reasoning), never inferred from chunks.
+    pub speed_output: Option<u64>,
+    /// Request output deltas measured during generation, never inferred from chunks.
     pub window_tok_s: Option<f64>,
 }
 pub struct Generation {
@@ -51,7 +53,7 @@ pub struct Generation {
     waiting: BTreeSet<Wait>,
     visible: VecDeque<(u64, u64)>,
     samples: VecDeque<(u64, u64)>,
-    output: Option<u64>,
+    reasoning_timed: bool,
     metrics: Metrics,
 }
 impl Generation {
@@ -64,7 +66,7 @@ impl Generation {
             waiting: BTreeSet::new(),
             visible: VecDeque::new(),
             samples: VecDeque::new(),
-            output: None,
+            reasoning_timed: false,
             metrics: Metrics::default(),
         }
     }
@@ -94,11 +96,29 @@ impl Generation {
             && delta.measurement_source == MeasurementSource::Exact
             && matches!(delta.basis, CounterBasis::Cumulative | CounterBasis::Final)
         {
-            self.record(at.as_u64(), Phase::Generation);
-            if let Some(output) = delta.counts.normalize().output_total {
-                self.record(at.as_u64(), Phase::Output(output));
-            }
+            self.record_counts(at.as_u64(), delta.counts);
         }
+    }
+
+    fn record_counts(&mut self, at: u64, counts: hex_core::TokenCounts) {
+        let Some(total) = counts.normalize().output_total else {
+            return;
+        };
+        if self.stopped || at < self.last {
+            return;
+        }
+        if total <= 1 && self.metrics.ttft_ms.is_none() && !self.reasoning_timed {
+            // A message_start placeholder is not a timed generation sample.
+            self.metrics.speed_output.get_or_insert(0);
+            return;
+        }
+        let speed = if self.reasoning_timed {
+            total
+        } else {
+            total.saturating_sub(counts.reasoning.unwrap_or(0))
+        };
+        self.record(at, Phase::Generation);
+        self.record(at, Phase::Output(speed));
     }
     /// Monotonic request timestamps. Repeated pause IDs are idempotent;
     /// only the union of blocking waits closes the active interval.
@@ -121,6 +141,10 @@ impl Generation {
         }
         match event {
             Phase::Generation => self.generating = true,
+            Phase::Reasoning => {
+                self.generating = true;
+                self.reasoning_timed = true;
+            }
             Phase::Begin(w) => {
                 self.waiting.insert(w);
             }
@@ -139,7 +163,7 @@ impl Generation {
                     }
                     self.visible.push_back((m.active_generation_ms, n));
                 }
-                self.output = Some(n);
+                m.speed_output = Some(n);
             }
             Phase::Output(n) => {
                 if self.generating && self.waiting.is_empty() {
@@ -155,7 +179,7 @@ impl Generation {
                     }
                     self.samples.push_back((m.active_generation_ms, n));
                 }
-                self.output = Some(n)
+                m.speed_output = Some(n)
             }
             Phase::Stop => self.stopped = true,
             _ => {}
@@ -184,7 +208,10 @@ impl Generation {
             .front()
             .zip(self.visible.back())
             .and_then(|((a, t), (b, u))| rate(u - t, b - a));
-        m.live_tok_s = self.output.and_then(|n| rate(n, m.active_generation_ms));
+        m.live_tok_s = m
+            .speed_output
+            .filter(|n| *n > 0)
+            .and_then(|n| rate(n, m.active_generation_ms));
     }
 }
 
@@ -223,6 +250,42 @@ fn overlapping_ten_second_waits_exclude_only_the_union() {
             assert_eq!(g.metrics().active_generation_ms, 1000);
             assert_eq!(g.metrics().ttft_ms, Some(200));
             assert_eq!(g.metrics().live_tok_s, Some(40.0));
+        }
+    }
+}
+
+#[test]
+fn inv_v411_sec6_reasoning_tracks_only_timed_output() {
+    for timed in [false, true] {
+        let mut g = Generation::new(0);
+        g.record_counts(
+            10,
+            hex_core::TokenCounts {
+                output: Some(1),
+                ..Default::default()
+            },
+        );
+        assert_eq!(g.metrics().live_tok_s, None);
+        if timed {
+            g.record(100, Phase::Reasoning);
+        }
+        g.record(1100, Phase::VisibleText);
+        assert_eq!(g.metrics().ttft_ms, Some(1100));
+        assert_eq!(g.metrics().live_tok_s, None);
+        g.record_counts(
+            1210,
+            hex_core::TokenCounts {
+                output: Some(130),
+                reasoning: Some(119),
+                reasoning_included_in_output: true,
+                ..Default::default()
+            },
+        );
+        let metrics = g.metrics();
+        assert_eq!(metrics.speed_output, Some(if timed { 130 } else { 11 }));
+        assert_eq!(metrics.active_generation_ms, if timed { 1110 } else { 110 });
+        if !timed {
+            assert_eq!(metrics.live_tok_s, Some(100.0));
         }
     }
 }

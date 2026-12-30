@@ -1221,6 +1221,43 @@ while IFS= read -r line; do
     *'"method":"session/prompt"'*)
       pid=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
       case "$line" in
+        *V411_SHADOW*)
+          opts='[{"kind":"allow_once","optionId":"allow-once"},{"kind":"reject_once","optionId":"reject-once"}]'
+          update() { emit '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-d78-set","update":'"$1"'}}'; }
+          usage() { update '{"sessionUpdate":"usage_update","used":15,"usage":{"inputTokens":20,"cachedInputTokens":'"$1"',"outputTokens":'"$2"',"thoughtTokens":'"$3"'}}'; }
+          finish() { update '{"sessionUpdate":"tool_call_update","toolCallId":"'"$1"'","status":"completed"}'; }
+          for color in red blue; do
+            emit '{"jsonrpc":"2.0","id":"p-'"$color"'","method":"session/request_permission","params":{"sessionId":"agy-d78-set","toolCall":{"kind":"edit","toolCallId":"'"$color"'","rawInput":{"Path":"'"$color"'.txt","Content":"ok","Overwrite":true},"locations":[{"path":"'"$color"'.txt"}],"content":[{"type":"diff","newText":"ok"}]},"options":'"$opts"'}}'
+            decision=$(ans)
+            case "$line" in *EXPIRE*)
+              test "$decision" = deny || exit 95
+              printf declined > "$HOME/declined"
+              update '{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"declined"}}'
+              emit '{"jsonrpc":"2.0","id":'"$pid"',"result":{"stopReason":"end_turn"}}'
+              continue 2 ;;
+            esac
+            test "$decision" = allow || exit 92
+            printf ok > "$color.txt"
+            if [ "$color" = red ]; then
+              usage 2 10 4
+              case "$line" in *PARALLEL*) continue ;; esac
+            else
+              usage 18 2 1
+              case "$line" in *PARALLEL*) finish red ;; esac
+            fi
+            finish "$color"
+          done
+          emit '{"jsonrpc":"2.0","id":"p-build","method":"session/request_permission","params":{"sessionId":"agy-d78-set","toolCall":{"kind":"execute","toolCallId":"build","rawInput":{"CommandLine":"make test","Cwd":"'"$PWD"'"}},"options":'"$opts"'}}'
+          test "$(ans)" = allow || exit 93
+          /usr/bin/make -s test >/dev/null || exit 96
+          finish build
+          usage 3 8 2
+          usage 2 16 7
+          case "$line" in *HOST_STREAM*) sleep 2; exit 94 ;; esac
+          update '{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"review finished"}}'
+          case "$line" in *FAIL*) exit 1 ;; esac
+          emit '{"jsonrpc":"2.0","id":'"$pid"',"result":{"stopReason":"end_turn"}}'
+          continue ;;
         *V411_USAGE*)
           emit '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-d78-set","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"streaming now!"}}}}'
           sleep 0.04
@@ -1312,6 +1349,13 @@ while IFS= read -r line; do
         continue
       fi
       case "$line" in
+        *V411_MULTI*)
+          emit '{"method":"item/agentMessage/delta","params":{"threadId":"th-set","turnId":"tu-set","itemId":"m1","delta":"我先核对项目说明。"}}'
+          emit '{"method":"thread/tokenUsage/updated","params":{"threadId":"th-set","turnId":"tu-set","tokenUsage":{"last":{"inputTokens":12000,"cachedInputTokens":2000,"outputTokens":150,"reasoningOutputTokens":80},"total":{"inputTokens":12000,"cachedInputTokens":2000,"outputTokens":150,"reasoningOutputTokens":80}}}}'
+          emit '{"method":"thread/tokenUsage/updated","params":{"threadId":"th-set","turnId":"tu-set","tokenUsage":{"last":{"inputTokens":13000,"cachedInputTokens":12000,"outputTokens":40,"reasoningOutputTokens":10},"total":{"inputTokens":25000,"cachedInputTokens":14000,"outputTokens":190,"reasoningOutputTokens":90}}}}'
+          emit '{"method":"item/agentMessage/delta","params":{"threadId":"th-set","turnId":"tu-set","itemId":"m1","delta":"核对完成。"}}'
+          emit '{"method":"turn/completed","params":{"threadId":"th-set","turn":{"id":"tu-set","status":"completed"}}}'
+          continue ;;
         *V411_USAGE*)
           emit '{"method":"item/agentMessage/delta","params":{"threadId":"th-set","turnId":"tu-set","itemId":"m1","delta":"streaming now!"}}'
           sleep 0.04
@@ -1426,10 +1470,11 @@ fn inv_v410_sec8_01_02_06_batch_grant_survives_turns_with_single_use_wire() -> T
 #[test]
 fn inv_usage_08_native_exact_counts_and_terminal_zero() -> Test {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    for (agent, model) in [
-        (Agent::Claude, "sonnet"),
-        (Agent::Codex, "gpt-5.4"),
-        (Agent::Agy, "neon"),
+    for (agent, model, prompt) in [
+        (Agent::Claude, "sonnet", "V411_USAGE"),
+        (Agent::Claude, "sonnet", "V411_INVALID_USAGE"),
+        (Agent::Codex, "gpt-5.4", "V411_USAGE"),
+        (Agent::Agy, "neon", "V411_USAGE"),
     ] {
         let (_tmp, home, repo) = direct_fixture()?;
         if agent == Agent::Claude {
@@ -1442,10 +1487,19 @@ case "$1" in
 esac
 IFS= read -r prompt || exit 91
 echo '{"type":"system","subtype":"init","session_id":"claude-test"}'
-echo '{"type":"stream_event","event":{"type":"message_start","message":{"usage":{"input_tokens":5,"cache_read_input_tokens":10,"output_tokens":0}}}}'
+case "$prompt" in
+ *V411_INVALID_USAGE*)
+   # Reasoning exceeds output until the next message_delta. The live lane must survive.
+   echo '{"type":"stream_event","event":{"type":"message_start","message":{"usage":{"input_tokens":5,"cache_read_input_tokens":10,"output_tokens":1,"reasoning_output_tokens":2}}}}'
+   ;;
+ *) echo '{"type":"stream_event","event":{"type":"message_start","message":{"usage":{"input_tokens":5,"cache_read_input_tokens":10,"output_tokens":0}}}}' ;;
+esac
 echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"streaming now!"}}}'
 sleep 0.04
 echo '{"type":"stream_event","event":{"type":"message_delta","usage":{"output_tokens":2}}}'
+case "$prompt" in
+ *V411_INVALID_USAGE*) echo '{"type":"stream_event","event":{"type":"message_delta","usage":{"output_tokens":1}}}' ;;
+esac
           n=0
           while [ ! -f "$HOME/release-usage" ] && [ "$n" -lt 200 ]; do n=$((n+1)); sleep 0.05; done
 echo '{"type":"result","session_id":"claude-test","subtype":"success","is_error":false,"result":"streaming now!","usage":{"input_tokens":5,"cache_read_input_tokens":10,"output_tokens":2}}'
@@ -1487,7 +1541,7 @@ exit 0
         );
         let sid = direct_session(&mut c, &repo, agent, model)?;
         let mut stream = open_session_delta_stream(&d.sock, &sid)?;
-        let turn = send_msg(&mut c, &sid, "V411_USAGE", vec![])?
+        let turn = send_msg(&mut c, &sid, prompt, vec![])?
             .pop()
             .ok_or("turn")?;
         let totals = |c: &mut Client| -> Test<protocol::UsageKpiSummary> {
@@ -1535,10 +1589,12 @@ exit 0
                     StreamDeltaEvent::TurnCompleted {
                         turn_id,
                         output_tokens,
+                        live_tok_per_sec,
                         ..
                     } => {
                         assert_eq!(turn_id, turn);
                         assert_eq!(output_tokens.get(), 2);
+                        assert!(live_tok_per_sec > 0.);
                         break;
                     }
                     StreamDeltaEvent::TurnFailed { .. } => {
@@ -1878,5 +1934,408 @@ fn d78_4_true_on_disk_settled_tool_event_for_agy_and_codex() -> Test {
         }
     }
 
+    d.stop()
+}
+
+#[test]
+fn inv_v411_sec1_01_multistep_exact_usage_survives_cache_jump() -> Test {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_tmp, home, repo) = direct_fixture()?;
+    let d = Daemon::start(&home)?;
+    let mut c = d.client()?;
+    let sid = direct_session(&mut c, &repo, Agent::Codex, "gpt-5.4")?;
+    let mut stream = open_session_delta_stream(&d.sock, &sid)?;
+    let turn = send_msg(&mut c, &sid, "V411_MULTI", vec![])?[0].clone();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        assert!(Instant::now() < deadline);
+        if let Some(ServerFrame::StreamEvent {
+            payload: StreamPayload::SessionDelta { delta },
+            ..
+        }) = read_wire_frame(&mut stream)?
+        {
+            match delta {
+                StreamDeltaEvent::TurnCompleted {
+                    turn_id,
+                    output_tokens,
+                    ..
+                } => {
+                    assert_eq!(turn_id, turn);
+                    assert_eq!(output_tokens.get(), 190);
+                    break;
+                }
+                StreamDeltaEvent::TurnFailed { failure, .. } => {
+                    return Err(format!("{failure:?}").into());
+                }
+                _ => {}
+            }
+        }
+    }
+    let R::UsageReport { report } = query(
+        &mut c,
+        Q::GetUsageReport {
+            window: protocol::UsageWindow::OneHour,
+            dimension: protocol::UsageAttributionDimension::BackendModel,
+        },
+    )?
+    else {
+        return Err("usage".into());
+    };
+    let k = report.kpi;
+    assert_eq!(
+        (
+            k.total_input_tokens.get(),
+            k.total_cache_read_tokens.get(),
+            k.total_output_tokens.get()
+        ),
+        (25000, 14000, 190)
+    );
+    d.stop()
+}
+
+#[test]
+fn inv_v411_sec2_01_05_06_07_08_approval_windows_and_parallel_effects() -> Test {
+    use std::os::unix::fs::MetadataExt;
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for variant in [
+        "EMPTY",
+        "EDIT",
+        "PARALLEL",
+        "FAIL",
+        "HOST_STREAM",
+        "CANCEL",
+        "STALE_PRE",
+    ] {
+        let (_tmp, home, repo) = direct_fixture()?;
+        let makefile = "test:\n\tmkdir -p reports && printf artifact > reports/artifact.log\n";
+        fs::write(repo.join("Makefile"), makefile)?;
+        let d = Daemon::start(&home)?;
+        let mut c = d.client()?;
+        let sid = direct_session(&mut c, &repo, Agent::Agy, "neon")?;
+        let initial = wait_snapshot_settled(&mut c, &sid)?;
+        let sc = initial.summary.workspace.scope_id().ok_or("scope")?.clone();
+        let mut sub = open_session_delta_stream(&d.sock, &sid)?;
+        let (before_pre, before_post, _) = hex_daemon::transport::shadow_checkpoint_counters();
+        let text = format!("V411_SHADOW {variant}");
+        let turn = send_msg(&mut c, &sid, &text, vec![])?[0].clone();
+        let pause = repo.join("pause.txt");
+        let mut seen = vec![];
+        let mut inode = 0;
+        let mut post = 0;
+        for i in 0..3 {
+            let (id, entry, _) = wait_approval(&mut c, &sid, &seen)?;
+            seen.push(id.clone());
+            if i == 0 {
+                command(
+                    &mut c,
+                    C::CreateWorkspaceEntry {
+                        session_id: sid.clone(),
+                        scope_id: sc.clone(),
+                        rel_path: "pause.txt".into(),
+                        kind: protocol::WorkspaceEntryKind::File,
+                    },
+                )?;
+                if variant != "EMPTY" {
+                    command(
+                        &mut c,
+                        C::WriteWorkspaceFile {
+                            session_id: sid.clone(),
+                            scope_id: sc.clone(),
+                            rel_path: "pause.txt".into(),
+                            content_utf8: "manual".into(),
+                            expected_sha256: Some(hex_core::sha256(b"").to_hex().into()),
+                        },
+                    )?;
+                }
+                inode = pause.metadata()?.ino();
+            }
+            if i == 0 && variant == "STALE_PRE" {
+                let db = Connection::open(home.join(".hexagon/v2/db/main.sqlite"))?;
+                assert_eq!(
+                    db.execute(
+                        "UPDATE wire_records SET body=json_set(body,'$.pre_checkpoint_ref','stale')
+                     WHERE kind='TurnShadowInterrupted' AND id=?",
+                        [turn.as_str()],
+                    )?,
+                    1
+                );
+                resolve_approval(
+                    &mut c,
+                    &sid,
+                    &id,
+                    &entry,
+                    ToolApprovalResolution::ApprovedOnce,
+                )?;
+                break;
+            }
+            if i == 1 {
+                if variant == "PARALLEL" {
+                    assert!(matches!(c.ping(cmd_frame(C::CreateWorkspaceEntry {
+                        session_id: sid.clone(), scope_id: sc.clone(), rel_path: "busy.txt".into(),
+                        kind: protocol::WorkspaceEntryKind::File,
+                    }))?, ServerFrame::Error { error, .. } if error.code == ErrorCode::Conflict));
+                } else {
+                    fs::write(repo.join("external.txt"), "outside")?;
+                }
+                if variant == "CANCEL" {
+                    post = hex_daemon::transport::shadow_checkpoint_counters().1;
+                    command(
+                        &mut c,
+                        C::CancelTurn {
+                            session_id: sid.clone(),
+                            turn_id: turn.clone(),
+                        },
+                    )?;
+                    break;
+                }
+            }
+            if i == 2 && variant == "HOST_STREAM" {
+                // Only the disposable daemon's final save_usage will fail to decode its reservation.
+                let db = Connection::open(home.join(".hexagon/v2/db/main.sqlite"))?;
+                assert_eq!(
+                    db.execute(
+                        "UPDATE live_grants SET origin='{}' WHERE turn=? AND phase='dispatched'",
+                        [turn.as_str()],
+                    )?,
+                    1
+                );
+            }
+            resolve_approval(
+                &mut c,
+                &sid,
+                &id,
+                &entry,
+                ToolApprovalResolution::ApprovedOnce,
+            )?;
+        }
+        let snap = wait_snapshot_settled(&mut c, &sid)?;
+        if variant == "EMPTY" {
+            let (pre, post, _) = hex_daemon::transport::shadow_checkpoint_counters();
+            assert_eq!((pre - before_pre, post - before_post), (1, 1));
+        }
+        if variant == "STALE_PRE" {
+            assert!(!repo.join("red.txt").exists());
+            assert_eq!(pause.metadata()?.ino(), inode);
+            assert_eq!(fs::read(&pause)?, b"manual");
+            d.stop()?;
+            continue;
+        }
+        let mut receipts = vec![];
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if variant == "CANCEL" {
+                receipts = collect_tool_events(&mut sub, Duration::from_millis(500));
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "missing terminal event for {variant}"
+            );
+            let Some(ServerFrame::StreamEvent {
+                payload: StreamPayload::SessionDelta { delta },
+                ..
+            }) = read_wire_frame(&mut sub)?
+            else {
+                continue;
+            };
+            match delta {
+                StreamDeltaEvent::ToolEvent { receipt, .. } => receipts.push(receipt),
+                StreamDeltaEvent::TurnCompleted { output_tokens, .. } => {
+                    assert!(!matches!(variant, "FAIL" | "HOST_STREAM"));
+                    assert_eq!(output_tokens.get(), 23);
+                    break;
+                }
+                StreamDeltaEvent::TurnFailed { error, .. } => {
+                    assert!(matches!(variant, "FAIL" | "HOST_STREAM"), "{error:?}");
+                    if variant == "HOST_STREAM" {
+                        assert!(
+                            error
+                                .details
+                                .as_deref()
+                                .is_some_and(|d| d.contains("[cause=acp_host_stream]"))
+                        );
+                        assert!(error.message.contains("reports/artifact.log"));
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
+        for row in &snap.entries {
+            if let TimelineEntryKind::AssistantMessage { tool_receipts, .. } = &row.kind {
+                receipts.extend(tool_receipts.iter().cloned());
+            }
+        }
+        for receipt in &receipts {
+            if receipt.call_id.starts_with("shadow-diff-") {
+                let card = serde_json::to_string(receipt)?;
+                assert!(!card.contains("pause.txt") && !card.contains("external.txt"));
+            }
+        }
+        for row in &snap.entries {
+            if let TimelineEntryKind::SystemNotice { message, .. } = &row.kind {
+                assert!(!message.contains("pause.txt") && !message.contains("external.txt"));
+            }
+        }
+        if variant == "CANCEL" {
+            assert!(
+                !receipts
+                    .iter()
+                    .any(|r| r.tool_name == "native_permission_denied")
+            );
+            assert_eq!(hex_daemon::transport::shadow_checkpoint_counters().1, post);
+            let shadow = hex_daemon::scm::ShadowCheckpointStore::open_existing(
+                &home.join(".hexagon/v2"),
+                &repo,
+            )?
+            .ok_or("missing sealed segment")?;
+            let diff = shadow.diff_turn(turn.as_str())?;
+            assert_eq!(
+                diff.iter()
+                    .map(|f| f.entry.relative_path.as_str())
+                    .collect::<Vec<_>>(),
+                ["red.txt"]
+            );
+            assert_eq!(shadow.revert_turn_checkpoint(turn.as_str())?, ["red.txt"]);
+        } else {
+            let R::TurnDiff { diff } = query(
+                &mut c,
+                Q::GetTurnDiff {
+                    session_id: sid.clone(),
+                    turn_id: Some(turn.clone()),
+                },
+            )?
+            else {
+                return Err("turn diff".into());
+            };
+            let paths: Vec<_> = diff
+                .files
+                .iter()
+                .map(|f| f.relative_path.as_str())
+                .collect();
+            assert_eq!(paths, ["blue.txt", "red.txt", "reports/artifact.log"]);
+            if matches!(variant, "FAIL" | "HOST_STREAM") {
+                assert!(snap.entries.iter().any(|e| matches!(&e.kind,
+                    TimelineEntryKind::SystemNotice { message, .. } if message.contains("reports/artifact.log")
+                    && (variant != "HOST_STREAM" || message.contains("[cause=acp_host_stream]")))));
+                assert!(
+                    receipts
+                        .iter()
+                        .any(|r| r.call_id.starts_with("shadow-diff-")
+                            && r.summary.contains("reports/artifact.log"))
+                );
+            } else {
+                assert!(snap.entries.iter().any(|e| matches!(&e.kind,
+                    TimelineEntryKind::AssistantMessage { text, .. } if text.contains("review finished"))));
+            }
+            command(
+                &mut c,
+                C::RevertTurnCheckpoint {
+                    session_id: sid,
+                    turn_id: turn,
+                },
+            )?;
+            assert!(!repo.join("red.txt").exists() && !repo.join("blue.txt").exists());
+            assert!(!repo.join("reports/artifact.log").exists());
+            assert_eq!(fs::read_to_string(repo.join("Makefile"))?, makefile);
+        }
+        assert_eq!(pause.metadata()?.ino(), inode);
+        assert_eq!(
+            fs::read_to_string(pause)?,
+            if variant == "EMPTY" { "" } else { "manual" }
+        );
+        if variant != "PARALLEL" {
+            assert_eq!(fs::read(repo.join("external.txt"))?, b"outside");
+        }
+        d.stop()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn inv_v411_sec5_01_to_05_expire_closes_one_approval_and_declines() -> Test {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for stale_resolve in [false, true] {
+        expired_approval(stale_resolve)?;
+    }
+    Ok(())
+}
+
+fn expired_approval(stale_resolve: bool) -> Test {
+    let (_tmp, home, repo) = direct_fixture()?;
+    let d = Daemon::start(&home)?;
+    let mut c = d.client()?;
+    let sid = direct_session(&mut c, &repo, Agent::Agy, "neon")?;
+    let mut sub = open_session_delta_stream(&d.sock, &sid)?;
+    let _ = send_msg(&mut c, &sid, "V411_SHADOW EXPIRE", vec![])?;
+    let (id, ticket, _) = wait_approval(&mut c, &sid, &[])?;
+    command(
+        &mut c,
+        C::UpdateLookAroundConfig {
+            bot_id: ticket.bot_id.ok_or("bot")?,
+            config: protocol::LookAroundConfig {
+                focus_prompt: "updated".into(),
+                ..Default::default()
+            },
+        },
+    )?;
+    let start = Instant::now();
+    if stale_resolve {
+        assert!(matches!(
+            c.ping(cmd_frame(C::ResolveToolApproval {
+                session_id: sid.clone(),
+                approval_id: id.clone(),
+                resolution: ToolApprovalResolution::Rejected,
+                note: None,
+                host_approval_receipt_id: None,
+            }))?,
+            ServerFrame::Error { .. }
+        ));
+    }
+    while !home.join("declined").exists() {
+        assert!(start.elapsed() < Duration::from_millis(500));
+        thread::sleep(Duration::from_millis(5));
+    }
+    for resolution in [
+        ToolApprovalResolution::ApprovedOnce,
+        ToolApprovalResolution::ApprovedSession,
+    ] {
+        assert!(matches!(
+            c.ping(cmd_frame(C::ResolveToolApproval {
+                session_id: sid.clone(),
+                approval_id: id.clone(),
+                resolution,
+                note: None,
+                host_approval_receipt_id: None,
+            }))?,
+            ServerFrame::Error { .. }
+        ));
+    }
+    wait_snapshot_settled(&mut c, &sid)?;
+    let events = collect_tool_events(&mut sub, Duration::from_secs(1));
+    let related: Vec<_> = events
+        .iter()
+        .filter(|r| {
+            matches!(&r.payload,
+        Some(protocol::ToolReceiptPayload::Approval { approval_id, .. }) if approval_id == &id)
+        })
+        .collect();
+    assert_eq!(related.len(), 2);
+    assert_eq!(related[0].status, ToolExecutionStatus::Running);
+    assert_eq!(related[0].call_id, related[1].call_id);
+    assert_eq!(related[1].status, ToolExecutionStatus::Failed);
+    assert!(matches!(
+        &related[1].payload,
+        Some(protocol::ToolReceiptPayload::Approval {
+            resolution: Some(ToolApprovalResolution::Rejected),
+            ..
+        })
+    ));
+    assert!(
+        !events
+            .iter()
+            .any(|r| r.tool_name == "native_permission_denied")
+    );
+    assert!(!repo.join("red.txt").exists());
     d.stop()
 }

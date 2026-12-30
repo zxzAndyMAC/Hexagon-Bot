@@ -3329,6 +3329,7 @@ fn w3_group6_projects_connectors_bot_overrides_look_around_and_needs_you_roundtr
         display_name: "GitHub".to_owned(),
         status: ConnectorStatus::Connected,
         account_display: Some("@andyzheng".to_owned()),
+        avatar_hash: None,
         scopes: vec!["repo:read".to_owned(), "pull_requests:read".to_owned()],
         brand_key: "github".to_owned(),
         rev: SafeU64::from_u32(1),
@@ -3337,12 +3338,25 @@ fn w3_group6_projects_connectors_bot_overrides_look_around_and_needs_you_roundtr
         request_id: RequestId::new("q-conn"),
         query: QueryRequest::ListConnectors,
     })?;
-    let _ = roundtrip(&ServerFrame::QueryResult {
+    // INV-GH-AVATAR-01/06: no new bytes for legacy views, only a local digest otherwise.
+    assert_eq!(PROTOCOL_VERSION, 1);
+    let legacy = roundtrip(&connector)?;
+    assert!(!legacy.contains("avatar_hash"));
+    let mut enriched: ConnectorView = from_str(&legacy)?;
+    assert_eq!(enriched.avatar_hash, None);
+    let hash = "a1".repeat(32);
+    enriched.avatar_hash = Some(Sha256Hex::new(hash.clone()));
+    let encoded = roundtrip(&enriched)?;
+    assert_eq!(encoded.len() - legacy.len(), 81);
+    assert!(encoded.contains(&hash));
+    let list = roundtrip(&ServerFrame::QueryResult {
         request_id: RequestId::new("q-conn"),
         result: QueryResponse::ConnectorList {
-            connectors: vec![connector.clone()],
+            connectors: vec![enriched; 9],
         },
     })?;
+    assert!(list.len() < 65_536 - 1024);
+    assert!(!list.contains("https:") && !list.contains("base64"));
     let _ = roundtrip(&ClientFrame::Command {
         request_id: RequestId::new("c-conn-auth"),
         command: CommandRequest::PrepareConnectorAuth {
@@ -4490,10 +4504,17 @@ fn w32a_legacy_json_backward_compatibility() -> TestResult {
         "tool_receipts":[]
     }"#;
     let entry_kind: TimelineEntryKind = from_str(legacy_assistant_json)?;
+    assert!(!roundtrip(&entry_kind)?.contains("full_text_"));
     match entry_kind {
         TimelineEntryKind::AssistantMessage {
-            routing_rationale, ..
-        } => assert_eq!(routing_rationale, None),
+            routing_rationale,
+            full_text_bytes,
+            full_text_sha256,
+            ..
+        } => assert_eq!(
+            (routing_rationale, full_text_bytes, full_text_sha256),
+            (None, None, None)
+        ),
         other => return Err(format!("unexpected timeline kind: {other:?}").into()),
     }
 
@@ -4672,6 +4693,8 @@ fn w32a_all_8_groups_roundtrip_and_contracts() -> TestResult {
         })?;
     }
     let _ = roundtrip(&TimelineEntryKind::AssistantMessage {
+        full_text_bytes: None,
+        full_text_sha256: None,
         bot_id: bot_id.clone(),
         turn_id: turn_id.clone(),
         attempt_epoch: SafeU64::from_u32(1),

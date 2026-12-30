@@ -162,6 +162,7 @@ pub(crate) fn reply_budget(frame: &ClientFrame) -> Duration {
                 | CommandRequest::ApplyDoctorFix { .. }
                 | CommandRequest::CaptureBrowserFrame { .. }
                 | CommandRequest::UploadAvatar { .. }
+                | CommandRequest::CompleteConnectorAuth { .. }
                 | CommandRequest::TestSpeechRoute { .. }
                 | CommandRequest::ResolveToolApproval { .. }
                 | CommandRequest::SwitchGitBranch { .. }

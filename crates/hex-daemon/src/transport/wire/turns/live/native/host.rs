@@ -575,6 +575,7 @@ impl NativeHost for NativeRun {
                 NativeBridgeEvent::RateLimits(payload, at.get())
             }
             RateLimits { .. } => return,
+            Reasoning => NativeBridgeEvent::MeterPhase(Phase::Reasoning),
             Generation => NativeBridgeEvent::MeterPhase(Phase::Generation),
             StreamFinished => NativeBridgeEvent::MeterPhase(Phase::Stop),
             Tool { key, started } => {

@@ -255,7 +255,7 @@ pub(super) fn read_room_epoch_l2(
         params![s.session_id.as_str(), after as i64, end as i64],
         |r| r.get::<_, String>(0),
     )? {
-        let entry: TimelineEntry = decode(row?)?;
+        let entry = sessions::history_entry(db, &s.session_id, row?)?;
         let (speaker, prefix_text, text) = match entry.kind {
             TimelineEntryKind::WorkspaceChanged { .. } => break,
             TimelineEntryKind::UserMessage { text, .. } => {
@@ -307,7 +307,7 @@ pub(super) fn read_visible_l2(
         |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
     )? {
         let (body, delivery) = item?;
-        let entry: TimelineEntry = decode(body)?;
+        let entry = sessions::history_entry(db, &s.session_id, body)?;
         if matches!(entry.kind, TimelineEntryKind::WorkspaceChanged { .. }) {
             break;
         }

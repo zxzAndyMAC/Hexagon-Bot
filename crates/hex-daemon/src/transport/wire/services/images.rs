@@ -201,6 +201,7 @@ impl ImageGenTransport for Transport<'_> {
 }
 
 fn generate(k: &Kernel, s: &Session, request: ImageCommand, target: AvatarTarget) -> Result<A> {
+    let _publication = avatars::publication(k)?;
     let wanted = target.clone();
     let providers = k.providers.clone();
     let start = k.store.db.write(move |db| {

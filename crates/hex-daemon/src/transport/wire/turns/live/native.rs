@@ -186,7 +186,7 @@ struct NativeRun {
     pending: Mutex<Option<Approved>>,
     write_paths: Mutex<WritePaths>,
     post_hooks: Mutex<std::collections::HashMap<String, Option<EffectCalls>>>,
-    in_flight_receipts: Mutex<VecDeque<(Option<String>, ToolReceiptSummary)>>,
+    in_flight_receipts: DirectEffects,
     steer: steer::SteerMailbox,
     wake: Mutex<Option<std::task::Waker>>,
     event_tx: Sender<NativeBridgeEvent>,
@@ -750,7 +750,16 @@ impl Host {
             pending: Mutex::new(None),
             write_paths: Mutex::default(),
             post_hooks: Mutex::default(),
-            in_flight_receipts: Mutex::new(VecDeque::new()),
+            in_flight_receipts: self
+                .shadow_boundary
+                .as_ref()
+                .map(|b| {
+                    b.lock()
+                        .map(|b| b.in_flight.clone())
+                        .map_err(|_| Error::Stopped)
+                })
+                .transpose()?
+                .unwrap_or_default(),
             steer: self.control.steer(),
             wake: Mutex::new(None),
             event_tx,
@@ -851,8 +860,9 @@ impl Host {
             }
             Ok(())
         };
+        let mut host_stream = false;
         let result = bridge.serve(install, prompt_text, images.as_deref(), || {
-            drain(self, runtime, &mut seq, &bridge.channel)
+            drain(self, runtime, &mut seq, &bridge.channel).inspect_err(|_| host_stream = acp_mode)
         });
         self.native_spawn_attempted = bridge.registered.load(Ordering::Acquire);
         let mcp_seen = launcher.as_ref().map(|g| g.tool_observed());
@@ -907,6 +917,12 @@ impl Host {
                 Ok(reply)
             })
         };
+        // A peer may exit between ticks. Final events use the same registered failure path.
+        let result = result.and_then(|reply| {
+            drain(self, runtime, &mut seq, &bridge.channel)
+                .inspect_err(|_| host_stream = acp_mode)?;
+            Ok(reply)
+        });
         let revoked_without_effect =
             !bridge.channel.current() && !bridge.effect_dispatched.load(Ordering::Acquire);
         if result.is_err() {
@@ -949,11 +965,15 @@ impl Host {
             return Err(Error::OutcomeUnknown);
         }
         // A successful truncation is not the cause of a subsequent host failure.
-        let cause = bridge
-            .driver_error
-            .get()
-            .and_then(|_| bridge.acp_diagnostic.get())
-            .copied();
+        let cause = if host_stream {
+            Some(agent::live::AcpDiagnostic::HostStream)
+        } else {
+            bridge
+                .driver_error
+                .get()
+                .and_then(|_| bridge.acp_diagnostic.get())
+                .copied()
+        };
         // An empty message keeps the standard wording. Leave cancellation to restart recovery.
         if result.is_err()
             && !self.token.is_cancelled()
@@ -1041,7 +1061,6 @@ impl Host {
                 require(!parent.is_cancelled())?;
                 checkpoint.settle(db, id.as_deref())
             })?;
-            drain(self, runtime, &mut seq, &bridge.channel)?;
             if self.output != reply.text {
                 let Some(suffix) = reply.text.strip_prefix(&self.output) else {
                     return Err(Error::Stale);
@@ -1086,8 +1105,12 @@ impl Host {
         let Some(boundary) = &self.shadow_boundary else {
             return false;
         };
+        let Ok(boundary) = boundary.lock() else {
+            return false;
+        };
         let id = self.lane.active.turn_id.as_str();
-        if !boundary.pre.skipped_paths.is_empty()
+        if boundary.paused_for_human.is_some()
+            || !boundary.pre.skipped_paths.is_empty()
             || !boundary.capture_post(id).is_ok_and(|post| {
                 !post.changed
                     && post.skipped_paths.is_empty()
@@ -1113,6 +1136,8 @@ impl Host {
             return false;
         }
         self.shadow.set_host_managed(false);
+        drop(boundary);
+        self.services.approvals.shadow = None;
         self.shadow_boundary = None;
         true
     }
@@ -1310,11 +1335,18 @@ fn load_group_room_history(
     let mut entries = Vec::new();
     let mut skipped_triggering_user = false;
     for (_, raw) in rows {
-        let entry: TimelineEntry = decode(raw)?;
+        let entry = sessions::history_entry(db, session_id, raw)?;
         if matches!(entry.kind, TimelineEntryKind::WorkspaceChanged { .. }) {
             break;
         }
         match entry.kind {
+            TimelineEntryKind::SystemNotice {
+                code: None,
+                message,
+                ..
+            } if context::speculative::wizard_notice_id(&message).is_some() => {
+                skipped_triggering_user = true;
+            }
             TimelineEntryKind::UserMessage { text, .. } => {
                 if !skipped_triggering_user {
                     skipped_triggering_user = true;
@@ -1349,7 +1381,7 @@ fn load_group_room_history(
 
 fn wait_live_approval(
     rx: &std::sync::mpsc::Receiver<ToolApprovalResolution>,
-    live: impl Fn() -> bool,
+    mut live: impl FnMut() -> bool,
 ) -> bool {
     while live() {
         match rx.recv_timeout(Duration::from_millis(25)) {
@@ -1459,9 +1491,19 @@ impl NativeRun {
             },
         )?;
         let meter = MeterWaitGuard::begin(&self.event_tx, Wait::Permission);
-        let approved = wait_live_approval(&rx, live);
+        let mut last_check = Instant::now();
+        let mut recheck = Ok(());
+        let approved = wait_live_approval(&rx, || {
+            recheck = self.approvals.recheck(&id, &mut last_check);
+            live() && recheck.is_ok()
+        });
         drop(meter);
         drop(wait);
+        if !live() || recheck.is_err() {
+            self.guard.trigger();
+            self.approvals.retire(&id)?;
+            return Err(Error::Stale);
+        }
         self.approvals.remove(&id)?;
         require(approved && live())?;
         self.current()?;

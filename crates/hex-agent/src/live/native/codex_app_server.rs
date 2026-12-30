@@ -213,7 +213,7 @@ impl<H: NativeHost> Run<'_, H> {
         let mut active_msg_id: Option<String> = None;
         let mut msg_boundary = false;
         let mut listen = true;
-        let mut retry = binding::CodexRetry::default();
+        let (mut retry, mut usage) = (binding::CodexRetry::default(), Default::default());
         loop {
             let v = tokio::select! {
                 biased;
@@ -251,7 +251,7 @@ impl<H: NativeHost> Run<'_, H> {
                 self.steering.push((name, SteerDisposition::Injected));
                 continue;
             };
-            self.observe_codex_telemetry(&v, active);
+            self.observe_codex_telemetry(&v, active, &mut usage);
             retry.observe(&v, method, &self.id, active);
             self.tool_observed |= Self::codex_tool_event(method, p);
             if let Some(id) = v.get("id") {

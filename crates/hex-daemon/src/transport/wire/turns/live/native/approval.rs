@@ -592,6 +592,8 @@ impl NativeRun {
                 } else {
                     let wait = self.channel.pause_for_human()?;
                     let (id, rx) = self.approvals.register_with_bucket(&self.rt, req, bucket)?;
+                    let mut last_check = Instant::now();
+                    let key = id.clone();
                     let res = std::future::poll_fn(move |cx| {
                         use std::task::Poll;
                         if Instant::now() >= expires
@@ -600,9 +602,14 @@ impl NativeRun {
                         {
                             return Poll::Ready(None);
                         }
+                        if self.approvals.recheck(&key, &mut last_check).is_err() {
+                            return Poll::Ready(None);
+                        }
                         match rx.try_recv() {
                             Ok(v) => Poll::Ready(Some(v)),
-                            Err(mpsc::TryRecvError::Disconnected) => Poll::Ready(None),
+                            Err(mpsc::TryRecvError::Disconnected) => {
+                                Poll::Ready(Some(Res::Rejected))
+                            }
                             Err(mpsc::TryRecvError::Empty) => {
                                 let Ok(mut w) = self.wake.lock() else {
                                     return Poll::Ready(None);
@@ -614,20 +621,23 @@ impl NativeRun {
                     })
                     .await;
                     drop(wait);
+                    if self.parent.is_cancelled() {
+                        self.approvals.retire(&id)?;
+                        return Err(Error::Stale);
+                    }
+                    let Some(resolution) = res else {
+                        self.guard.trigger();
+                        self.approvals.retire(&id)?;
+                        return Err(Error::Stale);
+                    };
                     self.approvals.remove(&id)?;
                     expires = self
                         .binding
                         .expires
                         .min(Instant::now() + Duration::from_secs(300));
-                    let Some(resolution @ (Res::ApprovedOnce | Res::ApprovedSession)) = res else {
-                        return Ok(Err(if res == Some(Res::Rejected) {
-                            UserDeclined
-                        } else {
-                            PolicyDenied {
-                                reason: "Approval expired",
-                            }
-                        }));
-                    };
+                    if !matches!(resolution, Res::ApprovedOnce | Res::ApprovedSession) {
+                        return Ok(Err(UserDeclined));
+                    }
                     approval_payload = Some(ToolReceiptPayload::Approval {
                         approval_id: id,
                         tool_name: tool_name.to_owned(),
@@ -719,6 +729,17 @@ impl NativeRun {
                 bound_path(p, root, &self.binding.linked_roots, false, true, false)?;
             }
         } else {
+            // Serialize admission through receipt enqueue with human-window publication.
+            let boundary = self.approvals.boundary()?;
+            let segment = boundary
+                .as_ref()
+                .map(|b| b.lock().map_err(|_| Error::Stopped))
+                .transpose()?;
+            require(
+                segment
+                    .as_ref()
+                    .is_none_or(|b| b.paused_for_human.is_none()),
+            )?;
             // Only a matching, unsealed commit template may enter the in-flight queue.
             let (key, receipt) = app.settled_receipt.as_ref().ok_or(Error::Denied)?;
             require(

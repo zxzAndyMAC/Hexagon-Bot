@@ -724,7 +724,8 @@ fn with_native_host(home: PathBuf, run_test: impl FnOnce(&mut Client) -> Test) -
 }
 
 // Real app-server callbacks with a private HOME. Commands are data and are never executed.
-const CODEX: &str = r#"import json,sys,os,pathlib,subprocess,random
+const CODEX: &str = r#"import json,sys,os,pathlib,subprocess,random,traceback
+sys.excepthook=lambda *exc: sys.stderr.write(''.join(traceback.format_exception(*exc)))
 home=pathlib.Path.home()
 root=pathlib.Path.cwd()
 rw=root.parent/'timbre-atlas'
@@ -860,6 +861,7 @@ for line in sys.stdin:
         send(id=v['id'],result=dict(userAgent='codex-cli 0.180.0'))
     elif v['method'] in ('thread/start','thread/resume'):
         ade=p['config']['mcp_servers']['ade']['command']
+        resumed=v['method']=='thread/resume'
         if direct: assert v['method']=='thread/start'
         if direct=='plan':
             policy=dict(type='readOnly',networkAccess=False)
@@ -878,6 +880,13 @@ for line in sys.stdin:
     elif v['method']=='turn/start':
         assert p['sandboxPolicy']==policy
         send(id=v['id'],result=dict(turn=dict(id='active')))
+        if not direct:
+            send(method='item/agentMessage/delta',params=dict(ctx,delta='先核对关联仓。'))
+            for n,c,o,r in [(12000,2000,150,80),(13000,12000,40,10)]:
+                last=dict(inputTokens=n,cachedInputTokens=c,outputTokens=o,reasoningOutputTokens=r)
+                total=last.copy() if n==12000 else dict(inputTokens=25000,cachedInputTokens=14000,outputTokens=190,reasoningOutputTokens=90)
+                if resumed: total['inputTokens']+=25000
+                send(method='thread/tokenUsage/updated',params=dict(ctx,tokenUsage=dict(last=last,total=total)))
         def group_call(name,args):
             req=dict(jsonrpc='2.0',id=1,method='tools/call',params=dict(name=name,arguments=args))
             reply=json.loads(subprocess.check_output([ade],input=json.dumps(req)+'\n',text=True,timeout=20))
@@ -904,8 +913,15 @@ for line in sys.stdin:
             assert any(t['owner_bot_id']==(home/'owner').read_text() and t['status']=='in_progress' for t in tasks)
             matrix()
             (home/'verified').touch()
-        else:
+        elif not (home/'joined').exists():
+            tasks=group_call('group_list_tasks',{})
+            [task]=[t for t in tasks if t['owner_bot_id']==(home/'owner').read_text()]
+            result=group_call('group_update_task',dict(task_id=task['task_id'],rev=task['rev'],status='done'))
+            assert result['status']=='done',result
             (home/'joined').touch()
+        else:
+            assert resumed, 'contiguous follow-up must resume'
+            (home/'continued').touch()
         send(method='item/agentMessage/delta',params=dict(ctx,delta='reviewed'))
         send(method='turn/completed',params=dict(threadId='bound',turn=dict(id='active',status='completed')))
 "#;
@@ -1063,7 +1079,8 @@ exec /usr/bin/python3 -IBu "$HOME/peer.py" 2>>"$HOME/errors"
             return Err("chain".into());
         };
         let mut bots = vec![];
-        for name in ["Lead", "Review"] {
+        let names = ["Lead", "Review", "Build", "Audit", "Verify"];
+        for name in names.into_iter().take(if direct { 2 } else { 5 }) {
             let A::BotSaved { bot } = command(
                 c,
                 C::UpsertBot {
@@ -1283,9 +1300,35 @@ exec /usr/bin/python3 -IBu "$HOME/peer.py" 2>>"$HOME/errors"
         }
         wait_idle(c, &sid)?;
         assert!(approved && home.join("verified").exists());
+        let R::SessionLoaded { snapshot } = query(
+            c,
+            Q::LoadSession {
+                session_id: sid.clone(),
+                since_seq: None,
+                limit: None,
+            },
+        )?
+        else {
+            return Err("missing team timeline".into());
+        };
+        assert!(snapshot.entries.iter().any(|e| matches!(&e.kind,
+            TimelineEntryKind::AssistantMessage { text, .. } if text.contains("先核对关联仓"))));
+        assert!(snapshot.entries.iter().any(|e| matches!(&e.kind,
+            TimelineEntryKind::AssistantMessage { tool_receipts, .. }
+                if tool_receipts.iter().any(|r| r.tool_name == "native_permission_denied"
+                    && r.status == ToolExecutionStatus::Failed))));
         let db = Connection::open(home.join(".hexagon/v2/db/main.sqlite"))?;
         let count: i64 = db.query_row("SELECT count(*) FROM daemon_outbox WHERE dedupe_key GLOB 'coord-dispatch:*' AND state='completed'", [], |r| r.get(0))?;
         assert_eq!(count, 1);
+        // Intervening specialist entries can invalidate the lead watermark.
+        // The next contiguous message must actually use thread/resume.
+        send_msg(c, &sid, "Confirm closure")?;
+        wait_idle(c, &sid)?;
+        assert!(
+            home.join("continued").exists(),
+            "{:?}",
+            fs::read_to_string(home.join("errors"))
+        );
         Ok(())
     })
 }
@@ -1531,7 +1574,7 @@ fn v48_reopens_v47_schema_and_rejects_downgrade() -> Test {
     let upgraded = upgrade::open(&run, &System)?;
     assert_eq!(
         upgrade::status(&upgraded)?.current_version,
-        option_env!("HEX_APP_VERSION").unwrap_or("4.11.0")
+        option_env!("HEX_APP_VERSION").unwrap_or("4.12.0")
     );
     drop(upgraded);
     assert!(before == schema()?);

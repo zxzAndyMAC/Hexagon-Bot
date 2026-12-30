@@ -1,5 +1,7 @@
 use super::*;
-use crate::assets::MediaKind;
+use crate::assets::{AssetStore, MediaKind};
+use crate::store::actor::Actor;
+use std::{cell::RefCell, collections::HashMap, sync::Arc};
 
 // A hash locates one candidate, never authority. Legacy and duplicate references
 // still work if the candidate disappears.
@@ -35,12 +37,75 @@ pub(in crate::transport::wire) fn index_previews(
     Ok(())
 }
 
+fn avatar_referenced(db: &Connection, hash: &Sha256Hex) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM wire_records WHERE kind IN ('Bot','Group')
+                AND json_extract(body,'$.avatar.hash')=?1
+            UNION ALL SELECT 1 FROM wire_records WHERE kind='Connector'
+                AND json_extract(body,'$.view.kind')='github'
+                AND json_extract(body,'$.view.status')='connected'
+                AND json_extract(body,'$.view.avatar_hash')=?1)",
+        [hash.as_str()],
+        |r| r.get(0),
+    )?)
+}
+
+// The single writer serializes pin changes, committed reference checks and unlink.
+// No borrow or SQL transaction spans file publication or a wait for the writer.
+thread_local! {
+    static PUBLISHING: RefCell<HashMap<Sha256Hex, usize>> = RefCell::new(HashMap::new());
+}
+
+fn track(writer: Actor, assets: Arc<AssetStore>) -> Result<impl Drop> {
+    AssetStore::track_avatar(move |store, hash| {
+        require(std::ptr::eq(store, assets.as_ref()))?;
+        let key = hash.clone();
+        writer.call(move |_| {
+            PUBLISHING.with_borrow_mut(|pins| *pins.entry(key).or_default() += 1);
+            Ok(())
+        })?;
+        Ok(Box::new(move || {
+            // Runs on the command worker, after commit or rollback, including early errors.
+            let _ = writer.call(move |db| {
+                PUBLISHING.with_borrow_mut(|pins| {
+                    let count = pins.get_mut(&hash).ok_or(Error::Stale)?;
+                    *count -= 1;
+                    if *count == 0 {
+                        pins.remove(&hash);
+                    }
+                    Ok::<_, Error>(())
+                })?;
+                reclaim(db, &assets, &hash)
+            });
+        }))
+    })
+}
+
+pub(in crate::transport::wire) fn publication(k: &Kernel) -> Result<impl Drop> {
+    track(k.store.db.clone(), k.assets.clone())
+}
+
+fn reclaim(db: &Connection, assets: &AssetStore, hash: &Sha256Hex) -> Result<bool> {
+    if PUBLISHING.with_borrow(|pins| pins.contains_key(hash)) || avatar_referenced(db, hash)? {
+        return Ok(false);
+    }
+    assets.unlink_avatar(hash)
+}
+
+pub(in crate::transport::wire) fn reclaim_avatar(k: &Kernel, hash: Sha256Hex) -> Result<bool> {
+    let assets = k.assets.clone();
+    k.store.db.call(move |db| reclaim(db, &assets, &hash))
+}
+
 fn referenced(db: &Connection, kind: MediaKind, hash: &Sha256Hex) -> Result<()> {
     let sql = match kind {
         MediaKind::Avatar => {
-            "SELECT EXISTS(
-            SELECT 1 FROM wire_records WHERE kind IN ('Bot','Group')
-            AND json_extract(body,'$.avatar.hash')=?)"
+            return if avatar_referenced(db, hash)? {
+                Ok(())
+            } else {
+                Err(Error::Denied)
+            };
         }
         MediaKind::AttachmentPreview => {
             "WITH refs AS NOT MATERIALIZED (
@@ -178,6 +243,7 @@ pub(in crate::transport::wire) fn upload(
 ) -> Result<A> {
     let requested = target.clone();
     let before = k.store.db.call(move |db| subject(db, &requested))?;
+    let _publication = publication(k)?;
     let avatar = k
         .assets
         .upload_avatar(k.media_owner(s)?, &token, crop, now()?)?;
@@ -187,4 +253,106 @@ pub(in crate::transport::wire) fn upload(
     })?;
     k.changes.notify();
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn final_publisher_rechecks_only_its_hash_before_returning() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let actor = Actor::open(&root.join("test.sqlite"), *b"TEST", None, "")?;
+        actor.write(catalog::init)?;
+        let assets = Arc::new(AssetStore::open(&root)?);
+        let publish = |bytes: &[u8]| assets.publish_fixture_avatar(bytes);
+        let bytes = b"GIF89ashared";
+        let hash = publish(bytes)?;
+        let path = root.join("avatars").join(hash.as_str());
+        let collect = || {
+            let (store, digest) = (assets.clone(), hash.clone());
+            actor.call(move |db| reclaim(db, &store, &digest))
+        };
+        let guard = track(actor.clone(), assets.clone())?;
+        let other = publish(b"GIF89aother")?;
+        assert!(collect()?);
+        assert!(!path.exists());
+        drop(guard);
+        assert!(!root.join("avatars").join(other.as_str()).exists());
+
+        let guard = track(actor.clone(), assets.clone())?;
+        assert_eq!(publish(bytes)?, hash);
+        assert!(!collect()?);
+        let digest = hash.clone();
+        actor.write(move |db| {
+            for kind in ["Bot", "Group"] {
+                db.execute(
+                    "INSERT INTO wire_records VALUES(?1,'owner',json_object('avatar',json_object('hash',?2)))",
+                    [kind, digest.as_str()],
+                )?;
+            }
+            Ok(())
+        })?;
+        drop(guard);
+        for kind in ["Bot", "Group"] {
+            assert!(!collect()?);
+            assert!(path.exists());
+            actor.write(move |db| {
+                db.execute("DELETE FROM wire_records WHERE kind=?1", [kind])?;
+                Ok(())
+            })?;
+        }
+
+        // Both publications lose their CAS. The last worker must finish unlinking
+        // before it returns, without a subsequent actor job to flush a best-effort post.
+        let guard = track(actor.clone(), assets.clone())?;
+        assert_eq!(publish(bytes)?, hash);
+        let late = std::thread::scope(|scope| {
+            scope
+                .spawn(|| -> Result<()> {
+                    let _late = track(actor.clone(), assets.clone())?;
+                    assert_eq!(publish(bytes)?, hash);
+                    assert!(!collect()?);
+                    let digest = hash.clone();
+                    actor.write(move |db| {
+                        db.execute(
+                            "INSERT INTO wire_records VALUES('Bot','stale',json_object('avatar',json_object('hash',?1)))",
+                            [digest.as_str()],
+                        )?;
+                        Err(Error::Stale)
+                    })
+                })
+                .join()
+                .map_err(|_| Error::Stopped)
+        })?;
+        assert!(matches!(late, Err(Error::Stale)));
+        assert!(path.exists());
+        let digest = hash.clone();
+        assert!(matches!(
+            actor.call(move |db| referenced(db, MediaKind::Avatar, &digest)),
+            Err(Error::Denied)
+        ));
+        // Saturate the real actor queue with no transaction held. Prove a best-effort
+        // post would be dropped, then release the writer to drain the backlog.
+        use std::sync::mpsc;
+        let (started, ready) = mpsc::channel();
+        let (resume, paused) = mpsc::channel::<()>();
+        actor.try_post(move |_| {
+            let _ = started.send(());
+            let _ = paused.recv();
+        });
+        ready.recv().map_err(|_| Error::Stopped)?;
+        for _ in 0..128 {
+            actor.try_post(|_| {});
+        }
+        let (probe, dropped) = mpsc::channel::<()>();
+        actor.try_post(move |_| drop(probe));
+        assert_eq!(dropped.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        drop(resume);
+        drop(guard);
+        assert!(!path.exists());
+        assert!(assets.unlink_avatar(&"../test.sqlite".into()).is_err());
+        Ok(())
+    }
 }

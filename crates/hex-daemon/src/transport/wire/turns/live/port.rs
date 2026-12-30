@@ -923,12 +923,14 @@ impl Host {
             || wait.host.rt.changes.notify(),
         );
         drop(wait);
-        if resume_writer
-            && !self.token.is_cancelled()
-            && let Err(error) = self.resume_question_writer()
-        {
-            self.token.cancel();
-            return Err(error);
+        if resume_writer {
+            if self.token.is_cancelled() {
+                return Err(Error::Stale);
+            }
+            let answer = reply.inspect_err(|_| self.token.cancel())?;
+            self.resume_question_writer()
+                .inspect_err(|_| self.token.cancel())?;
+            return Ok(answer);
         }
         reply
     }
@@ -1430,7 +1432,7 @@ impl agent::RuntimeHost for Host {
                 Error::Invalid
                     if matches!(
                         event.map(|e| &e.payload),
-                        Some(agent::Payload::Intent { .. })
+                        Some(agent::Payload::Intent { .. } | agent::Payload::Usage { .. })
                     ) =>
                 {
                     agent::AgentError::InvalidFrame
@@ -1453,6 +1455,67 @@ mod d78_port_tests {
         fs::{OpenOptions, Permissions},
         os::unix::fs::{OpenOptionsExt, PermissionsExt},
     };
+
+    // The first answer closes a shared window. A later sibling must not absorb resumed writes.
+    fn overlapping_human_waits(rt: &Runtime, lane: &Lane) -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let root = workspace.path().canonicalize()?;
+        let store = tempfile::tempdir()?;
+        let turn = &lane.active.turn_id;
+        let mut boundary = TurnShadowBoundary::begin(BeginShadowSpec {
+            lane,
+            v2_root: store.path(),
+            canonical: &root,
+            store_db: &rt.store,
+            session_id: &lane.active.session_id,
+            turn_id: turn,
+            workspace_scope_id: None,
+            opaque_exec_occurred: true,
+            cancel: &TurnCancel::default(),
+        })?;
+        std::fs::write(root.join("red"), "agent")?;
+        let first = ToolApprovalId::new(fresh());
+        let second = ToolApprovalId::new(fresh());
+        assert!(boundary.pause_for_human()?);
+        boundary.waiters.insert(first.clone());
+        std::fs::write(root.join("manual"), "human")?;
+        assert!(boundary.pause_for_human()?);
+        boundary.waiters.insert(second.clone());
+        let id = turn.to_string();
+        let sid = lane.active.session_id.clone();
+        let aid = second.clone();
+        rt.store.db.write(move |db| {
+            db.execute(
+                "UPDATE wire_records SET body=json_set(body,'$.reason','paused_for_human')
+                 WHERE kind=? AND id=?",
+                rusqlite::params![KIND_TURN_SHADOW_INTERRUPTED, id],
+            )?;
+            db.execute(
+                "INSERT INTO tool_approvals(id,session,scope,body,resolution)
+                 VALUES(?,?,NULL,json_object('turn',json_object('turn_id',?)),?)",
+                rusqlite::params![
+                    aid.as_str(),
+                    sid.as_str(),
+                    id,
+                    json(&ToolApprovalResolution::Rejected)?
+                ],
+            )?;
+            Ok(())
+        })?;
+        boundary.resume_after_human(second)?;
+        std::fs::write(root.join("blue"), "agent")?;
+        assert!(!boundary.pause_for_human()?);
+        boundary.resume_after_human(first)?;
+        boundary.capture_post(turn.as_str())?;
+        let diff = boundary.store.diff_turn(turn.as_str())?;
+        assert_eq!(
+            diff.iter()
+                .map(|f| f.entry.relative_path.as_str())
+                .collect::<Vec<_>>(),
+            ["blue", "red"]
+        );
+        Ok(())
+    }
 
     fn make_test_route(
         id: Uuid,
@@ -1822,6 +1885,99 @@ mod d78_port_tests {
         assert!(host1.bind_dispatch(&fence1).is_ok());
         assert!(host1.take(&run1, &fence1).is_ok());
 
+        // INV-V411-SEC1-06: the same malformed sample is optional only for native turns.
+        let counts = core::TokenCounts {
+            input: Some(1),
+            cache_read: Some(2),
+            cache_read_included_in_input: true,
+            output: Some(3),
+            ..Default::default()
+        };
+        let event = agent::Event {
+            fence: fence1.clone(),
+            seq: 1,
+            origin: agent::Origin::Live,
+            payload: agent::Payload::Usage {
+                counts,
+                basis: core::CounterBasis::Cumulative,
+                source: core::MeasurementSource::Exact,
+            },
+        };
+        let effects = [Effect::RecordUsage {
+            late_fenced: false,
+            delta: Box::new(core::UsageDelta {
+                record_id: core::UsageRecordId::from_uuid(uid()),
+                session_id: core_sid,
+                turn_id: core_tid,
+                bot_id: core_bid,
+                backend_id: core_back,
+                attempt_id: fence1.attempt,
+                attempt_epoch: fence1.token.epoch,
+                request_id: fence1.request,
+                sample_id: Some(core::SampleId::new("1")),
+                host_id: core::ExecutionHostId::local_host(),
+                model_id: "gpt-5.4".into(),
+                accounting_domain: "fixture".into(),
+                workspace_scope_id: None,
+                attributed_account: None,
+                origin: agent::Origin::Live,
+                scope: core::CounterScope::Request,
+                basis: core::CounterBasis::Cumulative,
+                measurement_source: core::MeasurementSource::Exact,
+                billing_mode: core::BillingMode::UnknownPricing,
+                counts,
+                observed_at: core::TimestampMs::new(1),
+                incomplete: true,
+            }),
+        }];
+        assert_eq!(
+            agent::RuntimeHost::commit(&mut host1, &lane.state, &effects, Some(&event)),
+            Ok(())
+        );
+        assert!(!host1.has_exact_usage);
+        let native = host1.cwd.take();
+        assert_eq!(
+            agent::RuntimeHost::commit(&mut host1, &lane.state, &effects, Some(&event)),
+            Err(agent::AgentError::InvalidFrame)
+        );
+        host1.cwd = native;
+        // A bad clock or a retrospective cache reclassification must not consume the next sample.
+        let [Effect::RecordUsage { delta, .. }] = &effects else {
+            return Err(Error::Invalid);
+        };
+        for (seq, at, input, cached, expected) in [
+            (2, 20, 10, 2, 10),
+            (3, 19, 14, 3, 10),
+            (4, 21, 14, 9, 10),
+            (5, 22, 15, 4, 15),
+        ] {
+            let mut next = delta.clone();
+            next.sample_id = Some(core::SampleId::new(seq.to_string()));
+            next.observed_at = core::TimestampMs::new(at);
+            next.counts.input = Some(input);
+            next.counts.cache_read = Some(cached);
+            let sample = agent::Event {
+                fence: fence1.clone(),
+                seq,
+                origin: agent::Origin::Live,
+                payload: agent::Payload::Usage {
+                    counts: next.counts,
+                    basis: next.basis,
+                    source: next.measurement_source,
+                },
+            };
+            let usage = Effect::RecordUsage {
+                delta: next,
+                late_fenced: false,
+            };
+            assert_eq!(
+                agent::RuntimeHost::commit(&mut host1, &lane.state, &[usage], Some(&sample)),
+                Ok(())
+            );
+            assert_eq!(host1.counts.input, Some(expected));
+            assert!(host1.current(&fence1));
+        }
+
         // INV-V410-SEC2-02: a blocked frame and a cancelled commit have distinct causes.
         host1.redactor.register_canary("blocked-output");
         let blocked = Effect::EmitVisibleText {
@@ -1952,6 +2108,6 @@ mod d78_port_tests {
             !check_plan_route_match(&t1_plan, &route_t1_stale),
             "INV-D78-04: Tier 1 MUST strictly require Arc::ptr_eq"
         );
-        Ok(())
+        overlapping_human_waits(&rt, &lane)
     }
 }

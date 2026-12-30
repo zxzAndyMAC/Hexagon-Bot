@@ -97,6 +97,12 @@ impl Decoded {
         Ok(file)
     }
     pub fn open(bytes: &[u8], purpose: AttachmentPurpose) -> Result<Self> {
+        Self::open_until(bytes, purpose, Instant::now() + Duration::from_secs(10))
+    }
+    fn open_until(bytes: &[u8], purpose: AttachmentPurpose, deadline: Instant) -> Result<Self> {
+        if Instant::now() >= deadline {
+            return Err(Error::Timeout);
+        }
         if bytes.len() > 20 * 1024 * 1024 {
             return Err(Error::Invalid);
         }
@@ -123,7 +129,7 @@ impl Decoded {
             .write_all(bytes)?;
         let mut img = Self {
             dir,
-            deadline: Instant::now() + Duration::from_secs(10),
+            deadline,
             width: 0,
             height: 0,
             animated: false,
@@ -343,6 +349,29 @@ impl Decoded {
 }
 
 impl Sips {
+    pub(super) fn remote_avatar(bytes: &[u8], deadline: Instant) -> Result<Vec<u8>> {
+        const CAP: u64 = 128 * 1024;
+        if bytes.len() as u64 > CAP || !hex_agent::live::github_http::valid_avatar(bytes) {
+            return Err(Error::Invalid);
+        }
+        let deadline = deadline.min(Instant::now() + Duration::from_secs(10));
+        let img = Decoded::open_until(bytes, AttachmentPurpose::AvatarUpload, deadline)?;
+        let input = if img.width == img.height {
+            "decoded.png"
+        } else {
+            let side = img.width.min(img.height).to_string();
+            img.run(&["-c", &side, &side, "decoded.png", "-o", "square.png"])?;
+            img.output("square.png")?;
+            "square.png"
+        };
+        img.run(&["-z", "128", "128", input, "-o", "avatar.png"])?;
+        let png = img.png("avatar.png", CAP)?;
+        if dimensions(&png)? != (128, 128) || Instant::now() >= deadline {
+            return Err(Error::Invalid);
+        }
+        Ok(png)
+    }
+
     pub(crate) fn edit_png(
         png: &[u8],
         edit: impl FnOnce(&mut [u8], u32, u32) -> Result<()>,

@@ -124,6 +124,8 @@ pub(in crate::transport::wire) fn fork_in_tx(
         .collect::<rusqlite::Result<_>>()?;
     for (raw_seq, body) in rows {
         let mut entry: TimelineEntry = decode(body)?;
+        valid(entry.session_id == *source_session_id && entry.seq.get() as i64 == raw_seq)?;
+        sessions::copy_full_text(db, &entry, &child.session_id)?;
         entry.session_id = child.session_id.clone();
         if let TimelineEntryKind::UserMessage {
             reply_to: Some(reply_ref),
@@ -139,6 +141,7 @@ pub(in crate::transport::wire) fn fork_in_tx(
             params![child.session_id.as_str(), raw_seq, encoded],
         )?;
         settings::avatars::index_previews(db, &entry)?;
+        sessions::resolve_assistant_text(db, &mut entry)?;
         history_search::index_entry(db, &child, &entry)?;
         sessions::copy_approval_fold(db, source_session_id, &child.session_id, entry.seq)?;
         context::routing::copy_delivery(db, source_session_id, &child.session_id, entry.seq)?;
@@ -202,7 +205,7 @@ pub(in crate::transport::wire) fn validate_edit_source(
         )
         .optional()?
         .ok_or(Error::Invalid)?;
-    let entry: TimelineEntry = decode(raw)?;
+    let entry = sessions::history_entry(db, session_id, raw)?;
     valid(matches!(entry.kind, TimelineEntryKind::UserMessage { .. }))?;
     let branched_before_seq = safe(target_user_seq.get().saturating_sub(1))?;
     Ok((source, branched_before_seq))

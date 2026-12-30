@@ -179,7 +179,7 @@ pub(in crate::transport::wire) fn resume_wizard(
     let bot_id = wizard.bot_id.clone().ok_or(Error::Denied)?;
     let command = C::SendMessage {
         session_id,
-        text: format!("Continue the previous turn with these ask_question answers.\n{reply}"),
+        text: format!("{}\n{reply}", context::speculative::WIZARD_HEADER),
         reply_target: Some(ReplyTarget::SingleBot { bot_id }),
         mentions: vec![],
         attachments: vec![],
@@ -773,16 +773,21 @@ pub(super) fn dispatch(
             },
         )?;
     }
-    let user_entry_seq = sessions::append(
-        db,
-        &mut s,
+    let kind = if let Some(w) = data.resources.wizard.as_deref() {
+        TimelineEntryKind::SystemNotice {
+            code: None,
+            message: format!("Ask wizard {} answered", w.wizard_id),
+            severity: NoticeSeverity::Info,
+        }
+    } else {
         TimelineEntryKind::UserMessage {
             text: text.clone(),
             attachments,
             mentions,
             reply_to,
-        },
-    )?;
+        }
+    };
+    let user_entry_seq = sessions::append(db, &mut s, kind)?;
     let mut dispatched_turn_ids = vec![];
     for (i, bot_id) in bots.iter().enumerate() {
         let bot = Bot::get(db, bot_id)?;

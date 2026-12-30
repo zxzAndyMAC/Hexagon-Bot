@@ -23,6 +23,8 @@ pub const MAX_SAFE_JS_INTEGER: u64 = (1_u64 << 53) - 1;
 /// Base64-encoded (`43,692` ASCII bytes) plus the JSON wire envelope stays strictly `<= 52 KiB`,
 /// safely beneath the `65,536 B` UDS frame hard limit.
 pub const MAX_MEDIA_CHUNK_BYTES: u64 = 32_768;
+pub const MAX_ASSISTANT_FULL_TEXT_BYTES: u64 = 262_144;
+pub const MAX_TIMELINE_TEXT_CHUNK_BYTES: u64 = 24_576;
 
 /// Maximum raw avatar image payload size accepted by host staging and `UploadAvatar` (`2 MiB`).
 pub const MAX_AVATAR_TOTAL_BYTES: u64 = 2 * 1024 * 1024;

@@ -2165,9 +2165,10 @@ pub(super) fn wait_for_approval(
     broker: &ApprovalBroker,
     approval_id: &ToolApprovalId,
 ) -> Result<ToolApprovalResolution> {
+    let mut last_check = std::time::Instant::now();
     loop {
         if cancel.is_cancelled() {
-            broker.remove(approval_id)?;
+            broker.retire(approval_id)?;
             return Err(Error::Stale);
         }
         match rx.recv_timeout(Duration::from_millis(25)) {
@@ -2179,10 +2180,19 @@ pub(super) fn wait_for_approval(
                     Ok(res)
                 };
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if let Err(error) = broker.recheck(approval_id, &mut last_check) {
+                    cancel.cancel();
+                    broker.retire(approval_id)?;
+                    return Err(error);
+                }
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 broker.remove(approval_id)?;
-                return Err(Error::Stale);
+                if cancel.is_cancelled() {
+                    return Err(Error::Stale);
+                }
+                return Ok(ToolApprovalResolution::Rejected);
             }
         }
     }
@@ -2835,6 +2845,8 @@ mod ade_p0_tools_tests {
                         session_id: sid_c.clone(),
                         timestamp_ms: ts1,
                         kind: TimelineEntryKind::AssistantMessage {
+                            full_text_bytes: None,
+                            full_text_sha256: None,
                             bot_id: bot_c.bot_id.clone(),
                             turn_id: turn_id_c.clone(),
                             attempt_epoch: SafeU64::new(1).map_err(|_| Error::Invalid)?,

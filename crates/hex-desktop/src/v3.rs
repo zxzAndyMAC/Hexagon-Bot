@@ -94,9 +94,9 @@ pub fn valid_query(q: &Q) -> bool {
         } => id(session_id.as_str()) && id(capsule_id.as_str()),
         Q::GetEpochPolicy { session_id } => session_id.as_ref().is_none_or(|s| id(s.as_str())),
         Q::ListExternalMcpServers { workspace_scope_id }
-        | Q::ListUserHooks { workspace_scope_id } => workspace_scope_id
-            .as_ref()
-            .is_none_or(|w| id(w.as_str())),
+        | Q::ListUserHooks { workspace_scope_id } => {
+            workspace_scope_id.as_ref().is_none_or(|w| id(w.as_str()))
+        }
         Q::GetAskWizard { wizard_id } => id(wizard_id.as_str()),
         Q::ListAskWizards { session_id, .. } | Q::GetCliInteropLease { session_id } => {
             id(session_id.as_str())
@@ -128,10 +128,7 @@ pub fn valid_query(q: &Q) -> bool {
             workspace_scope_id,
             session_id,
             ..
-        } => {
-            id(workspace_scope_id.as_str())
-                && session_id.as_ref().is_none_or(|s| id(s.as_str()))
-        }
+        } => id(workspace_scope_id.as_str()) && session_id.as_ref().is_none_or(|s| id(s.as_str())),
         Q::GetVerifyPulse { session_id } => id(session_id.as_str()),
         Q::GetShadowPrecompactStatus { session_id, bot_id } => {
             id(session_id.as_str()) && bot_id.as_ref().is_none_or(|b| id(b.as_str()))
@@ -142,9 +139,7 @@ pub fn valid_query(q: &Q) -> bool {
             backend_id,
             ..
         } => {
-            workspace_scope_id
-                .as_ref()
-                .is_none_or(|w| id(w.as_str()))
+            workspace_scope_id.as_ref().is_none_or(|w| id(w.as_str()))
                 && backend_id.as_ref().is_none_or(|b| id(b.as_str()))
         }
         Q::ListAccountProfiles { provider } => provider.as_deref().is_none_or(id),
@@ -355,9 +350,7 @@ pub fn valid_command(c: &C) -> bool {
         C::DeleteWorkspaceSet { set_id } => id(set_id.as_str()),
         C::ApplyDoctorFix {
             workspace_scope_id, ..
-        } => workspace_scope_id
-            .as_ref()
-            .is_none_or(|w| id(w.as_str())),
+        } => workspace_scope_id.as_ref().is_none_or(|w| id(w.as_str())),
         C::UpsertAccountProfile { profile } => {
             id(&profile.account_id) && id(&profile.provider) && id(&profile.secret_ref.uri)
         }
@@ -421,6 +414,15 @@ pub fn service(s: &ServiceView) -> bool {
         }
 }
 
+fn connector_view(c: &ConnectorView) -> bool {
+    c.account_display
+        .as_deref()
+        .is_none_or(crate::workspace::non_secret)
+        && c.avatar_hash
+            .as_ref()
+            .is_none_or(|h| pair::sha256_hex(h.as_str()))
+}
+
 pub fn query(q: &Q, s: &S) -> bool {
     match (q, s) {
         (Q::ListProviderPresets, S::ProviderPresetList { presets, .. }) => {
@@ -460,12 +462,9 @@ pub fn query(q: &Q, s: &S) -> bool {
         (Q::ListProjects { include_archived }, S::ProjectList { projects }) => projects
             .iter()
             .all(|p| project(p) && (*include_archived || !p.archived)),
-        (Q::ListConnectors, S::ConnectorList { connectors }) => connectors.iter().all(|c| {
-            id(c.id.as_str())
-                && c.account_display
-                    .as_deref()
-                    .is_none_or(crate::workspace::non_secret)
-        }),
+        (Q::ListConnectors, S::ConnectorList { connectors }) => connectors
+            .iter()
+            .all(|c| id(c.id.as_str()) && connector_view(c)),
         (
             Q::ListLookAroundSuggestions {
                 bot_id,
@@ -728,10 +727,7 @@ pub fn command(c: &C, a: &A) -> bool {
         ) => {
             connector_id == &connector.id
                 && connector.status == ConnectorStatus::Connected
-                && connector
-                    .account_display
-                    .as_deref()
-                    .is_none_or(crate::workspace::non_secret)
+                && connector_view(connector)
         }
         (
             C::DisconnectConnector { connector_id, .. },

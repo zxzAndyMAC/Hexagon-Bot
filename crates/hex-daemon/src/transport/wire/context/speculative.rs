@@ -152,33 +152,32 @@ where
         return Ok(false);
     }
     let captured = compact::capture_compaction_stamp(db, &s, bot_id, expected_seq)?;
-    if let Some(run_online) = online_summarizer {
-        let prompt = transcript.semantic_prompt(&captured.plan_id, None)?;
-        if let Some(raw) =
+    if let Some(run_online) = online_summarizer
+        && let Some(prompt) = transcript.semantic_prompt(&captured.plan_id, None)?
+        && let Some(raw) =
             compact::run_bounded_online_summary(timeout, move |cancel| run_online(prompt, cancel))
+    {
+        if persist_semantic_tx(
+            db,
+            SemanticSpeculativeInput {
+                session_id,
+                bot_id,
+                expected_seq,
+                expected_ws_gen,
+                expected_plan_fp: &plan_fp,
+                raw_semantic_json: &raw,
+                now_ms,
+            },
+        )? {
+            return Ok(true);
+        }
+        // If drift occurred (e.g., Plan approved mid-compaction), discard with 0 writes!
+        let live_s = SessionSummary::get(db, session_id)?;
+        if live_s.last_seq.get() != expected_seq
+            || workspace_generation(db, &live_s)? != expected_ws_gen
+            || approved_plan_fingerprint(db, &live_s)? != plan_fp
         {
-            if persist_semantic_tx(
-                db,
-                SemanticSpeculativeInput {
-                    session_id,
-                    bot_id,
-                    expected_seq,
-                    expected_ws_gen,
-                    expected_plan_fp: &plan_fp,
-                    raw_semantic_json: &raw,
-                    now_ms,
-                },
-            )? {
-                return Ok(true);
-            }
-            // If drift occurred (e.g., Plan approved mid-compaction), discard with 0 writes!
-            let live_s = SessionSummary::get(db, session_id)?;
-            if live_s.last_seq.get() != expected_seq
-                || workspace_generation(db, &live_s)? != expected_ws_gen
-                || approved_plan_fingerprint(db, &live_s)? != plan_fp
-            {
-                return Ok(false);
-            }
+            return Ok(false);
         }
     }
     // Re-check plan fingerprint before offline fallback so mid-compaction plan approval discards.
@@ -690,6 +689,119 @@ pub(super) fn sanitize_capsule_text(s: &str) -> String {
     out.chars().take(512).collect()
 }
 
+pub(in crate::transport::wire) const WIZARD_HEADER: &str =
+    "Continue the previous turn with these ask_question answers.";
+
+pub(in crate::transport::wire) fn is_synthetic_wizard_continuation(text: &str) -> bool {
+    let Some((WIZARD_HEADER, body)) = text.split_once('\n') else {
+        return false;
+    };
+    if body.contains(['\r', '\n']) {
+        return false;
+    }
+    serde_json::from_str::<serde_json::Value>(body).is_ok_and(|v| {
+        v.is_object()
+            && v["wizard_id"].as_str().is_some_and(|id| !id.is_empty())
+            && (v["answers"].is_array() || v["state"].is_string())
+    })
+}
+
+pub(in crate::transport::wire) fn wizard_notice_id(message: &str) -> Option<&str> {
+    message
+        .strip_prefix("Ask wizard ")?
+        .strip_suffix(" answered")
+}
+
+pub(super) fn merge_wizard_decisions(items: &mut Vec<String>, answers: &[String]) {
+    if answers.is_empty() {
+        return;
+    }
+    let mut remaining = 1024;
+    let previous = std::mem::take(items);
+    for raw in answers.iter().chain(&previous) {
+        let clean = sanitize_capsule_text(raw);
+        let value = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+        if items.len() == 8 || remaining == 0 {
+            break;
+        }
+        let item: String = value.chars().take(remaining).collect();
+        if !item.is_empty() && !items.contains(&item) {
+            remaining -= item.chars().count();
+            items.push(item);
+        }
+    }
+}
+
+fn format_submitted_wizard_decisions(
+    db: &Connection,
+    sid: &SessionId,
+    bot: Option<&BotId>,
+    boundary: u64,
+) -> Result<Vec<String>> {
+    use crate::transport::wire::ask_wizard::Wizard;
+    if !db.table_exists(None, "ask_wizards")? {
+        return Ok(Vec::new());
+    }
+    let after_ms = if boundary == 0 {
+        0
+    } else {
+        db.query_row(
+            "SELECT json_extract(body,'$.timestamp_ms') FROM wire_timeline
+                      WHERE session=? AND seq=?",
+            params![sid.as_str(), boundary as i64],
+            |r| r.get::<_, i64>(0),
+        )?
+    };
+    let mut q = db.prepare(
+        "SELECT wizard_id FROM ask_wizards WHERE session_id=?1 AND state='submitted'
+         AND (?2 IS NULL OR bot_id=?2) AND updated_at_ms>?3 ORDER BY updated_at_ms DESC,rowid DESC",
+    )?;
+    let mut decisions = Vec::new();
+    for row in q.query_map(
+        params![sid.as_str(), bot.map(BotId::as_str), after_ms],
+        |r| r.get::<_, String>(0),
+    )? {
+        // Membership, workspace scope and generation must still authorize these answers.
+        let wizard = match Wizard::get(db, &hex_protocol::UuidV7::new(row?)) {
+            Ok(Some(w))
+                if w.session_id == *sid && bot.is_none_or(|b| w.bot_id.as_ref() == Some(b)) =>
+            {
+                w
+            }
+            Ok(_) | Err(Error::Denied | Error::Stale) => continue,
+            Err(e) => return Err(e),
+        };
+        for question in wizard.questions {
+            let Some(answer) = wizard
+                .draft_answers
+                .iter()
+                .find(|a| a.question_id == question.question_id)
+            else {
+                continue;
+            };
+            let labels = question
+                .options
+                .iter()
+                .filter(|o| answer.selected_option_ids.contains(&o.option_id))
+                .map(|o| o.label.as_str())
+                .chain(answer.custom_text.as_deref())
+                .collect::<Vec<_>>()
+                .join(", ");
+            if !labels.trim().is_empty() {
+                let item =
+                    strip_code_and_markup_for_summary(&format!("{}: {labels}", question.header));
+                if !item.is_empty() && !decisions.contains(&item) {
+                    decisions.push(item);
+                }
+            }
+            if decisions.len() == 8 {
+                return Ok(decisions);
+            }
+        }
+    }
+    Ok(decisions)
+}
+
 fn build_capsule_prompt_excerpt(rows: &[cache::L2Row]) -> String {
     let red = hex_core::SecretRedactor::new();
     let mut messages = Vec::new();
@@ -697,7 +809,7 @@ fn build_capsule_prompt_excerpt(rows: &[cache::L2Row]) -> String {
     for row in rows
         .iter()
         .rev()
-        .filter(|r| !r.text.trim().is_empty())
+        .filter(|r| !r.text.trim().is_empty() && !is_synthetic_wizard_continuation(&r.text))
         .take(12)
     {
         let role = match row.speaker {
@@ -811,6 +923,7 @@ fn fallback_digest(
                 .rev()
                 .filter(|r| {
                     r.speaker == hex_agent::PromptTurnRole::User
+                        && !is_synthetic_wizard_continuation(&r.text)
                         && !super::epoch_intent::rotation_only(&r.text)
                 })
                 .map(|r| r.text.as_str()),
@@ -847,7 +960,10 @@ pub(super) fn room_digest(
         "SELECT json_extract(c.digest_json,'$.goal') FROM epoch_capsules c JOIN bot_context_epochs e
         ON c.context_epoch_id=e.context_epoch_id WHERE c.session_id=? AND e.status='active'
         ORDER BY e.boundary_seq DESC,c.updated_at_ms DESC LIMIT 1", [s.session_id.as_str()],|r|r.get(0)).optional()?;
-    Ok(fallback_digest(s, &rows, hint, prior.as_deref()))
+    let mut digest = fallback_digest(s, &rows, hint, prior.as_deref());
+    let answers = format_submitted_wizard_decisions(db, &s.session_id, None, boundary)?;
+    merge_wizard_decisions(&mut digest.architecture_decisions, &answers);
+    Ok(digest)
 }
 
 pub(super) fn prepare_epoch_capsule(
@@ -859,7 +975,11 @@ pub(super) fn prepare_epoch_capsule(
     providers: &crate::transport::wire::turns::providers::Providers,
 ) -> Result<EpochCapsuleDraft> {
     let last = s.last_seq.get();
+    let act = super::epochs::active_for_bot(db, &s.session_id, bot_id)?;
+    let decisions =
+        format_submitted_wizard_decisions(db, &s.session_id, Some(bot_id), act.boundary_seq)?;
     if hint.is_none()
+        && decisions.is_empty()
         && let Some((ss, rw, raw)) = db
             .query_row(
                 "SELECT source_through_seq,workspace_generation,digest_json
@@ -886,7 +1006,6 @@ pub(super) fn prepare_epoch_capsule(
             d,
         ));
     }
-    let act = super::epochs::active_for_bot(db, &s.session_id, bot_id)?;
     let mut rows = cache::read_visible_l2(db, s, bot_id, act.boundary_seq, last)?;
     if !rows
         .iter()
@@ -900,7 +1019,8 @@ pub(super) fn prepare_epoch_capsule(
             .and_then(|v| parse_and_redact_capsule_digest(&v)),
         None => None,
     };
-    let fallback = fallback_digest(s, &rows, hint, previous.as_ref().map(|d| d.goal.as_str()));
+    let mut fallback = fallback_digest(s, &rows, hint, previous.as_ref().map(|d| d.goal.as_str()));
+    merge_wizard_decisions(&mut fallback.architecture_decisions, &decisions);
     let excerpt = build_capsule_prompt_excerpt(&rows);
     if excerpt.trim().is_empty() {
         return Ok(EpochCapsuleDraft::Ready(
@@ -955,9 +1075,15 @@ pub(super) fn materialize_epoch_capsule(
             if let Some(t) = raw
                 && let Some(mut d) = parse_and_redact_capsule_digest(&t)
             {
-                if is_placeholder_capsule_goal(&d.goal) {
+                if is_placeholder_capsule_goal(&d.goal)
+                    || !fallback.architecture_decisions.is_empty()
+                {
                     d.goal = fallback.goal;
                 }
+                merge_wizard_decisions(
+                    &mut d.architecture_decisions,
+                    &fallback.architecture_decisions,
+                );
                 return Ok((hex_protocol::CapsuleGenerationSource::SemanticAi, d));
             }
             Ok((
@@ -1312,5 +1438,97 @@ pub(in crate::transport::wire) fn shadow_status(
             statuses: statuses(db, &session_id, bid.as_ref())?,
             session_id,
         })
+    })
+}
+
+#[test]
+fn inv_v411_sec9_legacy_shape_and_room_decision_bounds() {
+    let legacy = format!("{WIZARD_HEADER}\n{}", r#"{"wizard_id":"w","answers":[]}"#);
+    assert!(is_synthetic_wizard_continuation(&legacy));
+    let rows = [cache::L2Row {
+        seq: 1,
+        speaker: hex_agent::PromptTurnRole::User,
+        prefix_text: String::new(),
+        text: legacy.clone(),
+        tool_candidate: None,
+    }];
+    assert!(build_capsule_prompt_excerpt(&rows).is_empty());
+    for text in [
+        WIZARD_HEADER.to_string(),
+        format!("I said {legacy}"),
+        format!("{legacy}\nplease continue"),
+        format!("{WIZARD_HEADER}\n{{\"answers\":[]}}"),
+    ] {
+        assert!(!is_synthetic_wizard_continuation(&text));
+    }
+    let mut semantic = vec!["other".to_owned(); 4];
+    let mut room: Vec<_> = (0..4).map(|i| format!("owner A: {i}")).collect();
+    room.extend(["颜色: 蓝色", "天气: 晴天", "人数: 2 人"].map(str::to_owned));
+    room.push("人数: 2 人".to_owned());
+    merge_wizard_decisions(&mut semantic, &room);
+    assert_eq!(&semantic[4..7], ["颜色: 蓝色", "天气: 晴天", "人数: 2 人"]);
+    assert_eq!(semantic.len(), 8);
+    merge_wizard_decisions(&mut semantic, &["long".repeat(1024)]);
+    assert!(semantic.iter().map(|s| s.chars().count()).sum::<usize>() <= 1024);
+}
+
+#[test]
+fn inv_v411_sec9_old_prompts_and_out_of_scope_answers_stay_out_of_history() -> Result<()> {
+    use crate::transport::wire::{Bot, Store, fresh, sessions};
+    use hex_protocol::{SessionTarget, TimelineEntryKind, WorkspaceScope};
+    let home = tempfile::tempdir()?;
+    let store = Store::open(home.path())?;
+    store.db.write(|db| {
+        let bot = Bot::all(db)?.into_iter().next().ok_or(Error::Invalid)?.bot_id;
+        let mut s = sessions::create(db, SessionTarget::DirectBot { bot_id: bot.clone() },
+            WorkspaceScope::Unbound, None)?;
+        let user = |text| TimelineEntryKind::UserMessage {
+            text, mentions: vec![], attachments: vec![], reply_to: None,
+        };
+        sessions::append(db, &mut s, user("G".into()))?;
+        let id = fresh();
+        let legacy = format!("{WIZARD_HEADER}\n{}", serde_json::json!({"wizard_id":id,"answers":[]}));
+        let seq = sessions::append(db, &mut s, user(legacy))?;
+        let sid = &s.session_id;
+        let since = s.updated_at_ms.get() as i64;
+        let questions = |name: &str| serde_json::json!([
+            {"question_id":"q","header":name,"prompt":"Pick","options":[{"option_id":"one","label":"蓝色"}]},
+            {"question_id":"w","header":"天气","prompt":"Pick","options":[{"option_id":"sun","label":"晴天"}]},
+            {"question_id":"n","header":"人数","prompt":"Pick","options":[]}
+        ]).to_string();
+        let answers = serde_json::json!([
+            {"question_id":"q","selected_option_ids":["one"]},
+            {"question_id":"w","selected_option_ids":["sun"]},
+            {"question_id":"n","custom_text":"2 人"}
+        ]).to_string();
+        for (owner, state, at, name) in [
+            (bot.clone(), "submitted", since + 1, "颜色"),
+            (bot.clone(), "drafted", since + 2, "draft"),
+            (BotId::new(fresh()), "submitted", since + 3, "other"),
+            (bot.clone(), "submitted", since - 1, "old"),
+        ] {
+            db.execute("INSERT INTO ask_wizards(wizard_id,session_id,turn_id,bot_id,state,questions_json,
+                draft_answers_json,created_at_ms,expires_at_ms,updated_at_ms)
+                VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?8,?8)",
+                params![fresh(),sid.as_str(),fresh(),owner.as_str(),state,questions(name),answers,at])?;
+        }
+        let rows = cache::read_room_epoch_l2(db, &s, 0, seq.get())?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(fallback_digest(&s, &rows, None, None).goal, "G");
+        assert_eq!(build_capsule_prompt_excerpt(&rows), "[User]: G");
+        assert_eq!(super::epochs_query::count_user_turns_since(db, sid, 0)?, 1);
+        assert!(!db.prepare("SELECT 1 FROM session_history_docs WHERE session_id=? AND seq=?")?
+            .exists(params![sid.as_str(), seq.get() as i64])?);
+        for owner in [Some(&bot), None] {
+            let visible = format_submitted_wizard_decisions(db, sid, owner, seq.get())?;
+            assert_eq!(visible, ["颜色: 蓝色", "天气: 晴天", "人数: 2 人"]);
+        }
+        sessions::append(db, &mut s, TimelineEntryKind::SystemNotice {
+            code: None, severity: hex_protocol::NoticeSeverity::Info, message: format!("Ask wizard {id} answered"),
+        })?;
+        assert!(super::epochs_query::has_messages_after_divider(db, &s.session_id, seq.get(),
+            &hex_protocol::EpochRotationScope::WholeRoom, &Default::default())?);
+        assert_eq!(super::epochs_query::count_user_turns_since(db, &s.session_id, 0)?, 1);
+        Ok(())
     })
 }

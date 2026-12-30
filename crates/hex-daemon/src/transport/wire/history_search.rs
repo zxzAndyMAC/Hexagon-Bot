@@ -8,7 +8,8 @@ use hex_core::{
 use rusqlite::{OptionalExtension, params};
 use std::{collections::HashMap, time::Instant};
 
-const SCHEMA_VERSION: i64 = 1;
+// Reindex old synthetic prompts and previously prefix-only assistant documents.
+const SCHEMA_VERSION: i64 = 2;
 const MAX_SEARCH_PAGE_BYTES: usize = 45 * 1024;
 
 pub(super) fn init(db: &Connection) -> Result<()> {
@@ -66,7 +67,7 @@ fn backfill(db: &Connection) -> Result<()> {
         upsert_title(db, session)?;
         let rows = stmt.query_map([session.session_id.as_str()], |r| r.get::<_, String>(0))?;
         for row in rows {
-            let entry: TimelineEntry = decode(row?)?;
+            let entry = sessions::history_entry(db, &session.session_id, row?)?;
             index_entry(db, session, &entry)?;
         }
     }
@@ -154,7 +155,13 @@ pub(super) fn index_entry(
     s: &SessionSummary,
     entry: &TimelineEntry,
 ) -> Result<()> {
+    valid(entry.session_id == s.session_id)?;
     match &entry.kind {
+        TimelineEntryKind::UserMessage { text, .. }
+            if context::speculative::is_synthetic_wizard_continuation(text) =>
+        {
+            remove_doc(db, &s.session_id, entry.seq.get(), "user_message")
+        }
         TimelineEntryKind::UserMessage { text, .. } => upsert_doc_inner(
             db,
             DocRecord {

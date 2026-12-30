@@ -59,7 +59,7 @@ pub(super) fn export_markdown(
         let rows = stmt.query_map([session_id.as_str()], |r| r.get::<_, String>(0))?;
         let mut messages = Vec::new();
         for row in rows {
-            let entry: TimelineEntry = decode(row?)?;
+            let entry = sessions::history_entry(db, &session_id, row?)?;
             let ts_label = format!("{}ms", entry.timestamp_ms.get());
             match entry.kind {
                 TimelineEntryKind::UserMessage {

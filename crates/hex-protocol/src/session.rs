@@ -705,6 +705,10 @@ pub enum TimelineEntryKind {
         backend_id: BackendId,
         model_id: String,
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        full_text_bytes: Option<SafeU64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        full_text_sha256: Option<Sha256Hex>,
         reasoning_summary: Option<ReasoningFold>,
         tool_receipts: Vec<ToolReceiptSummary>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

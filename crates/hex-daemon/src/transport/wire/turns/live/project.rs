@@ -111,7 +111,7 @@ fn guard_secret_bytes(secret: &[u8], text: &str) -> Result<()> {
 
 fn guard_visible(redactor: &core::SecretRedactor, secret: &[u8], text: &str) -> Result<()> {
     require(
-        text.len() <= 262_144
+        text.len() as u64 <= MAX_ASSISTANT_FULL_TEXT_BYTES
             && !text
                 .chars()
                 .any(|c| c.is_control() && !matches!(c, '\n' | '\t' | '\r')),
@@ -174,6 +174,18 @@ pub(super) fn project_usage<'a>(
     {
         return Ok(None);
     }
+    // Reject unrepresentable fields before advancing the ledger.
+    let seq = parse(delta.sample_id.as_ref().ok_or(Error::Invalid)?.as_str())?;
+    for n in [
+        delta.counts.cache_read,
+        delta.counts.cache_write,
+        delta.counts.normalize().total,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        safe(n)?;
+    }
     let outcome = projector
         .ingest(delta.clone())
         .map_err(|_| Error::Invalid)?;
@@ -186,7 +198,7 @@ pub(super) fn project_usage<'a>(
         attempt_id: parse(&delta.attempt_id.to_string())?,
         request_id: parse(&delta.request_id.to_string())?,
         draft,
-        seq: parse(delta.sample_id.as_ref().ok_or(Error::Invalid)?.as_str())?,
+        seq,
         input_delta: outcome.billable_input_delta,
         output_delta: outcome.billable_output_delta,
         inclusive: measured.cache_read_included_in_input,
@@ -209,6 +221,17 @@ pub(super) fn save_usage(
     active: SafeU64,
     ttft: SafeU64,
 ) -> Result<()> {
+    save_timed_usage(db, point, measured, active, ttft, None)
+}
+
+fn save_timed_usage(
+    db: &Connection,
+    point: usage::Point,
+    measured: core::TokenCounts,
+    active: SafeU64,
+    ttft: SafeU64,
+    speed_output: Option<u64>,
+) -> Result<()> {
     let late = point.late;
     let origin = usage::Sample::reservation(
         db,
@@ -227,7 +250,7 @@ pub(super) fn save_usage(
                 .saturating_add(normalized.cache_write.unwrap_or(0)),
         )?,
         output: safe(normalized.output_total.unwrap_or(0))?,
-        speed_output: Some(safe(normalized.output_total.unwrap_or(0))?),
+        speed_output: Some(safe(speed_output.or(normalized.output_total).unwrap_or(0))?),
         active: if late { SafeU64::ZERO } else { active },
         ttft: if late { SafeU64::ZERO } else { ttft },
         ..origin
@@ -445,7 +468,7 @@ impl Host {
         if matches!(event.map(|e| &e.payload), Some(agent::Payload::ThinkingDelta(s)) if !s.is_empty())
         {
             self.meter
-                .record(clock.as_u64(), hex_telemetry::timing::Phase::Generation);
+                .record(clock.as_u64(), hex_telemetry::timing::Phase::Reasoning);
         }
         for effect in effects {
             match effect {
@@ -463,9 +486,14 @@ impl Host {
                 }
                 Effect::RecordUsage { delta, late_fenced } => {
                     late = *late_fenced || delta.request_id != self.request_id;
-                    if let Some((point, record)) =
-                        project_usage(&mut self.projector, delta, self.lane.draft.is_some(), late)?
-                    {
+                    let projected =
+                        project_usage(&mut self.projector, delta, self.lane.draft.is_some(), late);
+                    let projected = match projected {
+                        // Keep the normal lane, cancellation and output checks below.
+                        Err(Error::Invalid) if self.cwd.is_some() => None,
+                        other => other?,
+                    };
+                    if let Some((point, record)) = projected {
                         measured = record.counts;
                         if !late {
                             self.meter.record_usage(clock, delta);
@@ -677,6 +705,7 @@ impl Host {
         let notify = sample.is_some();
         let run = self.run.to_string();
         let final_rate = metrics.live_tok_s.unwrap_or(0.);
+        let speed_output = if late { None } else { metrics.speed_output };
         let direct = self.cwd.is_none();
         let text =
             if completed && direct && self.lane.draft.is_none() && self.lane.utility.is_none() {
@@ -701,7 +730,7 @@ impl Host {
             let a = &lane.active;
             let t = &a.summary;
             if let Some(point) = sample {
-                save_usage(db, point, measured, active, ttft)?;
+                save_timed_usage(db, point, measured, active, ttft, speed_output)?;
                 if late || stop.is_cancelled() || lane.check(db).is_err() {
                     return Ok((lane, imported));
                 }

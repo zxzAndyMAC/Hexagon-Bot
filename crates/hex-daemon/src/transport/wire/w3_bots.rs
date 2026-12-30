@@ -1,5 +1,7 @@
 use super::*;
+use hex_agent::live::github_http::{fetch_authenticated_user, fetch_github_avatar};
 use serde::{Deserialize, Serialize};
+use std::time::{Duration, Instant};
 
 record!(ProjectEntry, ProjectId, project_id);
 record!(LookAroundSuggestion, LookAroundSuggestionId, suggestion_id);
@@ -166,12 +168,12 @@ fn prepare(
     k.register_connector(s, &plan)?;
     let pending = plan.clone();
     let result = k.store.db.write(move |db| {
-        let (rev, old) = if let Some(id) = id {
+        let (rev, old, hash) = if let Some(id) = id {
             let c = Connector::get(db, &id)?;
             require(c.view.kind == kind && c.view.status != ConnectorStatus::Connected)?;
-            (c.view.rev, c.plan)
+            (c.view.rev, c.plan, c.view.avatar_hash)
         } else {
-            (SafeU64::ZERO, None)
+            (SafeU64::ZERO, None, None)
         };
         let brand_key: String = decode(json(&kind)?)?;
         Connector {
@@ -181,6 +183,7 @@ fn prepare(
                 display_name: brand_key.clone(),
                 status: ConnectorStatus::PendingAuth,
                 account_display: None,
+                avatar_hash: None,
                 scopes: vec![],
                 brand_key,
                 rev: rev.checked_add(1).ok_or(Error::Invalid)?,
@@ -191,15 +194,19 @@ fn prepare(
         }
         .save(db)?;
         frame(&connectors(db, epoch)?)?;
-        Ok(old)
+        Ok((old, hash))
     });
     match result {
         Err(e) => {
             k.retire_enrollment(s, &plan.challenge_id);
             return Err(e);
         }
-        Ok(Some(old)) => k.retire_enrollment(s, &old.challenge_id),
-        Ok(None) => {}
+        Ok((old, hash)) => {
+            reclaim_avatar(k, hash);
+            if let Some(old) = old {
+                k.retire_enrollment(s, &old.challenge_id);
+            }
+        }
     }
     Ok(A::ConnectorAuthPrepared { plan })
 }
@@ -212,6 +219,7 @@ fn complete(
     challenge: String,
     receipt: Option<CredentialReceiptId>,
 ) -> Result<A> {
+    let deadline = Instant::now() + Duration::from_secs(13);
     let receipt = receipt.ok_or(Error::Denied)?;
     let epoch = k.epoch;
     let claimed = receipt.to_string();
@@ -262,12 +270,92 @@ fn complete(
         c.plan = None;
         c.save(db)?;
         frame(&connectors(db, epoch)?)?;
-        Ok(A::ConnectorAuthCompleted { connector: c.view })
+        Ok(c.view)
     });
+    let mut connector = result.inspect_err(|_| k.discard_uncommitted(s, key))?;
+    if connector.kind == ConnectorKind::GitHub {
+        k.changes.notify();
+        connector = enrich(k, s, connector, key, deadline)?;
+    }
+    Ok(A::ConnectorAuthCompleted { connector })
+}
+
+fn current_github(db: &Connection, expected: &ConnectorView, key: uuid::Uuid) -> Result<Connector> {
+    let c = Connector::get(db, &expected.id)?;
+    require(
+        c.view.id == expected.id
+            && c.view.kind == ConnectorKind::GitHub
+            && c.view.status == ConnectorStatus::Connected
+            && c.view.rev == expected.rev
+            && c.vault_key == Some(key),
+    )?;
+    Ok(c)
+}
+
+fn save_profile(
+    db: &Connection,
+    expected: &ConnectorView,
+    key: uuid::Uuid,
+    login: &str,
+    hash: Option<Sha256Hex>,
+) -> Result<ConnectorView> {
+    let mut c = current_github(db, expected, key)?;
+    c.view.account_display = Some(format!("@{login}"));
+    c.view.avatar_hash = hash;
+    c.view.rev = c.view.rev.checked_add(1).ok_or(Error::Invalid)?;
+    c.save(db)?;
+    frame(&connectors(db, c.epoch)?)?;
+    Ok(c.view)
+}
+
+fn enrich(
+    k: &Kernel,
+    s: &Session,
+    connected: ConnectorView,
+    key: uuid::Uuid,
+    deadline: Instant,
+) -> Result<ConnectorView> {
+    let check = || {
+        let expected = connected.clone();
+        k.store
+            .db
+            .call(move |db| current_github(db, &expected, key).map(|c| c.view))
+    };
+    let Ok(token) = k.github_token(s, key, deadline) else {
+        return check();
+    };
+    check()?;
+    let Ok(user) = fetch_authenticated_user(token, deadline) else {
+        return check();
+    };
+    let image = if let Some(url) = user.avatar_url {
+        check()?;
+        fetch_github_avatar(&url, deadline).ok()
+    } else {
+        None
+    };
+    let _publication = settings::avatars::publication(k)?;
+    let hash = if let Some(bytes) = image {
+        check()?;
+        k.assets.import_remote_avatar(&bytes, deadline).ok()
+    } else {
+        None
+    };
+    let expected = connected.clone();
+    let result = k
+        .store
+        .db
+        .write(move |db| save_profile(db, &expected, key, &user.login, hash));
     if result.is_err() {
-        k.discard_uncommitted(s, key);
+        return check();
     }
     result
+}
+
+fn reclaim_avatar(k: &Kernel, hash: Option<Sha256Hex>) {
+    if let Some(hash) = hash {
+        let _ = settings::avatars::reclaim_avatar(k, hash);
+    }
 }
 
 pub(super) fn uses_key(db: &Connection, key: uuid::Uuid) -> Result<bool> {
@@ -280,7 +368,7 @@ fn disconnect(
     expected_rev: SafeU64,
 ) -> Result<A> {
     let id = connector_id.clone();
-    let (old, key) = k.store.db.write(move |db| {
+    let (old, key, hash) = k.store.db.write(move |db| {
         let mut c = Connector::get(db, &id)?;
         require(c.view.rev == expected_rev)?;
         let old = c.plan.take();
@@ -288,10 +376,12 @@ fn disconnect(
         c.view.status = ConnectorStatus::Disconnected;
         c.view.scopes.clear();
         c.view.account_display = None;
+        let hash = c.view.avatar_hash.take();
         c.view.rev = expected_rev.checked_add(1).ok_or(Error::Invalid)?;
         c.save(db)?;
-        Ok((old, key))
+        Ok((old, key, hash))
     })?;
+    reclaim_avatar(k, hash);
     if let Some(key) = key {
         k.retire_key(s, key);
     }
@@ -502,3 +592,56 @@ pub(super) use inbox::{
     refresh_pending,
 };
 pub(super) use turns::approval::pending_tool;
+
+#[cfg(test)]
+mod avatar_tests {
+    use super::*;
+
+    #[test]
+    fn late_profile_cannot_change_another_connection() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        catalog::init(&db)?;
+        let key = uuid::Uuid::now_v7();
+        let mut c = Connector {
+            view: ConnectorView {
+                id: fresh().into(),
+                kind: ConnectorKind::GitHub,
+                display_name: "github".into(),
+                status: ConnectorStatus::Connected,
+                account_display: None,
+                avatar_hash: None,
+                scopes: vec![],
+                brand_key: "github".into(),
+                rev: 2.into(),
+            },
+            epoch: SafeU64::ZERO,
+            vault_key: Some(key),
+            plan: None,
+        };
+        c.save(&db)?;
+        let first = c.view.clone();
+        let alice = || save_profile(&db, &first, key, "alice", Some("a".repeat(64).into()));
+        let view = alice()?;
+        assert_eq!(view.account_display.as_deref(), Some("@alice"));
+        assert!(view.avatar_hash.is_some());
+        assert!(alice().is_err());
+        c.vault_key = Some(uuid::Uuid::now_v7());
+        c.save(&db)?;
+        assert!(alice().is_err());
+        c.vault_key = Some(key);
+        c.view.status = ConnectorStatus::Disconnected;
+        c.save(&db)?;
+        assert!(alice().is_err());
+        c.view.status = ConnectorStatus::Connected;
+        c.view.rev = 5.into();
+        let new_key = uuid::Uuid::now_v7();
+        c.vault_key = Some(new_key);
+        c.save(&db)?;
+        let bob = save_profile(&db, &c.view, new_key, "bob", None)?;
+        assert!(alice().is_err());
+        assert_eq!(bob.account_display.as_deref(), Some("@bob"));
+        assert!(bob.avatar_hash.is_none());
+        assert_eq!(Connector::get(&db, &first.id)?.view, bob);
+        Ok(())
+    }
+}

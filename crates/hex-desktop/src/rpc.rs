@@ -14,6 +14,25 @@ pub fn timeline(entry: &TimelineEntry) -> bool {
     }
     let session_id = &entry.session_id;
     let attachments = match &entry.kind {
+        TimelineEntryKind::AssistantMessage {
+            text,
+            full_text_bytes,
+            full_text_sha256,
+            ..
+        } => {
+            return workspace::source_safe_text(text, 32768)
+                && match (full_text_bytes, full_text_sha256) {
+                    (None, None) => true,
+                    (Some(bytes), Some(hash)) => {
+                        entry.seq.get() > 0
+                            && !text.is_empty()
+                            && (text.len() as u64) < bytes.get()
+                            && bytes.get() <= MAX_ASSISTANT_FULL_TEXT_BYTES
+                            && sha256_hex(hash.as_str())
+                    }
+                    _ => false,
+                };
+        }
         TimelineEntryKind::SwitchoverNotice { trace } => return session_id == &trace.session_id,
         TimelineEntryKind::WorkspaceChanged { previous, current } => {
             return [previous, current]
@@ -88,6 +107,17 @@ pub fn timeline(entry: &TimelineEntry) -> bool {
 
 pub fn valid_query(q: &Q) -> bool {
     match q {
+        Q::ReadTimelineEntryTextChunk {
+            session_id,
+            seq,
+            offset,
+            max_bytes,
+        } => {
+            id(session_id.as_str())
+                && seq.get() > 0
+                && offset.get() <= MAX_ASSISTANT_FULL_TEXT_BYTES
+                && (4..=MAX_TIMELINE_TEXT_CHUNK_BYTES).contains(&max_bytes.get())
+        }
         Q::ReadAttachmentPreview {
             preview_hash: hash,
             offset,
@@ -362,6 +392,41 @@ pub fn query(q: &Q, s: &S) -> bool {
                     .iter()
                     .all(|r| r.is_valid_for_text(&h.snippet))
         }),
+        (
+            Q::ReadTimelineEntryTextChunk {
+                session_id,
+                seq,
+                offset,
+                max_bytes,
+            },
+            S::TimelineEntryTextChunk {
+                session_id: sid,
+                seq: actual_seq,
+                offset: start,
+                total_bytes,
+                content_sha256,
+                text_chunk,
+                next_offset,
+                done,
+            },
+        ) => {
+            valid_query(q)
+                && session_id == sid
+                && seq == actual_seq
+                && offset == start
+                && (1..=MAX_ASSISTANT_FULL_TEXT_BYTES).contains(&total_bytes.get())
+                && sha256_hex(content_sha256.as_str())
+                && workspace::source_safe_text(text_chunk, max_bytes.get() as usize)
+                && start
+                    .checked_add(text_chunk.len() as u64)
+                    .is_some_and(|end| {
+                        if *done {
+                            end == *total_bytes && next_offset.is_none()
+                        } else {
+                            *start < end && end < *total_bytes && *next_offset == Some(end)
+                        }
+                    })
+        }
         (
             Q::ExportSessionMarkdown {
                 session_id,

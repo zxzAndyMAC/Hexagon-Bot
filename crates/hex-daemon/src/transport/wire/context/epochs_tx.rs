@@ -191,6 +191,7 @@ pub(super) fn commit_epoch_rotation_tx(
         && matches!(s.target, SessionTarget::GroupChat { .. })
     {
         let mut room = speculative::room_digest(db, &s, inp.focus_hint)?;
+        let answers = room.architecture_decisions.clone();
         let mut source = CapsuleGenerationSource::OfflineDeterministic;
         if let Some((_, _, semantic)) = inp.capsules.iter().find(|(_, src, d)| {
             *src == CapsuleGenerationSource::SemanticAi
@@ -219,6 +220,7 @@ pub(super) fn commit_epoch_rotation_tx(
                 }
             }
         }
+        speculative::merge_wizard_decisions(&mut room.architecture_decisions, &answers);
         speculative::inspect_capsule_digest(&room)?;
         shared = inp
             .targets

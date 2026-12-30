@@ -1326,3 +1326,168 @@ fn r2_p1_3_setaside_rollback_rejects_oversized_live_file_fail_closed() -> Test {
     }
     Ok(())
 }
+
+#[test]
+fn inv_v411_sec2_segment_ownership_preserves_human_paths() -> Test {
+    let tmp = TempDir::new()?;
+    let root = private_dir(tmp.path(), "workspace")?;
+    let shadow = ShadowCheckpointStore::open(tmp.path(), &root)?;
+    let id = fresh_id();
+    let foo = root.join("foo.txt");
+    let pause = root.join("pause.txt");
+    let red = root.join("red.txt");
+    let blue = root.join("blue.txt");
+    fs::write(&foo, "v1")?;
+    fs::write(root.join("old"), "base")?;
+    fs::write(
+        root.join("Makefile"),
+        "test:\n\tmkdir -p reports && printf artifact > reports/artifact.log\n",
+    )?;
+    let first = shadow.capture_pre_turn()?;
+    fs::write(&red, "red")?;
+    fs::write(&foo, "assistant")?;
+    fs::rename(root.join("old"), root.join("renamed"))?;
+    shadow.capture_post_turn(&id, &first)?;
+    fs::write(&pause, [])?;
+    fs::write(&foo, "human")?;
+    fs::rename(root.join("renamed"), root.join("human-name"))?;
+    fs::write(root.join("old"), "human replacement")?;
+    let second = shadow.capture_pre_turn()?;
+    fs::write(&blue, "blue")?;
+    shadow.capture_post_turn(&id, &second)?;
+    fs::write(&pause, "user bytes")?;
+    fs::remove_file(&red)?;
+    let inode = pause.metadata()?.ino();
+    let third = shadow.capture_pre_turn()?;
+    assert!(
+        Command::new("/usr/bin/make")
+            .current_dir(&root)
+            .args(["-s", "test"])
+            .status()?
+            .success()
+    );
+    shadow.capture_post_turn(&id, &third)?;
+    let diff = shadow.diff_turn(&id)?;
+    assert_eq!(
+        diff.iter()
+            .map(|f| f.entry.relative_path.as_str())
+            .collect::<Vec<_>>(),
+        ["blue.txt", "reports/artifact.log"]
+    );
+    shadow.revert_turn_checkpoint(&id)?;
+    assert_eq!(pause.metadata()?.ino(), inode);
+    assert_eq!(fs::read(&pause)?, b"user bytes");
+    assert_eq!(fs::read(&foo)?, b"human");
+    assert_eq!(fs::read(root.join("old"))?, b"human replacement");
+    assert_eq!(fs::read(root.join("human-name"))?, b"base");
+    assert!(!blue.exists() && !red.exists() && !root.join("reports/artifact.log").exists());
+    Ok(())
+}
+
+#[test]
+fn inv_v411_sec2_03_hunk_and_checkpoint_restore_latest_human_baseline() -> Test {
+    let tmp = TempDir::new_in("/tmp")?;
+    let home = private_dir(tmp.path(), "home")?;
+    let workspace = private_dir(tmp.path(), "work")?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let backend_id = BackendId::new(fresh_id());
+    let daemon = LiveDaemon::boot(&home, &backend_id, &listener)?;
+    let mut client = daemon
+        .connect()
+        .map_err(|e| format!("connect hunk test: {e}"))?;
+    let sid = setup_loopback_session(&mut client, backend_id, &workspace)?;
+    let shadow = ShadowCheckpointStore::open(&daemon.v2_root, &workspace)?;
+    let foo = workspace.join("foo.txt");
+    for hunk in [true, false] {
+        let turn = run_loopback_turn(&mut client, &listener, &sid, "Edit", "Done")?;
+        fs::write(&foo, "v1\n")?;
+        let pre = shadow.capture_pre_turn()?;
+        fs::write(&foo, "assistant first\n")?;
+        shadow.capture_post_turn(turn.as_str(), &pre)?;
+        fs::write(&foo, "v2\n")?;
+        let pre = shadow.capture_pre_turn()?;
+        fs::write(&foo, "v3\n")?;
+        shadow.capture_post_turn(turn.as_str(), &pre)?;
+        let diff = shadow.diff_turn(turn.as_str())?;
+        assert_eq!(diff.len(), 1);
+        let lines = &diff[0].entry.hunks[0].lines;
+        assert_eq!(
+            lines.iter().map(|l| l.text.trim()).collect::<Vec<_>>(),
+            ["v2", "v3"]
+        );
+        if hunk {
+            let reply = client.ping(cmd_frame(C::RevertTurnHunk {
+                session_id: sid.clone(),
+                turn_id: turn,
+                rel_path: "foo.txt".into(),
+                hunk_index: 0,
+                expected_sha256: Sha256Hex::new(sha_hex(b"v3\n")),
+            }))?;
+            assert!(matches!(
+                reply,
+                ServerFrame::CommandAck {
+                    result: A::TurnHunkReverted { .. },
+                    ..
+                }
+            ));
+        } else {
+            shadow.revert_turn_checkpoint(turn.as_str())?;
+        }
+        assert_eq!(fs::read(&foo)?, b"v2\n");
+    }
+    daemon.shutdown()
+}
+
+#[test]
+fn inv_v411_sec2_02_seeded_segment_attribution() -> Test {
+    let tmp = TempDir::new()?;
+    let root = private_dir(tmp.path(), "workspace")?;
+    let shadow = ShadowCheckpointStore::open(tmp.path(), &root)?;
+    let id = fresh_id();
+    let mut seed = 0x4110_0987_u32;
+    let mut paths = vec![];
+    for i in 0..48 {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        let name = format!("sample-{i:02}.txt");
+        fs::write(root.join(&name), "v1")?;
+        paths.push((name, seed >> 29));
+    }
+    let first = shadow.capture_pre_turn()?;
+    for (p, mask) in &paths {
+        if mask & 1 != 0 {
+            fs::write(root.join(p), "first")?;
+        }
+    }
+    shadow.capture_post_turn(&id, &first)?;
+    for (p, mask) in &paths {
+        if mask & 2 != 0 {
+            fs::write(root.join(p), "v2")?;
+        }
+    }
+    let second = shadow.capture_pre_turn()?;
+    let mut expected = vec![];
+    for (p, mask) in &paths {
+        if mask & 4 != 0 {
+            fs::write(root.join(p), "second")?;
+        }
+        if mask & 4 != 0 || mask & 3 == 1 {
+            expected.push(p.as_str());
+        }
+    }
+    shadow.capture_post_turn(&id, &second)?;
+    let diff = shadow.diff_turn(&id)?;
+    assert_eq!(
+        diff.iter()
+            .map(|f| f.entry.relative_path.as_str())
+            .collect::<Vec<_>>(),
+        expected
+    );
+    shadow.revert_turn_checkpoint(&id)?;
+    for (p, mask) in paths {
+        assert_eq!(
+            fs::read_to_string(root.join(p))?,
+            if mask & 2 != 0 { "v2" } else { "v1" }
+        );
+    }
+    Ok(())
+}

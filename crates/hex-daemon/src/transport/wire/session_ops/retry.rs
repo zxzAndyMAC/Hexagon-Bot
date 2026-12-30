@@ -88,9 +88,39 @@ pub(in crate::transport::wire) fn plan_retry(
     let mut rows = stmt.query([session_id.as_str()])?;
     let mut latest_user: Option<LatestUser> = None;
     let mut committed_bots = HashSet::new();
+    let mut resumed = None;
     while let Some(row) = rows.next()? {
         let entry: TimelineEntry = decode(row.get::<_, String>(0)?)?;
+        require(entry.session_id == *session_id)?;
         match entry.kind {
+            TimelineEntryKind::SystemNotice {
+                code: None,
+                severity: NoticeSeverity::Info,
+                message,
+            } if context::speculative::wizard_notice_id(&message).is_some() => {
+                let id = context::speculative::wizard_notice_id(&message).ok_or(Error::Stale)?;
+                let wizard = ask_wizard::Wizard::get(db, &UuidV7::new(id))?.ok_or(Error::Stale)?;
+                require(
+                    wizard.session_id == *session_id
+                        && wizard.state == AskWizardState::Submitted
+                        && wizard
+                            .needs_you_item_id
+                            .as_ref()
+                            .is_some_and(|i| i.as_str() == id)
+                        && wizard.updated_at_ms <= entry.timestamp_ms,
+                )?;
+                let reply = ask_wizard::Wizard::reply(db, &wizard)?.ok_or(Error::Stale)?;
+                let owner = wizard.bot_id.ok_or(Error::Stale)?;
+                resumed = Some(owner.clone());
+                latest_user = Some(LatestUser {
+                    seq: entry.seq,
+                    ts: entry.timestamp_ms,
+                    text: format!("{}\n{reply}", context::speculative::WIZARD_HEADER),
+                    attachments: vec![],
+                    mentions: vec![owner],
+                });
+                break;
+            }
             TimelineEntryKind::WorkspaceChanged { .. } => {
                 // Workspace changed after the last user prompt: fail closed.
                 return Err(Error::Stale);
@@ -101,6 +131,9 @@ pub(in crate::transport::wire) fn plan_retry(
                 mentions,
                 ..
             } => {
+                require(!context::speculative::is_synthetic_wizard_continuation(
+                    &text,
+                ))?;
                 latest_user = Some(LatestUser {
                     seq: entry.seq,
                     ts: entry.timestamp_ms,
@@ -192,6 +225,24 @@ pub(in crate::transport::wire) fn plan_retry(
                 .collect()
         }
     };
+    if let Some(owner) = resumed {
+        require(assigned.as_slice() == std::slice::from_ref(&owner))?;
+        if matches!(session.target, SessionTarget::GroupChat { .. }) {
+            require(context::routing::delivered_bots(db, session_id, user_entry_seq)?.is_some())?;
+        }
+        // A submitted survey alone is not permission to replay a successful or cancelled turn.
+        let terminal: Option<String> = db.query_row(
+            "SELECT json_extract(f.body,'$.delta.kind') FROM wire_log f
+             JOIN wire_log b ON b.topic=f.topic AND b.seq<f.seq
+              AND json_extract(b.body,'$.delta.turn_id')=json_extract(f.body,'$.delta.turn_id')
+             WHERE f.topic=?1 AND json_extract(f.body,'$.delta.bot_id')=?2
+              AND json_extract(f.body,'$.delta.kind') IN ('turn_failed','turn_cancelled','turn_completed')
+              AND json_extract(b.body,'$.delta.kind')='turn_started'
+              AND json_extract(b.body,'$.delta.timestamp_ms')>=?3 ORDER BY f.seq DESC LIMIT 1",
+            params![topic, owner.as_str(), user_ts.get() as i64], |r| r.get(0),
+        ).optional()?;
+        require(terminal.as_deref() == Some("turn_failed"))?;
+    }
     let retry_bots: Vec<BotId> = assigned
         .into_iter()
         .filter(|bot_id| !completed_bots.contains(bot_id) && !committed_bots.contains(bot_id))

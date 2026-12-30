@@ -1627,7 +1627,7 @@ fn inv_d81_05_and_06_and_10_truncated_tool_preservation_and_l1_prompt() -> Test 
     assert!(serde_json::to_string(entry4)?.len() <= 32 * 1024);
 
     // 5. P0 Hardening: 10 read_file calls + >40 KiB multibyte UTF-8 partial text on Stop::Truncated ->
-    // MUST persist <= 32 KiB AssistantMessage preserving ALL 10 ReadChip receipts + "… [truncated]" prefix!
+    // MUST persist <= 32 KiB AssistantMessage preserving ALL 10 ReadChip receipts and the complete body!
     let (t5, term5, entries5) =
         run_turn(&mut c, &daemon, Scenario::TruncateTen40KiB, "truncate 40k")?;
     assert!(matches!(
@@ -1660,13 +1660,36 @@ fn inv_d81_05_and_06_and_10_truncated_tool_preservation_and_l1_prompt() -> Test 
         10,
         "all 10 ReadChip receipts must survive 40 KiB Truncated partial output"
     );
-    assert!(
-        text5.starts_with("深度分析报告-d81-40kib-chunk-") && text5.ends_with("… [truncated]"),
-        "40 KiB partial text must keep UTF-8 prefix and … [truncated] suffix"
+    let full = "深度分析报告-d81-40kib-chunk-".repeat(1200);
+    assert!(full.starts_with(text5) && !text5.is_empty());
+    let R::TimelineEntryTextChunk {
+        text_chunk,
+        total_bytes,
+        content_sha256,
+        done,
+        ..
+    } = query(
+        &mut c,
+        Q::ReadTimelineEntryTextChunk {
+            session_id: entry5.session_id.clone(),
+            seq: entry5.seq,
+            offset: SafeU64::new(text5.len() as u64)?,
+            max_bytes: 24576.into(),
+        },
+    )?
+    else {
+        return Err("full text".into());
+    };
+    assert!(done);
+    assert_eq!(total_bytes.get(), full.len() as u64);
+    assert_eq!(
+        content_sha256.as_str(),
+        hex_core::sha256(full.as_bytes()).to_hex()
     );
+    assert_eq!(format!("{text5}{text_chunk}"), full);
 
     // 6. P0 Hardening: 0 tool calls + >40 KiB partial text on Stop::Truncated ->
-    // MUST still bound & persist <= 32 KiB AssistantMessage with "… [truncated]" prefix!
+    // MUST still bound & persist <= 32 KiB AssistantMessage with verified full text!
     let (t6, term6, entries6) = run_turn(
         &mut c,
         &daemon,
@@ -1696,10 +1719,33 @@ fn inv_d81_05_and_06_and_10_truncated_tool_preservation_and_l1_prompt() -> Test 
         return Err("expected AssistantMessage for turn 6".into());
     };
     assert!(receipts6.is_empty());
-    assert!(
-        text6.starts_with("你好世界-d81-truncated-prefix-") && text6.ends_with("… [truncated]"),
-        "0-tool 40 KiB partial text must keep UTF-8 prefix and … [truncated] suffix"
+    let full = "你好世界-d81-truncated-prefix-".repeat(1200);
+    assert!(full.starts_with(text6) && !text6.is_empty());
+    let R::TimelineEntryTextChunk {
+        text_chunk,
+        total_bytes,
+        content_sha256,
+        done,
+        ..
+    } = query(
+        &mut c,
+        Q::ReadTimelineEntryTextChunk {
+            session_id: entry6.session_id.clone(),
+            seq: entry6.seq,
+            offset: SafeU64::new(text6.len() as u64)?,
+            max_bytes: 24576.into(),
+        },
+    )?
+    else {
+        return Err("full text".into());
+    };
+    assert!(done);
+    assert_eq!(total_bytes.get(), full.len() as u64);
+    assert_eq!(
+        content_sha256.as_str(),
+        hex_core::sha256(full.as_bytes()).to_hex()
     );
+    assert_eq!(format!("{text6}{text_chunk}"), full);
 
     stop.store(true, Ordering::Release);
     let _ = srv.join();

@@ -499,7 +499,7 @@ struct Host {
     mcp_lazy: bool,
     emitted_tool_receipts: std::sync::Arc<std::sync::Mutex<Vec<ToolReceiptSummary>>>,
     shadow: tools::patch_tool::TurnShadowTracker,
-    shadow_boundary: Option<TurnShadowBoundary>,
+    shadow_boundary: Option<SharedBoundary>,
     native_failure_notice: Option<FailureNotice>,
     round_index: u32,
     direct_call_ids: std::collections::HashSet<String>,
@@ -1757,7 +1757,18 @@ fn root_has_unreconciled_shadow(
 
 /// Unified turn-boundary Shadow Checkpoint holding per-worktree write serialization
 /// strictly outside any SQLite transaction (`P0-7`, `INV-ADE-18, 21, 22`).
+type SharedBoundary = std::sync::Arc<std::sync::Mutex<TurnShadowBoundary>>;
+type DirectEffects =
+    std::sync::Arc<std::sync::Mutex<VecDeque<(Option<String>, ToolReceiptSummary)>>>;
+
 struct TurnShadowBoundary {
+    lane: Lane,
+    db_store: Store,
+    cancel: TurnCancel,
+    in_flight: DirectEffects,
+    // Some(post) holds the last sealed segment throughout the human write window.
+    paused_for_human: Option<crate::scm::ShadowPostTurnCapture>,
+    waiters: std::collections::HashSet<ToolApprovalId>,
     write_guard: WorktreeWriteGuard,
     store: crate::scm::ShadowCheckpointStore,
     pre: crate::scm::ShadowPreTurnCapture,
@@ -1781,6 +1792,25 @@ struct BeginShadowSpec<'a> {
 }
 
 impl TurnShadowBoundary {
+    fn verified_pre(
+        guard: &WorktreeWriteGuard,
+        dir: &std::path::Path,
+        root: &str,
+        store: &crate::scm::ShadowCheckpointStore,
+        cancel: &TurnCancel,
+    ) -> Result<crate::scm::ShadowPreTurnCapture> {
+        let check = || {
+            if cancel.is_cancelled() {
+                return Err(Error::Stale);
+            }
+            guard.verify(dir, root)
+        };
+        check()?;
+        let pre = store.capture_pre_turn()?;
+        check()?;
+        Ok(pre)
+    }
+
     fn begin(spec: BeginShadowSpec<'_>) -> Result<Self> {
         use std::os::unix::fs::MetadataExt;
         let meta = spec.canonical.symlink_metadata()?;
@@ -1829,11 +1859,13 @@ impl TurnShadowBoundary {
         }
 
         let shadow_store = crate::scm::ShadowCheckpointStore::open(spec.v2_root, spec.canonical)?;
-        if spec.cancel.is_cancelled() {
-            return Err(Error::Stale);
-        }
-        write_guard.verify(spec.canonical, &root_identity)?;
-        let pre = shadow_store.capture_pre_turn()?;
+        let pre = Self::verified_pre(
+            &write_guard,
+            spec.canonical,
+            &root_identity,
+            &shadow_store,
+            spec.cancel,
+        )?;
         SHADOW_PRE_CAPTURES.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
 
         // Immediately persist durable `Pending` Pre record BEFORE returning (strictly before
@@ -1866,6 +1898,12 @@ impl TurnShadowBoundary {
         })?;
 
         Ok(Self {
+            lane: spec.lane.clone(),
+            db_store: spec.store_db.clone(),
+            cancel: spec.cancel.clone(),
+            in_flight: Default::default(),
+            paused_for_human: None,
+            waiters: Default::default(),
             write_guard,
             store: shadow_store,
             pre,
@@ -1877,14 +1915,106 @@ impl TurnShadowBoundary {
         })
     }
 
+    fn pause_for_human(&mut self) -> Result<bool> {
+        if self.cancel.is_cancelled() {
+            return Err(Error::Stale);
+        }
+        if self.waiters.is_empty()
+            && self.paused_for_human.is_none()
+            && self
+                .in_flight
+                .lock()
+                .map_err(|_| Error::Stopped)?
+                .is_empty()
+        {
+            self.paused_for_human = Some(self.seal_segment(self.lane.active.turn_id.as_str())?);
+        }
+        Ok(self.paused_for_human.is_some())
+    }
+
+    fn resume_after_human(&mut self, approval: ToolApprovalId) -> Result<()> {
+        require(self.waiters.remove(&approval))?;
+        if self.cancel.is_cancelled() {
+            return Err(Error::Stale);
+        }
+        if self.paused_for_human.is_none() {
+            return Ok(());
+        }
+        // Close the entire window before taking a baseline, including sibling tickets.
+        let lane = self.lane.clone();
+        let root = self.root_identity.clone();
+        let generation = self.generation.clone();
+        let scope = self.workspace_scope_id.clone();
+        let expected = self.pre.commit_oid.clone();
+        self.db_store.db.write(move |db| {
+            lane.check(db)?;
+            if let (Some(sc), Some(g)) = (&scope, &generation) {
+                require(workspace::selected(db, sc, g, &root)?)?;
+            }
+            require(db.execute(
+                "UPDATE wire_records SET body=json_set(body,'$.reason',NULL)
+                 WHERE kind=?1 AND id=?2 AND json_extract(body,'$.reason')='paused_for_human'
+                 AND json_extract(body,'$.state')='Pending' AND json_extract(body,'$.pre_checkpoint_ref')=?4
+                 AND NOT EXISTS(SELECT 1 FROM tool_approvals WHERE id=?3 AND
+                     (resolution IS NULL OR json_extract(body,'$.turn.turn_id') IS NOT ?2))",
+                rusqlite::params![KIND_TURN_SHADOW_INTERRUPTED, lane.active.turn_id.as_str(), approval.as_str(), expected],
+            )? == 1)
+        })?;
+        let dir = std::path::Path::new(&self.workspace_dir);
+        let pre = Self::verified_pre(
+            &self.write_guard,
+            dir,
+            &self.root_identity,
+            &self.store,
+            &self.cancel,
+        )?;
+        let lane = self.lane.clone();
+        let old = self.pre.commit_oid.clone();
+        let commit = pre.commit_oid.clone();
+        let tree = pre.tree_oid.clone();
+        self.db_store.db.write(move |db| {
+            lane.check(db)?;
+            require(
+                db.execute(
+                    "UPDATE wire_records SET body=json_set(body,'$.pre_checkpoint_ref',?3,
+                    '$.pre_tree_sha',?4,'$.attributed_post_digests',NULL)
+                 WHERE kind=?1 AND id=?2 AND json_extract(body,'$.state')='Pending'
+                    AND json_extract(body,'$.pre_checkpoint_ref')=?5",
+                    rusqlite::params![
+                        KIND_TURN_SHADOW_INTERRUPTED,
+                        lane.active.turn_id.as_str(),
+                        commit,
+                        tree,
+                        old
+                    ],
+                )? == 1,
+            )
+        })?;
+        if self.cancel.is_cancelled() {
+            return Err(Error::Stale);
+        }
+        self.pre = pre;
+        self.paused_for_human = None;
+        Ok(())
+    }
+
     fn capture_post(&self, turn_id: &str) -> Result<crate::scm::ShadowPostTurnCapture> {
+        if let Some(post) = &self.paused_for_human {
+            return Ok(post.clone());
+        }
+        let post = self.seal_segment(turn_id)?;
+        SHADOW_POST_CAPTURES.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Ok(post)
+    }
+
+    // Approval segments share the same writer and turn. Like the resumed pre-image,
+    // a segment seal is not another turn boundary (INV-ADE-21/22).
+    fn seal_segment(&self, turn_id: &str) -> Result<crate::scm::ShadowPostTurnCapture> {
         self.write_guard.verify(
             std::path::Path::new(&self.workspace_dir),
             &self.root_identity,
         )?;
-        let post = self.store.capture_post_turn(turn_id, &self.pre)?;
-        SHADOW_POST_CAPTURES.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        Ok(post)
+        self.store.capture_post_turn(turn_id, &self.pre)
     }
 }
 
@@ -2639,6 +2769,8 @@ impl Host {
             cancel: &self.token,
         })?;
         self.shadow.set_host_managed(true);
+        let boundary = std::sync::Arc::new(std::sync::Mutex::new(boundary));
+        self.services.approvals.shadow = Some(std::sync::Arc::downgrade(&boundary));
         self.shadow_boundary = Some(boundary);
         Ok(())
     }
@@ -2743,12 +2875,23 @@ impl Host {
         let Some(boundary) = self.shadow_boundary.take() else {
             return Ok(vec![]);
         };
+        self.services.approvals.shadow = None;
+        let mut boundary = boundary.lock().map_err(|_| Error::Stopped)?;
         if !writer_quiesced {
             self.record_shadow_interrupted(&boundary, reason)?;
             return Ok(vec![]);
         }
         let id = self.lane.active.turn_id.as_str();
-        match boundary.capture_post(id) {
+        // Questionnaires yield the writer itself. begin() revalidates it on return.
+        let post = if reason == "question_wait" {
+            boundary.pause_for_human().and_then(|paused| {
+                require(paused)?;
+                boundary.capture_post(id)
+            })
+        } else {
+            boundary.capture_post(id)
+        };
+        match post {
             Ok(post) => {
                 let mut paths = Vec::new();
                 if post.changed && reason == "native_failure" {
@@ -3096,6 +3239,8 @@ fn recover_failure_projection(
         db,
         &mut session,
         TimelineEntryKind::AssistantMessage {
+            full_text_bytes: None,
+            full_text_sha256: None,
             bot_id: t.bot_id.clone(),
             turn_id: t.turn_id.clone(),
             attempt_epoch: t.attempt_epoch,
@@ -3143,7 +3288,7 @@ fn pending_projection<'a>(
         rusqlite::params![active.session_id.as_str(), through.get() as i64],
         |row| row.get::<_, String>(0),
     )? {
-        let entry = decode::<TimelineEntry>(body?)?;
+        let entry = sessions::history_entry(db, &active.session_id, body?)?;
         if let TimelineEntryKind::AssistantMessage {
             turn_id,
             attempt_epoch,
@@ -3194,16 +3339,6 @@ fn pending_projection<'a>(
             || w3_work::inspect(&fold.summary_text).is_err())
     {
         content.reasoning = None;
-    }
-    if content.text != output {
-        // sessions::encode_entry also applies the strict scanner to clipped
-        // bodies. Keep that protection as well as the active host credential.
-        if !validate(&content.text)? || w3_work::inspect(&content.text).is_err() {
-            if completion.is_some() {
-                return Err(Error::Denied);
-            }
-            content.text.clear();
-        }
     }
     Ok((content, prior, output))
 }
@@ -3533,13 +3668,14 @@ fn bound_content(
     let t = &active.summary;
     let mut reasoning = completion.and_then(|lane| lane.reasoning.clone());
     let probe = |fold: Option<ReasoningFold>| -> Result<usize> {
-        // Both values are upper bounds. sessions::append must not need a
-        // second, unchecked text truncation when it assigns the real values.
+        // Reserve the largest possible sequence and timestamp for the receipt budget.
         Ok(json(&TimelineEntry {
             seq: SafeU64::MAX,
             session_id: active.session_id.clone(),
             timestamp_ms: SafeU64::MAX,
             kind: TimelineEntryKind::AssistantMessage {
+                full_text_bytes: None,
+                full_text_sha256: None,
                 bot_id: t.bot_id.clone(),
                 turn_id: t.turn_id.clone(),
                 attempt_epoch: t.attempt_epoch,
@@ -3557,7 +3693,7 @@ fn bound_content(
     let text_bytes = json(&text)?.len() - 2;
     let mut short = reasoning.clone();
     if let Some(fold) = short.as_mut() {
-        // Public summaries follow the same truncation contract as answers.
+        // Only the optional public reasoning summary may be shortened.
         // Preserve the opening on a scalar boundary, with room for the full marker.
         let summary = &fold.summary_text;
         let end = summary.ceil_char_boundary(256.min(summary.len()));
@@ -3567,8 +3703,8 @@ fn bound_content(
     let receipts = bound_persisted_receipts(
         receipts,
         lane_call_id,
-        base + text_bytes,
-        probe(short.clone())? + TRUNCATED.len() + 1,
+        (base + text_bytes).min(probe(short.clone())? + 160),
+        probe(short.clone())? + 160,
     )?;
     let receipt_bytes = json(&receipts)?.len() - 2;
     let excess = (base + text_bytes + receipt_bytes).saturating_sub(ENTRY_LIMIT);
@@ -3581,10 +3717,9 @@ fn bound_content(
             .max(minimum_bytes);
         fold.summary_text = clip_text(&fold.summary_text, budget)?;
     }
-    let budget = ENTRY_LIMIT.saturating_sub(probe(reasoning.clone())? + receipt_bytes);
-    let text = clip_text(text, budget)?;
+    // Only sessions::encode_entry may split the answer, after assigning the real sequence.
     Ok(TerminalContent {
-        text,
+        text: text.to_owned(),
         receipts,
         reasoning,
     })
@@ -4725,7 +4860,7 @@ mod shadow_publish_recheck_tests {
         assert_eq!(merged[15].call_id, "w-1");
 
         // 4. bound_content: 40 KiB multibyte UTF-8 output with 0 receipts AND with 10 receipts
-        // MUST both fit strictly <= 32 KiB with valid UTF-8 "… [truncated]" suffix!
+        // Preserve all answer bytes while the serialized timeline entry fits 32 KiB.
         let home = tempfile::tempdir()?;
         let store = Store::open(home.path())?;
         store.db.write(|db| {
@@ -4764,8 +4899,7 @@ mod shadow_publish_recheck_tests {
                 ..
             } = bound_content(&active, Vec::new(), &big, None, None)?;
             assert!(r0.is_empty());
-            assert!(t0.ends_with("… [truncated]"));
-            assert!(t0.len() < 32 * 1024);
+            assert_eq!(t0, big);
 
             let ten: Vec<ToolReceiptSummary> = (0..10)
                 .map(|i| ToolReceiptSummary {
@@ -4785,12 +4919,14 @@ mod shadow_publish_recheck_tests {
                 ..
             } = bound_content(&active, ten, &big, None, None)?;
             assert_eq!(r10.len(), 10);
-            assert!(t10.ends_with("… [truncated]"));
+            assert_eq!(t10, big);
             let entry = TimelineEntry {
                 seq: SafeU64::from_u32(1),
                 session_id: s.session_id,
                 timestamp_ms: s.updated_at_ms,
                 kind: TimelineEntryKind::AssistantMessage {
+                    full_text_bytes: None,
+                    full_text_sha256: None,
                     bot_id: active.summary.bot_id,
                     turn_id: active.summary.turn_id,
                     attempt_epoch: active.summary.attempt_epoch,
@@ -4802,7 +4938,14 @@ mod shadow_publish_recheck_tests {
                     routing_rationale: None,
                 },
             };
-            assert!(json(&entry)?.len() <= 32 * 1024);
+            let mut entry = entry;
+            let raw = sessions::encode_entry(db, &mut entry)?;
+            assert!(raw.len() <= 32 * 1024);
+            let full = sessions::history_entry(db, &entry.session_id, raw)?;
+            assert!(
+                matches!(full.kind, TimelineEntryKind::AssistantMessage { text, tool_receipts, .. }
+                if text == big && tool_receipts.len() == 10)
+            );
             Ok(())
         })
     }
@@ -4909,7 +5052,7 @@ mod shadow_publish_recheck_tests {
                                 tool_receipts,
                                 text,
                                 ..
-                            } = decode::<TimelineEntry>(raw)?.kind
+                            } = sessions::history_entry(db, &s.session_id, raw)?.kind
                             {
                                 for r in tool_receipts {
                                     assert!(ids.insert(r.call_id));
@@ -4919,13 +5062,7 @@ mod shadow_publish_recheck_tests {
                         }
                         assert_eq!(ids.len(), count.min(16));
                         assert!(ids.contains(&format!("i{}", count - 1)));
-                        if huge {
-                            assert!(
-                                body.starts_with("已有后文") && body.ends_with("… [truncated]")
-                            );
-                        } else {
-                            assert_eq!(body, all);
-                        }
+                        assert_eq!(body, all);
                         if count == 1 {
                             // Once the sibling is durable, the probe is still part
                             // of a mixed turn. Only a standalone probe is event-only.
@@ -4977,9 +5114,9 @@ mod shadow_publish_recheck_tests {
                 WorkspaceScope::Unbound,
                 None,
             )?;
-            for (source, marker) in [
+            for (mut source, marker) in [
                 ("xAKIAIOSFODNN7EXAMPLE".to_owned(), ""),
-                ("x".repeat(40 * 1024), TRUNCATED),
+                ("x".repeat(40 * 1024), "seam-canary"),
             ] {
                 let tid = TurnId::new(fresh());
                 let active = Active {
@@ -4998,10 +5135,7 @@ mod shadow_publish_recheck_tests {
                         finished_at_ms: None,
                     },
                 };
-                let output = project::VisibleOutput::fixture(&source, marker.as_bytes());
-                assert!(output.check(&source).is_ok());
                 // A non-boundary prefix prevents an independent key match.
-                // In the other case clipping introduces a synthetic host marker.
                 let through = SessionSummary::get(db, &s.session_id)?.last_seq;
                 active.publish_tools_batch(db, vec![], Some("x".into()))?;
                 let receipt = ToolReceiptSummary {
@@ -5014,6 +5148,24 @@ mod shadow_publish_recheck_tests {
                     affected_target: None,
                     payload: None,
                 };
+                if !marker.is_empty() {
+                    db.execute_batch("SAVEPOINT clean_control")?;
+                    let clean = project::VisibleOutput::fixture(&source, &[]);
+                    assert!(recover_failure_projection(db, &active, through, vec![receipt.clone()], None, &clean)?);
+                    let raw = db.query_row(
+                        "SELECT body FROM wire_timeline WHERE session=? ORDER BY seq DESC LIMIT 1",
+                        [s.session_id.as_str()], |row| row.get::<_, String>(0),
+                    )?;
+                    let TimelineEntryKind::AssistantMessage { text, full_text_bytes: Some(_), .. } =
+                        decode::<TimelineEntry>(raw)?.kind else { return Err(Error::Invalid) };
+                    db.execute_batch("ROLLBACK TO clean_control; RELEASE clean_control")?;
+                    let seam = 1 + text.len();
+                    let start = seam - marker.len() / 2;
+                    source.replace_range(start..start + marker.len(), marker);
+                    assert!(start < seam && seam < start + marker.len());
+                }
+                let output = project::VisibleOutput::fixture(&source, marker.as_bytes());
+                assert_eq!(output.check(&source).is_ok(), marker.is_empty());
                 let recover = || {
                     recover_failure_projection(
                         db,
@@ -5041,6 +5193,12 @@ mod shadow_publish_recheck_tests {
                 };
                 assert!(text.is_empty());
                 assert_eq!(tool_receipts, [receipt]);
+                if !marker.is_empty() {
+                    assert!(!db.prepare("SELECT 1 FROM wire_records WHERE kind='AssistantFullText' AND id LIKE ?")?
+                        .exists([format!("{}/%", s.session_id)])?);
+                    assert!(!db.prepare("SELECT 1 FROM wire_timeline WHERE session=? AND instr(body,?)>0")?
+                        .exists(rusqlite::params![s.session_id.as_str(), marker])?);
+                }
             }
             Ok(())
         })
