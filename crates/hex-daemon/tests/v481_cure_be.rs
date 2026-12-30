@@ -3994,7 +3994,7 @@ fn v49_migration_preserves_the_v48_catalog_and_rejects_downgrade() -> Test {
     let upgraded = upgrade::open(root, &System)?;
     assert_eq!(
         upgrade::status(&upgraded)?.current_version,
-        option_env!("HEX_APP_VERSION").unwrap_or("4.9.0")
+        option_env!("HEX_APP_VERSION").unwrap_or("4.10.0")
     );
     drop(upgraded);
     assert_eq!(catalog()?, before);

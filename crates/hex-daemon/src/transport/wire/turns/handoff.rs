@@ -51,6 +51,12 @@ impl TurnFailureDiagnostic {
                 Action::None,
                 None,
             ),
+            E::StaleAttemptEpoch => (
+                code,
+                "This turn attempt is no longer current. Check its results before retrying.",
+                Action::None,
+                Some("StaleAttemptEpoch".into()),
+            ),
             E::PolicyHardRefusal => (
                 code,
                 "The current permissions do not allow this operation.",

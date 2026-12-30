@@ -2616,13 +2616,13 @@ impl Host {
                 }
             }
             let mode = approval::effective_session_permission(db, &sid)?;
-            if mode == core::SessionPermissionMode::ReadOnlyPlan {
+            if direct && mode == core::SessionPermissionMode::ReadOnlyPlan {
                 return Ok((mode, None));
             }
             let session = SessionSummary::get(db, &sid)?;
             Ok((mode, session.workspace.scope_id().cloned()))
         })?;
-        if mode == core::SessionPermissionMode::ReadOnlyPlan {
+        if direct && mode == core::SessionPermissionMode::ReadOnlyPlan {
             return Ok(());
         }
         let canonical = ws_path.canonicalize()?;
@@ -2806,9 +2806,6 @@ impl Host {
             attr,
             native,
         } = self.prepare(runtime, prompt)?;
-        // Unified turn-boundary Pre checkpoint strictly BEFORE any tool/shell/native CLI writes (`INV-ADE-21`).
-        // Pre failure aborts fail-closed with 0 writes.
-        self.begin_turn_shadow_checkpoint(native)?;
         let outcome = self.run_request_within_shadow(runtime, spec, driver, attr, native);
         if self.shadow_boundary.is_some() {
             let unknown = self
@@ -2861,11 +2858,19 @@ impl Host {
         {
             return Err(Error::Rpc(ErrorCode::BackendBlocked));
         }
-        if native
+        let plan = if native
             && (self.lane.resources.root.is_some()
                 || route.live_probe().is_some_and(|v| v.direct()))
-            && let Some(plan) = self.native_plan(&route)?
         {
+            self.native_plan(&route)
+        } else {
+            Ok(None)
+        };
+        // A failed plan still needs the serialized pre-launch abort checkpoint.
+        if !matches!(&plan, Ok(Some(p)) if p.sandboxed_read_only()) {
+            self.begin_turn_shadow_checkpoint(native)?;
+        }
+        if let Some(plan) = plan? {
             let res = self.request_native(runtime, spec, driver.as_ref(), attr, plan);
             return match res {
                 Ok(stop) => {

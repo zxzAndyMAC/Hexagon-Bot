@@ -19,7 +19,9 @@ const ROWS: &str =
  AND e.turn_id=c.turn AND e.attempt_id=c.attempt),
  t.status='live' AND a.status='live' AND t.attempt_epoch=a.attempt_epoch AND a.fenced=0
  FROM resume_checkpoints c JOIN turns t ON c.turn=t.id
- JOIN attempts a ON a.id=c.attempt AND a.turn_id=t.id";
+ JOIN attempts a ON a.id=c.attempt AND a.turn_id=t.id
+ AND NOT EXISTS(SELECT 1 FROM outbox_effects o WHERE o.command=c.command
+ AND o.kind IN ('live_start','live_cancel','live_switch'))";
 #[derive(Clone, PartialEq, Eq, serde::Serialize)]
 struct Row {
     id: Uuid,
@@ -119,7 +121,9 @@ impl Row {
             has_unknown_external_write: unknown && self.unverified,
             has_pending_human_approval: pending && status == State::Review,
             idempotent_safe: !pending && !unknown,
-            summary: if unknown {
+            summary: if unknown && self.observation && self.live {
+                "Live external write requires reconciliation"
+            } else if unknown {
                 "External write requires reconciliation"
             } else if pending {
                 "Separate approval required"
@@ -403,7 +407,9 @@ impl Row {
     }
     fn other_review(&self, db: &Connection) -> Result<bool> {
         Ok(db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM resume_checkpoints WHERE turn=? AND command!=?
+            "SELECT EXISTS(SELECT 1 FROM resume_checkpoints c WHERE turn=? AND command!=?
+            AND NOT EXISTS(SELECT 1 FROM outbox_effects o WHERE o.command=c.command
+              AND o.kind IN ('live_start','live_cancel','live_switch'))
             AND (state='review' OR (state='queued' AND operation!='note')))",
             params![self.f.turn, self.id],
             |r| r.get(0),

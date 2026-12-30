@@ -54,6 +54,32 @@ impl NativeProtocol {
 }
 
 impl NativeBinding {
+    pub(in crate::live::native) fn codex_instructions(
+        &self,
+        params: &mut Value,
+        sys: Option<&str>,
+    ) {
+        let readonly = !self.codex_writable();
+        if self.workspace_bound {
+            let links: Vec<_> = self
+                .linked_roots
+                .iter()
+                .map(|link| {
+                    json!({
+                        "alias":link.alias, "root":link.root, "read_only":link.read_only || readonly
+                    })
+                })
+                .collect();
+            params["developerInstructions"] = json!(format!(
+                "{}\nRead linked_roots directly. Never write read_only roots. Use native apply_patch for edits. Never modify .hexagon/** metadata except through explicit host approval for a workspace skill. linked_roots={}",
+                sys.unwrap_or_default(),
+                json!(links)
+            ));
+        } else if let Some(sys) = sys {
+            params["developerInstructions"] = json!(sys);
+        }
+    }
+
     pub(in crate::live::native) fn ade_control(&self, name: &str) -> bool {
         self.ade.is_some()
             && matches!(
@@ -165,12 +191,47 @@ impl NativeBinding {
         }
     }
 
+    pub(super) async fn watchdog(
+        &self,
+        host: &impl NativeHost,
+        cancel: &TurnCancel,
+        pid: nix::unistd::Pid,
+        settled: &AtomicBool,
+    ) -> AgentError {
+        let mut next = Instant::now() + Duration::from_millis(250);
+        let mut busy = false;
+        loop {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if cancel.is_cancelled() {
+                return Stale;
+            }
+            if Instant::now() >= self.expires {
+                return AgentError::Timeout;
+            }
+            if Instant::now() >= next {
+                // Only the passive check can defer a busy read. Approval and dispatch never do.
+                match self.current(host, cancel) {
+                    Ok(()) => busy = false,
+                    Err(AgentError::Conflict) if !busy => busy = true,
+                    Err(e) => return e,
+                }
+                next = Instant::now() + Duration::from_millis(250);
+            }
+            if !settled.load(Ordering::Acquire) && !alive(pid) {
+                tokio::task::yield_now().await;
+                return Unavailable;
+            }
+        }
+    }
+
     pub(super) fn current(&self, host: &impl NativeHost, cancel: &TurnCancel) -> Result<()> {
+        if Instant::now() >= self.expires {
+            return Err(AgentError::Timeout);
+        }
         if cancel.is_cancelled()
-            || Instant::now() >= self.expires
             || self.generation == 0
             || host.binding()? != *self
-            || self.root.canonicalize().map_err(|_| Stale)? != self.root
+            || self.root.canonicalize().map_err(|_| Unavailable)? != self.root
         {
             return Err(Stale);
         }
@@ -183,8 +244,8 @@ impl NativeBinding {
                 .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
                 .open(&r.root)
                 .and_then(|f| f.metadata())
-                .map_err(|_| Stale)?;
-            if r.root.canonicalize().map_err(|_| Stale)? != r.root
+                .map_err(|_| Unavailable)?;
+            if r.root.canonicalize().map_err(|_| Unavailable)? != r.root
                 || (m.dev(), m.ino()) != r.identity
                 || [&self.root, &self.private_home]
                     .into_iter()
@@ -194,12 +255,44 @@ impl NativeBinding {
                 return Err(Stale);
             }
         }
-        let meta = self.root.symlink_metadata().map_err(|_| Stale)?;
+        let meta = self.root.symlink_metadata().map_err(|_| Unavailable)?;
         if !meta.is_dir() || (meta.dev(), meta.ino()) != self.identity {
             return Err(Stale);
         }
         Ok(())
     }
+}
+
+pub(in crate::live::native) fn codex_frame(frame: Result<Value>) -> Result<Value> {
+    match frame {
+        Err(AgentError::TooLarge) => Err(AgentError::InvalidFrame),
+        other => other,
+    }
+}
+
+pub(in crate::live::native) fn codex_failed_effect_detail(
+    item: &Value,
+    red: &SecretRedactor,
+) -> String {
+    let label = item["exitCode"].as_i64().map_or_else(
+        || "Native action failed".to_owned(),
+        |code| format!("Native command failed (exit_code={code})"),
+    );
+    for key in ["aggregatedOutput", "stderr", "output", "error"] {
+        let field = &item[key];
+        let Some(raw) = field.as_str().or_else(|| field["message"].as_str()) else {
+            continue;
+        };
+        let mut cleaned = raw.to_owned();
+        cleaned.retain(|c| !c.is_control() || c == '\n');
+        let safe = hex_core::strip_host_home_prefixes(&red.redact_for_diagnostic(&cleaned));
+        let text = safe.trim();
+        if !text.is_empty() {
+            let start = text.ceil_char_boundary(text.len().saturating_sub(320));
+            return format!("{label}: {}", &text[start..]);
+        }
+    }
+    label
 }
 
 fn same_root(actual: &Value, expected: &Path) -> bool {
@@ -382,7 +475,7 @@ impl<H: NativeHost> Run<'_, H> {
         mut startup: Option<&mut Option<Value>>,
     ) -> Result<Value> {
         loop {
-            let mut v = self.read().await?;
+            let mut v = codex_frame(self.read().await)?;
             if let Some(method) = v.get("method").and_then(Value::as_str) {
                 // A notification racing turn/start still defeats a proof of zero effects/output.
                 if self.turn > 0
@@ -449,7 +542,7 @@ impl<H: NativeHost> Run<'_, H> {
                     _ => return Err(AgentError::Incompatible),
                 }
             }
-            let mut v = self.read().await?;
+            let mut v = codex_frame(self.read().await)?;
             if v.get("id").is_some() {
                 self.send(json!({"id":v["id"],"error":{"code":-32601,"message":"Unavailable"}}))
                     .await?;
@@ -601,14 +694,57 @@ impl<H: NativeHost> Run<'_, H> {
         }
     }
 
+    // Poll once per frame. A stale binding may only retire already registered effects in memory.
+    pub(in crate::live::native) fn drain_codex(
+        &mut self,
+        first: Value,
+        active: &str,
+        items: &std::collections::HashMap<String, Value>,
+    ) {
+        use std::task::{Context, Poll, Waker};
+        let mut current = Some(first);
+        for _ in 0..64 {
+            if self.in_flight_direct_effects.is_empty() {
+                break;
+            }
+            let frame = if let Some(v) = current.take() {
+                v
+            } else {
+                let mut read = std::pin::pin!(self.pipe.read());
+                match read.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+                    Poll::Ready(Ok(v)) => v,
+                    _ => break,
+                }
+            };
+            let p = &frame["params"];
+            let item = &p["item"];
+            if frame.get("id").is_none()
+                && frame["method"] == "item/completed"
+                && p["threadId"] == self.id
+                && p["turnId"] == active
+                && let Some(key) = item["id"].as_str()
+                && items
+                    .get(key)
+                    .is_some_and(|start| start["type"] == item["type"])
+                && (matches!(item["status"].as_str(), Some("failed" | "declined"))
+                    || item["status"] == "completed"
+                        && (item["type"] == "fileChange" || item["exitCode"].is_i64()))
+            {
+                self.in_flight_direct_effects.remove(key);
+            }
+        }
+    }
+
     pub(in crate::live::native) async fn permit_with_risk(
         &mut self,
         id: &Value,
         request: &Value,
         floor: Risk,
+        rejected_tool: &mut bool,
     ) -> Result<Option<Risk>> {
         let mut reason = None;
         let result = self.permit_checked(id, request, floor, &mut reason).await?;
+        *rejected_tool = reason.is_some();
         if result.is_none() {
             self.host()
                 .on_acp_rejection(&reason.unwrap_or(AcpRejectionReason::PolicyDenied {
@@ -616,6 +752,16 @@ impl<H: NativeHost> Run<'_, H> {
                 }))?;
         }
         Ok(result)
+    }
+
+    pub(in crate::live::native) fn reserve_request_id(&mut self, id: &Value) -> Result<()> {
+        if self.seen.len() >= 2048
+            || !(id.is_u64() || acp_identifier(id).is_ok())
+            || !self.seen.insert(id.to_string())
+        {
+            return Err(AgentError::InvalidFrame);
+        }
+        Ok(())
     }
 
     pub(in crate::live::native) async fn permit_checked(
@@ -626,11 +772,8 @@ impl<H: NativeHost> Run<'_, H> {
         reason: &mut Option<AcpRejectionReason>,
     ) -> Result<Option<Risk>> {
         self.check()?;
-        if self.seen.len() >= 2048
-            || !(id.is_u64() || acp_identifier(id).is_ok())
-            || !self.seen.insert(id.to_string())
-        {
-            return Err(Stale);
+        if self.binding().protocol != NativeProtocol::CodexAppServer {
+            self.reserve_request_id(id).map_err(|_| Stale)?;
         }
         let mode = self.binding().mode();
         if mode == Mode::ReadOnlyPlan && floor != Risk::ReadOnlyProbe {
@@ -677,6 +820,9 @@ impl<H: NativeHost> Run<'_, H> {
                     },
                 ));
                 return Ok(None);
+            }
+            Err(err) if self.binding().protocol == NativeProtocol::CodexAppServer => {
+                return Err(err);
             }
             Err(_) => return Ok(None),
         };
@@ -947,5 +1093,35 @@ fn inv_perm_02_a2_thread_echo_is_binding() {
         }
         echo["sandbox"]["writableRoots"] = json!(["/primary", "/linked"]);
         assert!(binding.verify_codex_thread(&echo).is_err());
+    }
+}
+
+#[test]
+fn inv_v49_sec5_01_redact_before_utf8_tail() {
+    let red = SecretRedactor::new();
+    let label = "Native command failed (exit_code=128)";
+    for output in [Value::Null, json!("  ")] {
+        let mut item = json!({"exitCode":128,"aggregatedOutput":output});
+        assert_eq!(codex_failed_effect_detail(&item, &red), label);
+        item["error"] = json!({"message":"error detail"});
+        assert_eq!(
+            codex_failed_effect_detail(&item, &red),
+            format!("{label}: error detail")
+        );
+        item["output"] = json!("other");
+        item["stderr"] = json!("fatal: actual");
+        assert_eq!(
+            codex_failed_effect_detail(&item, &red),
+            format!("{label}: fatal: actual")
+        );
+        item["aggregatedOutput"] = json!(format!(
+            "{} fatal: /home/tester/repo ghp_1234567890abcdefghijklmnop",
+            "字".repeat(180)
+        ));
+        let detail = codex_failed_effect_detail(&item, &red);
+        assert!(
+            detail.contains("fatal:") && !detail.contains("tester") && !detail.contains("ghp_")
+        );
+        assert!((318..=320).contains(&(detail.len() - label.len() - 2)));
     }
 }

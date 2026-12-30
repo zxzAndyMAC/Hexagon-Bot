@@ -108,6 +108,32 @@ pub struct NativeRoots {
     pub read_only: Vec<PathBuf>,
     pub writable: Vec<PathBuf>,
 }
+
+pub(crate) fn bindings_for_checkout(
+    db: &Connection,
+    primary_scope: &WorkspaceScopeId,
+    root: &Path,
+) -> Result<Vec<hex_agent::live::LinkedNativeRoot>> {
+    // Sibling checkouts share a scope, but each grant pins one directory and generation.
+    let primary = Grant::pin(db, primary_scope, root, "primary", false)?;
+    let (dev, ino) = primary.dev_ino;
+    let mut query = db.prepare(
+        "SELECT set_id FROM workspace_sets
+         WHERE primary_scope_id=?1 AND primary_generation=?2 AND primary_dev_ino=?3 LIMIT 2",
+    )?;
+    let ids = query
+        .query_map(
+            params![primary.scope_id, primary.generation, format!("{dev}:{ino}")],
+            |r| r.get::<_, String>(0),
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    match ids.as_slice() {
+        [] => Ok(vec![]),
+        [id] => WorkspaceSet::load(db, id)?.bindings(db, root),
+        _ => Err(Error::Denied),
+    }
+}
+
 impl WorkspaceSet {
     pub fn create(
         db: &Connection,

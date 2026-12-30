@@ -699,6 +699,59 @@ pub(super) fn go_package_pattern(c: &shell_lex::StaticBucketCommand) -> bool {
         && c.args.iter().any(|a| a == "./...")
 }
 
+fn is_safe_git_bucket_args(mut args: &[String]) -> bool {
+    if args.iter().any(|a| a.starts_with("--config-env")) {
+        return false;
+    }
+    if !args.iter().any(|a| a.starts_with("-c")) {
+        return true;
+    }
+    while let [flag, value, rest @ ..] = args {
+        match flag.as_str() {
+            "-C" if !value.is_empty() && !value.starts_with('-') => {}
+            "-c" if matches!(
+                value.to_ascii_lowercase().as_str(),
+                "core.quotepath=false"
+                    | "core.quotepath=true"
+                    | "color.ui=never"
+                    | "color.ui=false"
+                    | "color.ui=always"
+                    | "color.ui=auto"
+                    | "color.status=never"
+                    | "color.status=false"
+                    | "color.diff=never"
+                    | "color.diff=false"
+                    | "i18n.logoutputencoding=utf-8"
+            ) => {}
+            _ => break,
+        }
+        args = rest;
+    }
+    let Some((sub, rest)) = args.split_first() else {
+        return false;
+    };
+    // Git accepts abbreviated long options and combined flags. Require exact read forms.
+    let flags = match sub.as_str() {
+        "status" => {
+            "-s -b -sb -bs --short --branch --porcelain --porcelain=v1 --porcelain=v2 --untracked-files=no"
+        }
+        "diff" | "log" | "show" => {
+            "--stat --shortstat --numstat --oneline --name-only --name-status --cached --staged --check --summary --no-patch --no-color --no-ext-diff --no-textconv -1 -p -s"
+        }
+        "branch" => {
+            "--list --show-current --all --remotes --verbose --no-color -a -r -v -vv -av -avv"
+        }
+        "rev-parse" => "--short --verify --abbrev-ref --show-toplevel --is-inside-work-tree",
+        "ls-files" => "--cached --modified --others --exclude-standard --stage -s -z",
+        _ => return false,
+    };
+    rest.iter().all(|arg| {
+        flags.split_ascii_whitespace().any(|flag| arg == flag)
+            || (sub != "branch" && !arg.is_empty() && !arg.starts_with('-'))
+            || (sub != "branch" && arg == "--")
+    })
+}
+
 fn is_allowed_bucket_commands(cmds: &[shell_lex::StaticBucketCommand]) -> bool {
     const DENIED_HEADS: &str = ". source nc ncat netcat ssh scp sftp socat telnet ftp rsync curl wget http httpie dig nslookup host ping \
 sh bash zsh dash ksh fish csh tcsh eval exec env xargs nohup sudo su doas osascript command builtin time nice timeout gtimeout chroot stdbuf caffeinate awk gawk nawk mawk";
@@ -781,12 +834,7 @@ sh bash zsh dash ksh fish csh tcsh eval exec env xargs nohup sudo su doas osascr
                 });
             }
             if h == "git" {
-                return !c.args.iter().any(|a| {
-                    a == "-c"
-                        || (a.starts_with("-c") && !a.starts_with("--"))
-                        || a == "--config-env"
-                        || a.starts_with("--config-env=")
-                });
+                return is_safe_git_bucket_args(&c.args);
             }
             true
         })
@@ -1416,9 +1464,14 @@ pub(super) fn dispatch_session_control_tool(
         name if schema::GROUP_TOOLS.contains(&name) => {
             use crate::mcp::ade_server::GroupCoordBinding;
             GroupCoordBinding::capture(&rt.store, &active.session_id, &active.summary.bot_id)
-                .and_then(|b| b.filter(|b| b.turn == active.turn_id && b.attempt == active.summary.attempt_epoch).ok_or(Error::Denied))
+                .and_then(|b| {
+                    b.filter(|b| {
+                        b.turn == active.turn_id && b.attempt == active.summary.attempt_epoch
+                    })
+                    .ok_or(Error::Denied)
+                })
                 .and_then(|b| b.call(&rt.store, name, call.args, Default::default()))
-                .map_err(|_| (-32003, "Group operation denied. Check task revision, membership, ownership and limits.".into()))
+                .map_err(|err| GroupCoordBinding::tool_error(name, err))
         }
         TOOL_HEX_SESSION_ROTATE => invoke_session_rotate_tool(
             &rt.store,
@@ -2128,6 +2181,18 @@ mod ade_p0_tools_tests {
             atomic::{AtomicUsize, Ordering},
         },
     };
+
+    #[test]
+    fn inv_v49_sec5_02_display_configs_are_case_insensitive() {
+        // The separate secret scanner can still veto a mixed-case high-entropy token.
+        for key in [
+            "i18n.logOutputEncoding=UTF-8",
+            "I18N.LOGOUTPUTENCODING=utf-8",
+        ] {
+            let args = ["-c", key, "log", "--oneline"].map(str::to_owned);
+            assert!(is_safe_git_bucket_args(&args));
+        }
+    }
 
     struct MockBrowserBackend {
         calls: Arc<AtomicUsize>,

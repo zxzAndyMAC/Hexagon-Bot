@@ -273,6 +273,20 @@ pub(crate) fn dispatch(db: &Connection, key: Uuid, f: Fence) -> Result<()> {
     Ok(())
 }
 pub(super) fn recover(store: &Store, observer: &dyn Observer) -> Result<()> {
+    // Startup owns the ledger. A lifecycle marker cannot dispatch work after restart.
+    store.db.write(|db| {
+        db.execute(
+            "UPDATE resume_checkpoints AS c SET state='cancelled'
+             WHERE state='queued' AND operation='external' AND payload='' AND receipt IS NULL
+             AND scope IS NULL AND generation IS NULL AND directory IS NULL AND action=command
+             AND EXISTS(SELECT 1 FROM outbox_effects o WHERE o.command=c.command
+                 AND o.kind IN ('live_start','live_cancel','live_switch'))
+             AND NOT EXISTS(SELECT 1 FROM effects e WHERE e.id=c.command
+                 OR (e.turn_id=c.turn AND e.action_key=c.action))",
+            [],
+        )?;
+        Ok(())
+    })?;
     let rows = store.db.call(|db| {
         let mut q = db.prepare(
             "SELECT c.command,t.session_id,t.id,t.bot_id,a.id,a.attempt_epoch,a.backend_id,
