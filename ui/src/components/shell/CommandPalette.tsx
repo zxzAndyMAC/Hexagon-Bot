@@ -14,6 +14,7 @@ export function CommandPalette() {
   const open = useAppStore((s) => s.commandPaletteOpen)
   const setOpen = useAppStore((s) => s.setCommandPaletteOpen)
   const setSettingsOpen = useAppStore((s) => s.setSettingsOpen)
+  const activeView = useAppStore((s) => s.activeView)
   const setActiveView = useAppStore((s) => s.setActiveView)
   const createNewSession = useAppStore((s) => s.createNewSession)
   const toggleSidebar = useAppStore((s) => s.toggleSidebar)
@@ -32,9 +33,13 @@ export function CommandPalette() {
   const exportDebugBundle = useAppStore((s) => s.exportDebugBundle)
   const probeAllBackends = useAppStore((s) => s.probeAllBackends)
   const pickAndBindWorkspace = useAppStore((s) => s.pickAndBindWorkspace)
+  const sidecarOpen = useAppStore((s) => s.sidecarOpen)
+  const sidecarFullWidth = useAppStore((s) => s.sidecarFullWidth)
+  const toggleSidecarFullWidth = useAppStore((s) => s.toggleSidecarFullWidth)
   const setSidecarOpen = useAppStore((s) => s.setSidecarOpen)
   const setSidecarTab = useAppStore((s) => s.setSidecarTab)
   const requestWorkspacePopoverOpen = useAppStore((s) => s.requestWorkspacePopoverOpen)
+  const requestContextPopoverOpen = useAppStore((s) => s.requestContextPopoverOpen)
   const refreshMcpServers = useAppStore((s) => s.refreshMcpServers)
   const refreshSkills = useAppStore((s) => s.refreshSkills)
   const ptyDrawerOpen = useAppStore((s) => s.ptyDrawerOpen)
@@ -50,6 +55,12 @@ export function CommandPalette() {
   const activeWorkspace = activeSessionId
     ? (snapshots[activeSessionId]?.summary.workspace ?? { kind: 'unbound' as const })
     : { kind: 'unbound' as const }
+  const activeSessionArchived = activeSessionId
+    ? Boolean(
+        snapshots[activeSessionId]?.summary.archived ??
+          sessions.find((s) => s.session_id === activeSessionId)?.archived,
+      )
+    : false
   const isGitRepo = activeWorkspace.kind === 'git_repo'
 
   const run = (fn: () => void) => {
@@ -86,11 +97,38 @@ export function CommandPalette() {
             </CommandGroup>
 
             <CommandGroup heading={t('palette.groupActions')}>
-              <CommandItem onSelect={() => run(() => { void createNewSession() })}>
+              <CommandItem
+                data-cmd-new-chat
+                keywords={['new chat', 'new conversation', '新建对话', '新对话', '新建聊天', '新增對話', '新しい会話']}
+                onSelect={() => run(() => { void createNewSession() })}
+              >
                 <Icon name="plus" size={14} className="text-ink-2" />
                 <span className="flex-1">{t('keys.newChat')}</span>
                 <ShortcutKbd binding={bindingFor('newChat')} />
               </CommandItem>
+              {Boolean(activeSessionId) && !activeSessionArchived && (
+                <CommandItem
+                  data-cmd-rotate-context-epoch
+                  keywords={[
+                    '新会话', '切新会话', '开新会话', '轮换会话', '轮换', '分段', '会话分段',
+                    '新會話', '切新會話', '開新會話', '開新對話', '輪換會話',
+                    'rotate', 'new session', 'new epoch', 'epoch', 'handoff', 'context', 'segment', 'reset context',
+                  ]}
+                  onSelect={() =>
+                    run(() => {
+                      if (activeView !== 'chat') setActiveView('chat')
+                      if (sidecarOpen && sidecarFullWidth) toggleSidecarFullWidth()
+                      setTimeout(() => {
+                        requestContextPopoverOpen()
+                      }, 0)
+                    })
+                  }
+                >
+                  <Icon name="layers" size={14} className="text-ink-2" />
+                  <span className="flex-1">{t('palette.cmdRotateContextEpoch')}</span>
+                  <ShortcutKbd binding={bindingFor('rotateContextEpoch')} />
+                </CommandItem>
+              )}
               <CommandItem
                 data-cmd-search-history
                 keywords={['search', 'history', 'find', 'fts', 'messages', 'sessions']}

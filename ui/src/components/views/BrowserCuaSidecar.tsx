@@ -33,6 +33,7 @@ import { readableWorkspaceName } from '@/lib/workspaceScope'
 import { formatProtocolErrorMessage, isFileUrlString } from '@/lib/formatProtocolError'
 import { Icon } from '@/components/Icon'
 import { Button } from '@/components/ui/button'
+import { ExpandableIconButton } from '@/components/ui/expandable-icon-button'
 import { IconButton } from '@/components/ui/icon-button'
 import { Input } from '@/components/ui/input'
 import { Badge } from '@/components/ui/badge'
@@ -1124,37 +1125,34 @@ export function BrowserCuaSidecar({ isVisible = true }: { isVisible?: boolean } 
                   </Badge>
                 )}
                 {isReady && lifecycleMeta.streamState === 'paused' && !annotateMode && (
-                  <Button
+                  <ExpandableIconButton
                     size="xs"
                     variant="default"
+                    label={t('browser.resumeStreamAction')}
+                    icon={<Icon name="refresh" size={12} />}
                     data-browser-resume-stream-btn
                     onClick={() => void setBrowserScreencastActive(activeSessionId, true)}
-                  >
-                    <Icon name="refresh" size={11} />
-                    {t('browser.resumeStreamAction')}
-                  </Button>
+                  />
                 )}
                 {isReady ? (
-                  <Button
+                  <ExpandableIconButton
                     size="xs"
                     variant="ghost"
+                    label={t('browser.captureFrame')}
+                    icon={<Icon name="refresh" size={12} />}
                     data-browser-capture-btn
                     onClick={() => void captureBrowserFrame(activeSessionId)}
-                  >
-                    <Icon name="refresh" size={11} />
-                    {t('browser.captureFrame')}
-                  </Button>
+                  />
                 ) : (
-                  <Button
+                  <ExpandableIconButton
                     size="xs"
                     variant="default"
+                    label={t('browser.reopenAction')}
+                    icon={<Icon name="refresh" size={12} />}
                     data-browser-reopen-btn
                     disabled={isReopenBusy}
                     onClick={() => void openBrowserSession(activeSessionId, DEFAULT_BROWSER_VIEWPORT)}
-                  >
-                    <Icon name="refresh" size={11} />
-                    {t('browser.reopenAction')}
-                  </Button>
+                  />
                 )}
               </div>
             </div>

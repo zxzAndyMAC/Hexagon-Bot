@@ -7,7 +7,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Download, Grid2X2, Maximize2, Minus, Plus } from 'lucide-react'
-import { Button } from '@/components/ui/button'
+import { ExpandableIconButton } from '@/components/ui/expandable-icon-button'
 import { sanitizeSvgMarkup } from './artifactCsp'
 
 const ZOOM_MIN = 25
@@ -155,18 +155,17 @@ export function ArtifactSvgCanvas({
           >
             <Plus className="size-3" />
           </button>
-          <button
-            type="button"
+          <ExpandableIconButton
+            size="xs"
+            variant="ghost"
+            label={t('artifacts.zoomFit')}
+            icon={<Maximize2 className="size-[13px]" />}
             data-svg-zoom-fit
             onClick={() => {
               setZoomPct(100)
               setPan({ x: 0, y: 0 })
             }}
-            className="hx-focus inline-flex h-6 cursor-pointer items-center gap-1 rounded-[6px] px-1.5 text-[11px] text-ink-2 hover:bg-hover hover:text-ink"
-          >
-            <Maximize2 className="size-3" />
-            <span>{t('artifacts.zoomFit')}</span>
-          </button>
+          />
         </div>
 
         <div className="flex items-center gap-1">
@@ -184,21 +183,24 @@ export function ArtifactSvgCanvas({
             <Grid2X2 className="size-3" />
           </button>
           {onExportSvg && sanitizedSvg && (
-            <Button
+            <ExpandableIconButton
               size="xs"
               variant="ghost"
+              label="SVG"
+              icon={<Download className="size-[13px]" />}
               data-svg-export-svg
               onClick={() => onExportSvg(sanitizedSvg)}
-            >
-              <Download className="size-3" />
-              <span>SVG</span>
-            </Button>
+            />
           )}
           {onExportPng && blobUrl && (
-            <Button size="xs" variant="ghost" data-svg-export-png onClick={handleExportPng}>
-              <Download className="size-3" />
-              <span>PNG</span>
-            </Button>
+            <ExpandableIconButton
+              size="xs"
+              variant="ghost"
+              label="PNG"
+              icon={<Download className="size-[13px]" />}
+              data-svg-export-png
+              onClick={handleExportPng}
+            />
           )}
         </div>
       </div>

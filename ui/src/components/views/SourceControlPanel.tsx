@@ -12,10 +12,12 @@ import {
   AlertTriangle,
   Archive,
   ArrowDown,
+  ArrowDownToLine,
   ArrowUp,
+  ArrowUpFromLine,
   ChevronDown,
   ChevronRight,
-  Download,
+  CloudDownload,
   FileDiff,
   GitBranch,
   GitCommitHorizontal,
@@ -26,7 +28,6 @@ import {
   SlidersHorizontal,
   Sparkles,
   Trash2,
-  Upload,
 } from 'lucide-react'
 import type { DiffHunk, GitFileStatusKind, GitStatusEntry, WorkspaceScope } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
@@ -34,6 +35,7 @@ import { selectGitSearchBucket } from '@/stores/gitSearchSlice'
 import { DiffHunkBlock } from '@/components/views/DiffHunkBlock'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { ExpandableIconButton } from '@/components/ui/expandable-icon-button'
 import { IconButton } from '@/components/ui/icon-button'
 import { Input } from '@/components/ui/input'
 
@@ -232,38 +234,36 @@ export function SourceControlPanel({
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
-          <Button
+          <ExpandableIconButton
             size="xs"
             variant="ghost"
             data-sc-sync-fetch
+            label={t('git.scFetch')}
+            icon={<CloudDownload className="size-[13px]" />}
             disabled={isBusy}
             loading={busyOp === 'sync:fetch'}
             onClick={() => void handleSync('fetch')}
-          >
-            {t('git.scFetch')}
-          </Button>
-          <Button
+          />
+          <ExpandableIconButton
             size="xs"
             variant="ghost"
             data-sc-sync-pull
+            label={t('git.scPull')}
+            icon={<ArrowDownToLine className="size-[13px]" />}
             disabled={isBusy}
             loading={busyOp === 'sync:pull'}
             onClick={() => void handleSync('pull')}
-          >
-            <Download className="size-3" />
-            {t('git.scPull')}
-          </Button>
-          <Button
+          />
+          <ExpandableIconButton
             size="xs"
             variant="default"
             data-sc-sync-push
+            label={t('git.scPush')}
+            icon={<ArrowUpFromLine className="size-[13px]" />}
             disabled={isBusy}
             loading={busyOp === 'sync:push'}
             onClick={() => void handleSync('push')}
-          >
-            <Upload className="size-3" />
-            {t('git.scPush')}
-          </Button>
+          />
           <IconButton
             size="sm"
             data-sc-refresh
@@ -353,27 +353,26 @@ export function SourceControlPanel({
               />
               <span>{t('git.scAmend')}</span>
             </label>
-            <Button
+            <ExpandableIconButton
               size="xs"
               variant="ghost"
               data-sc-ai-draft-btn
+              label={t('git.scAiDraftCommit')}
+              icon={<Sparkles className="size-[13px]" />}
               loading={bucket.draftingCommitIntent}
               disabled={bucket.draftingCommitIntent || isBusy || entries.length === 0}
               onClick={() => void draftGitCommitIntent(scopeId)}
-            >
-              <Sparkles className="size-3" />
-              {t('git.scAiDraftCommit')}
-            </Button>
-            <button
-              type="button"
+            />
+            <ExpandableIconButton
+              size="xs"
+              variant="ghost"
               data-sc-advanced-toggle
               aria-expanded={advancedOpen}
+              label={t('git.scAdvancedOptions')}
+              icon={<SlidersHorizontal className="size-[13px]" />}
               onClick={() => setAdvancedOpen((v) => !v)}
-              className="hx-focus inline-flex h-6 cursor-pointer items-center gap-1 rounded-[5px] px-1.5 text-[10.5px] text-ink-3 hover:bg-hover hover:text-ink"
-            >
-              <SlidersHorizontal className="size-3" />
-              <span>{t('git.scAdvancedOptions')}</span>
-            </button>
+              className={advancedOpen ? 'bg-hover-2 text-ink' : undefined}
+            />
           </div>
 
           <Button

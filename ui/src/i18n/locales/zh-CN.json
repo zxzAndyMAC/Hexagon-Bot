@@ -134,7 +134,8 @@
     "cmdSearchHistory": "全局跨会话搜索",
     "cmdExportMarkdown": "导出当前会话为 Markdown",
     "cmdWorkspaceSets": "多仓工作区集合",
-    "cmdGroupCoordinator": "群聊总控模式（主控调度）"
+    "cmdGroupCoordinator": "群聊总控模式（主控调度）",
+    "cmdRotateContextEpoch": "开新会话（切新分段 / 轮换会话）"
   },
   "chat": {
     "greetingTitle": "随时开始，今天想推进什么？",
@@ -313,7 +314,18 @@
     "split2x2": "四宫格（2×2）",
     "outsideWorkspacePathBadge": "工作区外路径",
     "systemNoticeGroupDispatch": "已分派给 {{name}}",
-    "systemNoticeFyiPrefix": "提示"
+    "systemNoticeFyiPrefix": "提示",
+    "systemNoticeDaemonRestart": "本地服务重启过程中已中断。",
+    "systemNoticeHumanReviewSealed": "人工复核已确认该未核验写入，请继续输入新指令。",
+    "systemNoticeHumanReviewCancelled": "人工复核已取消本轮执行，该写入结果仍未知。",
+    "systemNoticeMetadataReviewIncomplete": "继续前请先核查工作区元数据（完整性扫描未完成）。请检查 .hexagon 与 MCP 配置，并确认技能与钩子审批状态。",
+    "systemNoticeMetadataReviewUnexpected": "继续前请先核查工作区元数据（检测到意外文件变更）。请检查 .hexagon 与 MCP 配置，并确认技能与钩子审批状态。",
+    "systemNoticePlanStepVersion": "计划 {{planId}} 步骤 {{stepId}} 已更新至 v{{version}}",
+    "systemNoticeHandoffCarriedForward": "已延续交接摘要：{{summary}}",
+    "systemNoticeGroupLoopStopped": "检测到群聊循环，已停止自动转交。",
+    "systemNoticeGroupHandoffUnavailable": "群聊转交当前不可用。",
+    "systemNoticeSpendLimitStopped": "消费上限或未知定价已中止本次请求。",
+    "systemNoticeMemoryRollbackConflict": "轮次 {{turnId}} 存在记忆回滚冲突：已保留 [{{details}}]"
   },
   "bots": {
     "composePlaceholder": "用一句话描述想要的 Bot 或协作群组…",
@@ -1053,7 +1065,10 @@
     "safelyAbandon": "安全放弃",
     "resumedToast": "已确认续跑，任务将继续安全执行",
     "abandonedToast": "已安全放弃该中断任务",
-    "abandon": "放弃并清理"
+    "abandon": "放弃并清理",
+    "bannerTitleLive": "运行中有中断操作需要你确认",
+    "bannerUnknownWriteLive": "当前运行中有一项外部写入操作中断，系统无法自动确认其是否已生效。",
+    "bannerPendingApprovalLive": "当前运行中有一项等待你批准的操作已暂停，请选择是否继续。"
   },
   "updates": {
     "title": "版本与更新",
@@ -1180,7 +1195,14 @@
     "composeGroupMembersMismatch": "群组成员列表与草稿成员不一致，请核对成员列表后再试。",
     "composeLeadBotNotMember": "指定的主控成员必须属于当前群组，请重新选择群内成员后再试。",
     "composeMissingFallbackSlots": "至少有一名成员尚未配置模型路由，请为所有成员选择模型后再试。",
-    "composeInvalidFallbackSlots": "存在无效或不可用的成员模型路由，请重新选择有效的模型路由后再试。"
+    "composeInvalidFallbackSlots": "存在无效或不可用的成员模型路由，请重新选择有效的模型路由后再试。",
+    "currentPermissionsDeniedTitle": "当前权限不允许执行此操作。",
+    "turnNotCompletedTitle": "本回合未能完成。",
+    "turnNotCompletedHint": "请查看上方的工具状态，或稍后重试。",
+    "groupOperationDeniedTitle": "当前不允许执行此群组协作操作。",
+    "groupOperationDeniedHint": "当前角色或任务状态无法执行该操作，请由总控核验后再更新任务。",
+    "approvalClosedWithTurnTitle": "审批已随回合关闭。",
+    "approvalClosedWithTurnHint": "所属回合在作出决定前已结束，系统已自动关闭该待审批请求。"
   },
   "attachments": {
     "clickPreviewIde": "点击在右侧 IDE 预览",
@@ -1416,6 +1438,9 @@
     "forceReapplySave": "确认覆盖保存",
     "candidateCopiedToast": "已复制你的修改到剪贴板",
     "candidatePreservedNotice": "已从磁盘加载最新版本，你之前的修改已保留备份。",
+    "checkoutChangedMissingDraftNotice": "当前签出（{{branch}}）中不存在此文件。已禁用保存以防跨工作树误写，你的未保存草稿已完整保留。",
+    "checkoutChangedWorktreeDraftNotice": "工作区已切换至另一工作树（{{branch}}）。已禁用保存以防跨工作树静默覆盖，请复制草稿或从磁盘重载。",
+    "checkoutChangedBranchDraftNotice": "当前分支签出已变更（{{branch}}）且磁盘版本不同。已禁用保存，请复制草稿或从磁盘重载。",
     "restoreCandidate": "恢复我的修改",
     "modePreview": "预览",
     "modeSource": "源码",
@@ -1528,8 +1553,10 @@
     "searchTabTitle": "搜索",
     "searchTruncated": "已截断",
     "aiStreamingBusyBanner": "AI 正在当前工作区流式输出，请等待暂停或完成后再新建、重命名或保存文件。",
-    "aiStreamingBusyActionHint": "AI 正在流式输出，暂不可新建或重命名",
-    "aiStreamingBusySaveHint": "AI 正在当前工作区流式输出，暂不可保存；编辑器中的未保存修改已保留。"
+    "aiStreamingBusyActionHint": "AI 正在流式输出，暂不可新建、重命名或删除",
+    "aiStreamingBusySaveHint": "AI 正在当前工作区流式输出，暂不可保存；编辑器中的未保存修改已保留。",
+    "aiSiblingBusyWhileApprovalBanner": "当前会话正在等待你的审批，但同一工作区另有其他会话或专员正在运行；待其暂停或完成后自动恢复新建、重命名、删除与保存。",
+    "aiSiblingBusyWhileApprovalBannerNamed": "当前会话正在等待你的审批，但同一工作区另有会话（{{sessions}}）正在运行；待其暂停或完成后自动恢复新建、重命名、删除与保存。"
   },
   "keepAwake": {
     "title": "防休眠守护",
@@ -1574,7 +1601,10 @@
     "botQuestionTitle": "Bot 提问",
     "coordinatorBudgetReached": "总控派工上限已达，请检查剩余任务分配。",
     "haltOptionKeepStopped": "保持暂停",
-    "haltOptionReviewLimits": "检查上限后再重试"
+    "haltOptionReviewLimits": "检查上限后再重试",
+    "liveExternalWriteReconciliationSummary": "运行中外部写入已中断，待人工核对与解锁",
+    "separateApprovalRequiredSummary": "需要单独人工审批确认",
+    "localProjectionSummary": "本地状态检查点"
   },
   "permission": {
     "title": "会话权限模式",
@@ -1623,6 +1653,7 @@
     "sessionsCount": "{{count}} 个会话",
     "worktreesCount": "{{count}} 个 Worktree",
     "alreadyExistsHint": "「{{name}}」已在项目列表中",
+    "worktreeRecognizedHint": "已识别「{{name}}」的关联工作树（{{branch}}）并切换当前签出",
     "sidebarEmptyAdd": "添加项目…",
     "newChatInProject": "在此项目新建对话",
     "saveAsProject": "保存为项目",
@@ -1951,7 +1982,9 @@
     "summaryNativeWorkspaceEdit": "工作区文件编辑",
     "summaryNativeWorkspaceCommand": "工作区命令执行",
     "summaryReusedSessionGrant": "沿用本会话已批准授权",
-    "noCommandOutput": "命令未产生输出"
+    "noCommandOutput": "命令未产生输出",
+    "approvalClosedWithTurn": "审批已随回合关闭",
+    "approvalClosedWithTurnHint": "已随回合结束由系统自动关闭，并非你主动拒绝。"
   },
   "shell": {
     "nativePromptWaiting": "正在等待系统确认…",

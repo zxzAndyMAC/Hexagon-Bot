@@ -130,6 +130,7 @@ export function createWorkbenchSlice<T extends W3Slice & W3SliceHost>(
         ideFileErrorByPath: { ...s.ideFileErrorByPath, [relPath]: null },
         ideJumpTarget: line ? { path: relPath, line, nonce: Math.max(Date.now(), (s.ideJumpTarget?.nonce ?? 0) + 1) } : s.ideJumpTarget,
       }))
+      ;(get() as T & { clearIdeCheckoutWarning?: (p: string) => void }).clearIdeCheckoutWarning?.(relPath)
       get().openWorkbenchTab('ide')
     }
 
@@ -443,6 +444,7 @@ export function createWorkbenchSlice<T extends W3Slice & W3SliceHost>(
           ideTruncatedByPath: omitPath(s.ideTruncatedByPath),
         }
       })
+      ;(get() as T & { clearIdeCheckoutWarning?: (p: string) => void }).clearIdeCheckoutWarning?.(relPath)
     },
 
     revealWorkspaceFile: async (sessionId, scopeId, relPath) => {

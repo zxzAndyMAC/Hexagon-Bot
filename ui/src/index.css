@@ -260,6 +260,55 @@
     animation: hx-skl 1.4s linear infinite;
     pointer-events: none;
   }
+
+  /* item:943 ExpandableIconButton: pure CSS transition (0 new @keyframes, 0 infinite, 75ms hover intent, 0ms focus-visible) */
+  .hx-expand-track {
+    display: grid;
+    grid-template-columns: 0fr;
+    transition: grid-template-columns 180ms var(--ease) 40ms;
+  }
+  .hx-expand-label {
+    overflow: hidden;
+    min-width: 0;
+    display: inline-flex;
+    align-items: center;
+    white-space: nowrap;
+    padding-left: 0;
+    padding-right: 0;
+    opacity: 0;
+    transform: translateX(-4px);
+    transition:
+      opacity 140ms var(--ease) 0ms,
+      transform 180ms var(--ease) 40ms,
+      padding-left 180ms var(--ease) 40ms,
+      padding-right 180ms var(--ease) 40ms;
+  }
+  @media (hover: hover) {
+    .hx-expand-btn:not([aria-disabled='true']):not(:disabled):not([aria-busy='true']):hover .hx-expand-track {
+      grid-template-columns: 1fr;
+      transition-delay: 75ms;
+    }
+    .hx-expand-btn:not([aria-disabled='true']):not(:disabled):not([aria-busy='true']):hover .hx-expand-label {
+      opacity: 1;
+      transform: translateX(0);
+      padding-left: 5px;
+      padding-right: 3px;
+      transition-delay: 95ms, 75ms, 75ms, 75ms;
+    }
+  }
+  .hx-expand-btn:not([aria-disabled='true']):not(:disabled):not([aria-busy='true']):focus-visible .hx-expand-track,
+  .hx-expand-btn:not([aria-disabled='true']):not(:disabled):not([aria-busy='true'])[data-expanded='true'] .hx-expand-track {
+    grid-template-columns: 1fr;
+    transition-delay: 0ms;
+  }
+  .hx-expand-btn:not([aria-disabled='true']):not(:disabled):not([aria-busy='true']):focus-visible .hx-expand-label,
+  .hx-expand-btn:not([aria-disabled='true']):not(:disabled):not([aria-busy='true'])[data-expanded='true'] .hx-expand-label {
+    opacity: 1;
+    transform: translateX(0);
+    padding-left: 5px;
+    padding-right: 3px;
+    transition-delay: 0ms;
+  }
 }
 
 /* 主题切换走 html[data-theme]（store.ts），shadcn 的 dark: 变体跟随它 */
@@ -1076,7 +1125,9 @@ input[type='checkbox']:not([role='switch']):disabled, input[type='radio']:disabl
     animation: none !important;
     display: none !important;
   }
-  .hx-thinking-grid {
+  .hx-thinking-grid,
+  .hx-expand-track,
+  .hx-expand-label {
     transition: none !important;
   }
 }

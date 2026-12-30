@@ -134,7 +134,8 @@
     "cmdSearchHistory": "全セッションを横断検索",
     "cmdExportMarkdown": "現在のセッションを Markdown 出力",
     "cmdWorkspaceSets": "マルチリポジトリ・ワークスペース集合",
-    "cmdGroupCoordinator": "グループ統括モード（リード Bot）"
+    "cmdGroupCoordinator": "グループ統括モード（リード Bot）",
+    "cmdRotateContextEpoch": "新しいセッション（コンテキスト区間を切替）"
   },
   "chat": {
     "greetingTitle": "準備完了です。何から始めましょうか？",
@@ -313,7 +314,18 @@
     "split2x2": "4分割グリッド (2×2)",
     "outsideWorkspacePathBadge": "ワークスペース外パス",
     "systemNoticeGroupDispatch": "{{name}} に割り当てました",
-    "systemNoticeFyiPrefix": "お知らせ"
+    "systemNoticeFyiPrefix": "お知らせ",
+    "systemNoticeDaemonRestart": "ローカルサービスの再起動中に中断されました。",
+    "systemNoticeHumanReviewSealed": "人による確認で未検証の書き込みが確定されました。新しい入力で続行してください。",
+    "systemNoticeHumanReviewCancelled": "人による確認でこのターンをキャンセルしました。書き込み結果は不明のままです。",
+    "systemNoticeMetadataReviewIncomplete": "続行前にワークスペースのメタデータを確認してください（整合性スキャン未完了）。.hexagon と MCP の設定を確認し、スキルおよびフックの承認状態を検証してください。",
+    "systemNoticeMetadataReviewUnexpected": "続行前にワークスペースのメタデータを確認してください（予期しないファイル変更を検出）。.hexagon と MCP の設定を確認し、スキルおよびフックの承認状態を検証してください。",
+    "systemNoticePlanStepVersion": "プラン {{planId}} のステップ {{stepId}} を v{{version}} に更新しました",
+    "systemNoticeHandoffCarriedForward": "引き継ぎサマリーを引き継ぎました：{{summary}}",
+    "systemNoticeGroupLoopStopped": "グループ内のループを検出したため、自動引き継ぎを停止しました。",
+    "systemNoticeGroupHandoffUnavailable": "グループの引き継ぎは現在利用できません。",
+    "systemNoticeSpendLimitStopped": "利用上限または不明な価格設定のため、このリクエストを停止しました。",
+    "systemNoticeMemoryRollbackConflict": "ターン {{turnId}} でメモリロールバックの競合が発生しました：保持済み [{{details}}]"
   },
   "bots": {
     "composePlaceholder": "作りたい Bot やグループを一文で説明してください…",
@@ -1053,7 +1065,10 @@
     "safelyAbandon": "安全に破棄",
     "resumedToast": "復旧タスクを確認し、安全に再開しました",
     "abandonedToast": "中断されたタスクを安全に破棄しました",
-    "abandon": "破棄する"
+    "abandon": "破棄する",
+    "bannerTitleLive": "実行中に中断された操作の確認が必要です",
+    "bannerUnknownWriteLive": "実行中に外部書き込みが中断され、結果を自動確認できませんでした。",
+    "bannerPendingApprovalLive": "実行中に一時停止した操作があなたの判断を待っています。"
   },
   "updates": {
     "title": "バージョンとアップデート",
@@ -1180,7 +1195,14 @@
     "composeGroupMembersMismatch": "グループメンバー一覧とドラフト内のメンバーが一致しません。メンバー構成を確認してやり直してください。",
     "composeLeadBotNotMember": "指定されたリーダーはグループメンバーに含まれている必要があります。現在のメンバーから選んでやり直してください。",
     "composeMissingFallbackSlots": "モデルルートが未設定のメンバーがいます。すべてのメンバーにモデルルートを設定してやり直してください。",
-    "composeInvalidFallbackSlots": "無効または利用できないモデルルートが含まれています。有効なモデルルートを選び直してやり直してください。"
+    "composeInvalidFallbackSlots": "無効または利用できないモデルルートが含まれています。有効なモデルルートを選び直してやり直してください。",
+    "currentPermissionsDeniedTitle": "現在の権限ではこの操作を実行できません。",
+    "turnNotCompletedTitle": "このターンを完了できませんでした。",
+    "turnNotCompletedHint": "上のツール結果を確認してから、もう一度お試しください。",
+    "groupOperationDeniedTitle": "このグループ操作は許可されていません。",
+    "groupOperationDeniedHint": "現在の役割またはタスク状態ではこの操作を行えません。コーディネーターの確認後に更新してください。",
+    "approvalClosedWithTurnTitle": "ターンの終了に伴い承認が閉じられました。",
+    "approvalClosedWithTurnHint": "この承認待ちの操作が判断される前にターンが終了したため、システムが自動で閉じました。"
   },
   "attachments": {
     "clickPreviewIde": "クリックして IDE でプレビュー",
@@ -1416,6 +1438,9 @@
     "forceReapplySave": "編集内容を強制保存",
     "candidateCopiedToast": "編集内容をクリップボードにコピーしました",
     "candidatePreservedNotice": "ディスクから最新版を読み込みました。以前の編集内容は保持されています。",
+    "checkoutChangedMissingDraftNotice": "このファイルは現在のチェックアウト（{{branch}}）に存在しません。ワークツリー間の誤書き込みを防ぐため保存は無効化され、未保存の下書きは保持されています。",
+    "checkoutChangedWorktreeDraftNotice": "ワークスペースが別のワークツリー（{{branch}}）に切り替わりました。ワークツリー間の誤上書きを防ぐため保存は無効化されています。下書きをコピーするかディスクから再読み込みしてください。",
+    "checkoutChangedBranchDraftNotice": "チェックアウト先ブランチが変更され（{{branch}}）、ディスク上の内容と異なります。保存は無効化されています。下書きをコピーするかディスクから再読み込みしてください。",
     "restoreCandidate": "編集内容を復元",
     "modePreview": "プレビュー",
     "modeSource": "ソース",
@@ -1528,8 +1553,10 @@
     "searchTabTitle": "検索",
     "searchTruncated": "一部省略",
     "aiStreamingBusyBanner": "AI がこのワークスペースで出力中です。ファイルの作成・名前変更・保存の前に一時停止または完了をお待ちください。",
-    "aiStreamingBusyActionHint": "AI の出力中は作成・名前変更できません",
-    "aiStreamingBusySaveHint": "AI の出力中は保存できません。未保存の編集内容はエディタに保持されています。"
+    "aiStreamingBusyActionHint": "AI の出力中は作成・名前変更・削除できません",
+    "aiStreamingBusySaveHint": "AI の出力中は保存できません。未保存の編集内容はエディタに保持されています。",
+    "aiSiblingBusyWhileApprovalBanner": "このチャットは承認待ちですが、同じワークスペースで別のセッションまたは担当が実行中です。ファイルの作成・名前変更・削除・保存は一時停止または完了後に再開できます。",
+    "aiSiblingBusyWhileApprovalBannerNamed": "このチャットは承認待ちですが、同じワークスペースで別のセッション（{{sessions}}）が実行中です。ファイルの作成・名前変更・削除・保存は一時停止または完了後に再開できます。"
   },
   "keepAwake": {
     "title": "スリープ防止",
@@ -1574,7 +1601,10 @@
     "botQuestionTitle": "Bot からの質問",
     "coordinatorBudgetReached": "コーディネーターの割り当て上限に達しました。残りのタスクを確認してください。",
     "haltOptionKeepStopped": "停止したままにする",
-    "haltOptionReviewLimits": "上限を確認してから再試行"
+    "haltOptionReviewLimits": "上限を確認してから再試行",
+    "liveExternalWriteReconciliationSummary": "実行中に中断された外部書き込みの手動確認が必要です",
+    "separateApprovalRequiredSummary": "別途の手動承認が必要です",
+    "localProjectionSummary": "ローカル状態のチェックポイント"
   },
   "permission": {
     "title": "セッション権限モード",
@@ -1623,6 +1653,7 @@
     "sessionsCount": "{{count}} セッション",
     "worktreesCount": "{{count}} Worktree",
     "alreadyExistsHint": "{{name}} はすでにプロジェクトに追加されています",
+    "worktreeRecognizedHint": "{{name}} の関連ワークツリー（{{branch}}）を認識し、アクティブなチェックアウトを切り替えました",
     "sidebarEmptyAdd": "プロジェクトを追加…",
     "newChatInProject": "このプロジェクトで新規チャット",
     "saveAsProject": "プロジェクトとして保存",
@@ -1951,7 +1982,9 @@
     "summaryNativeWorkspaceEdit": "ワークスペースのファイル編集",
     "summaryNativeWorkspaceCommand": "ワークスペースのコマンド実行",
     "summaryReusedSessionGrant": "承認済みのセッション権限を再利用",
-    "noCommandOutput": "コマンドの出力はありませんでした"
+    "noCommandOutput": "コマンドの出力はありませんでした",
+    "approvalClosedWithTurn": "ターン終了で承認をクローズ",
+    "approvalClosedWithTurnHint": "ターン終了時にシステムが自動で閉じました（あなたによる拒否ではありません）。"
   },
   "shell": {
     "nativePromptWaiting": "システム確認を待機中…",

@@ -134,7 +134,8 @@
     "cmdSearchHistory": "Rechercher dans toutes les sessions",
     "cmdExportMarkdown": "Exporter la session active en Markdown",
     "cmdWorkspaceSets": "Ensembles d’espaces multi-dépôts",
-    "cmdGroupCoordinator": "Mode coordinateur de groupe (Bot principal)"
+    "cmdGroupCoordinator": "Mode coordinateur de groupe (Bot principal)",
+    "cmdRotateContextEpoch": "Nouvelle session (changer de segment de contexte)"
   },
   "chat": {
     "greetingTitle": "Prêt à travailler. Par quoi commençons-nous ?",
@@ -313,7 +314,18 @@
     "split2x2": "Grille à quatre volets (2×2)",
     "outsideWorkspacePathBadge": "Hors espace de travail",
     "systemNoticeGroupDispatch": "Assigné à {{name}}",
-    "systemNoticeFyiPrefix": "Info"
+    "systemNoticeFyiPrefix": "Info",
+    "systemNoticeDaemonRestart": "Interrompu lors du redémarrage du service local.",
+    "systemNoticeHumanReviewSealed": "La révision humaine a confirmé l'écriture non vérifiée. Poursuivez avec une nouvelle saisie.",
+    "systemNoticeHumanReviewCancelled": "La révision humaine a annulé le tour. Le résultat de l'écriture reste inconnu.",
+    "systemNoticeMetadataReviewIncomplete": "Vérifiez les métadonnées de l'espace de travail avant de continuer (analyse d'intégrité incomplète). Contrôlez la configuration .hexagon et MCP, puis vérifiez les approbations de Skill et de Hook.",
+    "systemNoticeMetadataReviewUnexpected": "Vérifiez les métadonnées de l'espace de travail avant de continuer (modifications de fichiers inattendues). Contrôlez la configuration .hexagon et MCP, puis vérifiez les approbations de Skill et de Hook.",
+    "systemNoticePlanStepVersion": "Plan {{planId}}, étape {{stepId}} mise à jour vers v{{version}}",
+    "systemNoticeHandoffCarriedForward": "Capsule de transfert reconduite : {{summary}}",
+    "systemNoticeGroupLoopStopped": "Boucle de groupe détectée. Le transfert automatique a été arrêté.",
+    "systemNoticeGroupHandoffUnavailable": "Le transfert de groupe n'est pas disponible.",
+    "systemNoticeSpendLimitStopped": "La limite de dépenses ou un tarif inconnu a arrêté cette requête.",
+    "systemNoticeMemoryRollbackConflict": "Conflits de restauration mémoire pour le tour {{turnId}} : conservé [{{details}}]"
   },
   "bots": {
     "composePlaceholder": "Décrivez en une phrase le Bot ou le groupe souhaité…",
@@ -1053,7 +1065,10 @@
     "safelyAbandon": "Abandonner en sécurité",
     "resumedToast": "Tâche de reprise confirmée — poursuite en sécurité",
     "abandonedToast": "Tâche interrompue abandonnée en toute sécurité",
-    "abandon": "Abandonner"
+    "abandon": "Abandonner",
+    "bannerTitleLive": "Une opération active interrompue attend votre confirmation",
+    "bannerUnknownWriteLive": "Une écriture externe a été interrompue en cours d’exécution et son résultat n’a pas pu être vérifié automatiquement.",
+    "bannerPendingApprovalLive": "Une action mise en pause en cours d’exécution attend votre décision."
   },
   "updates": {
     "title": "Version et mises à jour",
@@ -1180,7 +1195,14 @@
     "composeGroupMembersMismatch": "La liste des membres du groupe ne correspond pas aux membres de ce brouillon. Vérifiez la liste et réessayez.",
     "composeLeadBotNotMember": "Le membre principal sélectionné doit appartenir au groupe. Choisissez un membre du groupe comme responsable et réessayez.",
     "composeMissingFallbackSlots": "Au moins un membre du brouillon n’a aucune route de modèle configurée. Sélectionnez une route pour chaque membre et réessayez.",
-    "composeInvalidFallbackSlots": "Une ou plusieurs routes de modèle des membres sont invalides ou indisponibles. Choisissez une route valide et réessayez."
+    "composeInvalidFallbackSlots": "Une ou plusieurs routes de modèle des membres sont invalides ou indisponibles. Choisissez une route valide et réessayez.",
+    "currentPermissionsDeniedTitle": "Les autorisations actuelles ne permettent pas cette opération.",
+    "turnNotCompletedTitle": "Ce tour n’a pas pu se terminer.",
+    "turnNotCompletedHint": "Vérifiez l’état des outils ci-dessus ou réessayez.",
+    "groupOperationDeniedTitle": "Cette opération de groupe n’est pas autorisée.",
+    "groupOperationDeniedHint": "Le rôle ou l’état actuel de la tâche ne permet pas cette action. Demandez au coordinateur de vérifier et mettre à jour la tâche.",
+    "approvalClosedWithTurnTitle": "L’approbation a été fermée avec le tour.",
+    "approvalClosedWithTurnHint": "Le tour s’est terminé avant que cette demande en attente ne soit tranchée ; le système l’a fermée automatiquement."
   },
   "attachments": {
     "clickPreviewIde": "Cliquer pour prévisualiser dans l’IDE",
@@ -1416,6 +1438,9 @@
     "forceReapplySave": "Forcer l’enregistrement",
     "candidateCopiedToast": "Modifications copiées dans le presse-papiers",
     "candidatePreservedNotice": "Dernière version chargée depuis le disque. Vos modifications précédentes sont conservées.",
+    "checkoutChangedMissingDraftNotice": "Ce fichier n'existe pas dans l'extraction active ({{branch}}). L'enregistrement est désactivé pour éviter toute écriture entre arbres de travail ; votre brouillon est conservé.",
+    "checkoutChangedWorktreeDraftNotice": "L'espace de travail a basculé vers un autre arbre de travail ({{branch}}). L'enregistrement est désactivé pour éviter un écrasement silencieux ; copiez votre brouillon ou rechargez depuis le disque.",
+    "checkoutChangedBranchDraftNotice": "La branche active a changé ({{branch}}) et ce fichier diffère sur le disque. L'enregistrement est désactivé ; copiez votre brouillon ou rechargez depuis le disque.",
     "restoreCandidate": "Restaurer mes modifications",
     "modePreview": "Aperçu",
     "modeSource": "Source",
@@ -1529,7 +1554,9 @@
     "searchTruncated": "Tronqué",
     "aiStreamingBusyBanner": "L’IA génère activement une réponse dans cet espace de travail. Attendez qu’elle se mette en pause ou termine avant de créer, renommer ou enregistrer des fichiers.",
     "aiStreamingBusyActionHint": "Suspendu pendant que l’IA génère une réponse dans cet espace de travail",
-    "aiStreamingBusySaveHint": "Impossible d’enregistrer pendant que l’IA génère une réponse dans cet espace de travail. Vos modifications non enregistrées sont conservées dans l’éditeur."
+    "aiStreamingBusySaveHint": "Impossible d’enregistrer pendant que l’IA génère une réponse dans cet espace de travail. Vos modifications non enregistrées sont conservées dans l’éditeur.",
+    "aiSiblingBusyWhileApprovalBanner": "Cette conversation attend votre approbation, mais une autre session ou un autre spécialiste s’exécute encore dans cet espace de travail. La création, le renommage, la suppression et l’enregistrement des fichiers seront déverrouillés dès qu’il se mettra en pause ou terminera.",
+    "aiSiblingBusyWhileApprovalBannerNamed": "Cette conversation attend votre approbation, mais une autre session ({{sessions}}) s’exécute encore dans cet espace de travail. La création, le renommage, la suppression et l’enregistrement des fichiers seront déverrouillés dès qu’elle se mettra en pause ou terminera."
   },
   "keepAwake": {
     "title": "Empêcher la veille",
@@ -1574,7 +1601,10 @@
     "botQuestionTitle": "Question du bot",
     "coordinatorBudgetReached": "Limite du coordinateur atteinte. Vérifiez les tâches restantes.",
     "haltOptionKeepStopped": "Rester à l’arrêt",
-    "haltOptionReviewLimits": "Vérifier les limites avant de réessayer"
+    "haltOptionReviewLimits": "Vérifier les limites avant de réessayer",
+    "liveExternalWriteReconciliationSummary": "Écriture externe interrompue en cours d’exécution — vérification manuelle requise",
+    "separateApprovalRequiredSummary": "Approbation manuelle distincte requise",
+    "localProjectionSummary": "Point de contrôle d’état local"
   },
   "permission": {
     "title": "Mode d’autorisation",
@@ -1623,6 +1653,7 @@
     "sessionsCount": "{{count}} sessions",
     "worktreesCount": "{{count}} worktrees",
     "alreadyExistsHint": "{{name}} figure déjà dans Projets",
+    "worktreeRecognizedHint": "Arbre de travail lié reconnu pour {{name}} ({{branch}}) et extraction active basculée",
     "sidebarEmptyAdd": "Ajouter un projet…",
     "newChatInProject": "Nouvelle discussion dans le projet",
     "saveAsProject": "Enregistrer comme projet",
@@ -1951,7 +1982,9 @@
     "summaryNativeWorkspaceEdit": "Modification de fichier de l’espace de travail",
     "summaryNativeWorkspaceCommand": "Exécution de commande de l’espace de travail",
     "summaryReusedSessionGrant": "Autorisation de session approuvée réutilisée",
-    "noCommandOutput": "La commande n’a produit aucune sortie"
+    "noCommandOutput": "La commande n’a produit aucune sortie",
+    "approvalClosedWithTurn": "Approbation fermée avec le tour",
+    "approvalClosedWithTurnHint": "Fermée automatiquement à la fin du tour, et non refusée par vous."
   },
   "shell": {
     "nativePromptWaiting": "En attente de confirmation système…",

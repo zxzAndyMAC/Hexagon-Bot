@@ -134,7 +134,8 @@
     "cmdSearchHistory": "Buscar en todas las sesiones",
     "cmdExportMarkdown": "Exportar sesión activa en Markdown",
     "cmdWorkspaceSets": "Conjuntos de espacios multirrepositorio",
-    "cmdGroupCoordinator": "Modo coordinador de grupo (Bot líder)"
+    "cmdGroupCoordinator": "Modo coordinador de grupo (Bot líder)",
+    "cmdRotateContextEpoch": "Nueva sesión (rotar segmento de contexto)"
   },
   "chat": {
     "greetingTitle": "Listo para empezar. ¿En qué trabajamos hoy?",
@@ -313,7 +314,18 @@
     "split2x2": "Cuadrícula de cuatro (2×2)",
     "outsideWorkspacePathBadge": "Fuera del espacio de trabajo",
     "systemNoticeGroupDispatch": "Asignado a {{name}}",
-    "systemNoticeFyiPrefix": "Aviso"
+    "systemNoticeFyiPrefix": "Aviso",
+    "systemNoticeDaemonRestart": "Interrumpido durante el reinicio del servicio local.",
+    "systemNoticeHumanReviewSealed": "La revisión humana confirmó la escritura sin verificar. Continúa con una nueva entrada.",
+    "systemNoticeHumanReviewCancelled": "La revisión humana canceló el turno. El resultado de la escritura sigue siendo desconocido.",
+    "systemNoticeMetadataReviewIncomplete": "Revisa los metadatos del espacio de trabajo antes de continuar (escaneo de integridad incompleto). Comprueba la configuración de .hexagon y MCP, y verifica las aprobaciones de Skill y Hook.",
+    "systemNoticeMetadataReviewUnexpected": "Revisa los metadatos del espacio de trabajo antes de continuar (cambios de archivo inesperados). Comprueba la configuración de .hexagon y MCP, y verifica las aprobaciones de Skill y Hook.",
+    "systemNoticePlanStepVersion": "Plan {{planId}}, paso {{stepId}} actualizado a v{{version}}",
+    "systemNoticeHandoffCarriedForward": "Resumen de traspaso transferido: {{summary}}",
+    "systemNoticeGroupLoopStopped": "Se detectó un bucle en el grupo. Se detuvo el traspaso automático.",
+    "systemNoticeGroupHandoffUnavailable": "El traspaso de grupo no está disponible.",
+    "systemNoticeSpendLimitStopped": "El límite de gasto o un precio desconocido detuvo esta solicitud.",
+    "systemNoticeMemoryRollbackConflict": "Conflictos al revertir memoria en el turno {{turnId}}: conservado [{{details}}]"
   },
   "bots": {
     "composePlaceholder": "Describe en una frase el Bot o grupo que deseas crear…",
@@ -1053,7 +1065,10 @@
     "safelyAbandon": "Abandonar de forma segura",
     "resumedToast": "Tarea de recuperación confirmada — continuando con seguridad",
     "abandonedToast": "Tarea interrumpida abandonada de forma segura",
-    "abandon": "Abandonar"
+    "abandon": "Abandonar",
+    "bannerTitleLive": "Una operación activa interrumpida requiere tu confirmación",
+    "bannerUnknownWriteLive": "Una escritura externa se interrumpió durante la ejecución y su resultado no pudo verificarse automáticamente.",
+    "bannerPendingApprovalLive": "Una acción pausada durante la ejecución espera tu decisión."
   },
   "updates": {
     "title": "Versión y actualizaciones",
@@ -1180,7 +1195,14 @@
     "composeGroupMembersMismatch": "La lista de miembros del grupo no coincide con los miembros de este borrador. Revisa la lista e inténtalo de nuevo.",
     "composeLeadBotNotMember": "El miembro líder seleccionado debe pertenecer al grupo. Elige un miembro actual del grupo e inténtalo de nuevo.",
     "composeMissingFallbackSlots": "Al menos un miembro del borrador no tiene una ruta de modelo configurada. Selecciona una ruta para cada miembro e inténtalo de nuevo.",
-    "composeInvalidFallbackSlots": "Una o más rutas de modelo de los miembros no son válidas o no están disponibles. Elige una ruta válida e inténtalo de nuevo."
+    "composeInvalidFallbackSlots": "Una o más rutas de modelo de los miembros no son válidas o no están disponibles. Elige una ruta válida e inténtalo de nuevo.",
+    "currentPermissionsDeniedTitle": "Los permisos actuales no permiten esta operación.",
+    "turnNotCompletedTitle": "No se pudo completar este turno.",
+    "turnNotCompletedHint": "Revisa el estado de las herramientas arriba o vuelve a intentarlo.",
+    "groupOperationDeniedTitle": "Esta operación de grupo no está permitida.",
+    "groupOperationDeniedHint": "El rol o estado actual de la tarea no permite esta acción. Pide al coordinador que verifique y actualice la tarea.",
+    "approvalClosedWithTurnTitle": "La aprobación se cerró con el turno.",
+    "approvalClosedWithTurnHint": "El turno terminó antes de decidir esta solicitud pendiente, por lo que el sistema la cerró automáticamente."
   },
   "attachments": {
     "clickPreviewIde": "Haz clic para previsualizar en IDE",
@@ -1416,6 +1438,9 @@
     "forceReapplySave": "Forzar guardado",
     "candidateCopiedToast": "Cambios copiados al portapapeles",
     "candidatePreservedNotice": "Se cargó la última versión del disco. Tus cambios anteriores se conservaron.",
+    "checkoutChangedMissingDraftNotice": "Este archivo no existe en la copia actual ({{branch}}). Se deshabilitó guardar para evitar escrituras entre árboles de trabajo; tu borrador sin guardar se conservó.",
+    "checkoutChangedWorktreeDraftNotice": "El espacio de trabajo cambió a otro árbol de trabajo ({{branch}}). Se deshabilitó guardar para evitar sobrescrituras entre árboles; copia tu borrador o recarga desde el disco.",
+    "checkoutChangedBranchDraftNotice": "Cambió la rama activa ({{branch}}) y este archivo difiere en disco. Se deshabilitó guardar; copia tu borrador o recarga desde el disco.",
     "restoreCandidate": "Restaurar mis cambios",
     "modePreview": "Vista previa",
     "modeSource": "Código",
@@ -1529,7 +1554,9 @@
     "searchTruncated": "Truncado",
     "aiStreamingBusyBanner": "La IA está generando salida en este espacio de trabajo. Espera a que se pause o termine antes de crear, renombrar o guardar archivos.",
     "aiStreamingBusyActionHint": "Pausado mientras la IA genera salida en este espacio de trabajo",
-    "aiStreamingBusySaveHint": "No se puede guardar mientras la IA genera salida en este espacio de trabajo. Tus cambios sin guardar se conservan en el editor."
+    "aiStreamingBusySaveHint": "No se puede guardar mientras la IA genera salida en este espacio de trabajo. Tus cambios sin guardar se conservan en el editor.",
+    "aiSiblingBusyWhileApprovalBanner": "Esta conversación está esperando tu aprobación, pero otra sesión o especialista sigue ejecutándose en este espacio de trabajo. Crear, renombrar, eliminar y guardar archivos se desbloqueará cuando se pause o termine.",
+    "aiSiblingBusyWhileApprovalBannerNamed": "Esta conversación está esperando tu aprobación, pero otra sesión ({{sessions}}) sigue ejecutándose en este espacio de trabajo. Crear, renombrar, eliminar y guardar archivos se desbloqueará cuando se pause o termine."
   },
   "keepAwake": {
     "title": "Mantener despierto",
@@ -1574,7 +1601,10 @@
     "botQuestionTitle": "Pregunta del bot",
     "coordinatorBudgetReached": "Se alcanzó el límite del coordinador. Revisa las asignaciones restantes.",
     "haltOptionKeepStopped": "Mantener detenido",
-    "haltOptionReviewLimits": "Revisar límites antes de reintentar"
+    "haltOptionReviewLimits": "Revisar límites antes de reintentar",
+    "liveExternalWriteReconciliationSummary": "Escritura externa interrumpida en ejecución — requiere verificación manual",
+    "separateApprovalRequiredSummary": "Se requiere aprobación manual por separado",
+    "localProjectionSummary": "Punto de control de estado local"
   },
   "permission": {
     "title": "Modo de permisos",
@@ -1623,6 +1653,7 @@
     "sessionsCount": "{{count}} sesiones",
     "worktreesCount": "{{count}} worktrees",
     "alreadyExistsHint": "{{name}} ya está en Proyectos",
+    "worktreeRecognizedHint": "Se reconoció el árbol de trabajo vinculado de {{name}} ({{branch}}) y se cambió la copia activa",
     "sidebarEmptyAdd": "Añadir proyecto…",
     "newChatInProject": "Nuevo chat en el proyecto",
     "saveAsProject": "Guardar como proyecto",
@@ -1951,7 +1982,9 @@
     "summaryNativeWorkspaceEdit": "Edición de archivo del espacio de trabajo",
     "summaryNativeWorkspaceCommand": "Ejecución de comando del espacio de trabajo",
     "summaryReusedSessionGrant": "Se reutilizó el permiso aprobado de la sesión",
-    "noCommandOutput": "El comando no produjo salida"
+    "noCommandOutput": "El comando no produjo salida",
+    "approvalClosedWithTurn": "Aprobación cerrada con el turno",
+    "approvalClosedWithTurnHint": "Cerrada automáticamente al terminar el turno; no fue rechazada por ti."
   },
   "shell": {
     "nativePromptWaiting": "Esperando confirmación del sistema…",

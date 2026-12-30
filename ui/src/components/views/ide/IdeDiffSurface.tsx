@@ -9,8 +9,8 @@ import { EditorView, lineNumbers } from '@codemirror/view'
 import { MergeView, goToNextChunk, goToPreviousChunk, unifiedMergeView } from '@codemirror/merge'
 import type { DiffFileEntry } from '@hexagon/protocol-ts'
 import { Button } from '@/components/ui/button'
+import { ExpandableIconButton } from '@/components/ui/expandable-icon-button'
 import { IconButton } from '@/components/ui/icon-button'
-import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { hexagonEditorTheme, hexagonSyntaxHighlighting } from './cm6Theme'
 
 export type IdeDiffLayout = 'inline' | 'split'
@@ -318,49 +318,38 @@ export function IdeDiffSurface({
 
         <div className="flex shrink-0 items-center gap-1.5">
           <div className="inline-flex shrink-0 items-center rounded-[var(--r-sm)] bg-surface/70 p-0.5 ring-1 ring-line-soft">
-            <button
-              type="button"
+            <ExpandableIconButton
+              size="xs"
+              variant="ghost"
+              active={effectiveLayout === 'inline'}
+              label={t('ide.diffInline')}
+              icon={<Rows2 className="size-3 shrink-0" aria-hidden="true" />}
               data-ide-diff-layout-btn="inline"
-              aria-label={t('ide.diffInline')}
-              title={t('ide.diffInline')}
-              aria-pressed={effectiveLayout === 'inline'}
               onClick={() => setRequestedLayout('inline')}
-              className={[
-                'hx-focus inline-flex h-5 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-[5px] px-1.5 text-[11px] font-medium transition-colors @[420px]:px-2',
-                effectiveLayout === 'inline' ? 'bg-hover-2 text-ink' : 'text-ink-3 hover:text-ink',
-              ].join(' ')}
-            >
-              <Rows2 className="size-3 shrink-0" aria-hidden="true" />
-              <span className="hidden @[420px]:inline">{t('ide.diffInline')}</span>
-            </button>
-
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <span className="inline-flex shrink-0">
-                  <button
-                    type="button"
-                    data-ide-diff-layout-btn="split"
-                    aria-label={t('ide.diffSideBySide')}
-                    title={t('ide.diffSideBySide')}
-                    aria-pressed={effectiveLayout === 'split'}
-                    disabled={splitDisabled}
-                    onClick={() => {
-                      if (!splitDisabled) setRequestedLayout('split')
-                    }}
-                    className={[
-                      'hx-focus inline-flex h-5 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-[5px] px-1.5 text-[11px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45 @[420px]:px-2',
-                      effectiveLayout === 'split' ? 'bg-hover-2 text-ink' : 'text-ink-3 hover:text-ink',
-                    ].join(' ')}
-                  >
-                    <Columns2 className="size-3 shrink-0" aria-hidden="true" />
-                    <span className="hidden @[420px]:inline">{t('ide.diffSideBySide')}</span>
-                  </button>
-                </span>
-              </TooltipTrigger>
-              {splitDisabled && (
-                <TooltipContent side="bottom">{t('ide.diffSideBySideNarrowHint')}</TooltipContent>
-              )}
-            </Tooltip>
+              className={
+                effectiveLayout === 'inline'
+                  ? 'h-5 min-w-[24px] rounded-[5px] bg-hover-2 text-[11px] text-ink live:hover:opacity-100'
+                  : 'h-5 min-w-[24px] rounded-[5px] text-[11px] text-ink-3'
+              }
+            />
+            <ExpandableIconButton
+              size="xs"
+              variant="ghost"
+              active={effectiveLayout === 'split'}
+              disabled={splitDisabled}
+              disabledReason={splitDisabled ? t('ide.diffSideBySideNarrowHint') : undefined}
+              label={t('ide.diffSideBySide')}
+              icon={<Columns2 className="size-3 shrink-0" aria-hidden="true" />}
+              data-ide-diff-layout-btn="split"
+              onClick={() => {
+                if (!splitDisabled) setRequestedLayout('split')
+              }}
+              className={
+                effectiveLayout === 'split'
+                  ? 'h-5 min-w-[24px] rounded-[5px] bg-hover-2 text-[11px] text-ink live:hover:opacity-100'
+                  : 'h-5 min-w-[24px] rounded-[5px] text-[11px] text-ink-3'
+              }
+            />
           </div>
 
           <IconButton
@@ -384,19 +373,15 @@ export function IdeDiffSurface({
             <ArrowDown className="size-3.5" />
           </IconButton>
 
-          <Button
+          <ExpandableIconButton
             size="xs"
             variant="default"
             data-ide-diff-ask-ai
-            aria-label={t('ide.diffAskAiReview')}
-            title={t('ide.diffAskAiReview')}
+            label={t('ide.diffAskAiReview')}
+            icon={<Sparkles className="size-[13px] shrink-0" />}
             disabled={!diffPair.hasChanges}
-            className="shrink-0 whitespace-nowrap"
             onClick={handleAskAiReview}
-          >
-            <Sparkles className="size-3 shrink-0" />
-            <span className="hidden @[380px]:inline">{t('ide.diffAskAiReview')}</span>
-          </Button>
+          />
         </div>
       </div>
 

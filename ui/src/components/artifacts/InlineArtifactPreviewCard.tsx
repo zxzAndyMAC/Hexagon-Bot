@@ -11,10 +11,9 @@ import { tokenizeCode } from '@/lib/codeHighlight'
 import { IconButton } from '@/components/ui/icon-button'
 import { Button } from '@/components/ui/button'
 import { ArtifactSandboxFrame } from './ArtifactSandboxFrame'
-import { sanitizeSvgMarkup } from './artifactCsp'
 import {
   extractInlineArtifactTitle, INLINE_ARTIFACT_HEIGHT_BOUNDS, inlineArtifactPool,
-  inlineContentFingerprint, isInteractiveSvgMarkup, needsDarkModeLightCanvas, readInlineReceiptContent,
+  inlineContentFingerprint, needsDarkModeLightCanvas, readInlineReceiptContent,
   type InlineArtifactKind, type InlinePoolSlotState,
 } from './inlineArtifactPool'
 
@@ -59,15 +58,12 @@ export function InlineArtifactPreviewCard({
   const [lightCanvasPref, setLightCanvasPref] = useState<boolean | null>(null)
   const [copied, setCopied] = useState(false)
   const [svgMenuOpen, setSvgMenuOpen] = useState(false)
-  const [staticSvgBlobUrl, setStaticSvgBlobUrl] = useState<string | null>(null)
 
   const refs = useRef({ loadedContent, directContent, dedupFingerprints, onLoadedContent, onDuplicateDetected })
   useEffect(() => { refs.current = { loadedContent, directContent, dedupFingerprints, onLoadedContent, onDuplicateDetected } }, [loadedContent, directContent, dedupFingerprints, onLoadedContent, onDuplicateDetected])
 
   const resolvedContent = directContent ?? loadedContent
   const isEmpty = resolvedContent !== null && resolvedContent.trim().length === 0
-  const isInteractiveSvg = kind === 'svg' && resolvedContent !== null && isInteractiveSvgMarkup(resolvedContent)
-  const isPureStaticSvg = kind === 'svg' && resolvedContent !== null && !isInteractiveSvg
   const displayPath = mergedFilePath ?? relPath ?? absPath
   const fallbackTitle = kind === 'svg' ? t('artifacts.inlineDefaultSvgTitle') : t('artifacts.inlineDefaultHtmlTitle')
   const resolvedTitle = explicitTitle || (resolvedContent ? extractInlineArtifactTitle(kind, resolvedContent, fallbackTitle) : fallbackTitle)
@@ -76,33 +72,6 @@ export function InlineArtifactPreviewCard({
   const effectiveError = fileError ?? errorReason
   const canObserve = !linked && viewMode === 'preview' && !isEmpty && !effectiveError
   const awaitingDedupProbe = directContent === null && loadedContent === null && !effectiveError && Boolean(dedupFingerprints?.size)
-  const shouldRenderStaticSvgImg = isPureStaticSvg && !collapsed && !linked && viewMode === 'preview' && !isEmpty && !effectiveError
-  const sanitizedStaticSvg = useMemo(
-    () => (shouldRenderStaticSvgImg && resolvedContent ? sanitizeSvgMarkup(resolvedContent) : ''),
-    [shouldRenderStaticSvgImg, resolvedContent],
-  )
-  const activeStaticSvgUrl = sanitizedStaticSvg ? staticSvgBlobUrl : null
-
-  useEffect(() => {
-    let cancelled = false
-    if (!sanitizedStaticSvg) {
-      queueMicrotask(() => {
-        if (!cancelled) setStaticSvgBlobUrl(null)
-      })
-      return () => {
-        cancelled = true
-      }
-    }
-    const blob = new Blob([sanitizedStaticSvg], { type: 'image/svg+xml;charset=utf-8' })
-    const url = URL.createObjectURL(blob)
-    queueMicrotask(() => {
-      if (!cancelled) setStaticSvgBlobUrl(url)
-    })
-    return () => {
-      cancelled = true
-      URL.revokeObjectURL(url)
-    }
-  }, [sanitizedStaticSvg])
 
   const loadSourceB = useCallback(async (): Promise<{ text: string | null; duplicate: boolean }> => {
     if (refs.current.directContent !== null) return { text: refs.current.directContent, duplicate: false }
@@ -153,21 +122,14 @@ export function InlineArtifactPreviewCard({
       inlineArtifactPool.release(id, 'idle')
       return
     }
-    if (isPureStaticSvg) {
-      isIntersectingRef.current = false
-      inlineArtifactPool.release(id, 'idle')
-      return
-    }
     const activate = () => {
       const existing = refs.current.directContent ?? refs.current.loadedContent
       if (existing !== null) {
-        if (kind === 'svg' && !isInteractiveSvgMarkup(existing)) return
         inlineArtifactPool.setVisible(id, true)
         return
       }
       void loadSourceBRef.current().then(({ text, duplicate }) => {
         if (!mountedRef.current || !isIntersectingRef.current || duplicate || text === null || !text.trim()) return
-        if (kind === 'svg' && !isInteractiveSvgMarkup(text)) return
         inlineArtifactPool.setVisible(id, true)
       })
     }
@@ -184,7 +146,7 @@ export function InlineArtifactPreviewCard({
     )
     io.observe(node)
     return () => { isIntersectingRef.current = false; io.disconnect(); inlineArtifactPool.setVisible(id, false) }
-  }, [id, kind, canObserve, collapsed, isPureStaticSvg])
+  }, [id, canObserve, collapsed])
 
   useEffect(() => {
     if (!svgMenuOpen) return
@@ -195,22 +157,22 @@ export function InlineArtifactPreviewCard({
   }, [svgMenuOpen])
 
   useEffect(() => {
-    if (isPureStaticSvg || poolState !== 'active' || frameReady || effectiveError || !resolvedContent) return
+    if (poolState !== 'active' || frameReady || effectiveError || !resolvedContent) return
     const timer = setTimeout(() => { if (mountedRef.current) { setErrorReason(t('artifacts.inlineLoadTimeout')); inlineArtifactPool.release(id, 'idle') } }, LOAD_TIMEOUT_MS)
     return () => clearTimeout(timer)
-  }, [isPureStaticSvg, poolState, frameReady, effectiveError, resolvedContent, id, t])
+  }, [poolState, frameReady, effectiveError, resolvedContent, id, t])
 
   const tokenizedLines = useMemo(() => (!collapsed && viewMode === 'source' && resolvedContent ? tokenizeCode(resolvedContent, kind === 'svg' ? 'xml' : 'html') : null), [collapsed, viewMode, resolvedContent, kind])
   const handleExpandWorkbench = async () => { const { text, duplicate } = await loadSourceB(); setSvgMenuOpen(false); if (duplicate || text === null) return; openArtifactPreview({ id, title: resolvedTitle, kind, content: text, sessionId, sourceLanguage: sourceLanguage ?? kind }); inlineArtifactPool.release(id, 'idle'); setLinked(true) }
   const handleExport = async () => { const { text, duplicate } = await loadSourceB(); setSvgMenuOpen(false); if (duplicate || text === null) return; const base = resolvedTitle.replace(/[/\\:*?"<>|]+/g, '-').replace(/\.[^.]+$/, '') || 'preview'; await exportArtifactFile({ kind, filenameSuggested: `${base}.${kind}`, content: text }) }
   const handleCopy = async () => { const { text } = await loadSourceB(); setSvgMenuOpen(false); if (text === null) return; void navigator.clipboard?.writeText(text).catch(() => {}); setCopied(true); setTimeout(() => { if (mountedRef.current) setCopied(false) }, 1600) }
-  const handleRetry = () => { setErrorReason(null); setFileError(null); setFrameReady(false); setRetrySeq((n) => n + 1); void loadSourceB().then(({ text, duplicate }) => { if (mountedRef.current && !duplicate && text !== null && text.trim() && !(kind === 'svg' && !isInteractiveSvgMarkup(text))) inlineArtifactPool.promote(id) }) }
+  const handleRetry = () => { setErrorReason(null); setFileError(null); setFrameReady(false); setRetrySeq((n) => n + 1); void loadSourceB().then(({ text, duplicate }) => { if (mountedRef.current && !duplicate && text !== null && text.trim()) inlineArtifactPool.promote(id) }) }
 
-  const statusTag = awaitingDedupProbe ? 'probing' : collapsed ? 'collapsed' : linked ? 'linked' : isEmpty ? 'empty' : viewMode === 'source' ? 'source' : effectiveError ? 'error' : isPureStaticSvg ? (activeStaticSvgUrl ? 'active' : 'loading') : poolState === 'hibernated' ? 'hibernated' : poolState === 'idle' ? 'idle' : frameReady ? 'active' : 'loading'
+  const statusTag = awaitingDedupProbe ? 'probing' : collapsed ? 'collapsed' : linked ? 'linked' : isEmpty ? 'empty' : viewMode === 'source' ? 'source' : effectiveError ? 'error' : poolState === 'hibernated' ? 'hibernated' : poolState === 'idle' ? 'idle' : frameReady ? 'active' : 'loading'
   const IconComp = displayPath ? FileCode2 : kind === 'svg' ? ImageIcon : LayoutTemplate
 
   return (
-    <div ref={cardRef} data-slot={awaitingDedupProbe ? 'inline-artifact-probe' : 'inline-artifact-card'} data-inline-artifact-id={id} data-inline-artifact-kind={kind} data-inline-artifact-mode={isPureStaticSvg ? 'static_svg_img' : 'sandbox_iframe'} data-inline-artifact-state={statusTag}
+    <div ref={cardRef} data-slot={awaitingDedupProbe ? 'inline-artifact-probe' : 'inline-artifact-card'} data-inline-artifact-id={id} data-inline-artifact-kind={kind} data-inline-artifact-mode="sandbox_iframe" data-inline-artifact-state={statusTag}
       className={awaitingDedupProbe ? 'h-px w-full overflow-hidden' : 'my-2 w-full max-w-full overflow-hidden rounded-[var(--r-card)] bg-surface ring-1 ring-line'}>
       {!awaitingDedupProbe && (<>
         <div className="flex h-[34px] shrink-0 items-center justify-between gap-2 border-b border-line-soft bg-inset px-2.5">
@@ -242,7 +204,7 @@ export function InlineArtifactPreviewCard({
         {(linked ? (
           <div data-inline-artifact-linked-bar className="flex h-[40px] items-center justify-between gap-2 bg-inset/40 px-3 text-[12px] text-ink-2">
             <span className="truncate">{t('artifacts.inlineLinkedWorkbench')}</span>
-            <div className="flex shrink-0 items-center gap-1.5"><Button size="xs" variant="ghost" onClick={() => { selectArtifact(id); openWorkbenchTab('artifact', resolvedTitle) }}>{t('artifacts.inlineFocusWorkbench')}</Button><Button size="xs" variant="default" data-inline-artifact-restore onClick={() => { setLinked(false); if (!isPureStaticSvg) inlineArtifactPool.promote(id) }}>{t('artifacts.inlineRestoreHere')}</Button></div>
+            <div className="flex shrink-0 items-center gap-1.5"><Button size="xs" variant="ghost" onClick={() => { selectArtifact(id); openWorkbenchTab('artifact', resolvedTitle) }}>{t('artifacts.inlineFocusWorkbench')}</Button><Button size="xs" variant="default" data-inline-artifact-restore onClick={() => { setLinked(false); inlineArtifactPool.promote(id) }}>{t('artifacts.inlineRestoreHere')}</Button></div>
           </div>
         ) : isEmpty ? (
           <div className="flex h-[64px] items-center justify-center bg-canvas/60 text-[12px] text-ink-3">{t('artifacts.inlineEmpty')}</div>
@@ -256,30 +218,6 @@ export function InlineArtifactPreviewCard({
             <div className="flex min-w-0 items-center gap-2 text-ink-2"><span className="size-1.5 shrink-0 rounded-full bg-red" /><span className="truncate">{effectiveError}</span></div>
             <div className="flex shrink-0 items-center gap-1.5"><Button size="xs" variant="ghost" onClick={() => { setViewMode('source'); inlineArtifactPool.release(id, 'idle') }}>{t('artifacts.inlineViewSource')}</Button><Button size="xs" variant="default" data-inline-artifact-retry onClick={handleRetry}>{t('common.retry')}</Button></div>
           </div>
-        ) : isPureStaticSvg ? (
-          sanitizedStaticSvg ? (
-            <div
-              data-inline-static-svg-wrap
-              className={['group/preview relative flex w-full items-center justify-center overflow-auto p-3', lightCanvasActive ? 'bg-white/95' : 'bg-surface'].join(' ')}
-              style={{ minHeight: `${INLINE_ARTIFACT_HEIGHT_BOUNDS.min}px`, maxHeight: `${INLINE_ARTIFACT_HEIGHT_BOUNDS.max}px` }}
-            >
-              {activeStaticSvgUrl && (
-                <img
-                  data-slot="inline-static-svg-img"
-                  src={activeStaticSvgUrl}
-                  alt={resolvedTitle}
-                  draggable={false}
-                  className="max-h-[420px] max-w-full object-contain"
-                />
-              )}
-              {isDarkTheme && (<button type="button" data-inline-artifact-canvas-toggle aria-label={lightCanvasActive ? t('artifacts.inlineFollowTheme') : t('artifacts.inlineLightCanvas')} title={lightCanvasActive ? t('artifacts.inlineFollowTheme') : t('artifacts.inlineLightCanvas')} onClick={() => setLightCanvasPref(!lightCanvasActive)} className="hx-focus absolute top-2 right-2 inline-flex size-6 cursor-pointer items-center justify-center rounded-[var(--r-xs)] bg-surface/90 text-ink-2 opacity-0 ring-1 ring-line transition-opacity group-hover/preview:opacity-100 focus-visible:opacity-100 hover:bg-hover hover:text-ink">{lightCanvasActive ? <Moon className="size-3" /> : <Sun className="size-3" />}</button>)}
-            </div>
-          ) : (
-            <div data-inline-artifact-error className="flex items-center justify-between gap-2 bg-inset/50 px-3 py-3 text-[12px]">
-              <div className="flex min-w-0 items-center gap-2 text-ink-2"><span className="size-1.5 shrink-0 rounded-full bg-red" /><span className="truncate">{t('artifacts.fallbackSvgError')}</span></div>
-              <Button size="xs" variant="ghost" onClick={() => setViewMode('source')}>{t('artifacts.inlineViewSource')}</Button>
-            </div>
-          )
         ) : poolState === 'hibernated' ? (
           <div data-inline-artifact-hibernated style={{ height: `${measuredHeight}px` }} className="flex flex-col items-center justify-center gap-1.5 bg-canvas/60 px-3 text-center"><Button size="xs" variant="default" data-inline-artifact-resume onClick={() => { if (refs.current.directContent !== null || refs.current.loadedContent !== null) inlineArtifactPool.promote(id); else void loadSourceB().then(({ text, duplicate }) => { if (mountedRef.current && !duplicate && text !== null && text.trim()) inlineArtifactPool.promote(id) }) }}><Play className="size-3" /><span>{t('artifacts.inlineResume')}</span></Button><span className="text-[11px] text-ink-3">{t('artifacts.inlinePausedHint')}</span></div>
         ) : poolState === 'idle' || resolvedContent === null ? (
@@ -291,7 +229,7 @@ export function InlineArtifactPreviewCard({
             onPointerEnter={() => inlineArtifactPool.setHoveringActiveFrame(id, true)}
             onPointerLeave={() => inlineArtifactPool.setHoveringActiveFrame(id, false)}
           >
-            <ArtifactSandboxFrame variant="inline" heightBounds={INLINE_ARTIFACT_HEIGHT_BOUNDS} lightCanvasOverride={lightCanvasActive} content={resolvedContent} revision={retrySeq + 1} title={t('artifacts.inlineFrameTitle', { title: resolvedTitle })} viewportMode="desktop" isResizing={false} onReady={() => setFrameReady(true)} onHeightChange={(h, over) => { setMeasuredHeight(h); setIsOverflowing(over) }} onFallback={(r) => { setErrorReason(r); inlineArtifactPool.release(id, 'idle') }} onStageError={(r) => { setErrorReason(r); inlineArtifactPool.release(id, 'idle') }} onExportRequest={(k, name) => void exportArtifactFile({ kind: k, filenameSuggested: name, content: resolvedContent })} />
+            <ArtifactSandboxFrame variant="inline" heightBounds={INLINE_ARTIFACT_HEIGHT_BOUNDS} lightCanvasOverride={lightCanvasActive} content={resolvedContent} revision={retrySeq + 1} title={t('artifacts.inlineFrameTitle', { title: resolvedTitle })} viewportMode="desktop" isResizing={false} onReady={() => setFrameReady(true)} onActivity={() => inlineArtifactPool.noteActivity(id)} onHeightChange={(h, over) => { setMeasuredHeight(h); setIsOverflowing(over) }} onFallback={(r) => { setErrorReason(r); inlineArtifactPool.release(id, 'idle') }} onStageError={(r) => { setErrorReason(r); inlineArtifactPool.release(id, 'idle') }} onExportRequest={(k, name) => void exportArtifactFile({ kind: k, filenameSuggested: name, content: resolvedContent })} />
             {!frameReady && (<div data-inline-artifact-loading className="absolute inset-0 flex items-center justify-center gap-2 bg-surface/90 text-[12px] text-ink-2"><span className="hx-spin inline-block size-3.5 rounded-full border-2 border-line-strong border-t-ink" aria-hidden="true" /><span>{t('artifacts.inlineLoading')}</span></div>)}
             {isDarkTheme && (<button type="button" data-inline-artifact-canvas-toggle aria-label={lightCanvasActive ? t('artifacts.inlineFollowTheme') : t('artifacts.inlineLightCanvas')} title={lightCanvasActive ? t('artifacts.inlineFollowTheme') : t('artifacts.inlineLightCanvas')} onClick={() => setLightCanvasPref(!lightCanvasActive)} className="hx-focus absolute top-2 right-2 inline-flex size-6 cursor-pointer items-center justify-center rounded-[var(--r-xs)] bg-surface/90 text-ink-2 opacity-0 ring-1 ring-line transition-opacity group-hover/preview:opacity-100 focus-visible:opacity-100 hover:bg-hover hover:text-ink">{lightCanvasActive ? <Moon className="size-3" /> : <Sun className="size-3" />}</button>)}
             {isOverflowing && (<button type="button" data-inline-artifact-overflow-expand onClick={() => void handleExpandWorkbench()} className="hx-focus absolute right-2 bottom-2 inline-flex cursor-pointer items-center gap-1 rounded-full bg-surface/95 px-2.5 py-1 text-[11px] font-medium text-ink-2 shadow-[var(--shadow-sm)] ring-1 ring-line hover:bg-hover hover:text-ink"><span>{t('artifacts.inlineExpandFullView')}</span></button>)}

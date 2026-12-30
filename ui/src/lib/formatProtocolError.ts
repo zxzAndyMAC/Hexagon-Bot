@@ -58,6 +58,11 @@ const OUTPUT_TRUNCATED_OVERFLOW_RE =
   /max\s+token\s+limit|output\s+reached\s+max\s+token|output\s+truncat|continuing\s+in\s+a\s+follow-up\s+turn/i
 
 const REJECTED_ACTION_RE = /requested\s+action\s+was\s+rejected\.?/i
+const CURRENT_PERMISSIONS_DENIED_RE =
+  /\bthe\s+current\s+permissions\s+do\s+not\s+allow\s+this\s+operation\.?/i
+const TURN_NOT_COMPLETED_RE = /^the\s+turn\s+could\s+not\s+be\s+completed\.?$/i
+const GROUP_OPERATION_DENIED_RE = /\bgroup\s+operation\s+denied\.?/i
+const APPROVAL_CLOSED_WITHOUT_AUTH_RE = /\bapproval\s+closed\s+without\s+authorization\.?/i
 const READ_ONLY_PLAN_DENIED_RE =
   /\bread[_\s-]?only[_\s-]?plan(?:[_\s-]?denied)?\b|blocked\s+in\s+read-only\s+plan\s+mode/i
 const PROTECTED_PATH_DENIED_RE =
@@ -87,6 +92,10 @@ const EXIT_CODE_RE =
 const EXIT_CODE_GLOBAL_RE =
   /exit(?:ed)?(?:[\s_-]+with)?(?:[\s_-]+(?:status|code))?\s*[:=]?\s*-?\d+/gi
 const NATIVE_CMD_FAILED_RE = /native\s+command\s+failed(?:\s*\([^)]*\))?\s*[:：\-—]?\s*/gi
+const NATIVE_CMD_FAILED_WITH_TAIL_RE =
+  /^\s*native\s+command\s+failed(?:\s*\([^)]*\))?\s*[:：\-—]\s*([\s\S]+)$/i
+const LEADING_NATIVE_CMD_WRAPPER_RE =
+  /^(?:native\s+command\s+failed(?:\s*\([^)]*\))?\s*[:：\-—]?\s*)+/i
 const COMMAND_EXITED_WITH_RE = /\bcommand\b[^.\n]*?\bexited\s+with\b[^.\n]*\.?/gi
 const NO_OUTPUT_FROM_RE = /\bno\s+output\s+from\b[^.\n]*\.?/gi
 const ORPHAN_COMMAND_RE = /(?:^|[\s:：\-—])command\s*\.(?=\s|$)/gi
@@ -94,6 +103,31 @@ const WORKSPACE_ACTION_FAILED_RE = /workspace\s+action\s+denied\s+or\s+failed/i
 const GROUP_DISPATCH_TO_RE = /^group\s+dispatch\s+to\s+(.+?)\.?$/i
 const FYI_NOTICE_RE = /^\[FYI\]\s*(?:\[([^\]]+)\]\s*)?(.+)$/is
 const RAW_UUID_PREFIX_RE = /^(?:[0-9a-f]{6,}(?:-[0-9a-f]{2,})+|[0-9a-f]{6,}-(?:\.{2,3}|…))$/i
+const DAEMON_RESTART_NOTICE_RE = /^interrupted\s+during\s+daemon\s+restart\.?$/i
+const HUMAN_REVIEW_SEALED_RE =
+  /^human\s+review\s+sealed\s+the\s+unknown\s+write\.\s*continue\s+with\s+fresh\s+input\.?$/i
+const HUMAN_REVIEW_CANCELLED_RE =
+  /^human\s+review\s+cancelled\s+the\s+turn\.\s*the\s+write\s+outcome\s+remains\s+unknown\.?$/i
+const WORKSPACE_METADATA_REVIEW_RE =
+  /^review\s+workspace\s+metadata\s+before\s+continuing\s*\((integrity\s+scan\s+incomplete|unexpected\s+file\s+changes)\)\.?(?:\s*check\s+\.hexagon\b.*)?$/i
+const PLAN_STEP_VERSION_RE = /^plan\s+(.+?)\s+step\s+(.+?)\s*->\s*v(\d+)\.?$/i
+const HANDOFF_CAPSULE_CARRIED_RE = /^handoff\s+capsule\s+carried\s+forward\s*:\s*(.+)$/is
+const UNVERIFIED_NATIVE_ACTION_RE =
+  /^(?:unverified\s+native\s+action|offline\s+demo\s*·\s*simulated\s+unresolved\s+effect)\.?$/i
+const GROUP_LOOP_STOPPED_RE = /^group\s+loop\s+detected\.\s*automatic\s+handoff\s+stopped\.?$/i
+const GROUP_HANDOFF_UNAVAILABLE_RE = /^group\s+handoff\s+unavailable\.?$/i
+const SPEND_LIMIT_STOPPED_RE =
+  /^the\s+spend\s+limit\s+or\s+an\s+unknown\s+price\s+stopped\s+this\s+request\.?$/i
+const SPEND_LIMIT_APPROACHING_RE = /^approaching\s+the\s+daily\s+spend\s+limit\.?$/i
+const NATIVE_ENGINE_BLOCKED_RE =
+  /this\s+native\s+engine\s+cannot\s+run(?:\s+with\s+the\s+current\s+local\s+login\s+or\s+permissions)?\.?/i
+const SIGN_IN_ENGINE_AGAIN_RE = /^sign\s+in\s+to\s+the\s+engine\s+again\s+to\s+continue\.?$/i
+const BIND_WORKSPACE_REQUIRED_RE = /bind\s+a\s+workspace\s+to\s+use\s+this\s+operation\.?/i
+const ENGINE_TEMP_UNAVAILABLE_RE =
+  /^the\s+engine\s+is\s+temporarily\s+unavailable\.(?:\s*try\s+again\s+or\s+switch\s+engines\.?)?$/i
+const ENGINE_NO_QUOTA_RE = /^this\s+engine\s+has\s+no\s+remaining\s+quota\.?$/i
+const MEMORY_ROLLBACK_CONFLICT_RE =
+  /^memory\s+rollback\s+conflicts\s+for\s+turn\s+([^\s:]+)\s*:\s*preserved\s*\[([\s\S]*)\]\.?$/i
 const NATIVE_WORKSPACE_EDIT_RE = /^native\s+workspace\s+edit(?:\s*[:：\-—]\s*(.*))?$/i
 const NATIVE_WORKSPACE_COMMAND_RE = /^native\s+workspace\s+command(?:\s*[:：\-—]\s*(.*))?$/i
 const REUSED_SESSION_GRANT_RE = /^reused\s+approved\s+session\s+grant(?:\s*[:：\-—]\s*(.*))?$/i
@@ -151,13 +185,58 @@ function localizePatrolFragment(raw: string): string {
   }
 }
 
-/** Localizes non-error system notices (e.g. `"Group dispatch to <name>"`, `"[FYI] ..."` patrol notices) across all 7 locales. */
+function localizeNoticeFragment(raw: string): string {
+  const trimmed = raw.trim()
+  if (!trimmed) return trimmed
+  const patrol = localizePatrolFragment(trimmed)
+  if (patrol !== trimmed) return patrol
+  const daemon = localizeDaemonPromptText(trimmed)
+  if (daemon !== trimmed) return daemon
+  const recovery = localizeRecoverySummary(trimmed)
+  if (recovery !== trimmed) return recovery
+  return trimmed
+}
+
+/** Localizes non-error system notices (e.g. `"Group dispatch to <name>"`, `"[FYI] ..."`, restart/review/plan/patrol/inbox notices) across all 7 locales. */
 export function localizeSystemNoticeMessage(
   rawMessage: string,
   resolveBotName?: (botId: string) => string | undefined,
 ): string {
   const trimmed = rawMessage.trim()
   if (!trimmed) return rawMessage
+
+  if (DAEMON_RESTART_NOTICE_RE.test(trimmed)) {
+    return i18n.t('chat.systemNoticeDaemonRestart')
+  }
+  if (HUMAN_REVIEW_SEALED_RE.test(trimmed)) {
+    return i18n.t('chat.systemNoticeHumanReviewSealed')
+  }
+  if (HUMAN_REVIEW_CANCELLED_RE.test(trimmed)) {
+    return i18n.t('chat.systemNoticeHumanReviewCancelled')
+  }
+  const metaMatch = WORKSPACE_METADATA_REVIEW_RE.exec(trimmed)
+  if (metaMatch) {
+    const isIncomplete = /^integrity\s+scan\s+incomplete$/i.test(metaMatch[1].trim())
+    return i18n.t(
+      isIncomplete
+        ? 'chat.systemNoticeMetadataReviewIncomplete'
+        : 'chat.systemNoticeMetadataReviewUnexpected',
+    )
+  }
+  const planMatch = PLAN_STEP_VERSION_RE.exec(trimmed)
+  if (planMatch) {
+    return i18n.t('chat.systemNoticePlanStepVersion', {
+      planId: planMatch[1].trim(),
+      stepId: planMatch[2].trim(),
+      version: planMatch[3].trim(),
+    })
+  }
+  const handoffMatch = HANDOFF_CAPSULE_CARRIED_RE.exec(trimmed)
+  if (handoffMatch) {
+    return i18n.t('chat.systemNoticeHandoffCarriedForward', {
+      summary: handoffMatch[1].trim(),
+    })
+  }
 
   const dispatchMatch = GROUP_DISPATCH_TO_RE.exec(trimmed)
   if (dispatchMatch) {
@@ -186,8 +265,57 @@ export function localizeSystemNoticeMessage(
     return botLabel ? `${prefix} · ${botLabel} · ${localizedBody}` : `${prefix} · ${localizedBody}`
   }
 
-  const patrolMapped = localizePatrolFragment(trimmed)
-  return patrolMapped !== trimmed ? patrolMapped : rawMessage
+  const emDashIdx = trimmed.indexOf(' — ')
+  if (emDashIdx > 0) {
+    const leftRaw = trimmed.slice(0, emDashIdx).trim()
+    const rightRaw = trimmed.slice(emDashIdx + 3).trim()
+    const leftLoc = localizeNoticeFragment(leftRaw)
+    let rightLoc = localizeNoticeFragment(rightRaw)
+    if (rightLoc === rightRaw && rightRaw.includes(',')) {
+      const parts = rightRaw.split(/\s*,\s*/)
+      const mapped = parts.map((p) => localizeNoticeFragment(p))
+      if (mapped.some((m, idx) => m !== parts[idx])) {
+        rightLoc = mapped.join(', ')
+      }
+    }
+    if (leftLoc !== leftRaw || rightLoc !== rightRaw) {
+      return `${leftLoc} — ${rightLoc}`
+    }
+  }
+
+  const fragmentMapped = localizeNoticeFragment(trimmed)
+  return fragmentMapped !== trimmed ? fragmentMapped : rawMessage
+}
+
+function matchHistoricalStructuredNoticeMessage(raw: string): string | null {
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  if (UNVERIFIED_NATIVE_ACTION_RE.test(trimmed)) {
+    return i18n.t('errors.unknownSideEffect')
+  }
+  if (GROUP_LOOP_STOPPED_RE.test(trimmed)) {
+    return i18n.t('chat.systemNoticeGroupLoopStopped')
+  }
+  if (GROUP_HANDOFF_UNAVAILABLE_RE.test(trimmed)) {
+    return i18n.t('chat.systemNoticeGroupHandoffUnavailable')
+  }
+  if (SPEND_LIMIT_STOPPED_RE.test(trimmed)) {
+    return i18n.t('chat.systemNoticeSpendLimitStopped')
+  }
+  if (SPEND_LIMIT_APPROACHING_RE.test(trimmed)) {
+    return i18n.t('quota.localSpendWarnDesc')
+  }
+  if (ENGINE_NO_QUOTA_RE.test(trimmed)) {
+    return i18n.t('errors.quotaExhausted')
+  }
+  const rollbackMatch = MEMORY_ROLLBACK_CONFLICT_RE.exec(trimmed)
+  if (rollbackMatch) {
+    return i18n.t('chat.systemNoticeMemoryRollbackConflict', {
+      turnId: rollbackMatch[1].trim(),
+      details: rollbackMatch[2].trim(),
+    })
+  }
+  return null
 }
 
 const COMPOSE_VALIDATION_MESSAGE_KEYS: Readonly<Record<string, string>> = {
@@ -260,6 +388,16 @@ export function extractToolExitCode(raw?: string | null): number | null {
   return Number.isFinite(code) ? code : null
 }
 
+function extractPreservedNativeCommandTail(raw: string): string | null {
+  const match = NATIVE_CMD_FAILED_WITH_TAIL_RE.exec(raw)
+  if (!match) return null
+  const tail = match[1].replace(LEADING_NATIVE_CMD_WRAPPER_RE, '').trim()
+  if (!tail) return null
+  // Only treat the tail as empty if it consists solely of empty-output / exit-code boilerplate.
+  if (!stripCommandFailureBoilerplate(tail)) return null
+  return tail
+}
+
 function stripCommandFailureBoilerplate(raw: string): string {
   return raw
     .replace(NATIVE_CMD_FAILED_RE, '')
@@ -274,6 +412,13 @@ function stripCommandFailureBoilerplate(raw: string): string {
     .trim()
 }
 
+/** Returns true when a tool receipt or protocol error reports system closure of a pending approval on turn end. */
+export function isApprovalClosedWithoutAuthMessage(raw?: string | null): boolean {
+  if (!raw) return false
+  const cleaned = stripJsonRpcErrorCode(raw).trim()
+  return APPROVAL_CLOSED_WITHOUT_AUTH_RE.test(cleaned)
+}
+
 /** Localizes tool receipt summary text, stripping raw JSON-RPC `-32xxx` codes and system/rejection strings. */
 export function localizeToolReceiptSummary(
   rawSummary: string,
@@ -282,6 +427,12 @@ export function localizeToolReceiptSummary(
   const cleaned = stripJsonRpcErrorCode(rawSummary)
   if (!cleaned) {
     return opts?.failed ? i18n.t('toolCard.commandExecutionFailed') : ''
+  }
+  if (isApprovalClosedWithoutAuthMessage(cleaned)) {
+    return i18n.t('toolCard.approvalClosedWithTurn')
+  }
+  if (TURN_NOT_COMPLETED_RE.test(cleaned)) {
+    return i18n.t('errors.turnNotCompletedTitle')
   }
   const sys = matchSystemRejectionMessage(cleaned)
   if (sys) {
@@ -312,20 +463,21 @@ export function localizeToolReceiptSummary(
     return i18n.t('toolCard.commandExecutionFailed')
   }
   if (opts?.failed) {
+    const preservedTail = extractPreservedNativeCommandTail(cleaned)
     const exitCode = extractToolExitCode(cleaned)
     if (exitCode !== null && exitCode !== 0) {
-      const strippedDetail = stripCommandFailureBoilerplate(cleaned)
+      const detail = preservedTail ?? stripCommandFailureBoilerplate(cleaned)
       if (opts.omitExitCodePrefix) {
-        return strippedDetail || i18n.t('toolCard.noCommandOutput')
+        return detail || i18n.t('toolCard.noCommandOutput')
       }
       const prefix = i18n.t('toolCard.executionFailedExitCode', { code: exitCode })
-      return strippedDetail
-        ? `${prefix} — ${strippedDetail}`
+      return detail
+        ? `${prefix} — ${detail}`
         : `${prefix} — ${i18n.t('toolCard.noCommandOutput')}`
     }
     if (/\bno\s+output\s+from\b/i.test(cleaned) || /\bnative\s+command\s+failed\b/i.test(cleaned)) {
-      const strippedDetail = stripCommandFailureBoilerplate(cleaned)
-      return strippedDetail || i18n.t('toolCard.noCommandOutput')
+      const detail = preservedTail ?? stripCommandFailureBoilerplate(cleaned)
+      return detail || i18n.t('toolCard.noCommandOutput')
     }
   }
   return cleaned
@@ -385,6 +537,30 @@ const DAEMON_PROMPT_I18N_MAP: Readonly<Record<string, string>> = {
   'Coordinator budget reached. Review the remaining assignments.': 'needsYou.coordinatorBudgetReached',
   'Keep stopped': 'needsYou.haltOptionKeepStopped',
   'Review limits before retrying': 'needsYou.haltOptionReviewLimits',
+}
+
+const LIVE_RECOVERY_SUMMARY = 'Live external write requires reconciliation'
+
+const RECOVERY_SUMMARY_I18N_MAP: Readonly<Record<string, string>> = {
+  [LIVE_RECOVERY_SUMMARY]: 'needsYou.liveExternalWriteReconciliationSummary',
+  'External write requires reconciliation': 'needsYou.externalWriteReconciliationSummary',
+  'Separate approval required': 'needsYou.separateApprovalRequiredSummary',
+  'Local projection': 'needsYou.localProjectionSummary',
+}
+
+/** Returns true when a recovery checkpoint summary denotes a live (non-restart) interruption. */
+export function isLiveRecoverySummary(summary?: string | null): boolean {
+  return (summary ?? '').trim() === LIVE_RECOVERY_SUMMARY
+}
+
+/** Localizes all 4 backend `recovery.rs` summary strings across all 7 locales (single shared table). */
+export function localizeRecoverySummary(
+  raw: string,
+  translate?: (key: string) => string,
+): string {
+  const key = RECOVERY_SUMMARY_I18N_MAP[raw.trim()]
+  if (!key) return raw
+  return translate ? translate(key) : i18n.t(key)
 }
 
 /** Localizes exact hardcoded daemon prompt/option strings across all 7 locales without altering daemon wire literals. */
@@ -577,6 +753,10 @@ export function isStructuredSystemNoticeError(
     /protected[_\s-]?path[_\s-]?denied|protected\s+path\b/i.test(msg) ||
     COMMAND_POLICY_DENIED_RE.test(msg) ||
     NATIVE_PERMISSION_DENIED_RE.test(msg) ||
+    CURRENT_PERMISSIONS_DENIED_RE.test(msg) ||
+    GROUP_OPERATION_DENIED_RE.test(msg) ||
+    APPROVAL_CLOSED_WITHOUT_AUTH_RE.test(msg) ||
+    TURN_NOT_COMPLETED_RE.test(msg) ||
     POLICY_DENIED_RE.test(msg) ||
     SCHEMA_REJECTED_RE.test(msg) ||
     REJECTED_ACTION_RE.test(msg) ||
@@ -636,12 +816,29 @@ export function matchSystemRejectionMessage(
       rawCode: 'validation_failed',
     }
   }
+  if (CURRENT_PERMISSIONS_DENIED_RE.test(matchTarget)) {
+    return {
+      title: i18n.t('errors.currentPermissionsDeniedTitle'),
+      reason: i18n.t('errors.policyDeniedHint'),
+      rawCode: 'policy_hard_refusal',
+    }
+  }
+  if (GROUP_OPERATION_DENIED_RE.test(matchTarget)) {
+    return {
+      title: i18n.t('errors.groupOperationDeniedTitle'),
+      reason: i18n.t('errors.groupOperationDeniedHint'),
+      rawCode: 'policy_hard_refusal',
+    }
+  }
   const policyMatch = POLICY_DENIED_RE.exec(matchTarget)
   if (policyMatch) {
-    const detail = stripJsonRpcErrorCode(policyMatch[1] ?? '').trim()
+    const title = i18n.t('errors.policyDeniedTitle')
+    const rawDetail = stripJsonRpcErrorCode(policyMatch[1] ?? '').trim()
+    const detail = rawDetail && rawDetail !== title ? rawDetail : ''
+    const reason = detail || i18n.t('errors.policyDeniedHint')
     return {
-      title: i18n.t('errors.policyDeniedTitle'),
-      reason: detail || i18n.t('errors.policyDeniedHint'),
+      title,
+      reason: reason === title ? '' : reason,
       rawCode: 'policy_hard_refusal',
     }
   }
@@ -659,6 +856,9 @@ export function matchSystemRejectionMessage(
 export function localizeAssistantRejectionText(text: string): string | null {
   const trimmed = text.trim()
   if (!trimmed) return null
+  if (isApprovalClosedWithoutAuthMessage(trimmed)) {
+    return i18n.t('errors.approvalClosedWithTurnTitle')
+  }
   const systemMatch = matchSystemRejectionMessage(trimmed)
   if (systemMatch) {
     return systemMatch.reason ? `${systemMatch.title} ${systemMatch.reason}` : systemMatch.title
@@ -759,10 +959,16 @@ export function parseStructuredChatError(input: {
     }
   }
 
-  const blockedMatch = /backend_blocked(?::([^\s:,;]+))?/i.exec(combined)
-  if (action?.kind === 'open_permissions_settings' || code === 'backend_blocked' || blockedMatch) {
+  const blockedMatch = /(?:backend_blocked|native_blocked)(?::([^\s:,;]+))?/i.exec(combined)
+  if (
+    action?.kind === 'open_permissions_settings' ||
+    code === 'backend_blocked' ||
+    blockedMatch ||
+    NATIVE_ENGINE_BLOCKED_RE.test(combined)
+  ) {
     const engine = lookupEngineLabel(blockedMatch?.[1], input.backends)
-    const preferPermissions = action?.kind === 'open_permissions_settings'
+    const preferPermissions =
+      action?.kind === 'open_permissions_settings' || NATIVE_ENGINE_BLOCKED_RE.test(combined)
     const permAction: StructuredErrorAction = {
       kind: 'open_permissions_settings',
       label: i18n.t('chat.structuredErrors.actionOpenPermissions'),
@@ -783,7 +989,12 @@ export function parseStructuredChatError(input: {
   }
 
   const unauthMatch = /cli_unauthenticated(?::([^\s:,;]+))?/i.exec(combined)
-  if (action?.kind === 'reauthenticate' || code === 'auth_expired' || unauthMatch) {
+  if (
+    action?.kind === 'reauthenticate' ||
+    code === 'auth_expired' ||
+    unauthMatch ||
+    SIGN_IN_ENGINE_AGAIN_RE.test(message)
+  ) {
     const engineId =
       action?.kind === 'reauthenticate' ? action.backend_id : unauthMatch?.[1]
     const engine = lookupEngineLabel(engineId, input.backends)
@@ -802,7 +1013,12 @@ export function parseStructuredChatError(input: {
   }
 
   const wsMatch = /workspace_required(?::([^\s:,;]+))?/i.exec(combined)
-  if (action?.kind === 'bind_workspace' || code === 'unbound_workspace_memory_denied' || wsMatch) {
+  if (
+    action?.kind === 'bind_workspace' ||
+    code === 'unbound_workspace_memory_denied' ||
+    wsMatch ||
+    BIND_WORKSPACE_REQUIRED_RE.test(combined)
+  ) {
     return {
       category: 'workspace_required',
       title: i18n.t('chat.structuredErrors.workspaceRequiredTitle'),
@@ -856,7 +1072,8 @@ export function parseStructuredChatError(input: {
     action?.kind === 'switch_backend' ||
     code === 'backend_unavailable' ||
     transientMatch ||
-    /^BackendUnavailable$/i.test(message)
+    /^BackendUnavailable$/i.test(message) ||
+    ENGINE_TEMP_UNAVAILABLE_RE.test(message)
   ) {
     const model = lookupModelLabel(
       input.model ?? transientMatch?.[2],
@@ -956,6 +1173,18 @@ export function parseStructuredChatError(input: {
     }
   }
 
+  if (isApprovalClosedWithoutAuthMessage(combined)) {
+    return {
+      category: 'generic',
+      title: i18n.t('errors.approvalClosedWithTurnTitle'),
+      reason: i18n.t('errors.approvalClosedWithTurnHint'),
+      primaryAction: null,
+      secondaryAction: null,
+      rawCode: code ?? 'user_cancelled',
+      rawDetails,
+    }
+  }
+
   const systemRejection = matchSystemRejectionMessage(combined)
   if (systemRejection) {
     return {
@@ -1001,6 +1230,21 @@ export function parseStructuredChatError(input: {
   }
 
   const sanitizedMessage = stripJsonRpcErrorCode(message)
+  const sanitizedDetails = stripJsonRpcErrorCode(details)
+  const isTurnNotCompleted =
+    TURN_NOT_COMPLETED_RE.test(sanitizedMessage) ||
+    (!sanitizedMessage && TURN_NOT_COMPLETED_RE.test(sanitizedDetails))
+  if (isTurnNotCompleted && (!code || code === 'internal')) {
+    return {
+      category: 'generic',
+      title: i18n.t('errors.turnNotCompletedTitle'),
+      reason: i18n.t('errors.turnNotCompletedHint'),
+      primaryAction: null,
+      secondaryAction: null,
+      rawCode: code ?? 'internal',
+      rawDetails,
+    }
+  }
   if (code === 'validation_failed') {
     const execVerifyMsg = matchExecVerifyErrorMessage(combined)
     if (execVerifyMsg) {
@@ -1016,7 +1260,10 @@ export function parseStructuredChatError(input: {
     }
     const localizedTitle = i18n.t('errors.validationFailed')
     const hasHumanDetail = Boolean(
-      sanitizedMessage && !BARE_ENUM_RE.test(sanitizedMessage) && sanitizedMessage !== localizedTitle,
+      sanitizedMessage &&
+        !BARE_ENUM_RE.test(sanitizedMessage) &&
+        !TURN_NOT_COMPLETED_RE.test(sanitizedMessage) &&
+        sanitizedMessage !== localizedTitle,
     )
     return {
       category: 'generic',
@@ -1029,8 +1276,12 @@ export function parseStructuredChatError(input: {
     }
   }
 
+  const historicalLocalized =
+    matchHistoricalStructuredNoticeMessage(sanitizedMessage) ??
+    (!sanitizedMessage ? matchHistoricalStructuredNoticeMessage(sanitizedDetails) : null)
   const normalizedMsg =
-    sanitizedMessage && !BARE_ENUM_RE.test(sanitizedMessage)
+    historicalLocalized ??
+    (sanitizedMessage && !BARE_ENUM_RE.test(sanitizedMessage) && !TURN_NOT_COMPLETED_RE.test(sanitizedMessage)
       ? sanitizedMessage
       : formatProtocolErrorMessage({
           code: (code as ErrorCode) ?? 'internal',
@@ -1038,7 +1289,7 @@ export function parseStructuredChatError(input: {
           details: details || null,
           retryable: false,
           recovery_action: action ?? { kind: 'none' },
-        })
+        }))
 
   let primaryAction: StructuredErrorAction | null = null
   if (action?.kind === 'inspect_unknown_side_effect') {
@@ -1067,10 +1318,11 @@ export function parseStructuredChatError(input: {
     }
   }
 
+  const policyFallbackReason = i18n.t('errors.policyHardRefusal')
   return {
     category: 'generic',
     title: normalizedMsg,
-    reason: code === 'policy_hard_refusal' ? i18n.t('errors.policyHardRefusal') : '',
+    reason: code === 'policy_hard_refusal' && normalizedMsg !== policyFallbackReason ? policyFallbackReason : '',
     primaryAction,
     secondaryAction: null,
     rawCode: code,
@@ -1121,30 +1373,46 @@ export function formatProtocolErrorMessage(error: ProtocolError): string {
     return i18n.t('errors.keychainUnavailable')
   }
 
-  if (/backend_blocked(?::[^\s:,;]+)?/i.test(raw) || error.recovery_action?.kind === 'open_permissions_settings') {
-    const m = /backend_blocked(?::([^\s:,;]+))?/i.exec(raw)
+  if (
+    /(?:backend_blocked|native_blocked)(?::[^\s:,;]+)?/i.test(raw) ||
+    NATIVE_ENGINE_BLOCKED_RE.test(raw) ||
+    error.recovery_action?.kind === 'open_permissions_settings'
+  ) {
+    const m = /(?:backend_blocked|native_blocked)(?::([^\s:,;]+))?/i.exec(raw)
     return i18n.t('chat.structuredErrors.backendBlockedTitle', {
       engine: lookupEngineLabel(m?.[1]),
     })
   }
-  if (/cli_unauthenticated/i.test(raw)) {
+  if (/cli_unauthenticated/i.test(raw) || SIGN_IN_ENGINE_AGAIN_RE.test(msgPart)) {
     const m = /cli_unauthenticated(?::([^\s:,;]+))?/i.exec(raw)
     return i18n.t('chat.structuredErrors.unauthTitle', {
       engine: lookupEngineLabel(m?.[1]),
     })
   }
-  if (/workspace_required/i.test(raw) || error.recovery_action?.kind === 'bind_workspace') {
+  if (
+    /workspace_required/i.test(raw) ||
+    BIND_WORKSPACE_REQUIRED_RE.test(raw) ||
+    error.recovery_action?.kind === 'bind_workspace'
+  ) {
     return i18n.t('chat.structuredErrors.workspaceRequiredTitle')
   }
-  if (/backend_transient/i.test(raw)) {
+  if (/backend_transient/i.test(raw) || ENGINE_TEMP_UNAVAILABLE_RE.test(msgPart)) {
     const m = /backend_transient(?::([^\s:,;]+))?(?::([^\s:,;]+))?/i.exec(raw)
     return i18n.t('chat.structuredErrors.transientTitle', {
       model: lookupModelLabel(m?.[2], m?.[1]),
     })
   }
+  const historicalToast = matchHistoricalStructuredNoticeMessage(msgPart)
+  if (historicalToast) {
+    return historicalToast
+  }
 
   if (STALE_ATTEMPT_EPOCH_RE.test(raw)) {
     return i18n.t('errors.staleAttempt')
+  }
+
+  if (isApprovalClosedWithoutAuthMessage(raw)) {
+    return i18n.t('errors.approvalClosedWithTurnTitle')
   }
 
   const systemRejectionToast = matchSystemRejectionMessage(raw)
@@ -1240,8 +1508,13 @@ export function formatProtocolErrorMessage(error: ProtocolError): string {
     case 'permission_denied_by_user':
       return i18n.t('errors.permissionDenied')
     case 'user_cancelled': {
-      const trimmed = (error.message ?? '').trim()
-      if (trimmed && !BARE_ENUM_RE.test(trimmed) && !/^[A-Za-z0-9_.-]+$/.test(trimmed)) {
+      const trimmed = stripJsonRpcErrorCode(error.message ?? '')
+      if (
+        trimmed &&
+        !BARE_ENUM_RE.test(trimmed) &&
+        !TURN_NOT_COMPLETED_RE.test(trimmed) &&
+        !/^[A-Za-z0-9_.-]+$/.test(trimmed)
+      ) {
         return trimmed
       }
       return i18n.t('errors.userCancelled')
@@ -1275,6 +1548,9 @@ export function formatProtocolErrorMessage(error: ProtocolError): string {
     case 'internal':
     default: {
       const trimmed = stripJsonRpcErrorCode(error.message ?? '')
+      if (TURN_NOT_COMPLETED_RE.test(trimmed)) {
+        return i18n.t('errors.turnNotCompletedTitle')
+      }
       const looksLikeRawEnumOrJargon =
         !trimmed ||
         BARE_ENUM_RE.test(trimmed) ||

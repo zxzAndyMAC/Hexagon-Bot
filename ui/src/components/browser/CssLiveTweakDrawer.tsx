@@ -15,6 +15,7 @@ import {
 } from '@/stores/visualOverlaySlice'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { ExpandableIconButton } from '@/components/ui/expandable-icon-button'
 import { Input } from '@/components/ui/input'
 import {
   Select,
@@ -79,16 +80,15 @@ export function CssLiveTweakDrawer({ sessionId }: { sessionId: SessionId | null 
           <h4 className="text-[13px] font-semibold text-ink">{t('p2b.cssDrawerTitle')}</h4>
         </div>
         {entries.length > 0 && (
-          <Button
+          <ExpandableIconButton
             size="xs"
             variant="ghost"
+            label={t('p2b.cssRevertAll')}
+            icon={<RotateCcw className="size-[13px]" />}
             disabled={!sessionId || visualDocumentEpoch === null || visualBusy}
             data-css-revert-all-btn
             onClick={() => void handleRevertAll()}
-          >
-            <RotateCcw className="size-3" />
-            {t('p2b.cssRevertAll')}
-          </Button>
+          />
         )}
       </div>
 
@@ -186,9 +186,11 @@ export function CssLiveTweakDrawer({ sessionId }: { sessionId: SessionId | null 
                 <span aria-hidden="true" className="text-ink-3">→</span>
                 <span className="font-medium text-green-ink">{entry.after}</span>
               </div>
-              <Button
+              <ExpandableIconButton
                 size="xs"
                 variant="ghost"
+                label={t('p2b.cssRevertOne')}
+                icon={<RotateCcw className="size-[13px]" />}
                 disabled={!sessionId || visualDocumentEpoch === null || visualBusy}
                 data-css-revert-single={`${entry.ref_index}:${entry.property}`}
                 onClick={() => {
@@ -200,10 +202,7 @@ export function CssLiveTweakDrawer({ sessionId }: { sessionId: SessionId | null 
                     })
                   }
                 }}
-              >
-                <RotateCcw className="size-3" />
-                {t('p2b.cssRevertOne')}
-              </Button>
+              />
             </div>
           ))}
         </div>

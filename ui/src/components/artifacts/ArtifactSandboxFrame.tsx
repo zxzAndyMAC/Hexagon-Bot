@@ -2,8 +2,9 @@
 // - Tauri mode: stages HTML via `stageArtifactPreview` -> `<iframe sandbox="allow-scripts" referrerPolicy="no-referrer" src="hex-artifact://localhost/...">`
 // - Non-Tauri (Demo/browser/Vitest) mode: preserves existing Blob URL path verbatim.
 // - Triple-verified postMessage (`event.source === iframe.contentWindow && event.origin === 'null' && channel === channelToken`)
-// - 4 whitelisted channels: resize (16ms throttle + [120,4000] clamp), export_request (intent only),
-//   link_click (strict https:// + 5s cooldown + AlertDialog default Cancel), theme_sync (zero reload).
+// - 5 whitelisted channels: resize (16ms throttle + [120,4000] clamp), export_request (intent only),
+//   link_click (strict https:// + 5s cooldown + AlertDialog default Cancel), theme_sync (zero reload),
+//   activity (2000ms-throttled iframe user-activity heartbeat).
 // - Tripwire: `load >= 2` immediately destroys iframe, revokes staged token or Blob URL, and falls back to source.
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -97,6 +98,7 @@ export interface ArtifactSandboxFrameProps {
   lightCanvasOverride?: boolean
   onHeightChange?: (height: number, overflowing: boolean) => void
   onReady?: () => void
+  onActivity?: () => void
   onStageError?: (reason: string) => void
 }
 
@@ -113,6 +115,7 @@ export function ArtifactSandboxFrame({
   lightCanvasOverride = false,
   onHeightChange,
   onReady,
+  onActivity,
   onStageError,
 }: ArtifactSandboxFrameProps) {
   const { t } = useTranslation()
@@ -144,6 +147,7 @@ export function ArtifactSandboxFrame({
   const onFallbackRef = useRef(onFallback)
   const onHeightChangeRef = useRef(onHeightChange)
   const onReadyRef = useRef(onReady)
+  const onActivityRef = useRef(onActivity)
   const onStageErrorRef = useRef(onStageError)
   const lightCanvasOverrideRef = useRef(lightCanvasOverride)
   const fallbackSecurityMsgRef = useRef(t('artifacts.fallbackSecurityIntercept'))
@@ -167,6 +171,10 @@ export function ArtifactSandboxFrame({
   useEffect(() => {
     onReadyRef.current = onReady
   }, [onReady])
+
+  useEffect(() => {
+    onActivityRef.current = onActivity
+  }, [onActivity])
 
   useEffect(() => {
     onStageErrorRef.current = onStageError
@@ -403,6 +411,11 @@ export function ArtifactSandboxFrame({
       if (event.origin !== 'null') return
       const data = event.data as Record<string, unknown> | null | undefined
       if (!data || typeof data !== 'object' || data.channel !== channelToken) return
+
+      if (data.type === 'activity') {
+        onActivityRef.current?.()
+        return
+      }
 
       if (data.type === 'resize') {
         if (isInline) {

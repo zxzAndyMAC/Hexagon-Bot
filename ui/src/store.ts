@@ -2057,6 +2057,7 @@ export const useAppStore = create<AppState>((set, get) => {
         if (!entry) {
           set({ resolvingCheckpointKey: null })
           get().pushToast({ tone: 'err', text: i18n.t('needsYou.missingAuthoritativeEntry') })
+          void get().refreshNeedsYou(null); void get().refreshRecoveryCheckpoints(false)
           return false
         }
         const status = await state.resolveNeedsYou(
@@ -2112,6 +2113,9 @@ export const useAppStore = create<AppState>((set, get) => {
       set({ resolvingCheckpointKey: null })
       const error = normalizeProtocolError(err)
       pushErrorToast(error)
+      if (['conflict', 'not_found', 'stale_attempt_epoch', 'unauthorized'].includes(error.code)) {
+        void get().refreshRecoveryCheckpoints(false); void get().refreshNeedsYou(null)
+      }
       return false
     }
   },
@@ -2378,6 +2382,7 @@ export const useAppStore = create<AppState>((set, get) => {
               : s.boundWorkspaces,
           debugLogStatus: debugRes && debugRes.op === 'debug_log_status' ? debugRes.status : s.debugLogStatus,
         }))
+        await get().onLinkedWorktreeBound(scope.scope_id)
       }
       set({ pickingWorkspace: false })
       return result
@@ -2913,6 +2918,7 @@ export const useAppStore = create<AppState>((set, get) => {
 
       case 'turn_completed': {
         if (get().isStaleReplayedTurnCompleted(sessionId, delta.turn_id, delta.committed_seq)) break
+        if ((get().recoveryQueue?.entries.length ?? 0) > 0) void get().refreshRecoveryCheckpoints(false)
         const blockedByInFlightDispatch = get().isQueueDispatchInFlight(sessionId)
         const currentLive = get().liveTurnsBySession[sessionId]?.[delta.turn_id] ?? get().liveTurns[sessionId]
         const matchesActiveLive = !currentLive || currentLive.turn_id === delta.turn_id
@@ -3025,7 +3031,10 @@ export const useAppStore = create<AppState>((set, get) => {
             [sessionId]: { session_id: sessionId, turn_id: delta.turn_id, bot_id: delta.bot_id, error: enrichedError },
           },
         }))
-        if (delta.error.code === 'unknown_side_effect_in_flight') {
+        if (
+          delta.error.code === 'unknown_side_effect_in_flight' ||
+          (get().recoveryQueue?.entries.length ?? 0) > 0
+        ) {
           void get().refreshRecoveryCheckpoints(false)
         }
         void get().refreshAskWizards(sessionId, true).catch(() => {})
@@ -3049,6 +3058,7 @@ export const useAppStore = create<AppState>((set, get) => {
         if (st.liveTurnsBySession[sessionId]?.[delta.turn_id] || st.liveTurns[sessionId]?.turn_id === delta.turn_id) {
           get().noteWaveTurnSettled(sessionId, delta.turn_id, 'cancelled')
         }
+        if ((get().recoveryQueue?.entries.length ?? 0) > 0) void get().refreshRecoveryCheckpoints(false)
         break
       }
 

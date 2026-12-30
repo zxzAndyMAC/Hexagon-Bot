@@ -134,7 +134,8 @@
     "cmdSearchHistory": "全域跨會話搜尋",
     "cmdExportMarkdown": "匯出目前會話為 Markdown",
     "cmdWorkspaceSets": "多倉工作區集合",
-    "cmdGroupCoordinator": "群組總控模式（主控調度）"
+    "cmdGroupCoordinator": "群組總控模式（主控調度）",
+    "cmdRotateContextEpoch": "開新會話（切新分段 / 輪換會話）"
   },
   "chat": {
     "greetingTitle": "隨時開始，今天想推進什麼？",
@@ -313,7 +314,18 @@
     "split2x2": "四宮格（2×2）",
     "outsideWorkspacePathBadge": "工作區外路徑",
     "systemNoticeGroupDispatch": "已分派給 {{name}}",
-    "systemNoticeFyiPrefix": "提示"
+    "systemNoticeFyiPrefix": "提示",
+    "systemNoticeDaemonRestart": "本機服務重啟過程中已中斷。",
+    "systemNoticeHumanReviewSealed": "人工覆核已確認該未核驗寫入，請繼續輸入新指令。",
+    "systemNoticeHumanReviewCancelled": "人工覆核已取消本輪執行，該寫入結果仍未知。",
+    "systemNoticeMetadataReviewIncomplete": "繼續前請先核查工作區中繼資料（完整性掃描未完成）。請檢查 .hexagon 與 MCP 設定，並確認技能與鉤子審批狀態。",
+    "systemNoticeMetadataReviewUnexpected": "繼續前請先核查工作區中繼資料（偵測到意外檔案變更）。請檢查 .hexagon 與 MCP 設定，並確認技能與鉤子審批狀態。",
+    "systemNoticePlanStepVersion": "計畫 {{planId}} 步驟 {{stepId}} 已更新至 v{{version}}",
+    "systemNoticeHandoffCarriedForward": "已延續交接摘要：{{summary}}",
+    "systemNoticeGroupLoopStopped": "偵測到群聊迴圈，已停止自動轉交。",
+    "systemNoticeGroupHandoffUnavailable": "群聊轉交目前不可用。",
+    "systemNoticeSpendLimitStopped": "消費上限或未知定價已中止本次請求。",
+    "systemNoticeMemoryRollbackConflict": "輪次 {{turnId}} 存在記憶回滾衝突：已保留 [{{details}}]"
   },
   "bots": {
     "composePlaceholder": "用一句話描述想要的 Bot 或協作群組…",
@@ -1053,7 +1065,10 @@
     "safelyAbandon": "安全放棄",
     "resumedToast": "已確認續跑，任務將繼續安全執行",
     "abandonedToast": "已安全放棄此中斷任務",
-    "abandon": "放棄並清理"
+    "abandon": "放棄並清理",
+    "bannerTitleLive": "執行中有中斷操作需要您確認",
+    "bannerUnknownWriteLive": "目前執行中有一項外部寫入操作中斷，系統無法自動確認是否已生效。",
+    "bannerPendingApprovalLive": "目前執行中有一項等待您核准的操作已暫停，請選擇是否繼續。"
   },
   "updates": {
     "title": "版本與更新",
@@ -1180,7 +1195,14 @@
     "composeGroupMembersMismatch": "群組成員清單與草稿成員不一致，請核對成員清單後再試。",
     "composeLeadBotNotMember": "指定的主控成員必須屬於目前群組，請重新選擇群內成員後再試。",
     "composeMissingFallbackSlots": "至少有一名成員尚未設定模型路由，請為所有成員選擇模型後再試。",
-    "composeInvalidFallbackSlots": "存在無效或無法使用的成員模型路由，請重新選擇有效的模型路由後再試。"
+    "composeInvalidFallbackSlots": "存在無效或無法使用的成員模型路由，請重新選擇有效的模型路由後再試。",
+    "currentPermissionsDeniedTitle": "目前權限不允許執行此操作。",
+    "turnNotCompletedTitle": "本回合未能完成。",
+    "turnNotCompletedHint": "請查看上方的工具狀態，或稍後重試。",
+    "groupOperationDeniedTitle": "目前不允許執行此群組協作操作。",
+    "groupOperationDeniedHint": "目前角色或任務狀態無法執行該操作，請由總控核驗後再更新任務。",
+    "approvalClosedWithTurnTitle": "審批已隨回合關閉。",
+    "approvalClosedWithTurnHint": "所屬回合在作出決定前已結束，系統已自動關閉該待審批請求。"
   },
   "attachments": {
     "clickPreviewIde": "點擊在右側 IDE 預覽",
@@ -1416,6 +1438,9 @@
     "forceReapplySave": "確認覆蓋儲存",
     "candidateCopiedToast": "已複製你的修改到剪貼簿",
     "candidatePreservedNotice": "已從磁碟載入最新版本，你先前的修改已保留備份。",
+    "checkoutChangedMissingDraftNotice": "目前簽出（{{branch}}）中不存在此檔案。已停用儲存以防跨工作樹誤寫，你的未儲存草稿已完整保留。",
+    "checkoutChangedWorktreeDraftNotice": "工作區已切換至另一工作樹（{{branch}}）。已停用儲存以防跨工作樹靜默覆蓋，請複製草稿或從磁碟重新載入。",
+    "checkoutChangedBranchDraftNotice": "目前分支簽出已變更（{{branch}}）且磁碟版本不同。已停用儲存，請複製草稿或從磁碟重新載入。",
     "restoreCandidate": "還原我的修改",
     "modePreview": "預覽",
     "modeSource": "原始碼",
@@ -1528,8 +1553,10 @@
     "searchTabTitle": "搜尋",
     "searchTruncated": "已截斷",
     "aiStreamingBusyBanner": "AI 正在目前工作區串流輸出，請等待暫停或完成後再新建、重新命名或儲存檔案。",
-    "aiStreamingBusyActionHint": "AI 正在串流輸出，暫不可新建或重新命名",
-    "aiStreamingBusySaveHint": "AI 正在目前工作區串流輸出，暫不可儲存；編輯器中的未儲存修改已保留。"
+    "aiStreamingBusyActionHint": "AI 正在串流輸出，暫不可新建、重新命名或刪除",
+    "aiStreamingBusySaveHint": "AI 正在目前工作區串流輸出，暫不可儲存；編輯器中的未儲存修改已保留。",
+    "aiSiblingBusyWhileApprovalBanner": "目前會話正在等待你的核准，但同一工作區另有其他會話或專員正在執行；待其暫停或完成後自動恢復新建、重新命名、刪除與儲存。",
+    "aiSiblingBusyWhileApprovalBannerNamed": "目前會話正在等待你的核准，但同一工作區另有會話（{{sessions}}）正在執行；待其暫停或完成後自動恢復新建、重新命名、刪除與儲存。"
   },
   "keepAwake": {
     "title": "防休眠守護",
@@ -1574,7 +1601,10 @@
     "botQuestionTitle": "Bot 提問",
     "coordinatorBudgetReached": "總控派工上限已達，請檢查剩餘任務分配。",
     "haltOptionKeepStopped": "保持暫停",
-    "haltOptionReviewLimits": "檢查上限後再重試"
+    "haltOptionReviewLimits": "檢查上限後再重試",
+    "liveExternalWriteReconciliationSummary": "執行中外部寫入已中斷，待人工核對與解鎖",
+    "separateApprovalRequiredSummary": "需要單獨人工審批確認",
+    "localProjectionSummary": "本地狀態檢查點"
   },
   "permission": {
     "title": "工作階段權限模式",
@@ -1623,6 +1653,7 @@
     "sessionsCount": "{{count}} 個工作階段",
     "worktreesCount": "{{count}} 個 Worktree",
     "alreadyExistsHint": "「{{name}}」已在專案清單中",
+    "worktreeRecognizedHint": "已識別「{{name}}」的關聯工作樹（{{branch}}）並切換目前簽出",
     "sidebarEmptyAdd": "新增專案…",
     "newChatInProject": "在此專案新建對話",
     "saveAsProject": "儲存為專案",
@@ -1951,7 +1982,9 @@
     "summaryNativeWorkspaceEdit": "工作區檔案編輯",
     "summaryNativeWorkspaceCommand": "工作區命令執行",
     "summaryReusedSessionGrant": "沿用本工作階段已核准授權",
-    "noCommandOutput": "命令未產生輸出"
+    "noCommandOutput": "命令未產生輸出",
+    "approvalClosedWithTurn": "審批已隨回合關閉",
+    "approvalClosedWithTurnHint": "已隨回合結束由系統自動關閉，並非您主動拒絕。"
   },
   "shell": {
     "nativePromptWaiting": "正在等待系統確認…",
