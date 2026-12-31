@@ -133,6 +133,7 @@ impl<H: NativeHost> Run<'_, H> {
         )?;
         self.send(prompt).await?;
         let mut harness = crate::harness::Harness::default();
+        let mut usage = super::super::telemetry::AcpUsage::default();
         let mut listen = wire.steer.capability() == SteerCapability::OverlappingPrompt;
         let mut deadline = None;
         let mut separate = false;
@@ -257,13 +258,11 @@ impl<H: NativeHost> Run<'_, H> {
                         counts,
                         basis,
                         source,
-                    } => self
-                        .host()
-                        .on_telemetry(crate::live::NativeTelemetryEvent::Usage {
-                            counts,
-                            basis,
-                            source,
-                        }),
+                    } => {
+                        if let Some(sample) = usage.event(counts, basis, source) {
+                            self.host().on_telemetry(sample);
+                        }
+                    }
                     Payload::ContextUsed(n) => self
                         .host()
                         .on_telemetry(crate::live::NativeTelemetryEvent::ContextUsed(n)),

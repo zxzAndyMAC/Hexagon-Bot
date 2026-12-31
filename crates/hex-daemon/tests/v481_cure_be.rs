@@ -3978,11 +3978,22 @@ fn inv_v48_sec7_02_only_a_pending_approval_allows_edits() -> Test {
         turn_id: other,
     })?;
     chat.sid = sid.clone();
+    let manual = root.join("manual.txt");
+    use std::os::unix::fs::MetadataExt;
+    let inode = manual.metadata()?.ino();
     chat.c.command(C::CancelTurn {
         session_id: sid,
-        turn_id: turn,
+        turn_id: turn.clone(),
     })?;
-    chat.idle()
+    chat.idle()?;
+    assert_eq!(std::fs::read(&manual)?, b"manual");
+    assert_eq!(manual.metadata()?.ino(), inode);
+    let store = hex_daemon::scm::ShadowCheckpointStore::open(
+        &chat.c.home.path().join(".hexagon/v2"),
+        &root,
+    )?;
+    assert!(!store.has_turn(turn.as_str())?);
+    Ok(())
 }
 
 #[test]
@@ -4013,7 +4024,7 @@ fn v49_migration_preserves_the_v48_catalog_and_rejects_downgrade() -> Test {
     let upgraded = upgrade::open(root, &System)?;
     assert_eq!(
         upgrade::status(&upgraded)?.current_version,
-        option_env!("HEX_APP_VERSION").unwrap_or("4.11.0")
+        option_env!("HEX_APP_VERSION").unwrap_or("4.12.0")
     );
     drop(upgraded);
     assert_eq!(catalog()?, before);
@@ -4031,4 +4042,99 @@ fn v49_migration_preserves_the_v48_catalog_and_rejects_downgrade() -> Test {
         Err(Error::Denied)
     ));
     Ok(())
+}
+
+#[test]
+fn inv_v411_sec9_failed_wizard_retry_keeps_real_goal_and_answers() -> Test {
+    let mut chat = Chat::new()?;
+    let (_, io) = chat.start()?;
+    let _ade = chat.ask_ade(150)?;
+    let wizard = chat.wizard(AskWizardState::ExpiredToNeedsYou)?;
+    complete(io)?;
+    chat.idle()?;
+    chat.restart()?;
+    let sid = chat.sid.clone();
+    let through = chat.summary()?.last_seq;
+    chat.c.command(submit_wizard(&wizard))?;
+    let (mut response, prompt) = chat.request()?;
+    assert!(prompt.to_string().contains("resume with medium"));
+    response.write_all(
+        b"HTTP/1.1 400 Bad Request\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+    )?;
+    drop(response);
+    chat.idle()?;
+    let R::SessionLoaded { snapshot } = chat.c.query(Q::LoadSession {
+        session_id: sid.clone(),
+        since_seq: Some(through),
+        limit: None,
+    })?
+    else {
+        return Err("snapshot".into());
+    };
+    assert!(
+        !snapshot
+            .entries
+            .iter()
+            .any(|e| matches!(e.kind, TimelineEntryKind::UserMessage { .. }))
+    );
+    let marker = format!("Ask wizard {} answered", wizard.wizard_id);
+    assert!(snapshot.entries.iter().any(|e| matches!(&e.kind,
+        TimelineEntryKind::SystemNotice { code: None, severity: NoticeSeverity::Info, message } if message == &marker)));
+    let retry = || C::RetryLastTurn {
+        session_id: sid.clone(),
+        command_id: uuid::Uuid::now_v7().to_string().into(),
+    };
+    chat.c.command(retry())?;
+    let (io, prompt) = chat.request()?;
+    assert!(
+        prompt["messages"]
+            .as_array()
+            .and_then(|m| m.last())
+            .ok_or("retry")?
+            .to_string()
+            .contains("resume with medium")
+    );
+    complete(io)?;
+    chat.idle()?;
+    reject(&mut chat.c, retry())?;
+    let A::ContextEpochRotated { active_epochs, .. } = chat.c.command(C::RotateContextEpoch {
+        command_id: uuid::Uuid::now_v7().to_string().into(),
+        session_id: sid.clone(),
+        scope: EpochRotationScope::SingleBot {
+            bot_id: wizard.bot_id.ok_or("owner")?,
+        },
+        inherit_mode: EpochInheritMode::HandoffCapsule,
+        focus_hint: None,
+        trigger_source: EpochTriggerSource::ManualUi,
+        carry_over_prompt: None,
+    })?
+    else {
+        return Err("epoch".into());
+    };
+    let capsule_id = active_epochs[0].capsule_id.clone().ok_or("capsule")?;
+    let R::EpochCapsuleDetail { capsule } = chat.c.query(Q::GetEpochCapsule {
+        session_id: sid,
+        capsule_id,
+    })?
+    else {
+        return Err("capsule".into());
+    };
+    assert_eq!(capsule.digest.goal, "Review these choices");
+    assert!(
+        capsule
+            .digest
+            .architecture_decisions
+            .contains(&"Review: First".to_owned())
+    );
+    assert!(
+        capsule
+            .digest
+            .architecture_decisions
+            .contains(&"Review: resume with medium".to_owned())
+    );
+    chat.dispatch()?;
+    let (io, followup) = chat.request()?;
+    assert!(followup.to_string().contains("Review: resume with medium"));
+    complete(io)?;
+    chat.idle()
 }

@@ -282,26 +282,53 @@ fn lexical(
             character: character + word.encode_utf16().count() as u32,
         },
     };
-    let mut target = None;
-    RepoFile::scan_identifiers(
+    use hex_core::repomap::LexicalBinding;
+    let occurrences = RepoFile::scan_scoped_occurrences(
         rel,
         repo::language(rel).ok_or(Error::Invalid)?.0,
         &text,
         &policy.shield,
-        |w, l, c, _| {
-            let r = range(w, l, c);
-            if l == pos.line
-                && ((c..r.end.character).contains(&pos.character)
-                    || (target.is_none() && pos.character == r.end.character))
-            {
-                target = Some((w.to_owned(), r));
-            }
-        },
     )
     .ok_or(Error::Denied)?;
-    let Some((symbol, selection)) = target else {
+    let Some(target) = occurrences.iter().find(|o| {
+        o.line == pos.line
+            && (o.column..=range(o.word, o.line, o.column).end.character).contains(&pos.character)
+    }) else {
         return Ok(serde_json::Value::Null);
     };
+    let symbol = target.word;
+    let selection = range(symbol, target.line, target.column);
+    let signature = |source: &str, line: u32| {
+        let line = source.lines().nth(line as usize)?.trim();
+        hex_core::SecretRedactor::new()
+            .inspect_workspace_source(line)
+            .ok()?;
+        Some(line.chars().take(200).collect::<String>())
+    };
+    if let LexicalBinding::Local { decl_index } = target.binding {
+        let decl = occurrences.get(decl_index).ok_or(Error::Invalid)?;
+        require(policy.allows(root, rel) && fs_walk::verify_regular_nofollow(&fd, rel))?;
+        if matches!(kind, lsp::Query::Hover) {
+            let contents: Vec<_> = signature(&text, decl.line).into_iter().collect();
+            return Ok(json!({"contents":contents,"range":selection}));
+        }
+        let uri = lsp::uri(&path)?;
+        let location = |o: &hex_core::repomap::ScopedOccurrence<'_>| json!({"uri":uri,"range":range(o.word,o.line,o.column)});
+        if matches!(kind, lsp::Query::Definition) {
+            return Ok(serde_json::Value::Array(vec![location(decl)]));
+        }
+        return Ok(serde_json::Value::Array(
+            occurrences
+                .iter()
+                .filter(|o| {
+                    o.binding == target.binding
+                        && (!matches!(kind, lsp::Query::ReferencesOnly) || !o.definition)
+                })
+                .take(MAX_LSP_LOCATIONS + 1)
+                .map(location)
+                .collect(),
+        ));
+    }
     let shield = engines::shield(&fd)?;
     let mut hits = vec![];
     let mut local = vec![];
@@ -321,7 +348,7 @@ fn lexical(
             return false;
         };
         remaining = left;
-        if !source.contains(&symbol) {
+        if !source.contains(symbol) {
             return true;
         }
         let Ok(uri) = lsp::uri(&root.join(other)) else {
@@ -333,32 +360,34 @@ fn lexical(
         } else {
             &mut hits
         };
-        let file = RepoFile::scan_identifiers(other, lang, &source, &shield, |w, l, c, def| {
-            if w != symbol || hits.len() > MAX_LSP_LOCATIONS {
-                return;
+        let Some(occurrences) = RepoFile::scan_scoped_occurrences(other, lang, &source, &shield)
+        else {
+            return true;
+        };
+        for o in occurrences {
+            if o.word != symbol
+                || o.binding != LexicalBinding::TopLevel
+                || hits.len() > MAX_LSP_LOCATIONS
+            {
+                continue;
             }
             if match kind {
-                lsp::Query::Hover if def => {
-                    declaration.get_or_insert(l);
+                lsp::Query::Hover if o.definition => {
+                    declaration.get_or_insert(o.line);
                     false
                 }
-                lsp::Query::Definition => def,
+                lsp::Query::Definition => o.definition,
                 lsp::Query::References => true,
-                lsp::Query::ReferencesOnly => !def,
+                lsp::Query::ReferencesOnly => !o.definition,
                 _ => false,
             } {
-                hits.push(json!({"uri":uri,"range":range(w,l,c)}));
+                hits.push(json!({"uri":uri,"range":range(o.word,o.line,o.column)}));
             }
-        });
-        if matches!(kind, lsp::Query::Hover)
-            && let Some(file) = file
-            && let Some(sig) = file.definitions().get(&symbol).cloned().or_else(|| {
-                let line = source.lines().nth(declaration? as usize)?.trim();
-                hex_core::SecretRedactor::new()
-                    .inspect_workspace_source(line)
-                    .ok()?;
-                Some(line.chars().take(200).collect())
-            })
+        }
+        if let Some(line) = declaration
+            && let Some(sig) = RepoFile::scan(other, lang, &source, &shield)
+                .and_then(|f| f.definitions().get(symbol).cloned())
+                .or_else(|| signature(&source, line))
         {
             definitions.push((other.to_owned(), sig));
         }
@@ -600,5 +629,68 @@ fn inv_v410_sec6_01_03_lexical_iife_utf16() -> Result<()> {
     assert_eq!(hover["range"]["start"]["character"], 20);
     assert_eq!(hover["range"]["end"]["character"], 26);
     assert_eq!(hover["contents"][0], lines[6].trim());
+    Ok(())
+}
+
+#[test]
+fn inv_v411_sec11_05_07_lexical_binding() -> Result<()> {
+    use lsp::Query::*;
+    let tmp = tempfile::tempdir_in("/tmp")?;
+    let root = tmp.path().canonicalize()?;
+    std::fs::write(
+        root.join("core.js"),
+        "function readTide(hour) {
+  const crest = Math.sin(hour);
+  return { crest, peak: crest };
+}
+
+function drawMark(crest) {
+  return crest;
+}
+const crest = 1;",
+    )?;
+    std::fs::write(
+        root.join("a.js"),
+        "function a(crest){ return crest; } obj.crest; crest;",
+    )?;
+    let lang = repo::language("core.js").ok_or(Error::Invalid)?.1;
+    let query = |line: u32, col: u32, kind| {
+        lexical(
+            &root,
+            "core.js",
+            lang,
+            LspPosition {
+                line: line - 1,
+                character: col - 1,
+            },
+            kind,
+        )
+    };
+    for (line, col, rows, decl, start) in [(3, 12, vec![2, 3, 3], 2, 9), (7, 10, vec![6, 7], 6, 19)]
+    {
+        let refs = query(line, col, References)?;
+        let refs = refs.as_array().ok_or(Error::Invalid)?;
+        assert_eq!(refs.len(), rows.len());
+        for (hit, row) in refs.iter().zip(rows) {
+            assert_eq!(hit["range"]["start"]["line"], row - 1);
+        }
+        let hit = query(line, col, Definition)?;
+        assert_eq!(hit.as_array().ok_or(Error::Invalid)?.len(), 1);
+        assert_eq!(
+            hit[0]["range"]["start"],
+            serde_json::json!({"line":decl-1,"character":start-1})
+        );
+    }
+    assert_eq!(
+        query(7, 10, Hover)?["contents"][0],
+        "function drawMark(crest) {"
+    );
+    assert_eq!(
+        query(9, 7, References)?
+            .as_array()
+            .ok_or(Error::Invalid)?
+            .len(),
+        2
+    );
     Ok(())
 }

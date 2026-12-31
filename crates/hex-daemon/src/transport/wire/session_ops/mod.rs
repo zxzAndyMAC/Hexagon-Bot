@@ -31,6 +31,15 @@ pub(super) fn init(db: &Connection) -> Result<()> {
 pub(super) fn query(k: &Kernel, s: &Session, q: Q) -> Result<R> {
     k.gate.application(s)?;
     match q {
+        Q::ReadTimelineEntryTextChunk {
+            session_id,
+            seq,
+            offset,
+            max_bytes,
+        } => k
+            .store
+            .db
+            .call(move |db| sessions::text_chunk(db, session_id, seq, offset, max_bytes)),
         Q::ExportSessionMarkdown {
             session_id,
             include_tool_summaries,

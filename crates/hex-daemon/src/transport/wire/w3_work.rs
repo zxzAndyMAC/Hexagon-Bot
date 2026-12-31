@@ -205,7 +205,9 @@ pub(super) fn reply(
     valid(!r.excerpt.trim().is_empty() && r.excerpt.chars().count() <= MAX_REPLY_EXCERPT_CHARS)?;
     let seq = r.target_seq.get();
     valid(r.target_session_id == s.session_id && seq > 0 && seq <= s.last_seq.get())?;
-    let source: TimelineEntry = decode(
+    let source = sessions::history_entry(
+        db,
+        &s.session_id,
         db.query_row(
             "SELECT body FROM wire_timeline WHERE session=? AND seq=?",
             params![s.session_id.as_str(), seq as i64],
@@ -435,14 +437,23 @@ pub(in crate::transport::wire) fn observe(
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn plans(db: &Connection, id: &SessionId) -> Result<Vec<ProposedPlanCard>> {
-    let session = SessionSummary::get(db, id)?;
+    plans_for_session(db, &SessionSummary::get(db, id)?)
+}
+
+pub(super) fn plans_for_session(
+    db: &Connection,
+    session: &SessionSummary,
+) -> Result<Vec<ProposedPlanCard>> {
+    let id = &session.session_id;
     let current_scope = session.workspace.scope_id().cloned();
     let current_gen = current_scope
         .as_ref()
         .and_then(|scope| workspace::generation(db, scope).ok());
-    let mut stmt =
-        db.prepare("SELECT generation, body FROM w3_plans WHERE session=? ORDER BY rowid DESC")?;
+    let mut stmt = db.prepare_cached(
+        "SELECT generation, body FROM w3_plans WHERE session=? ORDER BY rowid DESC",
+    )?;
     let mut plans = vec![];
     let mut bytes = 0;
     for row in stmt.query_map([id.as_str()], |r| {
@@ -1004,6 +1015,8 @@ mod ade_p0_plan_tests {
                 session_id: session.session_id.clone(),
                 timestamp_ms: now()?,
                 kind: TimelineEntryKind::AssistantMessage {
+                    full_text_bytes: None,
+                    full_text_sha256: None,
                     bot_id: BotId::new(fresh()),
                     turn_id: TurnId::new(fresh()),
                     attempt_epoch: SafeU64::from_u32(1),
@@ -1127,6 +1140,8 @@ mod ade_p0_plan_tests {
             session_id: session.session_id.clone(),
             timestamp_ms: ts,
             kind: TimelineEntryKind::AssistantMessage {
+                full_text_bytes: None,
+                full_text_sha256: None,
                 bot_id: bot_id.clone(),
                 turn_id: TurnId::new(fresh()),
                 attempt_epoch: SafeU64::from_u32(1),

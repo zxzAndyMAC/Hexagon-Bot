@@ -15,7 +15,7 @@ impl Host {
             let grant = self.grant()?;
             let text = self.take_visible_output();
             let through = self.through;
-            let count = safe(self.counts.output.unwrap_or(0))?;
+            let count = safe(self.counts.normalize().output_total.unwrap_or(0))?;
             let active = safe(self.meter.metrics().active_generation_ms)?;
             let rate = self.meter.metrics().live_tok_s.unwrap_or(0.);
             let counts = self.counts;
@@ -136,6 +136,8 @@ pub(super) fn finish(
             db,
             &mut s,
             TimelineEntryKind::AssistantMessage {
+                full_text_bytes: None,
+                full_text_sha256: None,
                 bot_id: t.bot_id.clone(),
                 turn_id: t.turn_id.clone(),
                 attempt_epoch: t.attempt_epoch,

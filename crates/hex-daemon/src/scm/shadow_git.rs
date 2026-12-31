@@ -212,6 +212,39 @@ impl ShadowGit {
         Ok(map)
     }
 
+    // Carry only the inverse of edits that survived the human interval unchanged.
+    pub(crate) fn combined_tree(&self, previous: &str, next: &str) -> Result<String> {
+        let before = self.read_tree_map(&format!("{previous}^1"))?;
+        let after = self.read_tree_map(previous)?;
+        let mut base = self.read_tree_map(next)?;
+        base.retain(|path, entry| before.contains_key(path) || after.get(path) != Some(entry));
+        for (path, original) in before {
+            let post = after.get(&path);
+            if post == Some(&original) || post != base.get(&path) {
+                continue;
+            }
+            // A replacement directory or parent file also belongs to the intervening writer.
+            let prefix = format!("{path}/");
+            if base
+                .range(prefix.clone()..)
+                .next()
+                .is_some_and(|(p, _)| p.starts_with(&prefix))
+                || path
+                    .match_indices('/')
+                    .any(|(i, _)| base.contains_key(&path[..i]))
+            {
+                continue;
+            }
+            base.insert(path, original);
+        }
+        let mut info = Vec::new();
+        for (path, (exec, oid)) in base {
+            let mode = if exec { "100755" } else { "100644" };
+            write!(info, "{mode} {oid}\t{path}\0")?;
+        }
+        self.write_tree(&info)
+    }
+
     pub(crate) fn replace_tree_file(
         &self,
         post_oid: &str,
@@ -289,12 +322,15 @@ impl ShadowGit {
         {
             return Ok((tree.clone(), skipped));
         }
+        Ok((self.write_tree(&info)?, skipped))
+    }
+
+    fn write_tree(&self, info: &[u8]) -> Result<String> {
         let index = TempIndex::new(&self.git_dir);
         if !info.is_empty() {
-            self.run_stdin(&index.0, &["update-index", "-z", "--index-info"], &info)?;
+            self.run_stdin(&index.0, &["update-index", "-z", "--index-info"], info)?;
         }
-        let tree_oid = self.run(&index.0, &["write-tree"])?;
-        Ok((tree_oid, skipped))
+        self.run(&index.0, &["write-tree"])
     }
 
     pub(crate) fn list_turn_ref_entries(&self) -> Result<Vec<(u64, String)>> {

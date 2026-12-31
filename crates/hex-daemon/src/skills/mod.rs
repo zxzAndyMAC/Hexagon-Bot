@@ -244,7 +244,7 @@ impl<'a> Catalog<'a> {
         });
         Ok(())
     }
-    fn scan(&self, c: &SkillResolutionContext) -> Result<Vec<(Summary, String)>> {
+    fn scan(&self, c: &SkillResolutionContext, lenient: bool) -> Result<Vec<(Summary, String)>> {
         self.check()?;
         let mut found = vec![];
         for root in self.roots.iter().filter(|r| visible(r.scope, c)) {
@@ -264,36 +264,49 @@ impl<'a> Catalog<'a> {
             .map_err(|_| Error::Denied)?;
             for item in listing.iter() {
                 let item = item.map_err(|_| Error::Denied)?;
-                let name = item.file_name().to_str().map_err(|_| Error::Invalid)?;
-                if matches!(name, "." | "..") {
-                    continue;
+                let read = || -> Result<_> {
+                    let name = item.file_name().to_str().map_err(|_| Error::Invalid)?;
+                    if matches!(name, "." | "..") {
+                        return Ok(None);
+                    }
+                    if root.shield.as_ref().is_some_and(|shield| {
+                        shield
+                            .evaluate_skill_readable(
+                                &format!(".hexagon/skills/{name}/SKILL.md"),
+                                false,
+                            )
+                            .is_blocked()
+                    }) {
+                        return Ok(None);
+                    }
+                    let dir = root.path.join(name);
+                    if !trusted(&dir)?.is_dir() {
+                        return Ok(None);
+                    }
+                    let path = dir.join("SKILL.md");
+                    match path.symlink_metadata() {
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                        Err(e) => return Err(e.into()),
+                        _ => (),
+                    }
+                    let data = read_document(&fd, &root.path, name)?;
+                    let entry = parse(&data, root.scope)?;
+                    if dir.file_name().and_then(|n| n.to_str()) != Some(entry.0.manifest.name()) {
+                        return Err(Error::Denied);
+                    }
+                    Ok(Some(entry))
+                };
+                match read() {
+                    Ok(Some(entry)) => {
+                        if found.len() >= 256 {
+                            return Err(Error::Denied);
+                        }
+                        found.push(entry);
+                    }
+                    Ok(None) => {}
+                    Err(_) if lenient => continue,
+                    Err(e) => return Err(e),
                 }
-                if root.shield.as_ref().is_some_and(|shield| {
-                    shield
-                        .evaluate_skill_readable(&format!(".hexagon/skills/{name}/SKILL.md"), false)
-                        .is_blocked()
-                }) {
-                    continue;
-                }
-                let dir = root.path.join(name);
-                if !trusted(&dir)?.is_dir() {
-                    continue;
-                }
-                let path = dir.join("SKILL.md");
-                match path.symlink_metadata() {
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(e) => return Err(e.into()),
-                    _ => (),
-                }
-                if found.len() >= 256 {
-                    return Err(Error::Denied);
-                }
-                let data = read_document(&fd, &root.path, name)?;
-                let entry = parse(&data, root.scope)?;
-                if dir.file_name().and_then(|n| n.to_str()) != Some(entry.0.manifest.name()) {
-                    return Err(Error::Denied);
-                }
-                found.push(entry);
             }
             matches_file(&root.path, &fd)?;
             if workspace::fingerprint(&root.path)? != root.identity {
@@ -331,7 +344,10 @@ impl<'a> Catalog<'a> {
         Ok(unique)
     }
     pub fn discover(&self, c: &SkillResolutionContext) -> Result<Vec<Summary>> {
-        Ok(self.scan(c)?.into_iter().map(|(s, _)| s).collect())
+        Ok(self.scan(c, false)?.into_iter().map(|(s, _)| s).collect())
+    }
+    pub(crate) fn discover_lenient(&self, c: &SkillResolutionContext) -> Result<Vec<Summary>> {
+        Ok(self.scan(c, true)?.into_iter().map(|(s, _)| s).collect())
     }
     pub fn bind(&mut self, c: &SkillResolutionContext, b: SkillBinding) -> Result<()> {
         self.check()?;
@@ -367,7 +383,7 @@ impl<'a> Catalog<'a> {
     /// Re-read the entire manifest at injection. A changed or removed bot
     /// override masks the lower layer until a human explicitly rebinds it.
     pub fn inject(&self, c: &SkillResolutionContext, name: &str) -> Result<String> {
-        let entries = self.scan(c)?;
+        let entries = self.scan(c, false)?;
         let (scope, b, had_hook) = self
             .bindings
             .iter()
@@ -515,6 +531,28 @@ fn inv_df1_03_catalog_reloads_only_pure_workspace_markdown() -> Result<()> {
         )
     };
     bind(&mut catalog)?;
+    let bad = root.join("malformed");
+    fs::create_dir(&bad)?;
+    fs::write(bad.join("SKILL.md"), "not a manifest")?;
+    let listed = catalog.discover_lenient(&context)?;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].manifest.name(), "demo");
+    assert!(catalog.discover(&context).is_err());
+    assert!(
+        catalog
+            .bind(
+                &context,
+                SkillBinding {
+                    target: SkillBindingTarget::Global,
+                    skill_name: "demo".into(),
+                    content_digest: listed[0].manifest.content_digest(),
+                    enabled: true,
+                }
+            )
+            .is_err()
+    );
+    assert!(catalog.inject(&context, "demo").is_err());
+    fs::remove_dir_all(bad)?;
     fs::write(&path, render("", "after"))?;
     assert_eq!(catalog.inject(&context, "demo")?, "after");
     fs::write(&path, render("hook: PreTool\n", "after"))?;

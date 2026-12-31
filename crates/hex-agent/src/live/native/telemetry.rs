@@ -19,6 +19,7 @@ pub enum NativeTelemetryEvent {
     },
     ContextUsed(u64),
     Generation,
+    Reasoning,
     StreamFinished,
     Tool {
         key: String,
@@ -130,59 +131,183 @@ fn tool(id: &Value, started: bool) -> Option<NativeTelemetryEvent> {
     Some(Tool { key, started })
 }
 
-fn codex(v: &Value, thread: &str, turn: &str) -> Option<NativeTelemetryEvent> {
-    let p = &v["params"];
-    let method = v["method"].as_str()?;
-    if v.get("id").is_some() {
-        return None;
-    }
-    if method == "account/rateLimits/updated" {
-        if ["threadId", "thread_id"]
-            .iter()
-            .any(|&k| !p[k].is_null() && p[k] != thread)
-            || ["turnId", "turn_id"]
-                .iter()
-                .any(|&k| !p[k].is_null() && p[k] != turn)
-            || ["limitId", "limit_id"]
-                .iter()
-                .any(|&k| !p[k].is_null() && p[k] != "codex")
-        {
-            return None;
-        }
-        return limits(
-            p.get("rateLimits")
-                .or_else(|| p.get("rate_limits"))
-                .unwrap_or(p),
-        );
-    }
-    if p.get("threadId").unwrap_or(&p["thread_id"]) != thread
-        || p.get("turnId").unwrap_or(&p["turn_id"]) != turn
+fn advance(prev: TokenCounts, next: TokenCounts) -> Option<TokenCounts> {
+    let merged = TokenCounts {
+        input: Some(next.input?),
+        output: Some(next.output?),
+        ..prev.cumulative_details(next)?
+    };
+    let n = merged.normalize();
+    if merged == prev
+        || n.total? > (1 << 53) - 1
+        || n.uncached_input < prev.normalize().uncached_input
+        || merged.cache_read_included_in_input && merged.cache_read > merged.input
+        || merged.reasoning_included_in_output && merged.reasoning > merged.output
     {
         return None;
     }
-    match method {
-        "thread/tokenUsage/updated" => {
-            let usage = p.get("tokenUsage").unwrap_or(&p["token_usage"]);
-            Some(exact(counters(&usage["last"])?, Cumulative))
+    Some(merged)
+}
+
+#[derive(Default)]
+pub(super) struct AcpUsage(TokenCounts);
+
+impl AcpUsage {
+    pub(super) fn event(
+        &mut self,
+        counts: TokenCounts,
+        basis: CounterBasis,
+        source: MeasurementSource,
+    ) -> Option<NativeTelemetryEvent> {
+        Some(Usage {
+            counts: self.observe(counts)?,
+            basis,
+            source,
+        })
+    }
+
+    pub(super) fn observe(&mut self, counts: TokenCounts) -> Option<TokenCounts> {
+        self.0 = advance(self.0, counts)?;
+        Some(self.0)
+    }
+}
+
+fn difference(total: TokenCounts, base: TokenCounts) -> Option<TokenCounts> {
+    let sub = |a: Option<u64>, b: Option<u64>| match (a, b) {
+        (Some(x), Some(y)) => x.checked_sub(y).map(Some),
+        (None, Some(_)) => None,
+        _ => Some(a),
+    };
+    let delta = TokenCounts {
+        input: sub(total.input, base.input)?,
+        output: sub(total.output, base.output)?,
+        cache_read: sub(total.cache_read, base.cache_read)?,
+        cache_write: sub(total.cache_write, base.cache_write)?,
+        reasoning: sub(total.reasoning, base.reasoning)?,
+        ..total
+    };
+    (delta.cache_read <= delta.input && delta.reasoning <= delta.output).then_some(delta)
+}
+
+#[derive(Default)]
+pub(super) struct CodexUsage {
+    baseline: Option<TokenCounts>,
+    last_seen: Option<TokenCounts>,
+    emitted: TokenCounts,
+}
+
+impl CodexUsage {
+    fn step(&mut self, usage: &Value) -> Option<TokenCounts> {
+        let last = counters(&usage["last"])?;
+        if last.normalize().total? > (1 << 53) - 1 {
+            return None;
         }
-        "item/reasoning/textDelta" | "item/reasoning/summaryTextDelta" => Some(Generation),
-        "item/started" if p["item"]["type"] == "reasoning" => Some(Generation),
-        "item/started" | "item/completed"
-            if matches!(
-                p["item"]["type"].as_str(),
-                Some("commandExecution" | "fileChange" | "mcpToolCall" | "webSearch")
-            ) =>
+        let repeated = self.last_seen == Some(last);
+        let fallback = if repeated {
+            self.emitted
+        } else {
+            sum(self.emitted, last)
+        };
+        let total = &usage["total"];
+        let mut baseline = self.baseline;
+        let parsed = counters(total);
+        if parsed.is_none()
+            && ["outputTokens", "output_tokens", "output"]
+                .iter()
+                .any(|k| total[*k].is_u64())
         {
-            tool(&p["item"]["id"], method == "item/started")
+            return None;
         }
-        _ => None,
+        let candidate = if let Some(full) = parsed.filter(|c| {
+            c.input.is_some()
+                && c.cache_read.is_some()
+                && c.reasoning.is_some()
+                && (fallback.cache_write.is_none() || c.cache_write.is_some())
+        }) {
+            if full.normalize().total? > (1 << 53) - 1 {
+                return None;
+            }
+            difference(full, last)?;
+            // The first complete total may follow already billed last-only frames.
+            let base = match baseline {
+                Some(base) => base,
+                None => difference(full, fallback)?,
+            };
+            baseline = Some(base);
+            difference(full, base)?
+        } else {
+            fallback
+        };
+        if candidate == self.emitted {
+            self.baseline = baseline;
+            self.last_seen = Some(last);
+            return None;
+        }
+        self.emitted = advance(self.emitted, candidate)?;
+        self.baseline = baseline;
+        self.last_seen = Some(last);
+        Some(self.emitted)
+    }
+
+    pub(super) fn observe(
+        &mut self,
+        v: &Value,
+        thread: &str,
+        turn: &str,
+    ) -> Option<NativeTelemetryEvent> {
+        let p = &v["params"];
+        let method = v["method"].as_str()?;
+        if v.get("id").is_some() {
+            return None;
+        }
+        if method == "account/rateLimits/updated" {
+            if ["threadId", "thread_id"]
+                .iter()
+                .any(|&k| !p[k].is_null() && p[k] != thread)
+                || ["turnId", "turn_id"]
+                    .iter()
+                    .any(|&k| !p[k].is_null() && p[k] != turn)
+                || ["limitId", "limit_id"]
+                    .iter()
+                    .any(|&k| !p[k].is_null() && p[k] != "codex")
+            {
+                return None;
+            }
+            return limits(
+                p.get("rateLimits")
+                    .or_else(|| p.get("rate_limits"))
+                    .unwrap_or(p),
+            );
+        }
+        if p.get("threadId").unwrap_or(&p["thread_id"]) != thread
+            || p.get("turnId").unwrap_or(&p["turn_id"]) != turn
+        {
+            return None;
+        }
+        match method {
+            "thread/tokenUsage/updated" => {
+                let usage = p.get("tokenUsage").unwrap_or(&p["token_usage"]);
+                Some(exact(self.step(usage)?, Cumulative))
+            }
+            "item/reasoning/textDelta" | "item/reasoning/summaryTextDelta" => Some(Reasoning),
+            "item/started" if p["item"]["type"] == "reasoning" => Some(Reasoning),
+            "item/started" | "item/completed"
+                if matches!(
+                    p["item"]["type"].as_str(),
+                    Some("commandExecution" | "fileChange" | "mcpToolCall" | "webSearch")
+                ) =>
+            {
+                tool(&p["item"]["id"], method == "item/started")
+            }
+            _ => None,
+        }
     }
 }
 
 fn exec(v: &Value) -> Option<NativeTelemetryEvent> {
     match v["type"].as_str()? {
         "turn.completed" => Some(exact(counters(&v["usage"])?, Final)),
-        "item.started" if v["item"]["type"] == "reasoning" => Some(Generation),
+        "item.started" if v["item"]["type"] == "reasoning" => Some(Reasoning),
         "item.started" | "item.completed" if v["item"]["type"] == "command_execution" => {
             tool(&v["item"]["id"], v["type"] == "item.started")
         }
@@ -206,6 +331,7 @@ fn sum(a: TokenCounts, b: TokenCounts) -> TokenCounts {
         output: add(a.output, b.output),
         cache_read: add(a.cache_read, b.cache_read),
         cache_write: add(a.cache_write, b.cache_write),
+        reasoning: add(a.reasoning, b.reasoning),
         ..b
     }
 }
@@ -228,12 +354,21 @@ impl ClaudeUsage {
                     let counts = usage(&e["message"]["usage"])?;
                     self.prior = sum(self.prior, self.current);
                     self.current = counts;
+                    // Forward malformed usage for host validation, without carrying its
+                    // impossible reasoning detail into the next legitimate delta.
+                    if counts.reasoning_included_in_output && counts.reasoning > counts.output {
+                        self.current.reasoning = None;
+                        return Some(exact(sum(self.prior, counts), Cumulative));
+                    }
                 }
                 "message_delta" => {
-                    self.current.output = Some(e["usage"]["output_tokens"].as_u64()?)
+                    self.current.output = self
+                        .current
+                        .output
+                        .max(Some(e["usage"]["output_tokens"].as_u64()?));
                 }
                 "content_block_delta" if e["delta"]["type"] == "thinking_delta" => {
-                    return Some(Generation);
+                    return Some(Reasoning);
                 }
                 "content_block_start" if e["content_block"]["type"] == "tool_use" => {
                     return tool(&e["content_block"]["id"], true);

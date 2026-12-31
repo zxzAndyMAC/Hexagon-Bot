@@ -207,7 +207,7 @@ impl Source {
             |r| r.get(0),
         )?;
         for row in rows {
-            let entry: TimelineEntry = decode(row?)?;
+            let entry = sessions::history_entry(db, &parent.session_id, row?)?;
             let TimelineEntryKind::AssistantMessage {
                 bot_id,
                 turn_id,
@@ -304,7 +304,7 @@ fn question_goal(
     for row in q.query_map(params![s.session_id.as_str(), through.get() as i64], |r| {
         r.get(0)
     })? {
-        let entry: TimelineEntry = decode(row?)?;
+        let entry = sessions::history_entry(db, &s.session_id, row?)?;
         let delivered = || -> Result<bool> {
             let key = format!("{}/{}", s.session_id, entry.seq.get());
             Ok(routing::GroupDelivery::find(db, &key)?.is_some_and(|d| d.bots.contains(bot)))

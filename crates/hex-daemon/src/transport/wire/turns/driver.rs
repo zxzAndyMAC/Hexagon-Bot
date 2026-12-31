@@ -125,6 +125,8 @@ impl Lane {
             db,
             &mut s,
             TimelineEntryKind::AssistantMessage {
+                full_text_bytes: None,
+                full_text_sha256: None,
                 bot_id: t.bot_id.clone(),
                 turn_id: t.turn_id.clone(),
                 attempt_epoch: t.attempt_epoch,

@@ -830,6 +830,9 @@ impl ScopeTurnActivity {
 
 pub(super) fn scope_activity(db: &Connection, sc: &WorkspaceScopeId) -> Result<ScopeTurnActivity> {
     use ScopeTurnActivity::*;
+    if crate::pty::proc_host::ManagedProcHost::global().workspace_busy(sc)? {
+        return Ok(ActivelyMutating);
+    }
     // Never infer a safe pause from the absence of a wire record or from an old ticket.
     let barrier = "SELECT EXISTS(SELECT 1 FROM sessions s WHERE s.workspace_scope_id=?1 AND (
         EXISTS(SELECT 1 FROM cleanup_barriers WHERE session_id=s.id)
@@ -842,26 +845,31 @@ pub(super) fn scope_activity(db: &Connection, sc: &WorkspaceScopeId) -> Result<S
     if db.query_row(barrier, [sc.as_str()], |r| r.get::<_, bool>(0))? {
         return Ok(ActivelyMutating);
     }
-    let active = active_all(db)?;
+    let active = Active::all(db)?;
     let mut state = Idle;
     for session in SessionSummary::all(db)?
         .into_iter()
         .filter(|s| s.workspace.scope_id() == Some(sc))
     {
         let mut matched = false;
-        for (_, turn) in active.iter().filter(|(sid, _)| sid == &session.session_id) {
+        for current in active.iter().filter(|a| a.session_id == session.session_id) {
+            let turn = &current.summary;
             matched = true;
             if matches!(turn.state, TurnState::PausedUnknownSideEffect) {
                 return Ok(ActivelyMutating);
             }
             let pending = "SELECT EXISTS(SELECT 1 FROM tool_approvals WHERE session=?1
                 AND resolution IS NULL AND json_extract(body,'$.turn.turn_id')=?2
-                AND json_extract(body,'$.turn.attempt_epoch')=?3 AND json_extract(body,'$.turn.bot_id')=?4)";
+                AND json_extract(body,'$.turn.attempt_epoch')=?3 AND json_extract(body,'$.turn.bot_id')=?4
+                AND (NOT ?5 OR EXISTS(SELECT 1 FROM wire_records w WHERE w.kind='TurnShadowInterrupted'
+                    AND w.id=?2 AND json_extract(w.body,'$.state')='Pending'
+                    AND json_extract(w.body,'$.reason')='paused_for_human')))";
             let ticket = rusqlite::params![
                 session.session_id.as_str(),
                 turn.turn_id.as_str(),
                 i64::try_from(turn.attempt_epoch.get()).map_err(|_| Error::Invalid)?,
-                turn.bot_id.as_str()
+                turn.bot_id.as_str(),
+                current.online
             ];
             if !db.query_row(pending, ticket, |r| r.get::<_, bool>(0))? {
                 return Ok(ActivelyMutating);

@@ -991,6 +991,8 @@ fn connector_completion_requires_a_private_deposit_bound_to_this_challenge() -> 
     assert_eq!(connector.status, ConnectorStatus::Connected);
     assert_eq!(connector.scopes, plan.requested_scopes);
     assert!(connector.account_display.is_none());
+    // INV-GH-AVATAR-05: this vault denies reads. A confirmed receipt stays connected offline.
+    assert!(connector.avatar_hash.is_none());
     assert_eq!(d.key_count()?, 1);
     assert!(p.call(complete)?.is_err());
     let base = p.bots()?.remove(0);
@@ -1141,5 +1143,106 @@ fn bookmarks_keep_defaults_and_only_committed_unbinding_revokes_the_matched_scop
     let mut p = d.client()?;
     p.bind(&first)?;
     check(&mut p, None)?;
+    d.stop()
+}
+
+// INV-GH-AVATAR-03/04: restart from a synthetic shared profile and exercise real wire ownership.
+#[test]
+fn connector_avatar_survives_gc_until_last_disconnect() -> Test {
+    let h = home()?;
+    let root = h.path().join(".hexagon/v2");
+    let d = w3_services::VaultHost::start(h.path())?;
+    let mut p = d.client()?;
+    for _ in 0..2 {
+        let plan = begin_connector(&mut p, None)?;
+        w3_services::deposit(&mut p, &plan.challenge_id, &plan)?;
+        p.cmd(complete_connector(&plan))?;
+    }
+    d.stop()?;
+    let png = [
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 3, 0, 0, 0, 2, 8, 2,
+        0, 0, 0, 18, 22, 241, 77, 0, 0, 0, 17, 73, 68, 65, 84, 120, 156, 99, 248, 207, 192, 0, 65,
+        48, 250, 63, 3, 0, 62, 213, 5, 251, 168, 46, 47, 77, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66,
+        96, 130,
+    ];
+    let hash = hex_daemon::assets::AssetStore::open(&root.canonicalize()?)?
+        .import_remote_avatar(&png, Instant::now() + Duration::from_secs(10))?;
+    let path = root.join("avatars").join(hash.as_str());
+    let db = rusqlite::Connection::open(root.join("db/main.sqlite"))?;
+    assert_eq!(
+        db.execute(
+            "UPDATE wire_records SET body=json_set(body,'$.view.account_display','@alice',
+         '$.view.avatar_hash',?1) WHERE kind='Connector'",
+            [hash.as_str()],
+        )?,
+        2
+    );
+    db.execute(
+        "UPDATE wire_records SET body=json_set(body,'$.view.account_display','@sk-li')
+        WHERE kind='Connector' AND id=(SELECT min(id) FROM wire_records WHERE kind='Connector')",
+        [],
+    )?;
+    drop(db);
+    let d = w3_services::VaultHost::start(h.path())?;
+    let mut p = d.client()?;
+    let views = connectors(&mut p)?;
+    assert_eq!(
+        views.iter().filter(|v| v.account_display.is_none()).count(),
+        1
+    );
+    assert_eq!(
+        views
+            .iter()
+            .filter(|v| v.account_display.as_deref() == Some("@alice"))
+            .count(),
+        1
+    );
+    let read = |size: u32| Q::ReadAvatar {
+        avatar_hash: hash.clone(),
+        offset: SafeU64::ZERO,
+        max_bytes: size.into(),
+    };
+    p.cmd(C::CleanStorage {
+        targets: vec![StorageCleanupTarget::OrphanAssets],
+    })?;
+    assert!(p.query(read(32769)).is_err());
+    for c in connectors(&mut p)? {
+        assert_eq!(c.avatar_hash.as_ref(), Some(&hash));
+        assert!(path.exists());
+        assert!(
+            matches!(p.query(read(3))?, R::AvatarChunk { data_base64, done: false, .. }
+            if data_base64 == "iVBO")
+        );
+        p.cmd(C::DisconnectConnector {
+            connector_id: c.id.clone(),
+            expected_rev: c.rev,
+        })?;
+        let after = connectors(&mut p)?
+            .into_iter()
+            .find(|v| v.id == c.id)
+            .ok_or("missing")?;
+        assert!(after.rev > c.rev && after.status == ConnectorStatus::Disconnected);
+        assert_eq!((after.account_display, after.avatar_hash), (None, None));
+    }
+    assert!(!path.exists());
+    p.send(&ClientFrame::Query {
+        request_id: "old".into(),
+        query: read(32768),
+    })?;
+    assert!(
+        matches!(p.read::<ServerFrame>()?, ServerFrame::Error { error, .. }
+        if error.code == ErrorCode::Unauthorized)
+    );
+    let id = connectors(&mut p)?.remove(0).id;
+    let plan = begin_connector(&mut p, Some(id))?;
+    w3_services::deposit(&mut p, &plan.challenge_id, &plan)?;
+    let A::ConnectorAuthCompleted { connector } = p.cmd(complete_connector(&plan))? else {
+        return Err("reconnect".into());
+    };
+    assert_eq!(connector.status, ConnectorStatus::Connected);
+    assert_eq!(
+        (connector.account_display, connector.avatar_hash),
+        (None, None)
+    );
     d.stop()
 }

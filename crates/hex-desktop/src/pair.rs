@@ -35,6 +35,10 @@ pub(crate) fn chunk_len(data: &str) -> Option<u64> {
 
 pub fn query(q: &Q, s: &S) -> bool {
     match (q, s) {
+        (Q::ReadTimelineEntryTextChunk { .. }, S::TimelineEntryTextChunk { .. }) => {
+            crate::rpc::query(q, s)
+        }
+        (Q::ReadTimelineEntryTextChunk { .. }, _) | (_, S::TimelineEntryTextChunk { .. }) => false,
         (Q::ProtocolInfo, S::ProtocolInfo { host, info }) => {
             host.is_local() && info.protocol_version == hex_protocol::PROTOCOL_VERSION
         }

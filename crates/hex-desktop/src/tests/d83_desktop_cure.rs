@@ -24,6 +24,7 @@
 //!    committed `tool_receipts`.
 
 use super::*;
+use hex_protocol::{QueryRequest as Q, QueryResponse as S, SessionId};
 use serde_json::{Value, json};
 use tauri::{Url, ipc::InvokeBody, webview::PageLoadEvent};
 
@@ -441,7 +442,7 @@ fn inv_v410_sec7_01_to_05_static_modal_guards() -> Test {
         "mainWindow.screen",
         "NSEventTypeKeyDown",
         "NSEventTypeKeyUp",
-        "NSAlertSecondButtonReturn",
+        "NSModalResponseOK",
         "NSModalPanelRunLoopMode",
         "300000000",
         "250000000",
@@ -541,6 +542,8 @@ fn d83_p1_1_rpc_timeline_accepts_blank_assistant_message_with_tool_receipts() {
         session_id: SessionId::new("01960c1a-7b2e-7a11-8f30-aa2b3c4d5e02"),
         timestamp_ms: SafeU64::from_u32(1_700_000_000),
         kind: TimelineEntryKind::AssistantMessage {
+            full_text_bytes: None,
+            full_text_sha256: None,
             bot_id: BotId::new("01960c1a-7b2e-7a11-8f30-aa2b3c4d5e05"),
             turn_id: TurnId::new("01960c1a-7b2e-7a11-8f30-aa2b3c4d5e06"),
             attempt_epoch: SafeU64::from_u32(1),
@@ -572,4 +575,759 @@ fn d83_p1_1_rpc_timeline_accepts_blank_assistant_message_with_tool_receipts() {
         crate::rpc::timeline(&entry),
         "desktop rpc::timeline() must accept blank-text AssistantMessage carrying tool_receipts"
     );
+    let mut entry = entry;
+    if let TimelineEntryKind::AssistantMessage {
+        text,
+        full_text_bytes,
+        ..
+    } = &mut entry.kind
+    {
+        *text = "code();".into();
+        *full_text_bytes = Some(40_000.into());
+    }
+    assert!(!crate::rpc::timeline(&entry));
+    if let TimelineEntryKind::AssistantMessage {
+        full_text_sha256, ..
+    } = &mut entry.kind
+    {
+        *full_text_sha256 = Some("a".repeat(64).into());
+    }
+    assert!(crate::rpc::timeline(&entry));
+}
+
+#[test]
+fn inv_v411_sec3_modal_key_scope_and_observable_denial() -> Test {
+    use crate::native::{map_confirm_answer, text::Language::*};
+    let src = include_str!("../native.m");
+    let modal = src
+        .split_once("static int promptOnMain")
+        .ok_or("prompt")?
+        .1
+        .split_once("+ (int)prompt:")
+        .ok_or("end")?
+        .0;
+    let (before, after) = modal
+        .split_once("[NSApp runModalForWindow:window]")
+        .ok_or("modal")?;
+    for required in [
+        "NSEventMaskKeyDown | NSEventMaskKeyUp",
+        "inFlightKey = e;",
+        "CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes",
+        "if (inFlightKey == e) inFlightKey = nil;",
+        "CFRunLoopWakeUp(CFRunLoopGetMain())",
+        "NSSecureTextField",
+        "NSWindowDidBecomeKeyNotification",
+        "since = 0;",
+    ] {
+        assert!(before.contains(required), "{required}");
+    }
+    assert!(!modal.contains("currentEvent.type") && !modal.contains("dispatch_async("));
+    let (sample, cleanup) = after
+        .split_once("[NSEvent removeMonitor:keyMonitor]")
+        .ok_or("remove")?;
+    assert!(sample.contains("inFlightKey != nil && inFlightKey == NSApp.currentEvent"));
+    assert!(
+        cleanup
+            .trim_start_matches(';')
+            .trim_start()
+            .starts_with("inFlightKey = nil;")
+    );
+    assert!(cleanup.contains("!keyTriggered") && cleanup.contains("NSModalResponseCancel"));
+    for lang in [Hans, Hant, En, Ja, Es, Pt, Fr] {
+        assert_eq!(
+            map_confirm_answer(-1, lang)
+                .err()
+                .ok_or("unexpected approval")?
+                .code,
+            ErrorCode::Unauthorized
+        );
+        for n in [0, -2] {
+            assert_eq!(
+                map_confirm_answer(n, lang)
+                    .err()
+                    .ok_or("unexpected approval")?
+                    .code,
+                ErrorCode::UserCancelled
+            );
+        }
+        assert_eq!(map_confirm_answer(1, lang).ok(), Some(1));
+    }
+    Ok(())
+}
+
+#[test]
+fn inv_v411_sec8_desktop_chunk_pairing() {
+    use hex_protocol::{QueryRequest as Q, QueryResponse as R, SafeU64, SessionId};
+    let ask = |max_bytes: u32| Q::ReadTimelineEntryTextChunk {
+        session_id: SessionId::new("s"),
+        seq: 1.into(),
+        offset: 0.into(),
+        max_bytes: max_bytes.into(),
+    };
+    let reply = |text: &str, next: Option<u32>, done| R::TimelineEntryTextChunk {
+        session_id: SessionId::new("s"),
+        seq: 1.into(),
+        offset: 0.into(),
+        content_sha256: "a".repeat(64).into(),
+        total_bytes: 5.into(),
+        text_chunk: text.into(),
+        next_offset: next.map(SafeU64::from_u32),
+        done,
+    };
+    for max in [0, 1, 2, 3, 24577] {
+        assert!(!crate::rpc::valid_query(&ask(max)));
+    }
+    assert!(crate::rpc::query(&ask(4), &reply("🙂", Some(4), false)));
+    assert!(crate::rpc::query(&ask(24576), &reply("x+=1;", None, true)));
+    assert!(!crate::rpc::query(&ask(4), &reply("", Some(0), false)));
+    assert!(!crate::rpc::query(&ask(4), &reply("🙂", None, true)));
+    assert!(!crate::rpc::query(&ask(4), &reply("🙂", Some(3), false)));
+    assert!(!crate::rpc::query(&ask(5), &reply("AKIAx", None, true)));
+    assert!(!crate::rpc::query(&ask(4), &reply("🙂!", None, true)));
+    let mut wrong = reply("🙂", Some(4), false);
+    if let R::TimelineEntryTextChunk { content_sha256, .. } = &mut wrong {
+        *content_sha256 = "A".repeat(64).into();
+    }
+    assert!(!crate::rpc::query(&ask(4), &wrong));
+    for field in ["seq", "session_id", "offset"] {
+        let mut bad = reply("🙂", Some(4), false);
+        if let R::TimelineEntryTextChunk {
+            seq,
+            session_id,
+            offset,
+            ..
+        } = &mut bad
+        {
+            match field {
+                "seq" => *seq = 2.into(),
+                "session_id" => *session_id = SessionId::new("another"),
+                _ => *offset = 1.into(),
+            }
+        }
+        assert!(!crate::rpc::query(&ask(4), &bad));
+    }
+}
+
+#[test]
+fn inv_v411_sec10_fixed_modal_layout_and_teardown() -> Test {
+    let src = include_str!("../native.m");
+    for guard in [
+        "HexagonConfirmPanel : NSPanel",
+        "cancelOperation:",
+        "stopModalWithCode:NSModalResponseCancel",
+        "stopModalWithCode:NSModalResponseOK",
+    ] {
+        assert!(src.contains(guard), "{guard}");
+    }
+    let prompt = src
+        .split_once("static int promptOnMain")
+        .ok_or("prompt")?
+        .1
+        .split_once("+ (int)prompt:")
+        .ok_or("end")?
+        .0;
+    assert!(!prompt.contains("NSAlert"));
+    for guard in [
+        "NSAccessibilityDialogSubrole",
+        "accessibilityRoleDescription = @\"alert\"",
+        "NSUserInterfaceLayoutDirectionLeftToRight",
+        "480",
+        "NSScrollView",
+        "NSNoBorder",
+        "screen.visibleFrame.size.height * 0.55",
+        "hasVerticalScroller = YES",
+        "cancelBtn.frame = NSMakeRect(20,",
+        "confirmBtn.frame = NSMakeRect(246,",
+        "elapsed = since ?",
+        "NSModalResponseCancel ? 0 : -1",
+        "result = -2",
+    ] {
+        assert!(prompt.contains(guard), "{guard}");
+    }
+    let mut rest = prompt;
+    for step in [
+        "[NSApp runModalForWindow:window]",
+        "[window orderOut:nil]",
+        "postFocus = [HexagonNative focus]",
+        "reviewWindow = nil",
+        "focusIfReady();",
+    ] {
+        rest = rest.split_once(step).ok_or("modal teardown order")?.1;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn inv_v411_sec10_review_payload_matrix() -> Test {
+    use crate::native::{buffer, text::Language::*};
+    for lang in [Hans, Hant, En, Ja, Es, Pt, Fr] {
+        for label in [lang.cancel(), lang.confirm(), lang.secret()] {
+            assert!(buffer(label).is_some());
+        }
+        for lines in [1, 9, 15, 16, 60] {
+            for hashes in 0..=4 {
+                let mut body = format!(
+                    "{}{}{}",
+                    "موافقة\n".repeat(lines - 1),
+                    lang.confirm(),
+                    "a".repeat(64 * hashes)
+                );
+                body.push_str(&"x".repeat(4095 - body.len()));
+                let buf = buffer(&body).ok_or("review truncated")?;
+                assert_eq!(&buf[..4095], body.as_bytes());
+                assert_eq!(buf[4095], 0);
+                body.push('x');
+                assert!(buffer(&body).is_none());
+            }
+        }
+    }
+    assert!(buffer("x").is_some());
+    Ok(())
+}
+
+async fn round_trip(
+    m: &Mock,
+    q: Q,
+    result: S,
+    bad_id: bool,
+    isolate: bool,
+) -> Test<crate::Result<S>> {
+    // Isolate intentionally bad frames so we can probe the same generation afterwards.
+    let client = async {
+        if !isolate {
+            return crate::bridge::query(&m.peer, q).await;
+        }
+        let frame = ClientFrame::Query {
+            request_id: "history".into(),
+            query: q,
+        };
+        let deadline = Some(Instant::now() + wire::LIMIT);
+        match crate::bridge::Lane::Query
+            .authorized(&m.peer, &frame, deadline, &|| true)
+            .await?
+        {
+            ServerFrame::QueryResult { result, .. } => Ok(result),
+            _ => Err(crate::invalid()),
+        }
+    };
+    let (client, server) = tokio::join!(client, async {
+        let previous = m.held.lock().await.pop();
+        let mut io = match previous {
+            Some(io) => io,
+            None => m.accept(true).await?,
+        };
+        let ClientFrame::Query { mut request_id, .. } = read(&mut io).await? else {
+            return Err("missing request".into());
+        };
+        if bad_id {
+            request_id = "wrong".into();
+        }
+        send(&mut io, &ServerFrame::QueryResult { request_id, result }).await?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(io)
+    });
+    let io = server?;
+    if client.is_ok() {
+        m.held.lock().await.push(io);
+    }
+    Ok(client)
+}
+async fn history_reply(m: &Mock, q: Q, result: S, bad_id: bool) -> Test<crate::Result<S>> {
+    round_trip(m, q, result, bad_id, true).await
+}
+
+async fn exchange(m: &Mock, q: Q, result: S) -> Test<S> {
+    round_trip(m, q, result, false, false)
+        .await?
+        .map_err(|e| format!("{e:?}").into())
+}
+
+fn digest(text: &str) -> hex_protocol::Sha256Hex {
+    use sha2::Digest;
+    crate::approval::hex(&Sha256::digest(text.as_bytes())).into()
+}
+
+fn history_chunk(sid: &SessionId, body: &str, start: usize, end: usize) -> (Q, S) {
+    let offset = (start as u32).into();
+    let done = end == body.len();
+    (
+        Q::ReadTimelineEntryTextChunk {
+            session_id: sid.clone(),
+            seq: 1.into(),
+            offset,
+            max_bytes: 24576.into(),
+        },
+        S::TimelineEntryTextChunk {
+            session_id: sid.clone(),
+            seq: 1.into(),
+            offset,
+            total_bytes: (body.len() as u32).into(),
+            content_sha256: digest(body),
+            text_chunk: body[start..end].into(),
+            done,
+            next_offset: (!done).then(|| (end as u32).into()),
+        },
+    )
+}
+
+fn load_history(sid: &SessionId, body: &str, end: usize) -> (Q, S) {
+    use hex_protocol::*;
+    let mut s = summary(WorkspaceScope::Unbound);
+    s.session_id = sid.clone();
+    let entry = TimelineEntry {
+        seq: 1.into(),
+        session_id: sid.clone(),
+        timestamp_ms: 1.into(),
+        kind: TimelineEntryKind::AssistantMessage {
+            bot_id: "b".into(),
+            turn_id: "t".into(),
+            attempt_epoch: 1.into(),
+            backend_id: "a".into(),
+            model_id: "m".into(),
+            text: body[..end].into(),
+            reasoning_summary: None,
+            tool_receipts: vec![],
+            routing_rationale: None,
+            full_text_bytes: (end < body.len()).then(|| (body.len() as u32).into()),
+            full_text_sha256: (end < body.len()).then(|| digest(body)),
+        },
+    };
+    let snapshot = Box::new(CanonicalSessionSnapshot {
+        summary: s,
+        from_seq: 0.into(),
+        head_seq: 1.into(),
+        truncated: false,
+        entries: vec![entry],
+        active_turns: vec![],
+        active_cua: None,
+        context_usage: None,
+        proposed_plans: vec![],
+    });
+    (
+        QueryRequest::LoadSession {
+            session_id: sid.clone(),
+            since_seq: None,
+            limit: None,
+        },
+        QueryResponse::SessionLoaded { snapshot },
+    )
+}
+#[tokio::test]
+async fn sec8_bridge_accepts_public_certificate_and_split_words() -> Test {
+    use hex_protocol::*;
+    let m = mock()?;
+    let sid: SessionId = uuid::Uuid::now_v7().to_string().into();
+    let title = "-----BEGIN CERTIFICATE-----\nlet api_key: String;";
+    let (q, r) = load_history(&sid, title, title.len());
+    assert_eq!(exchange(&m, q, r.clone()).await?, r);
+    // Captured from the daemon's full-answer test. Expand only the repetitive padding.
+    let pairs: Vec<Vec<(QueryRequest, QueryResponse)>> = serde_json::from_str(
+        &include_str!("timeline_chunks.json")
+            .replace("<prefix>", &"a ".repeat(12287))
+            .replace("<word>", &"x".repeat(24574))
+            .replace("<suffix>", &"b ".repeat(8000)),
+    )?;
+    assert_eq!(pairs.len(), 2);
+    for (messages, prefix) in pairs
+        .into_iter()
+        .zip(["a ".repeat(12287), "x".repeat(24574)])
+    {
+        use sha2::{Digest, Sha256};
+        let expected = format!("{prefix}task-manager {}", "b ".repeat(8000));
+        let hash = crate::approval::hex(&Sha256::digest(expected.as_bytes()));
+        let mut joined = String::new();
+        for (q, r) in messages {
+            let QueryResponse::TimelineEntryTextChunk {
+                offset,
+                text_chunk,
+                content_sha256,
+                ..
+            } = exchange(&m, q, r).await?
+            else {
+                return Err("missing chunk".into());
+            };
+            assert_eq!(offset.get(), joined.len() as u64);
+            joined.push_str(&text_chunk);
+            assert_eq!(content_sha256.as_str(), hash);
+        }
+        assert_eq!(joined, expected);
+    }
+    for start in [0u32, 24576] {
+        let offset = SafeU64::from_u32(start);
+        let text = "sk-manager";
+        let request = QueryRequest::ReadTimelineEntryTextChunk {
+            session_id: sid.clone(),
+            seq: 1.into(),
+            offset,
+            max_bytes: 24576.into(),
+        };
+        let response = QueryResponse::TimelineEntryTextChunk {
+            session_id: sid.clone(),
+            seq: 1.into(),
+            offset,
+            total_bytes: (start + text.len() as u32).into(),
+            content_sha256: "a".repeat(64).into(),
+            text_chunk: text.into(),
+            done: true,
+            next_offset: None,
+        };
+        assert!(
+            history_reply(mock()?.as_ref(), request, response, false)
+                .await?
+                .is_err()
+        );
+    }
+    assert!(!crate::workspace::source_safe_text("sk-manager", 24576));
+    assert!(!crate::workspace::checked_text(
+        "sk-manager",
+        32768,
+        crate::workspace::TextKind::Assistant
+    ));
+    let body = format!(
+        "{title}{}task-list🙂{}",
+        "a".repeat(20000),
+        "b".repeat(18000)
+    );
+    let seam = body.find("sk-list").ok_or("seam")?;
+    let mut assembled = String::new();
+    for (from, end) in [(0, seam), (seam, body.len())] {
+        let (request, response) = history_chunk(&sid, &body, from, end);
+        let QueryResponse::TimelineEntryTextChunk { text_chunk, .. } =
+            exchange(&m, request, response).await?
+        else {
+            return Err("chunk".into());
+        };
+        assembled.push_str(&text_chunk);
+    }
+    assert_eq!(assembled, body);
+    for blocked in [
+        "-----BEGIN PRIVATE KEY-----",
+        "-----BEGIN RSA PRIVATE KEY-----",
+        "sk-live-1234567890",
+        "AKIAx",
+        "ghp_test1234",
+        "sk-1234",
+        "sk-aaaaaaaabbbbbbbbccccccccdddddddd",
+        "sk-proj-abcdef",
+        "Authorization: Bearer sk-proj-abcdefghijklmnop",
+        "sk-list sk-list",
+    ] {
+        let max = 24576.into();
+        let request = QueryRequest::ReadTimelineEntryTextChunk {
+            session_id: sid.clone(),
+            seq: 1.into(),
+            offset: 5.into(),
+            max_bytes: max,
+        };
+        let response = QueryResponse::TimelineEntryTextChunk {
+            session_id: sid.clone(),
+            seq: 1.into(),
+            offset: 5.into(),
+            total_bytes: (5 + blocked.len() as u32).into(),
+            content_sha256: "a".repeat(64).into(),
+            text_chunk: blocked.into(),
+            done: true,
+            next_offset: None,
+        };
+        assert!(!crate::pair::query(&request, &response));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn sec8_contiguous_real_history() -> Test {
+    let sid: SessionId = uuid::Uuid::now_v7().to_string().into();
+    for word in [
+        "task-manager",
+        "task-manager-v2",
+        "task-manager-v2-release-alpha",
+    ] {
+        for direct in [false, true] {
+            let m = mock()?;
+            let body = format!("{}{word}{}", "x".repeat(24574), "b".repeat(16001));
+            let mut actual = String::new();
+            if direct {
+                let (q, r) = load_history(&sid, &body, 24576);
+                let S::SessionLoaded { snapshot } = exchange(&m, q, r).await? else {
+                    return Err("history".into());
+                };
+                let hex_protocol::TimelineEntryKind::AssistantMessage {
+                    text,
+                    full_text_sha256: Some(hash),
+                    ..
+                } = &snapshot.entries[0].kind
+                else {
+                    return Err("prefix".into());
+                };
+                assert_eq!(*hash, digest(&body));
+                actual.push_str(text);
+            }
+            loop {
+                let start = actual.len();
+                let (q, r) = history_chunk(&sid, &body, start, (start + 24576).min(body.len()));
+                let S::TimelineEntryTextChunk {
+                    text_chunk,
+                    next_offset,
+                    content_sha256,
+                    ..
+                } = exchange(&m, q, r).await?
+                else {
+                    return Err("chunk".into());
+                };
+                actual.push_str(&text_chunk);
+                assert_eq!(content_sha256, digest(&body));
+                if let Some(next) = next_offset {
+                    assert_eq!(actual.len() as u64, next.get());
+                } else {
+                    break;
+                }
+            }
+            assert_eq!(digest(&actual), digest(&body));
+            assert_eq!(actual, body);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn sec8_no_prefix_exemption() -> Test {
+    let sid: SessionId = uuid::Uuid::now_v7().to_string().into();
+    for start in [0, 2] {
+        for word in [
+            "sk-abcdefghijkl",
+            "sk-manager",
+            "-----BEGIN PRIVATE KEY-----",
+        ] {
+            let body = format!("{}{word}", "x".repeat(start));
+            let (q, r) = history_chunk(&sid, &body, start, body.len());
+            assert!(!crate::pair::query(&q, &r));
+            assert!(history_reply(mock()?.as_ref(), q, r, false).await?.is_err());
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn sec8_cross_seam_secrets() -> Test {
+    let sid: SessionId = uuid::Uuid::now_v7().to_string().into();
+    for (prefix, rest) in [
+        ("α s", "k-abcdefghijkl"),
+        ("x gh", "p_abcdef"),
+        ("-----BEG", "IN PRIVATE KEY-----"),
+        ("😀 AK", "IA1234"),
+    ] {
+        let body = format!("{prefix}{rest}");
+        let m = mock()?;
+        let (q, r) = load_history(&sid, &body, prefix.len());
+        exchange(&m, q, r).await?;
+        let (q, r) = history_chunk(&sid, &body, prefix.len(), body.len());
+        assert!(history_reply(&m, q, r, false).await?.is_err());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn sec8_history_scope_and_replay() -> Test {
+    let m = mock()?;
+    let sid: SessionId = uuid::Uuid::now_v7().to_string().into();
+    let body = "🙂task-manager-v2";
+    let (first, seed) = load_history(&sid, body, 6);
+    let (q, r) = history_chunk(&sid, body, 6, body.len());
+    let mut broken = seed.clone();
+    if let S::SessionLoaded { snapshot } = &mut broken {
+        let mut last = snapshot.entries[0].clone();
+        last.session_id = "wrong".into();
+        snapshot.entries.push(last);
+    }
+    assert!(
+        history_reply(&m, first.clone(), broken, false)
+            .await?
+            .is_err()
+    );
+    assert!(
+        history_reply(&m, q.clone(), r.clone(), false)
+            .await?
+            .is_err()
+    );
+    assert!(
+        history_reply(&m, first.clone(), seed.clone(), true)
+            .await?
+            .is_err()
+    );
+    assert!(
+        history_reply(&m, q.clone(), r.clone(), false)
+            .await?
+            .is_err()
+    );
+    exchange(&m, first, seed).await?;
+    assert!(
+        history_reply(mock()?.as_ref(), q.clone(), r.clone(), false)
+            .await?
+            .is_err()
+    );
+    for field in 0..5 {
+        let (mut request, mut response) = (q.clone(), r.clone());
+        if let (
+            Q::ReadTimelineEntryTextChunk {
+                session_id,
+                seq,
+                offset,
+                ..
+            },
+            S::TimelineEntryTextChunk {
+                session_id: s,
+                seq: n,
+                offset: o,
+                content_sha256,
+                total_bytes,
+                ..
+            },
+        ) = (&mut request, &mut response)
+        {
+            match field {
+                0 => {
+                    *s = uuid::Uuid::now_v7().to_string().into();
+                    *session_id = s.clone();
+                }
+                1 => {
+                    *n = 2.into();
+                    *seq = *n;
+                }
+                2 => {
+                    *o = 7.into();
+                    *offset = *o;
+                    *total_bytes = ((body.len() + 1) as u32).into();
+                }
+                3 => *content_sha256 = digest("different"),
+                _ => *n = 8.into(),
+            }
+        }
+        assert!(history_reply(&m, request, response, false).await?.is_err());
+    }
+    assert!(
+        history_reply(&m, q.clone(), r.clone(), true)
+            .await?
+            .is_err()
+    );
+    exchange(&m, q.clone(), r.clone()).await?;
+    assert!(history_reply(&m, q, r, false).await?.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn sec8_retired_history_cycle() -> Test {
+    let m = mock()?;
+    let cycle = wire::Cycle::new();
+    let (query, result) = load_history(&"session".into(), "task-manager", 2);
+    let frame = ClientFrame::Query {
+        request_id: "late".into(),
+        query,
+    };
+    let (client, server) = tokio::join!(
+        crate::bridge::Lane::Query.call_at(&m.peer, &frame, Instant::now(), Some(&cycle)),
+        async {
+            let mut io = m.accept(true).await?;
+            let _ = read(&mut io).await?;
+            cycle.retire();
+            send(
+                &mut io,
+                &ServerFrame::QueryResult {
+                    request_id: "late".into(),
+                    result,
+                },
+            )
+            .await
+        }
+    );
+    server?;
+    assert!(client.is_err());
+
+    let live = mock()?;
+    let (q, r) = history_chunk(&"session".into(), "task-manager", 2, 12);
+    let (_, seed) = load_history(&"session".into(), "task-manager", 2);
+    assert!(live.peer.accept_history(Some(&cycle), &seed).is_err());
+    assert!(history_reply(&live, q, r, false).await?.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn sec8_tail_lru_and_completion() -> Test {
+    assert!(size_of::<std::sync::Mutex<crate::rpc::History>>() <= 2048);
+    let m = mock()?;
+    let body = "task-manager";
+    let ids: Vec<SessionId> = (0..6)
+        .map(|_| uuid::Uuid::now_v7().to_string().into())
+        .collect();
+    for i in [0, 1, 2, 3, 4, 0, 5] {
+        let (q, r) = load_history(&ids[i], body, 2);
+        exchange(&m, q, r).await?;
+    }
+    for (i, expected) in [(1, false), (0, true), (0, false)] {
+        let (q, r) = history_chunk(&ids[i], body, 2, body.len());
+        assert_eq!(history_reply(&m, q, r, false).await?.is_ok(), expected);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn sec8_utf8_window_seed_0x4d57() -> Test {
+    let m = mock()?;
+    let sid: SessionId = uuid::Uuid::now_v7().to_string().into();
+    let mut seed = 0x4d57u32;
+    // The first retained byte is the s of task, which is not a fresh word.
+    let clipped = format!("task-{}ta", "x".repeat(123));
+    assert_eq!(clipped.len(), 130);
+    for prefix in [clipped, format!("界🙂{}ta", "z".repeat(124))] {
+        let body = format!("{prefix}sk-manager-v2");
+        let (q, r) = load_history(&sid, &body, prefix.len());
+        exchange(&m, q, r).await?;
+        let (q, r) = history_chunk(&sid, &body, prefix.len(), body.len());
+        exchange(&m, q, r).await?;
+    }
+    for body in [
+        "界🙂task-manager-v2-release-alpha",
+        "-----BEGIN CERTIFICATE-----\n",
+        "---🙂 github_pat_abc",
+        "-----BEGIN PRIVATE KEY-----",
+        "t sk-test",
+        "a ghp_test",
+    ] {
+        let expected =
+            crate::workspace::checked_text(body, 32768, crate::workspace::TextKind::Assistant);
+        for _ in 0..6 {
+            let mut start = 0;
+            while start < body.len() {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let budget = 1 + ((seed >> 16) as usize % 4);
+                let end = body
+                    .ceil_char_boundary(start + budget)
+                    .min(body.floor_char_boundary(start + 4));
+                let (mut q, r) = history_chunk(&sid, body, start, end);
+                if let Q::ReadTimelineEntryTextChunk { max_bytes, .. } = &mut q {
+                    *max_bytes = 4.into();
+                }
+                if history_reply(&m, q, r, false).await?.is_err() {
+                    break;
+                }
+                start = end;
+            }
+            assert_eq!(start == body.len(), expected);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn sec8_short_replay_cannot_shorten_verified_prefix() -> Test {
+    let sid: SessionId = uuid::Uuid::now_v7().to_string().into();
+    let body = "github_pat_example";
+    let m = mock()?;
+    let (q, r) = load_history(&sid, body, 7);
+    exchange(&m, q, r).await?;
+    // A shorter, reordered fragment can end at the same cursor.
+    let (q, r) = history_chunk(&sid, body, 4, 7);
+    exchange(&m, q, r).await?;
+    let (q, r) = history_chunk(&sid, body, 7, body.len());
+    assert!(history_reply(&m, q, r, false).await?.is_err());
+    Ok(())
 }

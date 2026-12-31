@@ -276,6 +276,8 @@ fn suite1b_stage1_masking_at_70pct_defers_stage2_and_preserves_l0_l1() -> Test {
                 seq: SafeU64::from_u32(seq as u32),
                 timestamp_ms: SafeU64::from_u32(1_000 + seq as u32),
                 kind: TimelineEntryKind::AssistantMessage {
+                    full_text_bytes: None,
+                    full_text_sha256: None,
                     turn_id: TurnId::new(format!("turn-{turn_idx}")),
                     bot_id: bot_id.clone(),
                     attempt_epoch: SafeU64::from_u32(1),

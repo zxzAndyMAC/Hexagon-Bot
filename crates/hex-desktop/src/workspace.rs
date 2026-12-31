@@ -197,23 +197,48 @@ pub(crate) fn non_secret_text(text: &str) -> bool {
 /// `-----BEGIN `) so ordinary code tokens (`file:`, `api_key`, `token=`, `password=`, `secret=`,
 /// `%2f`) never false-positive.
 pub(crate) fn source_safe_text(text: &str, max_bytes: usize) -> bool {
-    if text.len() > max_bytes
-        || text
-            .chars()
-            .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+    checked_text(text, max_bytes, TextKind::Source)
+}
+
+// Assistant bodies are screened in full before slicing. An interior chunk can
+// start inside a word (e.g. ta|sk-list) or end inside a public PEM heading.
+pub(crate) enum TextKind {
+    Source,
+    Assistant,
+}
+
+pub(crate) fn checked_text(text: &str, max_bytes: usize, kind: TextKind) -> bool {
+    text.len() <= max_bytes && scan_text(text, kind, false)
+}
+
+pub(crate) fn word_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '-' | '_')
+}
+
+pub(crate) fn history_text(text: &str, inside_word: bool) -> bool {
+    scan_text(text, TextKind::Assistant, inside_word)
+}
+
+fn scan_text(text: &str, kind: TextKind, inside_word: bool) -> bool {
+    if text
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
     {
         return false;
     }
     let lower = text.to_ascii_lowercase();
-    if lower.contains("-----begin ") {
-        return false;
-    }
-    for word in text.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_')) {
-        if word.starts_with("AKIA") {
+    for (at, header) in lower.match_indices("-----begin ") {
+        let tail = &lower[at + header.len()..];
+        let public = "certificate-----";
+        if matches!(kind, TextKind::Source)
+            || !(tail.starts_with(public) || public.starts_with(tail))
+        {
             return false;
         }
-        let lower_word = word.to_ascii_lowercase();
-        if credential_prefix(&lower_word) {
+    }
+    // Clipping the left edge of an already checked word cannot start a new token.
+    for word in text.split(|c| !word_char(c)).skip(usize::from(inside_word)) {
+        if word.starts_with("AKIA") || credential_prefix(&word.to_ascii_lowercase()) {
             return false;
         }
     }

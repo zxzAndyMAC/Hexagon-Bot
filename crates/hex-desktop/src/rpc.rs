@@ -14,6 +14,25 @@ pub fn timeline(entry: &TimelineEntry) -> bool {
     }
     let session_id = &entry.session_id;
     let attachments = match &entry.kind {
+        TimelineEntryKind::AssistantMessage {
+            text,
+            full_text_bytes,
+            full_text_sha256,
+            ..
+        } => {
+            return workspace::checked_text(text, 32768, workspace::TextKind::Assistant)
+                && match (full_text_bytes, full_text_sha256) {
+                    (None, None) => true,
+                    (Some(bytes), Some(hash)) => {
+                        entry.seq.get() > 0
+                            && !text.is_empty()
+                            && (text.len() as u64) < bytes.get()
+                            && bytes.get() <= MAX_ASSISTANT_FULL_TEXT_BYTES
+                            && sha256_hex(hash.as_str())
+                    }
+                    _ => false,
+                };
+        }
         TimelineEntryKind::SwitchoverNotice { trace } => return session_id == &trace.session_id,
         TimelineEntryKind::WorkspaceChanged { previous, current } => {
             return [previous, current]
@@ -88,6 +107,17 @@ pub fn timeline(entry: &TimelineEntry) -> bool {
 
 pub fn valid_query(q: &Q) -> bool {
     match q {
+        Q::ReadTimelineEntryTextChunk {
+            session_id,
+            seq,
+            offset,
+            max_bytes,
+        } => {
+            id(session_id.as_str())
+                && seq.get() > 0
+                && offset.get() <= MAX_ASSISTANT_FULL_TEXT_BYTES
+                && (4..=MAX_TIMELINE_TEXT_CHUNK_BYTES).contains(&max_bytes.get())
+        }
         Q::ReadAttachmentPreview {
             preview_hash: hash,
             offset,
@@ -273,6 +303,200 @@ fn valid_voice_transcription(result: &VoiceTranscriptionResult) -> bool {
         && result.duration_ms.get() <= MAX_VOICE_DURATION_MS
 }
 
+// The authenticated bridge scans the body with the live peer's context.
+pub(crate) fn chunk_pair(q: &Q, s: &S) -> bool {
+    match (q, s) {
+        (
+            Q::ReadTimelineEntryTextChunk {
+                session_id,
+                seq,
+                offset,
+                max_bytes,
+            },
+            S::TimelineEntryTextChunk {
+                session_id: sid,
+                seq: actual_seq,
+                offset: start,
+                total_bytes,
+                content_sha256,
+                text_chunk,
+                next_offset,
+                done,
+            },
+        ) => {
+            valid_query(q)
+                && session_id == sid
+                && seq == actual_seq
+                && offset == start
+                && (1..=MAX_ASSISTANT_FULL_TEXT_BYTES).contains(&total_bytes.get())
+                && sha256_hex(content_sha256.as_str())
+                && text_chunk.len() <= max_bytes.get() as usize
+                && start
+                    .checked_add(text_chunk.len() as u64)
+                    .is_some_and(|end| {
+                        if *done {
+                            end == *total_bytes && next_offset.is_none()
+                        } else {
+                            *start < end && end < *total_bytes && *next_offset == Some(end)
+                        }
+                    })
+        }
+        _ => false,
+    }
+}
+
+const WINDOW: usize = 128;
+
+// Keep exact bytes (including session IDs) in fixed storage. Oversize IDs
+// retain strict standalone validation, never a truncated or hashed identity.
+struct Tail {
+    session: [u8; 128],
+    session_len: u8,
+    seq: u64,
+    hash: [u8; 64],
+    next: u32,
+    total: u32,
+    bytes: [u8; WINDOW],
+    len: u8,
+    inside_word: bool,
+}
+
+impl Drop for Tail {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.bytes.zeroize();
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct History([Option<Tail>; 5]);
+
+const _: () = assert!(size_of::<std::sync::Mutex<History>>() <= 2048);
+
+impl History {
+    fn find(&self, sid: &SessionId, seq: SafeU64, hash: &Sha256Hex, next: u64) -> Option<usize> {
+        self.0.iter().position(|slot| {
+            slot.as_ref().is_some_and(|t| {
+                t.seq == seq.get()
+                    && u64::from(t.next) == next
+                    && t.hash == hash.as_str().as_bytes()
+                    && &t.session[..usize::from(t.session_len)] == sid.as_str().as_bytes()
+            })
+        })
+    }
+
+    fn remember(
+        &mut self,
+        (sid, seq, hash): (&SessionId, SafeU64, &Sha256Hex),
+        total: SafeU64,
+        next: SafeU64,
+        text: &str,
+        inside_word: bool,
+    ) {
+        let id = sid.as_str().as_bytes();
+        if id.len() > 128 {
+            return;
+        }
+        let start = text.ceil_char_boundary(text.len().saturating_sub(WINDOW));
+        let suffix = &text.as_bytes()[start..];
+        let mut tail = Tail {
+            session: [0; 128],
+            session_len: id.len() as u8,
+            seq: seq.get(),
+            hash: [0; 64],
+            total: total.get() as u32,
+            next: next.get() as u32,
+            bytes: [0; WINDOW],
+            len: suffix.len() as u8,
+            inside_word: if start == 0 {
+                inside_word
+            } else {
+                workspace::word_char(char::from(text.as_bytes()[start - 1]))
+            },
+        };
+        tail.session[..id.len()].copy_from_slice(id);
+        tail.hash.copy_from_slice(hash.as_str().as_bytes());
+        tail.bytes[..suffix.len()].copy_from_slice(suffix);
+        let existing = self.find(sid, seq, hash, next.get());
+        let i = existing
+            .or_else(|| self.0.iter().position(Option::is_none))
+            .unwrap_or(self.0.len() - 1);
+        self.0[..=i].rotate_right(1);
+        // A reordered fragment ending at this cursor must not erase known context.
+        if existing.is_none() || self.0[0].as_ref().is_none_or(|old| old.len < tail.len) {
+            self.0[0] = Some(tail);
+        }
+    }
+
+    // Called only after authenticating and pairing the complete frame.
+    pub(crate) fn accept(&mut self, result: &S) -> bool {
+        match result {
+            S::SessionLoaded { snapshot } => {
+                for entry in &snapshot.entries {
+                    if let TimelineEntryKind::AssistantMessage {
+                        text,
+                        full_text_bytes: Some(total),
+                        full_text_sha256: Some(hash),
+                        ..
+                    } = &entry.kind
+                    {
+                        self.remember(
+                            (&entry.session_id, entry.seq, hash),
+                            *total,
+                            (text.len() as u32).into(),
+                            text,
+                            false,
+                        );
+                    }
+                }
+            }
+            S::TimelineEntryTextChunk {
+                session_id,
+                seq,
+                content_sha256,
+                offset,
+                total_bytes,
+                text_chunk,
+                next_offset,
+                ..
+            } => {
+                let hit = self.find(session_id, *seq, content_sha256, offset.get());
+                let mut joined =
+                    zeroize::Zeroizing::new(String::with_capacity(WINDOW + text_chunk.len()));
+                let mut inside = false;
+                if let Some(t) = hit.and_then(|i| self.0[i].as_ref()) {
+                    if u64::from(t.total) != total_bytes.get() {
+                        return false;
+                    }
+                    let Ok(prefix) = std::str::from_utf8(&t.bytes[..usize::from(t.len)]) else {
+                        return false;
+                    };
+                    joined.push_str(prefix);
+                    inside = t.inside_word;
+                }
+                joined.push_str(text_chunk);
+                if !workspace::history_text(&joined, inside) {
+                    return false;
+                }
+                if let Some(i) = hit {
+                    self.0[i] = None;
+                }
+                if let Some(next) = next_offset {
+                    self.remember(
+                        (session_id, *seq, content_sha256),
+                        *total_bytes,
+                        *next,
+                        &joined,
+                        inside,
+                    );
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
 pub fn query(q: &Q, s: &S) -> bool {
     match (q, s) {
         (Q::GetAppSettings, S::AppSettings { settings }) => {
@@ -362,6 +586,9 @@ pub fn query(q: &Q, s: &S) -> bool {
                     .iter()
                     .all(|r| r.is_valid_for_text(&h.snippet))
         }),
+        (Q::ReadTimelineEntryTextChunk { .. }, S::TimelineEntryTextChunk { text_chunk, .. }) => {
+            chunk_pair(q, s) && workspace::history_text(text_chunk, false)
+        }
         (
             Q::ExportSessionMarkdown {
                 session_id,

@@ -727,7 +727,9 @@ impl Kernel {
             }
             Q::ListGroupTasks { .. } | Q::GetGroupTask { .. } => group_tasks::query(self, s, q),
             Q::SearchHistory { .. } => history_search::query(self, s, q),
-            Q::ExportSessionMarkdown { .. } => session_ops::query(self, s, q),
+            Q::ReadTimelineEntryTextChunk { .. } | Q::ExportSessionMarkdown { .. } => {
+                session_ops::query(self, s, q)
+            }
             Q::GetWorkspaceContextPolicy { .. } => workspace_policy::query(self, s, q),
             Q::LspGotoDefinition { .. }
             | Q::LspHover { .. }
@@ -1421,6 +1423,7 @@ fn scoped(frame: &ClientFrame, subject: uuid::Uuid) -> uuid::Uuid {
                 | Q::ListManagedPorts { session_id }
                 | Q::GetCuaRun { session_id }
                 | Q::GetTurnDiff { session_id, .. }
+                | Q::ReadTimelineEntryTextChunk { session_id, .. }
                 | Q::ExportSessionMarkdown { session_id, .. }
                 | Q::GetWorkspaceContextPolicy { session_id }
                 | Q::GetSessionDraft { session_id }

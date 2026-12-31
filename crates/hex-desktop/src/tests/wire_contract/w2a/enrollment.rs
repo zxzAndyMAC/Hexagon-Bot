@@ -230,6 +230,57 @@ fn connector(local: bool) -> Test<ConnectorAuthPlan> {
     })
 }
 
+#[test]
+fn connector_avatar_is_a_lowercase_digest_in_both_replies() -> Test {
+    let plan = connector(false)?;
+    let frame = complete(&plan);
+    assert_eq!(crate::bridge::reply_budget(&frame).as_secs(), 15);
+    let ClientFrame::Command { command, .. } = frame else {
+        return Err("completion".into());
+    };
+    for (digest, valid) in [
+        ("af".repeat(32), true),
+        ("A".repeat(64), false),
+        ("g".repeat(64), false),
+        ("a".repeat(63), false),
+        ("a".repeat(65), false),
+        (format!("{}\n", "a".repeat(63)), false),
+    ] {
+        let connector = ConnectorView {
+            id: plan.connector_id.clone(),
+            kind: plan.kind,
+            display_name: "GitHub".into(),
+            status: ConnectorStatus::Connected,
+            account_display: Some("@alice".into()),
+            avatar_hash: Some(Sha256Hex::new(digest)),
+            scopes: vec![],
+            brand_key: "github".into(),
+            rev: 1.into(),
+        };
+        let list = S::ConnectorList {
+            connectors: vec![connector.clone()],
+        };
+        assert_eq!(crate::v3::query(&Q::ListConnectors, &list), valid);
+        let mut unsafe_display = connector.clone();
+        unsafe_display.account_display = Some("@sk-li".into());
+        assert!(!crate::v3::query(
+            &Q::ListConnectors,
+            &S::ConnectorList {
+                connectors: vec![unsafe_display.clone()]
+            }
+        ));
+        assert!(!crate::v3::command(
+            &command,
+            &A::ConnectorAuthCompleted {
+                connector: unsafe_display
+            }
+        ));
+        let ack = A::ConnectorAuthCompleted { connector };
+        assert_eq!(crate::v3::command(&command, &ack), valid);
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn connector_prepare_to_completion_is_single_use_and_route_bound() -> Test {
     for local in [true, false] {
@@ -318,6 +369,7 @@ async fn connector_prepare_to_completion_is_single_use_and_route_bound() -> Test
                         display_name: "offline".into(),
                         status: ConnectorStatus::Connected,
                         account_display: None,
+                        avatar_hash: None,
                         scopes: plan.requested_scopes.clone(),
                         brand_key: "github".into(),
                         rev: 1.into(),

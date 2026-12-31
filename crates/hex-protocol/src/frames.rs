@@ -342,6 +342,12 @@ pub enum QueryRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         offset: Option<u32>,
     },
+    ReadTimelineEntryTextChunk {
+        session_id: SessionId,
+        seq: SafeU64,
+        offset: SafeU64,
+        max_bytes: SafeU64,
+    },
     /// Exports a redacted Markdown transcript slice (`max_bytes <= MAX_MEDIA_CHUNK_BYTES`).
     ExportSessionMarkdown {
         session_id: SessionId,
@@ -790,6 +796,16 @@ pub enum QueryResponse {
         total_hits: SafeU64,
         has_more: bool,
         elapsed_ms: SafeU64,
+    },
+    TimelineEntryTextChunk {
+        session_id: SessionId,
+        seq: SafeU64,
+        content_sha256: Sha256Hex,
+        total_bytes: SafeU64,
+        offset: SafeU64,
+        text_chunk: String,
+        next_offset: Option<SafeU64>,
+        done: bool,
     },
     SessionMarkdownChunk {
         session_id: SessionId,

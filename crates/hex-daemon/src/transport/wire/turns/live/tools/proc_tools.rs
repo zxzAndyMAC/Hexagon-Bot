@@ -103,6 +103,17 @@ pub fn run_proc_start(
     parsed: &ProcStartArgs,
     secret: &[u8],
 ) -> std::result::Result<String, String> {
+    start_observed(host, root, parsed, secret, || Ok(()), || false)
+}
+
+fn start_observed(
+    host: &ManagedProcHost,
+    root: &files::Root,
+    parsed: &ProcStartArgs,
+    secret: &[u8],
+    spawned: impl FnOnce() -> crate::Result<()>,
+    cancelled: impl Fn() -> bool,
+) -> std::result::Result<String, String> {
     let shield = root
         .shield()
         .map_err(|_| "Workspace root verification failed".to_owned())?;
@@ -129,20 +140,31 @@ pub fn run_proc_start(
     {
         canaries.push(marker.to_owned());
     }
+    if cancelled() {
+        return Err("Cancelled before managed process start".into());
+    }
     let outcome = host
-        .start_process(StartProcRequest {
-            session_id: root.session.clone(),
-            workspace_scope_id: root.scope.clone(),
-            generation: root.generation.clone(),
-            cwd,
-            cwd_rel,
-            command: parsed.command.clone(),
-            ready_pattern: parsed.ready_pattern.clone(),
-            port_hint: parsed.port_hint,
-            env_config: ShellEnvConfig::default(),
-            secret_canaries: canaries,
-        })
+        .start_observed(
+            StartProcRequest {
+                session_id: root.session.clone(),
+                workspace_scope_id: root.scope.clone(),
+                generation: root.generation.clone(),
+                cwd,
+                cwd_rel,
+                command: parsed.command.clone(),
+                ready_pattern: parsed.ready_pattern.clone(),
+                port_hint: parsed.port_hint,
+                env_config: ShellEnvConfig::default(),
+                secret_canaries: canaries,
+            },
+            spawned,
+        )
         .map_err(|e| format!("Failed to start managed process: {e}"))?;
+    if cancelled() {
+        host.stop_process(&root.session, &outcome.process.proc_id)
+            .map_err(|_| "Managed process cleanup unconfirmed".to_owned())?;
+        return Err("Cancelled during managed process startup".into());
+    }
     let payload = json!({
         "proc_id": outcome.process.proc_id,
         "run_ref_id": outcome.process.run_ref_id,
@@ -223,23 +245,24 @@ pub(super) fn execute_proc_start(
     call_id: &str,
     parsed: &ProcStartArgs,
 ) -> ToolCallExecution {
-    let res = if ctx.cancel.is_cancelled() {
-        Err("Cancelled before managed process start".to_owned())
-    } else {
-        ManagedProcHost::global().ensure_session_guard_entry(&ctx.active.session_id);
-        run_proc_start(ManagedProcHost::global(), ctx.root, parsed, ctx.secret).and_then(|out| {
-            if ctx.cancel.is_cancelled()
-                && let Ok(val) = serde_json::from_str::<Value>(&out)
-                && let Some(pid) = val.get("proc_id").and_then(Value::as_str)
-            {
-                let _ = ManagedProcHost::global()
-                    .stop_process(&ctx.active.session_id, &ManagedProcessId::new(pid));
-                return Err("Cancelled during managed process startup".to_owned());
-            }
-            Ok(out)
-        })
-    };
-    emit_proc_receipt(ctx, call_id, TOOL_PROC_START, &parsed.command, res.is_ok());
+    let host = ManagedProcHost::global();
+    host.ensure_session_guard_entry(&ctx.active.session_id);
+    let mut started = false;
+    let res = start_observed(
+        host,
+        ctx.root,
+        parsed,
+        ctx.secret,
+        || {
+            emit_proc_receipt(ctx, call_id, TOOL_PROC_START, &parsed.command, true)?;
+            started = true;
+            Ok(())
+        },
+        || ctx.cancel.is_cancelled(),
+    );
+    if !started {
+        let _ = emit_proc_receipt(ctx, call_id, TOOL_PROC_START, &parsed.command, false);
+    }
     to_exec(res)
 }
 
@@ -256,7 +279,7 @@ pub(super) fn execute_proc_read_log(
             ctx.secret,
         )
     });
-    emit_proc_receipt(ctx, call_id, TOOL_PROC_READ_LOG, "log", res.is_ok());
+    let _ = emit_proc_receipt(ctx, call_id, TOOL_PROC_READ_LOG, "log", res.is_ok());
     to_exec(res)
 }
 
@@ -266,7 +289,7 @@ pub(super) fn execute_proc_list_ports(ctx: &ToolExecCtx<'_>, call_id: &str) -> T
         &ctx.active.session_id,
         ctx.secret,
     );
-    emit_proc_receipt(ctx, call_id, TOOL_PROC_LIST_PORTS, "ports", res.is_ok());
+    let _ = emit_proc_receipt(ctx, call_id, TOOL_PROC_LIST_PORTS, "ports", res.is_ok());
     to_exec(res)
 }
 
@@ -276,7 +299,7 @@ pub(super) fn execute_proc_stop(
     parsed: &ProcStopArgs,
 ) -> ToolCallExecution {
     let res = run_proc_stop(ManagedProcHost::global(), &ctx.active.session_id, parsed);
-    emit_proc_receipt(ctx, call_id, TOOL_PROC_STOP, &parsed.proc_id, res.is_ok());
+    let _ = emit_proc_receipt(ctx, call_id, TOOL_PROC_STOP, &parsed.proc_id, res.is_ok());
     to_exec(res)
 }
 
@@ -293,7 +316,13 @@ fn to_exec(res: std::result::Result<String, String>) -> ToolCallExecution {
     }
 }
 
-fn emit_proc_receipt(ctx: &ToolExecCtx<'_>, call_id: &str, op: &str, target: &str, ok: bool) {
+fn emit_proc_receipt(
+    ctx: &ToolExecCtx<'_>,
+    call_id: &str,
+    op: &str,
+    target: &str,
+    ok: bool,
+) -> crate::Result<()> {
     let safe_target = sanitize_for_model(target, ctx.secret);
     let bounded = if safe_target.len() <= 160 {
         safe_target
@@ -318,11 +347,29 @@ fn emit_proc_receipt(ctx: &ToolExecCtx<'_>, call_id: &str, op: &str, target: &st
         affected_target: Some(bounded),
         payload: None,
     };
+    // Persist the launch (not process completion) before cancellation can skip terminal projection.
+    let launch = (ok && op == TOOL_PROC_START).then(String::new);
     let active = ctx.active.clone();
-    let _ = ctx
-        .rt
-        .store
-        .db
-        .write(move |db| active.publish_tool(db, receipt, None));
+    ctx.rt.store.db.write(move |db| {
+        // Projected call IDs are turn-local. Terminal recovery subtracts committed IDs.
+        if launch.is_some()
+            && db
+                .prepare_cached(
+                    "SELECT 1 FROM wire_timeline t, json_each(t.body,'$.kind.tool_receipts') r
+             WHERE t.session=? AND json_extract(t.body,'$.kind.turn_id')=?
+             AND json_extract(r.value,'$.call_id')=? LIMIT 1",
+                )?
+                .exists([
+                    active.session_id.as_str(),
+                    active.turn_id.as_str(),
+                    receipt.call_id.as_str(),
+                ])?
+        {
+            return Ok(());
+        }
+        active.publish_tool(db, receipt, launch)?;
+        Ok(())
+    })?;
     ctx.rt.changes.notify();
+    Ok(())
 }

@@ -32,6 +32,20 @@ pub(super) fn has_messages_after_divider(
             {
                 return Ok(true);
             }
+            TimelineEntryKind::SystemNotice {
+                code: None,
+                severity: NoticeSeverity::Info,
+                message,
+            } if speculative::wizard_notice_id(&message).is_some() => {
+                if matches!(scope, EpochRotationScope::WholeRoom)
+                    || del
+                        .map(decode::<routing::GroupDelivery>)
+                        .transpose()?
+                        .is_none_or(|d| d.bots.iter().any(|b| target_bots.contains(b.as_str())))
+                {
+                    return Ok(true);
+                }
+            }
             TimelineEntryKind::UserMessage { mentions, .. } => {
                 if matches!(scope, EpochRotationScope::WholeRoom) {
                     return Ok(true);
@@ -62,13 +76,20 @@ pub(super) fn count_user_turns_since(
     sid: &SessionId,
     after_seq: u64,
 ) -> Result<u64> {
-    let n: i64 = db.query_row(
-        "SELECT count(*) FROM wire_timeline
+    let mut rows = db.prepare(
+        "SELECT json_extract(body,'$.kind.text'),json_array_length(body,'$.kind.attachments') FROM wire_timeline
          WHERE session=?1 AND seq>?2 AND json_extract(body,'$.kind.kind')='user_message'",
-        params![sid.as_str(), after_seq as i64],
-        |r| r.get(0),
     )?;
-    Ok(n.max(0) as u64)
+    let mut count = 0;
+    for row in rows.query_map(params![sid.as_str(), after_seq as i64], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+    })? {
+        let (text, count_attached) = row?;
+        if !speculative::is_synthetic_wizard_continuation(&text, count_attached != 0) {
+            count += 1;
+        }
+    }
+    Ok(count)
 }
 
 pub(super) fn load_epoch_summary(db: &Connection, cid: &UuidV7) -> Result<BotContextEpochSummary> {

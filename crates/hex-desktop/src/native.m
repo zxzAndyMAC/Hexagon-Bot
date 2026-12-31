@@ -177,6 +177,14 @@ static void notificationClick(NSString *action, NSString *key, NSDictionary *tar
     if (schedule) dispatch_async(dispatch_get_main_queue(), ^{ drainClick(); });
 }
 
+@interface HexagonConfirmPanel : NSPanel
+@end
+@implementation HexagonConfirmPanel
+- (void)cancelOperation:(id)sender { [self hexConfirmCancel:sender]; }
+- (void)hexConfirmCancel:(id)sender { [NSApp stopModalWithCode:NSModalResponseCancel]; }
+- (void)hexConfirmApprove:(id)sender { [NSApp stopModalWithCode:NSModalResponseOK]; }
+@end
+
 @implementation HexagonNative
 // Owned child only. WNOWAIT keeps its PID reserved until Rust has retired the group.
 + (int)shellExited:(int)pid {
@@ -258,32 +266,66 @@ static int promptOnMain(const Buffer *details, uint64_t epoch, Buffer *output,
     NSString *body = string(details);
     NSString *no = string(cancel), *yes = string(confirm), *hint = string(placeholder);
     if (!body || !no || !yes || !hint) return -1;
-    NSAlert *alert = [NSAlert new];
-    alert.alertStyle = NSAlertStyleWarning;
-    alert.messageText = @"Hexagon";
-    alert.informativeText = body;
+    NSScreen *screen = mainWindow.screen;
+    if (!screen || reviewWindow || epoch != [HexagonNative focus]) return -2;
+
+    // Keep the controls outside the scrollable document, regardless of locale or line count.
+    NSTextField *message = [NSTextField wrappingLabelWithString:body];
+    message.preferredMaxLayoutWidth = 418;
+    message.lineBreakMode = NSLineBreakByCharWrapping;
+    message.maximumNumberOfLines = 0;
+    CGFloat documentHeight = ceil(message.fittingSize.height) + 4;
+    message.frame = NSMakeRect(0, 0, 418, documentHeight);
+    CGFloat bottom = output ? 108 : 64;
+    CGFloat height = MIN(documentHeight, floor(screen.visibleFrame.size.height * 0.55));
+    CGFloat top = bottom + height;
+    HexagonConfirmPanel *window = [[HexagonConfirmPanel alloc]
+        initWithContentRect:NSMakeRect(0, 0, 480, top + 84)
+        styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO screen:screen];
+    window.title = @"Hexagon";
+    window.releasedWhenClosed = NO;
+    window.contentView.userInterfaceLayoutDirection = NSUserInterfaceLayoutDirectionLeftToRight;
+    window.accessibilitySubrole = NSAccessibilityDialogSubrole;
+    window.accessibilityRoleDescription = @"alert";
+    NSImageView *icon = [NSImageView imageViewWithImage:NSApp.applicationIconImage];
+    icon.frame = NSMakeRect(20, top + 16, 48, 48);
+    [window.contentView addSubview:icon];
+    NSTextField *title = [NSTextField labelWithString:@"Hexagon"];
+    title.font = [NSFont boldSystemFontOfSize:16];
+    title.frame = NSMakeRect(80, top + 28, 380, 24);
+    [window.contentView addSubview:title];
+    NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(20, bottom, 440, height)];
+    scroll.borderType = NSNoBorder;
+    scroll.drawsBackground = NO;
+    scroll.hasVerticalScroller = YES;
+    scroll.autohidesScrollers = YES;
+    scroll.documentView = message;
+    [scroll.contentView scrollToPoint:NSMakePoint(0, message.flipped ? 0 : documentHeight - height)];
+    [window.contentView addSubview:scroll];
+
     NSSecureTextField *field = nil;
     if (output) {
-        field = [[NSSecureTextField alloc] initWithFrame:NSMakeRect(0, 0, 400, 26)];
+        field = [[NSSecureTextField alloc] initWithFrame:NSMakeRect(20, 64, 440, 26)];
         field.placeholderString = hint;
         field.accessibilityLabel = field.placeholderString;
-        alert.accessoryView = field;
+        [window.contentView addSubview:field];
     }
-    NSButton *cancelBtn = [alert addButtonWithTitle:no];
-    NSButton *confirmBtn = [alert addButtonWithTitle:yes];
+    NSButton *cancelBtn = [NSButton buttonWithTitle:no target:window action:@selector(hexConfirmCancel:)];
+    NSButton *confirmBtn = [NSButton buttonWithTitle:yes target:window action:@selector(hexConfirmApprove:)];
+    cancelBtn.frame = NSMakeRect(20, 16, 214, 32);
+    confirmBtn.frame = NSMakeRect(246, 16, 214, 32);
+    [window.contentView addSubview:cancelBtn];
+    [window.contentView addSubview:confirmBtn];
     cancelBtn.keyEquivalent = @"\x1b";
     confirmBtn.keyEquivalent = @"";
     confirmBtn.refusesFirstResponder = YES;
     confirmBtn.enabled = NO;
     cancelBtn.accessibilityIdentifier = @"hexagon.confirm.cancel";
     confirmBtn.accessibilityIdentifier = @"hexagon.confirm.approve";
-    [alert layout];
-    NSWindow *window = alert.window;
     window.defaultButtonCell = nil;
     window.initialFirstResponder = field ? (NSView *)field : cancelBtn;
     window.accessibilityIdentifier = @"hexagon.native_confirm.panel";
-    NSScreen *screen = mainWindow.screen;
-    if (!screen || reviewWindow || epoch != [HexagonNative focus]) return -2;
+    if (epoch != [HexagonNative focus]) return -2;
     reviewWindow = window;
     __block uint64_t since = 0;
     NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
@@ -313,18 +355,43 @@ static int promptOnMain(const Buffer *details, uint64_t epoch, Buffer *output,
             !window.defaultButtonCell && !confirmBtn.keyEquivalent.length;
     }];
     [NSRunLoop.mainRunLoop addTimer:timer forMode:NSModalPanelRunLoopMode];
-    NSModalResponse answer = [alert runModal];
+    // AXPress does not replace currentEvent. Track only the key still being dispatched.
+    __block NSEvent *inFlightKey = nil;
+    id keyMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:(NSEventMaskKeyDown | NSEventMaskKeyUp)
+        handler:^NSEvent *(NSEvent *e) {
+            if (e.type == NSEventTypeKeyDown || e.type == NSEventTypeKeyUp) {
+                inFlightKey = e;
+                CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{
+                    if (inFlightKey == e) inFlightKey = nil;
+                });
+                CFRunLoopWakeUp(CFRunLoopGetMain());
+                if (e.type == NSEventTypeKeyDown && [e.charactersIgnoringModifiers isEqualToString:@"\x1b"]) {
+                    [window cancelOperation:nil];
+                    return nil;
+                }
+            }
+            return e;
+        }];
+    NSModalResponse answer = NSModalResponseStop;
+    BOOL keyTriggered = NO;
+    @try {
+        if (keyMonitor) answer = [NSApp runModalForWindow:window];
+        keyTriggered = inFlightKey != nil && inFlightKey == NSApp.currentEvent;
+    } @finally {
+        if (keyMonitor) [NSEvent removeMonitor:keyMonitor];
+        inFlightKey = nil;
+        [window orderOut:nil];
+    }
     uint64_t postFocus = [HexagonNative focus];
-    NSEventType event = NSApp.currentEvent.type;
-    uint64_t elapsed = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - since;
+    uint64_t elapsed = since ? (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - since) : 0;
     [timer invalidate];
     [center removeObserver:key];
     reviewWindow = nil;
     focusIfReady();
-    int result = 0;
+    int result = answer == NSModalResponseCancel ? 0 : -1;
     if (answer == NSModalResponseAbort || epoch != postFocus) result = -2;
-    else if (answer == NSAlertSecondButtonReturn && confirmBtn.enabled && since &&
-             elapsed >= 250000000 && event != NSEventTypeKeyDown && event != NSEventTypeKeyUp) {
+    else if (answer == NSModalResponseOK && confirmBtn.enabled && since &&
+             elapsed >= 250000000 && !keyTriggered) {
         result = 1;
         if (field) {
             NSString *value = field.stringValue;

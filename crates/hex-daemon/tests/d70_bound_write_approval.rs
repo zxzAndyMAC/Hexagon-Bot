@@ -1053,8 +1053,8 @@ fn d70_r4_r5_r6_zero_write_error_no_false_unknown_and_true_unknown_emits_card() 
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (_tmp, home, repo) = temp_root()?;
-    // Build ~20 KiB benign HTML/JS/SVG split across chunks (including cross-chunk `token = '...'`
-    // and `session: '...'` that previously triggered false-positive redaction/turn abort) while
+    // Keep the cross-chunk JS assignments at the same byte offsets with public field names,
+    // independently of the assistant credential-assignment rejection tests, while
     // staying below sessions.rs ENTRY_LIMIT (32 KiB JSON-encoded).
     let mut svg_body = String::new();
     for i in 0..350 {
@@ -1063,8 +1063,8 @@ fn d70_r4_r5_r6_zero_write_error_no_false_unknown_and_true_unknown_emits_card() 
         ));
     }
     let chunks = [
-        "<html><script>const token = ",
-        "'abc12345'; const cfg = { session: ",
+        "<html><script>const label = ",
+        "'abc12345'; const cfg = { profile: ",
         "'local-demo', mode: 'preview' };</script><svg>",
         svg_body.as_str(),
         "</svg></html>",
@@ -1114,13 +1114,13 @@ fn d70_r4_r5_r6_zero_write_error_no_false_unknown_and_true_unknown_emits_card() 
     let sid_html = create_session(&mut c, bot.clone(), scope.clone())?;
     set_l1(&mut c, &sid_html)?;
 
-    // 1. Multi-chunk HTML/JS/SVG with `token = '...'` & `session: '...'` succeeds without false abort.
+    // 1. Multi-chunk HTML/JS/SVG with `label = '...'` & `profile: '...'` succeeds without false abort.
     let t_big = send_msg(&mut c, &sid_html, "BIG_HTML")?;
     let snap_big = wait_snapshot_settled(&mut c, &sid_html)?;
     let reply_big = assistant_for_turn(&snap_big, &t_big).ok_or("missing big html reply")?;
     assert!(reply_big.len() > 18_000);
-    assert!(reply_big.contains("const token = 'abc12345';"));
-    assert!(reply_big.contains("session: 'local-demo'"));
+    assert!(reply_big.contains("const label = 'abc12345';"));
+    assert!(reply_big.contains("profile: 'local-demo'"));
 
     let sid = create_session(&mut c, bot, scope)?;
     set_l1(&mut c, &sid)?;
@@ -2133,7 +2133,7 @@ test \"$(tail -n 1 pelican-smoke.html)\" = '</html>' && rg -q '<svg ' pelican-sm
         ),
         // Group 5: closing-tag spoofing & non-text commands
         ("g5_sh_tmp", "sh -c \"cat </tmp>out\""),
-        ("g5_sh_passwd", "sh -c \"cat </etc/passwd\""),
+        ("g5_sh_passwd_path", "sh -c \"cat </etc/passwd\""),
         ("g5_rg_passwd_tag", "rg -q '</etc/passwd>' a.html"),
         ("g5_rg_env_tag", "rg -q '</.env>' a.html"),
         ("g5_rg_file_uri", "rg -q 'file:///etc/passwd' a.html"),

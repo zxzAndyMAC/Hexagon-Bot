@@ -235,7 +235,7 @@ impl Proposal {
                 ))?;
                 Risk::WorkspaceWrite
             }
-            "run_shell" => {
+            "run_shell" | "proc_start" => {
                 require(s.workspace.scope_id().is_some() && mcp_min_autonomy.is_none())?;
                 require(matches!(
                     bot.tool_permissions,
@@ -245,8 +245,17 @@ impl Proposal {
                             ..
                         }
                 ))?;
-                if live::tools::bash_tool::classify_shell_risk(&self.target)
-                    == Risk::DestructiveMutation
+                let parsed;
+                let command = if self.operation == "proc_start" {
+                    let args = serde_json::from_str(&self.target).map_err(|_| Error::Invalid)?;
+                    parsed = live::tools::proc_tools::parse_proc_start_args(&args)
+                        .map_err(|_| Error::Invalid)?;
+                    require(live::tools::proc_approval_target(&parsed, &[])? == self.target)?;
+                    &parsed.command
+                } else {
+                    &self.target
+                };
+                if live::tools::bash_tool::classify_shell_risk(command) == Risk::DestructiveMutation
                     || tier == AutonomyTier::L3
                 {
                     Risk::DestructiveMutation
@@ -345,9 +354,8 @@ impl Ticket {
         };
         let bot = Bot::get(db, id)?;
         let (risk, subject) = match tool_name.as_str() {
-            "native_write" | "native_command" | "apply_patch" | "run_shell" | "mcp_invoke" => {
-                proposal.check_live_tool(s, &bot, *tier, self.mcp_min_autonomy)?
-            }
+            "native_write" | "native_command" | "apply_patch" | "run_shell" | "proc_start"
+            | "mcp_invoke" => proposal.check_live_tool(s, &bot, *tier, self.mcp_min_autonomy)?,
             _ => {
                 require(self.mcp_min_autonomy.is_none())?;
                 proposal.check(s, &bot)?

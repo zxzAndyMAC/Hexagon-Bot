@@ -62,6 +62,14 @@ fn create_session(
 const ENTRY_LIMIT: usize = 32 * 1024;
 const TRUNCATED: &str = "… [truncated]";
 
+fn escaped_len(c: char) -> usize {
+    match c {
+        '"' | '\\' | '\n' | '\r' | '\t' | '\x08' | '\x0c' => 2,
+        c if c < ' ' => 6,
+        _ => c.len_utf8(),
+    }
+}
+
 // Remove whole scalars from the end, accounting for compact JSON escapes.
 fn shorten(value: &mut String, excess: usize, keep: usize) -> usize {
     let mut removed = 0;
@@ -70,11 +78,7 @@ fn shorten(value: &mut String, excess: usize, keep: usize) -> usize {
         if i < keep || removed >= excess + TRUNCATED.len() {
             break;
         }
-        removed += match c {
-            '"' | '\\' | '\n' | '\r' | '\t' | '\x08' | '\x0c' => 2,
-            c if c < ' ' => 6,
-            _ => c.len_utf8(),
-        };
+        removed += escaped_len(c);
         cut = i;
     }
     if removed <= TRUNCATED.len() {
@@ -85,35 +89,240 @@ fn shorten(value: &mut String, excess: usize, keep: usize) -> usize {
     excess.saturating_sub(removed - TRUNCATED.len())
 }
 
-fn encode_entry(entry: &mut TimelineEntry) -> Result<String> {
+fn check_answer(text: &str) -> Result<()> {
+    valid(
+        text.len() as u64 <= MAX_ASSISTANT_FULL_TEXT_BYTES
+            && !text
+                .chars()
+                .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')),
+    )?;
+    w3_work::inspect(text)
+}
+
+fn text_key(session: &SessionId, seq: SafeU64) -> String {
+    format!("{session}/{}", seq.get())
+}
+
+pub(super) fn encode_entry(db: &Connection, entry: &mut TimelineEntry) -> Result<String> {
+    if let TimelineEntryKind::AssistantMessage {
+        text,
+        full_text_bytes,
+        full_text_sha256,
+        ..
+    } = &entry.kind
+    {
+        valid(full_text_bytes.is_none() && full_text_sha256.is_none())?;
+        check_answer(text)?;
+    }
     let body = json(entry)?;
     if body.len() <= ENTRY_LIMIT {
         return Ok(body);
     }
     let TimelineEntryKind::AssistantMessage {
+        reasoning_summary, ..
+    } = &mut entry.kind
+    else {
+        return Err(Error::Invalid);
+    };
+    if let Some(fold) = reasoning_summary {
+        shorten(&mut fold.summary_text, body.len() - ENTRY_LIMIT, 256);
+        if w3_work::inspect(&fold.summary_text).is_err() {
+            *reasoning_summary = None;
+        }
+        let body = json(entry)?;
+        if body.len() <= ENTRY_LIMIT {
+            return Ok(body);
+        }
+    }
+    let TimelineEntryKind::AssistantMessage {
         text,
-        reasoning_summary,
+        full_text_bytes,
+        full_text_sha256,
         ..
     } = &mut entry.kind
     else {
         return Err(Error::Invalid);
     };
-    // Keep the answer in preference to the fold, but retain its public opening.
-    // Identity, routing and receipts are never truncation candidates.
-    let mut excess = body.len() - ENTRY_LIMIT;
-    if let Some(fold) = reasoning_summary {
-        excess = shorten(&mut fold.summary_text, excess, 256);
-        if w3_work::inspect(&fold.summary_text).is_err() {
-            *reasoning_summary = None;
-        }
+    let full = std::mem::take(text);
+    *full_text_bytes = Some(safe(full.len() as u64)?);
+    *full_text_sha256 = Some(hex_core::sha256(full.as_bytes()).to_hex().into());
+    let mut remaining = ENTRY_LIMIT
+        .checked_sub(json(entry)?.len())
+        .ok_or(Error::Invalid)?;
+    let TimelineEntryKind::AssistantMessage { text, .. } = &mut entry.kind else {
+        return Err(Error::Invalid);
+    };
+    for c in full.chars() {
+        let Some(left) = remaining.checked_sub(escaped_len(c)) else {
+            break;
+        };
+        text.push(c);
+        remaining = left;
     }
-    if excess > 0 {
-        shorten(text, excess, 1);
-        w3_work::inspect(text)?;
-    }
+    valid(!text.is_empty() && text.len() < full.len())?;
+    check_answer(text)?;
     let body = json(entry)?;
     valid(body.len() <= ENTRY_LIMIT)?;
+    db.execute(
+        "INSERT INTO wire_records(kind,id,body) VALUES('AssistantFullText',?,?)",
+        params![text_key(&entry.session_id, entry.seq), json(&full)?],
+    )?;
     Ok(body)
+}
+
+pub(super) fn resolve_assistant_text(db: &Connection, entry: &mut TimelineEntry) -> Result<()> {
+    let TimelineEntryKind::AssistantMessage {
+        text,
+        full_text_bytes,
+        full_text_sha256,
+        ..
+    } = &mut entry.kind
+    else {
+        return Ok(());
+    };
+    check_answer(text)?;
+    let (size, hash) = match (*full_text_bytes, full_text_sha256.as_ref()) {
+        (None, None) => return Ok(()),
+        (Some(size), Some(hash)) => (size.get(), hash),
+        _ => return Err(Error::Invalid),
+    };
+    valid(!text.is_empty() && (text.len() as u64) < size && size <= MAX_ASSISTANT_FULL_TEXT_BYTES)?;
+    use rusqlite::OptionalExtension;
+    let raw = db
+        .query_row(
+            "SELECT body FROM wire_records WHERE kind='AssistantFullText' AND id=?",
+            [text_key(&entry.session_id, entry.seq)],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .ok_or(Error::Invalid)?;
+    let full: String = decode(raw)?;
+    valid(
+        full.len() as u64 == size
+            && full.starts_with(text.as_str())
+            && hex_core::sha256(full.as_bytes()).to_hex() == hash.as_str(),
+    )?;
+    check_answer(&full)?;
+    *text = full;
+    Ok(())
+}
+
+pub(super) fn copy_full_text(
+    db: &Connection,
+    source: &TimelineEntry,
+    to: &SessionId,
+) -> Result<()> {
+    if let TimelineEntryKind::AssistantMessage {
+        full_text_bytes: Some(_),
+        ..
+    } = &source.kind
+    {
+        let mut verified = source.clone();
+        resolve_assistant_text(db, &mut verified)?;
+        valid(
+            db.execute(
+                "INSERT INTO wire_records(kind,id,body) SELECT kind,?,body FROM wire_records
+             WHERE kind='AssistantFullText' AND id=?",
+                params![
+                    text_key(to, source.seq),
+                    text_key(&source.session_id, source.seq)
+                ],
+            )? == 1,
+        )?;
+    }
+    Ok(())
+}
+
+// Internal consumers use complete text. Never put this expanded entry in a wire snapshot.
+pub(super) fn history_entry(
+    db: &Connection,
+    sid: &SessionId,
+    raw: String,
+) -> Result<TimelineEntry> {
+    let mut entry: TimelineEntry = decode(raw)?;
+    valid(entry.session_id == *sid)?;
+    resolve_assistant_text(db, &mut entry)?;
+    project_legacy_wizard(&mut entry);
+    Ok(entry)
+}
+
+fn project_legacy_wizard(entry: &mut TimelineEntry) {
+    if let TimelineEntryKind::UserMessage {
+        text, attachments, ..
+    } = &entry.kind
+        && context::speculative::is_synthetic_wizard_continuation(text, !attachments.is_empty())
+    {
+        entry.kind = TimelineEntryKind::SystemNotice {
+            code: None,
+            severity: NoticeSeverity::Info,
+            message: "Ask wizard answered".into(),
+        };
+    }
+}
+
+// Prefer a token boundary, but a single long identifier must still make progress.
+fn chunk_end(text: &str, start: usize, cap: usize) -> usize {
+    let limit = text.floor_char_boundary(start.saturating_add(cap).min(text.len()));
+    let word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-');
+    if text[limit..].starts_with(word)
+        && text[start..limit].ends_with(word)
+        && let Some((index, c)) = text[start..limit].char_indices().rfind(|(_, c)| !word(*c))
+    {
+        return start + index + c.len_utf8();
+    }
+    limit
+}
+
+pub(super) fn text_chunk(
+    db: &Connection,
+    session_id: SessionId,
+    seq: SafeU64,
+    offset: SafeU64,
+    max_bytes: SafeU64,
+) -> Result<R> {
+    use rusqlite::OptionalExtension;
+    valid(
+        seq.get() > 0
+            && seq <= SessionSummary::get(db, &session_id)?.last_seq
+            && (4..=MAX_TIMELINE_TEXT_CHUNK_BYTES).contains(&max_bytes.get())
+            && offset.get() <= MAX_ASSISTANT_FULL_TEXT_BYTES,
+    )?;
+    let raw = db
+        .query_row(
+            "SELECT body FROM wire_timeline WHERE session=? AND seq=?",
+            params![session_id.as_str(), seq.get() as i64],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .ok_or(Error::Invalid)?;
+    let entry = history_entry(db, &session_id, raw)?;
+    valid(entry.seq == seq)?;
+    let TimelineEntryKind::AssistantMessage {
+        text,
+        full_text_bytes: Some(total_bytes),
+        full_text_sha256: Some(content_sha256),
+        ..
+    } = entry.kind
+    else {
+        return Err(Error::Invalid);
+    };
+    let start = offset.get() as usize;
+    valid(text.is_char_boundary(start))?;
+    let end = chunk_end(&text, start, max_bytes.get() as usize);
+    let done = end == text.len();
+    valid(done || end > start)?;
+    let response = R::TimelineEntryTextChunk {
+        session_id,
+        seq,
+        content_sha256,
+        total_bytes,
+        offset,
+        text_chunk: text[start..end].to_owned(),
+        next_offset: if done { None } else { Some(safe(end as u64)?) },
+        done,
+    };
+    valid(json(&response)?.len() <= records::FRAME_PAYLOAD_BUDGET)?;
+    Ok(response)
 }
 
 // The stream and timeline stay immutable. Only the committed approval card
@@ -240,7 +449,8 @@ pub(super) fn append(
         timestamp_ms,
         kind,
     };
-    let body = encode_entry(&mut entry)?;
+    let body = encode_entry(db, &mut entry)?;
+    resolve_assistant_text(db, &mut entry)?;
     w3_work::observe(db, s, &entry)?;
     db.execute(
         "INSERT INTO wire_timeline VALUES(?,?,?)",
@@ -419,6 +629,7 @@ pub(super) fn query(db: &Connection, q: Q) -> Result<R> {
             let from_seq = since_seq.unwrap_or(SafeU64::ZERO);
             let head_seq = summary.last_seq;
             valid(from_seq <= head_seq)?;
+            let proposed_plans = w3_work::plans_for_session(db, &summary)?;
             let mut snapshot = CanonicalSessionSnapshot {
                 summary,
                 from_seq,
@@ -428,14 +639,19 @@ pub(super) fn query(db: &Connection, q: Q) -> Result<R> {
                 active_turns: turns::active(db, &session_id)?,
                 active_cua: None,
                 context_usage: Some(w3_work::usage(db, &session_id)?),
-                proposed_plans: w3_work::plans(db, &session_id)?,
+                proposed_plans,
             };
+            if from_seq == head_seq {
+                return Ok(R::SessionLoaded {
+                    snapshot: Box::new(snapshot),
+                });
+            }
             let mut envelope_bytes = json(&snapshot)?.len() + 256;
             let mut entry_budget = (MAX_FRAME - 2048)
                 .saturating_sub(envelope_bytes)
                 .min(45_000);
             let row_limit = limit.unwrap_or(100);
-            let mut stmt = db.prepare(
+            let mut stmt = db.prepare_cached(
                 "SELECT t.body,r.body FROM wire_timeline t LEFT JOIN wire_records r
                  ON r.kind='ApprovalFold' AND r.id=t.session || '/' || t.seq
                  WHERE t.session=? AND t.seq>? ORDER BY t.seq LIMIT ?",
@@ -448,6 +664,10 @@ pub(super) fn query(db: &Connection, q: Q) -> Result<R> {
             )? {
                 let (body, fold) = row?;
                 let mut entry: TimelineEntry = decode(body)?;
+                if let TimelineEntryKind::AssistantMessage { text, .. } = &entry.kind {
+                    check_answer(text)?;
+                }
+                project_legacy_wizard(&mut entry);
                 if let Some(fold) = fold {
                     decode::<ApprovalFold>(fold)?.project(&mut entry);
                 }
@@ -521,4 +741,130 @@ pub(super) fn rename_group(db: &Connection, id: &GroupId, title: &str) -> Result
         }
     }
     Ok(())
+}
+
+#[test]
+fn inv_v411_sec8_full_answer_boundary_and_corruption_guards() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let store = Store::open(home.path())?;
+    store.db.write(|db| {
+        let bot = Bot::all(db)?.into_iter().next().ok_or(Error::Invalid)?;
+        let mut s = create(db, SessionTarget::DirectBot { bot_id: bot.bot_id.clone() },
+            WorkspaceScope::Unbound, None)?;
+        let at_head = |session: &SessionSummary| -> Result<()> {
+            let R::SessionLoaded {snapshot} = query(db, Q::LoadSession {
+                session_id: session.session_id.clone(), since_seq: Some(session.last_seq), limit: None,
+            })? else {return Err(Error::Invalid)};
+            assert!(snapshot.entries.is_empty() && !snapshot.truncated);
+            assert_eq!(snapshot.from_seq, session.last_seq);
+            assert_eq!(snapshot.head_seq, session.last_seq);
+            assert!(snapshot.context_usage.is_some());
+            Ok(())
+        };
+        at_head(&s)?;
+        let answer = |text: String| TimelineEntryKind::AssistantMessage {
+            bot_id: bot.bot_id.clone(), turn_id: TurnId::new(fresh()), backend_id: BackendId::new(fresh()),
+            attempt_epoch: 1.into(), model_id: "mock".into(), text, reasoning_summary: None,
+            tool_receipts: vec![], routing_rationale: None, full_text_bytes: None, full_text_sha256: None,
+        };
+        let short = append(db, &mut s, answer("short".into()))?;
+        let sid = s.session_id.clone();
+        let exists = |seq| db.prepare("SELECT 1 FROM wire_records WHERE kind='AssistantFullText' AND id=?")?
+            .exists([text_key(&sid, seq)]);
+        assert!(!exists(short)?);
+        at_head(&s)?;
+        // Pre-fix databases may contain answers that only passed the source-code guard.
+        let set_short = |text: &str| db.execute(
+            "UPDATE wire_timeline SET body=json_set(body,'$.kind.text',?) WHERE session=? AND seq=?",
+            params![text,sid.as_str(),short.get() as i64]);
+        assert_eq!(set_short("password=fixturecredential")?,1);
+        let loaded = query(db, Q::LoadSession{session_id:sid.clone(),since_seq:None,limit:Some(1)});
+        assert!(matches!(loaded, Err(Error::Rpc(ErrorCode::SecretRedactionBlocked))), "{:?}",loaded.err());
+        assert_eq!(set_short("short")?,1);
+        let plain = format!("{}task-manager {}", "a ".repeat(12287), "b ".repeat(8000));
+        let long_word = format!("{}task-manager {}", "x".repeat(24574), "b ".repeat(8000));
+        for (body,expected_cut) in [(plain,24574),(long_word,24576)] {
+            let seq=append(db,&mut s,answer(body.clone()))?;
+            let mut read_back=String::new();
+            let mut at=SafeU64::ZERO;
+            loop {
+                let response=text_chunk(db,sid.clone(),seq,at,24576.into())?;
+                assert!(json(&response)?.len()<=records::FRAME_PAYLOAD_BUDGET);
+                let R::TimelineEntryTextChunk {offset, text_chunk, next_offset, done, ..} = response else {return Err(Error::Invalid)};
+                assert_eq!(offset,at);
+                if read_back.is_empty() {assert_eq!(text_chunk.len(),expected_cut);}
+                assert!(!text_chunk.is_empty() && text_chunk.len()<=24576);
+                read_back.push_str(&text_chunk);
+                if done {assert_eq!(next_offset,None);break}
+                at=next_offset.ok_or(Error::Invalid)?;
+                assert_eq!(at.get(),read_back.len() as u64);
+            }
+            assert_eq!(read_back,body);
+        }
+        let mut text = "🙂".to_owned();
+        text.push_str(&"\t\n".repeat(131064));
+        text.push_str("tailkeyword!");
+        assert_eq!(text.len(), 262144);
+        let seq = append(db, &mut s, answer(text.clone()))?;
+        assert!(exists(seq)?);
+        let read = |at, cap| text_chunk(db, sid.clone(), seq, SafeU64::from_u32(at), SafeU64::from_u32(cap));
+        for (offset, max) in [(0,0),(0,1),(0,2),(0,3),(0,24577),(1,4),(262145,4)] {
+            assert!(matches!(read(offset, max), Err(Error::Invalid)));
+        }
+        let mut full = String::new();
+        let mut seed = 0x0411_0008_u32;
+        loop {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let cap = if full.is_empty() { 4 } else { 4 + seed % 24573 };
+            let r = read(full.len() as u32, cap)?;
+            assert!(json(&r)?.len() <= MAX_FRAME - 1024);
+            let R::TimelineEntryTextChunk { offset, total_bytes, text_chunk, next_offset, done, .. } = r
+                else { return Err(Error::Invalid) };
+            assert_eq!(offset.get(), full.len() as u64);
+            assert_eq!(total_bytes.get(), text.len() as u64);
+            assert!(!text_chunk.is_empty() && text_chunk.len() <= cap as usize);
+            full += &text_chunk;
+            if done {
+                assert_eq!(next_offset, None);
+                break;
+            }
+            assert_eq!(next_offset, Some(safe(full.len() as u64)?));
+        }
+        assert_eq!(full, text);
+        assert!(matches!(read(262143, 4)?, R::TimelineEntryTextChunk { done: true, text_chunk, .. } if text_chunk == "!"));
+        assert!(matches!(read(262144, 4)?, R::TimelineEntryTextChunk { done: true, next_offset: None, .. }));
+        assert!(w3_work::reply(db, &s, Some(ReplyReference {
+            target_session_id: sid.clone(), target_seq: seq, author_display: bot.display_name,
+            excerpt: "tailkeyword".into(),
+        }))?.is_some());
+        text.pop();
+        text.push('?');
+        db.execute("UPDATE wire_records SET body=? WHERE kind='AssistantFullText' AND id=?",
+            params![json(&text)?, text_key(&sid, seq)])?;
+        assert!(matches!(read(0, 4), Err(Error::Invalid)));
+        Ok(())
+    })
+}
+
+#[test]
+fn sec8_chunk_progress_at_word_and_scalar_boundaries() {
+    let mut seed = 0x4120_0403u32;
+    let mut text = "🙂".repeat(7);
+    for _ in 0..350 {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        text.push_str(["a", "文", "🙂", "\n", "sk-manager", "__", "-", "!"][(seed >> 29) as usize]);
+    }
+    for cap in 4..=64 {
+        let mut start = 0;
+        while start < text.len() {
+            let end = chunk_end(&text, start, cap);
+            assert!(end > start && end - start <= cap && text.is_char_boundary(end));
+            start = end;
+        }
+    }
+    for tail in ["x", "aa", "文"] {
+        let text = format!("🙂{tail}");
+        assert_eq!(chunk_end(&text, 0, 4), 4);
+        assert_eq!(chunk_end(&text, 4, 4), text.len());
+    }
 }

@@ -33,8 +33,9 @@ fn run(script: &str, failure: &str, timeout: u32) -> Test<Verdict> {
     let executable = home.path().join("hook");
     fs::write(&executable, format!("#!/bin/sh\n{script}\n"))?;
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o700))?;
+    // Keep interpreter startup separate from first execution of a new file on external volumes.
     let spec = json!({"hook_id":"test","scope":{"kind":"user_global"},"event":"pre_tool_use",
-        "tool_matcher_glob":"read_*","path_matcher_glob":"src/*.rs","command":executable,
+        "tool_matcher_glob":"read_*","path_matcher_glob":"src/*.rs","command":"/bin/sh","args":[executable],
         "timeout_ms":timeout,"on_failure":failure,"enabled":true})
     .to_string();
     let store = Store::open(home.path())?;

@@ -304,12 +304,17 @@ impl View<'_> {
         Ok(())
     }
     fn discover(&self) -> Result<Vec<SkillManifestSummary>> {
-        let mut found = self
-            .catalog
-            .discover(&self.context)?
-            .into_iter()
-            .map(|s| self.project(s))
-            .collect::<Result<Vec<_>>>()?;
+        self.manifests(false)
+    }
+    fn manifests(&self, listing: bool) -> Result<Vec<SkillManifestSummary>> {
+        let mut found = if listing {
+            self.catalog.discover_lenient(&self.context)?
+        } else {
+            self.catalog.discover(&self.context)?
+        }
+        .into_iter()
+        .map(|s| self.project(s))
+        .collect::<Result<Vec<_>>>()?;
         for entry in &self.created {
             require(
                 !found
@@ -457,33 +462,53 @@ impl Kernel {
         bounded: bool,
     ) -> Result<R> {
         let mut view = self.skill_view(s, scope.clone(), bot.clone(), true)?;
-        let mut manifests = view.discover()?;
+        let listing = bounded && scope.is_none();
+        let mut manifests = view.manifests(listing)?;
         let mut checked = vec![];
         let mut locals = std::collections::HashMap::new();
         if scope.is_none() {
-            // A null filter is discovery over this launcher's live picks.
-            // It never authorizes a workspace binding without its scope.
-            for id in self.picked_scopes()? {
-                let mut local = self.skill_view(s, Some(id), bot.clone(), false)?;
-                let Some(w) = local.context.workspace_scope_id else {
-                    return Err(Error::Denied);
+            // A listing can omit an unreadable workspace, never select a winner among conflicting copies.
+            let ids = if listing {
+                self.discoverable_skill_scopes()?
+            } else {
+                self.picked_scopes()?
+            };
+            let mut first_error = None;
+            for id in ids {
+                let load = || -> Result<_> {
+                    let mut local = self.skill_view(s, Some(id), bot.clone(), false)?;
+                    let w = local.context.workspace_scope_id.ok_or(Error::Denied)?;
+                    let paths = self.skill_paths(&local.owner)?;
+                    for path in &paths {
+                        if path.join(".hexagon/skills").try_exists()? {
+                            mount_workspace(&mut local.catalog, w, path)?;
+                        }
+                    }
+                    let items = local.manifests(listing)?;
+                    Ok((local, paths, items))
                 };
-                let paths = self.skill_paths(&local.owner)?;
+                let (local, paths, items) = match load() {
+                    Ok(data) => data,
+                    Err(e) if listing => {
+                        first_error.get_or_insert(e);
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
                 if paths.is_empty() {
                     continue;
                 }
-                for path in &paths {
-                    let root = path.join(".hexagon/skills");
-                    if root.try_exists()? {
-                        mount_workspace(&mut local.catalog, w, path)?;
-                    }
-                }
-                manifests.extend(local.discover()?);
+                manifests.extend(items);
                 if manifests.len() > 256 {
                     return Err(Error::Exhausted);
                 }
                 checked.push((local.owner.clone(), paths));
                 locals.insert(local.owner.scope.clone().ok_or(Error::Denied)?, local);
+            }
+            if manifests.is_empty()
+                && let Some(error) = first_error
+            {
+                return Err(error);
             }
         }
         let mut bindings = Vec::new();

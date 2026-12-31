@@ -348,6 +348,33 @@ fn verify_rehydrated_root(
 }
 
 impl Kernel {
+    pub(super) fn github_token(
+        &self,
+        s: &Session,
+        key: Uuid,
+        deadline: std::time::Instant,
+    ) -> Result<zeroize::Zeroizing<String>> {
+        // Keychain may outlive its permit. A late read has no transport or write authority.
+        if std::time::Instant::now() >= deadline {
+            return Err(Error::Timeout);
+        }
+        let slot = std::sync::OnceLock::new();
+        self.gate.host_session(s, &slot)?;
+        let session = slot.into_inner().ok_or(Error::Denied)?;
+        let vault = self.vault.clone();
+        let gate = self.gate.clone();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let _reader = std::thread::Builder::new().spawn(move || {
+            let _ = tx.send(vault.read_at(&crate::platform::Host::new(&gate, &session), key));
+        })?;
+        let raw = rx
+            .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            .map_err(|_| Error::Timeout)??;
+        self.gate.application(s)?;
+        let token = std::str::from_utf8(&raw).map_err(|_| Error::Invalid)?;
+        Ok(zeroize::Zeroizing::new(token.to_owned()))
+    }
+
     pub(super) fn principal(&self, s: &Session) -> Result<&Session> {
         self.gate.host_session(s, &self.resources.principal)?;
         self.resources.principal.get().ok_or(Error::Denied)
@@ -391,6 +418,25 @@ impl Kernel {
         ids.sort_by(|a, b| a.as_str().cmp(b.as_str()));
         Ok(ids)
     }
+    pub(super) fn discoverable_skill_scopes(&self) -> Result<Vec<WorkspaceScopeId>> {
+        let mut ids = self.picked_scopes()?;
+        for scope in self.store.db.call(|db| workspace::list(db))? {
+            let Some(id) = scope.scope_id() else { continue };
+            if ids.contains(id) {
+                continue;
+            }
+            let key = id.clone();
+            let roots = self
+                .store
+                .db
+                .call(move |db| workspace::persisted_roots(db, &key))?;
+            if roots.iter().any(|r| verify_rehydrated_root(id, r).is_ok()) {
+                ids.push(id.clone());
+            }
+        }
+        ids.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        Ok(ids)
+    }
     pub(super) fn skill_paths(&self, owner: &Owner) -> Result<Vec<PathBuf>> {
         let scope = owner.scope.clone().ok_or(Error::Denied)?;
         let generation = owner.generation.clone().ok_or(Error::Denied)?;
@@ -402,38 +448,31 @@ impl Kernel {
             .get(&scope)
             .filter(|p| p.generation == generation)
             .map(|p| p.directories.clone());
-        let paths = match cached {
-            Some(paths) => paths,
-            None if owner.session.is_some() => {
-                let id = scope.clone();
-                let mut rows = self
-                    .store
-                    .db
-                    .call(move |db| workspace::persisted_roots(db, &id))?;
-                rows.retain(|r| r.generation == generation);
-                if rows.is_empty() {
-                    return Err(Error::Denied);
-                }
-                rows.reverse();
-                let mut verified = Vec::with_capacity(rows.len());
-                for row in &rows {
-                    if let Ok(path) = verify_rehydrated_root(&scope, row) {
-                        verified.push(path);
-                    }
-                }
-                if verified.is_empty() {
-                    return Err(Error::Denied);
-                }
-                for path in &verified {
-                    self.resources
-                        .remember(&scope, path.clone(), generation.clone())?;
-                }
-                return Ok(verified);
+        // directory() may have rehydrated just the most recent checkout. Compare
+        // all selected copies without changing the current working directory.
+        let id = scope.clone();
+        let rows = self
+            .store
+            .db
+            .call(move |db| workspace::persisted_roots(db, &id))?;
+        let mut paths = cached.unwrap_or_default();
+        for row in rows.iter().rev() {
+            // Run cold and cached selections through the same checks below. A failed
+            // Git lookup is not evidence that a conflicting checkout disappeared.
+            if row.generation == generation && !paths.contains(&row.canonical_path) {
+                paths.push(row.canonical_path.clone());
             }
-            None => return Err(Error::Denied),
-        };
+        }
+        if paths.is_empty() {
+            return Err(Error::Denied);
+        }
         let mut valid = vec![];
         for path in paths {
+            require(
+                path.is_absolute()
+                    && path.to_str().is_some()
+                    && !path.iter().any(|part| part.eq_ignore_ascii_case(".git")),
+            )?;
             // A checkout can have been reclaimed or replaced since selection.
             // Never follow an alias or transfer a grant to a new inode.
             let meta = match path.symlink_metadata() {

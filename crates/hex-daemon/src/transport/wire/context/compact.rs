@@ -214,12 +214,15 @@ pub(super) fn read_many(
         }
     }
     let through = transcripts.iter().map(|t| t.through).min().unwrap_or(end);
+    if through == end {
+        return Ok(transcripts);
+    }
     let legacy = if through == 0 {
         w3_work::through(db, &s.session_id)?
     } else {
         0
     };
-    let mut q = db.prepare(
+    let mut q = db.prepare_cached(
         "SELECT t.body,r.body FROM wire_timeline t LEFT JOIN wire_records r
          ON r.kind=? AND r.id=t.session || '/' || t.seq
          WHERE t.session=? AND t.seq>? AND t.seq<=? ORDER BY t.seq DESC",
@@ -234,7 +237,7 @@ pub(super) fn read_many(
         |r| Ok((r.get(0)?, r.get::<_, Option<String>>(1)?)),
     )? {
         let (body, delivery) = row?;
-        let entry: TimelineEntry = decode(body)?;
+        let entry = sessions::history_entry(db, &s.session_id, body)?;
         if matches!(entry.kind, TimelineEntryKind::WorkspaceChanged { .. }) {
             break;
         }
@@ -325,7 +328,7 @@ impl Transcript {
         self.units += (role.len() + 2) as u64 + units(text);
         if self.bytes <= HISTORY_BYTES {
             self.lines.push((role, text.clone()));
-        } else if role == "user" && self.legacy_history {
+        } else if role == "user" && (self.legacy_history || self.previous.goal.is_empty()) {
             self.previous.goal = extract(text, None);
         }
         self.bytes += text.len() + role.len() + 2;
@@ -516,7 +519,7 @@ impl Transcript {
         &self,
         approved_plan_ref: &str,
         hint: Option<&str>,
-    ) -> Result<String> {
+    ) -> Result<Option<String>> {
         let mut messages = vec![];
         let mut bytes = 0;
         for (role, text) in self.lines.iter().rev() {
@@ -526,6 +529,11 @@ impl Transcript {
             }
             messages.push((role, text));
         }
+        // A long answer can exhaust the whole prompt budget. Fall back to the
+        // local extractor instead of charging for an empty transcript.
+        if messages.is_empty() {
+            return Ok(None);
+        }
         messages.reverse();
         json(&serde_json::json!({
             "task": "Summarize the transcript as strict 6-field JSON (<= 4096 bytes) with exact keys: goal (string), approved_plan_ref (exact string provided), architecture_decisions (string[]), touched_files (string[]), verified_tests (string[]), open_issues (string[]). Preserve prior touched_files and architecture_decisions. Return JSON only, with zero secrets or private reasoning.",
@@ -534,7 +542,7 @@ impl Transcript {
             "previous": self.previous,
             "previous_semantic": self.previous_semantic,
             "messages": messages
-        }))
+        })).map(Some)
     }
 }
 
@@ -869,9 +877,10 @@ pub(super) fn automatic_with_kernel(
     let deadline = compact_deadline();
     let prior_through = t.through;
     let prev_sem = t.previous_semantic().cloned();
-    let online_raw = if let Some(backend) = online_backend {
+    let online_raw = if let Some(backend) = online_backend
+        && let Some(prompt) = t.semantic_prompt(&captured.plan_id, None)?
+    {
         k.turn_host.running()?;
-        let prompt = t.semantic_prompt(&captured.plan_id, None)?;
         let cancel = hex_agent::live::TurnCancel::default();
         let cancel_for_infer = cancel.clone();
         let providers = k.providers.clone();
@@ -1048,8 +1057,9 @@ pub(in crate::transport::wire) fn compact(
     let deadline = compact_deadline();
     for (bot, t, stamp, online_backend) in inputs {
         k.turn_host.running()?;
-        let prompt = t.semantic_prompt(&stamp.plan_id, hint)?;
-        let online_raw = if let Some(backend) = online_backend {
+        let online_raw = if let Some(backend) = online_backend
+            && let Some(prompt) = t.semantic_prompt(&stamp.plan_id, hint)?
+        {
             let cancel = hex_agent::live::TurnCancel::default();
             let cancel_for_infer = cancel.clone();
             let providers = k.providers.clone();
@@ -1145,4 +1155,17 @@ pub(in crate::transport::wire) fn compact(
     })?;
     k.store.db.mark_reclaim_pending();
     Ok(ack)
+}
+
+#[test]
+fn inv_v411_sec8_no_empty_compaction_requests() -> Result<()> {
+    let mut t = Transcript::default();
+    t.lines.push(("user", "G".to_owned()));
+    t.lines
+        .push(("assistant", format!("{} last word", "🙂".repeat(65530))));
+    assert!(t.semantic_prompt("", None)?.is_none());
+    let digest = t.offline(None, &[]);
+    assert_eq!(digest.goal, "G");
+    assert!(digest.outcome.ends_with("last word"));
+    Ok(())
 }

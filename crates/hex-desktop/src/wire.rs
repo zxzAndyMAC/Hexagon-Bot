@@ -108,6 +108,7 @@ pub struct Peer {
         std::collections::HashMap<hex_protocol::ApprovalReceiptId, std::time::Instant>,
     >,
     pub grants: crate::enrollment::Grants,
+    history: std::sync::Mutex<crate::rpc::History>,
     plans: std::sync::Mutex<std::collections::VecDeque<PlannedUpdate>>,
 }
 
@@ -140,8 +141,24 @@ impl Peer {
             approvals: Default::default(),
             grants: Default::default(),
             plans: Default::default(),
+            history: Default::default(),
             ended: tokio::sync::watch::channel(None).0,
         }
+    }
+
+    // As for a tracked write, pin generation and cycle through the commit.
+    pub(crate) fn accept_history(
+        &self,
+        cycle: Option<&Cycle>,
+        reply: &hex_protocol::QueryResponse,
+    ) -> Result<()> {
+        let mut history = self.history.lock().map_err(|_| unavailable())?;
+        let generation = self.ended.borrow();
+        let activity = cycle.map(|c| c.0.borrow());
+        if generation.is_some() || activity.as_deref() == Some(&false) {
+            return Err(unavailable());
+        }
+        history.accept(reply).then_some(()).ok_or_else(invalid)
     }
 
     pub fn claim_receipt(&self, id: &hex_protocol::ApprovalReceiptId) -> Result<()> {

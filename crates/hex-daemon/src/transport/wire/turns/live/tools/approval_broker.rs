@@ -59,6 +59,9 @@ struct PendingWaiter {
 #[derive(Clone, Default)]
 pub(in crate::transport::wire::turns) struct ApprovalBroker {
     pending: Arc<Mutex<HashMap<ToolApprovalId, PendingWaiter>>>,
+    // Only the turn-local clone holds this link. A stale bridge must fail closed.
+    pub(in crate::transport::wire::turns::live) shadow:
+        Option<std::sync::Weak<Mutex<TurnShadowBoundary>>>,
 }
 
 pub(in crate::transport::wire::turns::live) struct ApprovalRequestSpec<'a> {
@@ -76,6 +79,15 @@ pub(in crate::transport::wire::turns::live) struct ApprovalRequestSpec<'a> {
 }
 
 impl ApprovalBroker {
+    pub(in crate::transport::wire::turns::live) fn boundary(
+        &self,
+    ) -> Result<Option<SharedBoundary>> {
+        self.shadow
+            .as_ref()
+            .map(|link| link.upgrade().ok_or(Error::Stale))
+            .transpose()
+    }
+
     pub(in crate::transport::wire::turns::live) fn register(
         &self,
         rt: &Runtime,
@@ -138,6 +150,17 @@ impl ApprovalBroker {
             }),
         };
         let stored_guardian = spec.guardian.as_ref().map(StoredGuardian::from);
+        let boundary = self.boundary()?;
+        let mut segment = boundary
+            .as_ref()
+            .map(|b| b.lock().map_err(|_| Error::Stopped))
+            .transpose()?;
+        let paused = if let Some(b) = segment.as_mut() {
+            require(b.lane.active.turn_id == spec.active.turn_id)?;
+            b.pause_for_human()?
+        } else {
+            false
+        };
         let (tx, rx) = mpsc::sync_channel(1);
         {
             let mut map = self.pending.lock().map_err(|_| Error::Stopped)?;
@@ -161,46 +184,60 @@ impl ApprovalBroker {
         let call_id = spec.call_id.to_owned();
         let tier = spec.tier;
         let mcp_min_autonomy = spec.mcp_min_autonomy;
-        let db_res = rt.store.db.write(move |db| {
-            let (args, subject) = approval::live_tool_digests(
-                db,
-                &active.session_id,
-                &active.summary.bot_id,
-                &tool_name,
-                &target_bounded,
-                tier,
-                mcp_min_autonomy,
-            )?;
-            let ticket = LiveTicket {
-                entry,
-                generation,
-                turn: active.summary.clone(),
-                args,
-                subject,
-                call: call_id,
-                mcp_min_autonomy,
-                guardian: stored_guardian,
-                grant_bucket,
-            };
-            db.execute(
-                "INSERT INTO tool_approvals(id,session,scope,body) VALUES(?,?,?,?)",
-                params![
-                    aid.as_str(),
-                    active.session_id.as_str(),
-                    scope_str.as_deref(),
-                    json(&ticket)?
-                ],
-            )?;
-            w3_bots::check_inbox(db)?;
-            w3_bots::refresh_pending(db, &active.session_id)?;
-            active.publish_tool(db, receipt, None)?;
-            Ok(())
-        });
+        let db_res =
+            rt.store.db.write(move |db| {
+                if paused {
+                    require(db.execute(
+                    "UPDATE wire_records SET body=json_set(body,'$.reason','paused_for_human')
+                     WHERE kind=?1 AND id=?2 AND json_extract(body,'$.state')='Pending'",
+                    params![KIND_TURN_SHADOW_INTERRUPTED, active.turn_id.as_str()],
+                )? == 1)?;
+                }
+                let (args, subject) = approval::live_tool_digests(
+                    db,
+                    &active.session_id,
+                    &active.summary.bot_id,
+                    &tool_name,
+                    &target_bounded,
+                    tier,
+                    mcp_min_autonomy,
+                )?;
+                let ticket = LiveTicket {
+                    entry,
+                    generation,
+                    turn: active.summary.clone(),
+                    args,
+                    subject,
+                    call: call_id,
+                    mcp_min_autonomy,
+                    guardian: stored_guardian,
+                    grant_bucket,
+                };
+                db.execute(
+                    "INSERT INTO tool_approvals(id,session,scope,body) VALUES(?,?,?,?)",
+                    params![
+                        aid.as_str(),
+                        active.session_id.as_str(),
+                        scope_str.as_deref(),
+                        json(&ticket)?
+                    ],
+                )?;
+                w3_bots::check_inbox(db)?;
+                w3_bots::refresh_pending(db, &active.session_id)?;
+                active.publish_tool(db, receipt, None)?;
+                Ok(())
+            });
         if let Err(err) = db_res {
             if let Ok(mut map) = self.pending.lock() {
                 map.remove(&approval_id);
             }
+            if let Some(b) = segment.as_ref() {
+                b.cancel.cancel();
+            }
             return Err(err);
+        }
+        if let Some(b) = segment.as_mut() {
+            b.waiters.insert(approval_id.clone());
         }
         rt.changes.notify();
         Ok((approval_id, rx))
@@ -252,7 +289,7 @@ impl ApprovalBroker {
         let sid = session_id.clone();
         let aid = approval_id.clone();
         let res = *resolution;
-        let ack = k.store.db.write(move |db| {
+        let result = k.store.db.write(move |db| {
             let (expected_sid, db_req_host) = approval::verify_pending_live_ticket(db, &aid)?;
             if expected_sid != sid {
                 return Err(Error::Denied);
@@ -289,7 +326,20 @@ impl ApprovalBroker {
                 resolution: res,
                 resolved_at_ms: now()?,
             })
-        })?;
+        });
+        if matches!(result, Err(Error::Stale)) {
+            // A stale host receipt must not cancel a still-valid ticket.
+            let key = approval_id.clone();
+            if k.store.db.call(move |db| {
+                Ok(matches!(
+                    approval::verify_pending_live_ticket(db, &key),
+                    Err(Error::Stale)
+                ))
+            })? {
+                self.retire(approval_id)?;
+            }
+        }
+        let ack = result?;
         let waiter = self
             .pending
             .lock()
@@ -317,11 +367,64 @@ impl ApprovalBroker {
             .unwrap_or_default();
         for id in ids {
             // The terminal ledger sweep is the fallback during teardown.
-            let _ = self.remove(&id);
+            let _ = self.retire(&id);
         }
     }
 
+    // Do not race a committed decision whose sender has not run yet. Only a
+    // deleted row closes the channel without a reply.
+    pub(in crate::transport::wire::turns::live) fn recheck(
+        &self,
+        id: &ToolApprovalId,
+        last: &mut std::time::Instant,
+    ) -> Result<()> {
+        if last.elapsed() < std::time::Duration::from_millis(250) {
+            return Ok(());
+        }
+        *last = std::time::Instant::now();
+        let Some(store) = self
+            .pending
+            .lock()
+            .map_err(|_| Error::Stopped)?
+            .get(id)
+            .map(|w| w.store.clone())
+        else {
+            return Ok(());
+        };
+        let key = id.clone();
+        if store
+            .db
+            .call(move |db| is_pending_in_db(db, &key))?
+            .is_none()
+        {
+            self.pending.lock().map_err(|_| Error::Stopped)?.remove(id);
+        }
+        Ok(())
+    }
+
     pub(in crate::transport::wire::turns) fn remove(
+        &self,
+        approval_id: &ToolApprovalId,
+    ) -> Result<()> {
+        if let Some(boundary) = self.boundary()? {
+            let mut b = boundary.lock().map_err(|_| Error::Stopped)?;
+            if !b.cancel.is_cancelled()
+                && !self
+                    .pending
+                    .lock()
+                    .map_err(|_| Error::Stopped)?
+                    .contains_key(approval_id)
+            {
+                return b
+                    .resume_after_human(approval_id.clone())
+                    .inspect_err(|_| b.cancel.cancel());
+            }
+            b.cancel.cancel();
+        }
+        self.retire(approval_id)
+    }
+
+    pub(in crate::transport::wire::turns::live) fn retire(
         &self,
         approval_id: &ToolApprovalId,
     ) -> Result<()> {
@@ -347,14 +450,8 @@ impl ApprovalBroker {
                 )
                 .optional()?;
             if let Some(body) = row {
-                let ticket: LiveTicket = decode(body)?;
                 w3_bots::refresh_pending(db, &waiter.session_id)?;
-                if let Some(active) = Active::find(db, &waiter.turn_id)?
-                    && let Some(mut receipt) = build_settled_receipt(&ticket, rejected)
-                {
-                    receipt.summary = "Approval closed without authorization".into();
-                    active.publish_tool(db, receipt, None)?;
-                }
+                publish_closed(db, &waiter.session_id, body)?;
             }
             Ok(())
         })?;
@@ -367,6 +464,35 @@ impl ApprovalBroker {
             .lock()
             .is_ok_and(|map| map.values().any(|w| w.turn_id == *turn_id))
     }
+}
+
+fn is_pending_in_db(db: &Connection, id: &ToolApprovalId) -> Result<Option<bool>> {
+    use rusqlite::OptionalExtension;
+    Ok(db
+        .query_row(
+            "SELECT resolution IS NULL FROM tool_approvals WHERE id=?",
+            [id.as_str()],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+pub(in crate::transport::wire::turns) fn publish_closed(
+    db: &Connection,
+    sid: &SessionId,
+    body: String,
+) -> Result<()> {
+    let ticket: LiveTicket = decode(body)?;
+    if let Some(active) = Active::find(db, &ticket.turn.turn_id)?
+        && active.session_id == *sid
+        && active.summary.bot_id == ticket.turn.bot_id
+        && active.summary.attempt_epoch == ticket.turn.attempt_epoch
+        && let Some(mut receipt) = build_settled_receipt(&ticket, ToolApprovalResolution::Rejected)
+    {
+        receipt.summary = "Approval closed without authorization".into();
+        active.publish_tool(db, receipt, None)?;
+    }
+    Ok(())
 }
 
 fn build_settled_receipt(

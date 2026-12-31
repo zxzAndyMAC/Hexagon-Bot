@@ -79,6 +79,8 @@ pub struct ConnectorView {
     pub display_name: String,
     pub status: ConnectorStatus,
     pub account_display: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_hash: Option<Sha256Hex>,
     pub scopes: Vec<String>,
     pub brand_key: String,
     pub rev: SafeU64,

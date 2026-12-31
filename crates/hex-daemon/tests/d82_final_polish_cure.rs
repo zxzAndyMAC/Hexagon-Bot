@@ -422,6 +422,8 @@ fn make_exact_32k_seq18(
         session_id: session_id.clone(),
         timestamp_ms: ts,
         kind: TimelineEntryKind::AssistantMessage {
+            full_text_bytes: None,
+            full_text_sha256: None,
             bot_id: bot_id.clone(),
             turn_id: TurnId::new(fresh_id()),
             attempt_epoch: SafeU64::new(1)?,
@@ -504,6 +506,8 @@ fn p0_1_load_session_exact_replay_32k_entry_full_plans_and_gaps() -> Test {
                     }
                 } else {
                     TimelineEntryKind::AssistantMessage {
+                        full_text_bytes: None,
+                        full_text_sha256: None,
                         bot_id: bot_id.clone(),
                         turn_id: TurnId::new(fresh_id()),
                         attempt_epoch: SafeU64::new(1)?,
@@ -542,6 +546,8 @@ fn p0_1_load_session_exact_replay_32k_entry_full_plans_and_gaps() -> Test {
             session_id: sid.clone(),
             timestamp_ms: ts,
             kind: TimelineEntryKind::AssistantMessage {
+                full_text_bytes: None,
+                full_text_sha256: None,
                 bot_id: bot_id.clone(),
                 turn_id: TurnId::new(fresh_id()),
                 attempt_epoch: SafeU64::new(1)?,
@@ -1242,9 +1248,15 @@ fn p1_compose_and_hiring_http_failover_and_strict_preferred() -> Test {
         return Err("ComposeDraftStarted expected".into());
     };
     let (status, draft_row) = wait_draft_status(&db_path, &draft_id, Duration::from_secs(15))?;
-    let phases:String = Connection::open(&db_path)?.query_row(
-        "SELECT COALESCE(group_concat(phase || '-' || (turn=attempt)),'none') FROM live_grants",[],|r|r.get(0))?;
-    assert_eq!(status, "Ready", "{draft_row} HTTP requests {hits:?} phases {phases}");
+    let phases: String = Connection::open(&db_path)?.query_row(
+        "SELECT COALESCE(group_concat(phase || '-' || (turn=attempt)),'none') FROM live_grants",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(
+        status, "Ready",
+        "{draft_row} HTTP requests {hits:?} phases {phases}"
+    );
     assert_eq!(
         draft_row["origin"]["Fixture"]["backend_id"].as_str(),
         Some(ids[1].as_str())

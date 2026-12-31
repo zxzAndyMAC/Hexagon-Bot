@@ -1737,3 +1737,680 @@ fn steer_turn_non_destructive_attachments_and_image_fail_closed() -> Test {
 
     daemon.shutdown()
 }
+
+fn process_fixture(
+    home: &Path,
+    ws: &Path,
+) -> Test<(
+    LiveDaemon,
+    Client,
+    TcpListener,
+    SessionId,
+    hex_protocol::WorkspaceScopeId,
+)> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let backend = BackendId::new(fresh_id());
+    let daemon = LiveDaemon::boot(home, &backend, &listener)?;
+    let mut c = daemon
+        .connect()
+        .map_err(|e| format!("proc fixture connect: {e}"))?;
+    let bot_id = configure_live_bot(&mut c, &backend)?;
+    let ServerFrame::CommandAck {
+        result: A::WorkspaceBound { scope },
+        ..
+    } = c.ping(cmd_frame(C::BindWorkspacePath {
+        raw_path: ws.to_str().ok_or("ws")?.into(),
+    }))?
+    else {
+        return Err("workspace".into());
+    };
+    let sc = scope.scope_id().ok_or("scope")?.clone();
+    let ServerFrame::CommandAck {
+        result: A::SessionCreated { session },
+        ..
+    } = c.ping(cmd_frame(C::CreateSession {
+        target: SessionTarget::DirectBot { bot_id },
+        workspace: scope,
+        title: None,
+        is_instant: false,
+    }))?
+    else {
+        return Err("session".into());
+    };
+    let sid = session.session_id;
+
+    Ok((daemon, c, listener, sid, sc))
+}
+
+#[test]
+fn sec2_proc_start_stays_a_writer_until_the_group_quiesces() -> Test {
+    use std::os::unix::fs::MetadataExt;
+    for (manual, cancel) in [(true, false), (true, true), (false, false), (false, true)] {
+        let tmp = TempDir::new()?;
+        let home = private_dir(tmp.path(), "home")?;
+        let ws = private_dir(tmp.path(), "ws")?;
+        fs::create_dir(ws.join("target"))?;
+        fs::write(ws.join("Makefile"), "test:\n\t@sh worker.sh\n")?;
+        fs::write(
+            ws.join("worker.sh"),
+            "exec 1>&- 2>&-\n: >target/ready\nwhile [ ! -e target/go ]; do sleep 0.02; done\nmkdir reports && printf artifact >reports/artifact.log\n: >target/done\n",
+        )?;
+        fs::write(ws.join("note.txt"), "original\n")?;
+        let human = ws.join("pause.txt");
+        fs::write(&human, "review")?;
+        let (daemon, mut c, listener, sid, sc) = process_fixture(&home, &ws)?;
+        let (tier, mode) = if manual {
+            (AutonomyTier::L1, SessionPermissionMode::ControlledApproval)
+        } else {
+            (AutonomyTier::L3, SessionPermissionMode::FullAutonomy)
+        };
+        raise_autonomy_and_mode(&mut c, &sid, tier, mode)?;
+        let turn = send_msg(&mut c, &sid, "start then patch")?;
+        let (mut io, init) = accept_http_json(&listener)?;
+        assert!(tool_names(&init).contains(&"proc_start".to_owned()));
+        send_sse_tool_call(
+            &mut io,
+            "pstart",
+            "proc_start",
+            &json!({"command":"make test"}),
+            20,
+        )?;
+        drop(io);
+        let write = |expected: &[u8], new: &str| {
+            cmd_frame(C::WriteWorkspaceFile {
+                session_id: sid.clone(),
+                scope_id: sc.clone(),
+                rel_path: "pause.txt".into(),
+                content_utf8: new.into(),
+                expected_sha256: Some(hex_core::sha256(expected).to_hex().into()),
+            })
+        };
+        if manual {
+            let (id, entry) = wait_for_tool_approval_entry(&mut c, &sid)?;
+            let NeedsYouDetail::ToolApproval {
+                target, tool_name, ..
+            } = &entry.detail
+            else {
+                return Err("ticket".into());
+            };
+            assert_eq!(tool_name, "proc_start");
+            assert_eq!(
+                serde_json::from_str::<Value>(target)?,
+                json!({"command":"make test","ready_pattern":null,"port_hint":null,"cwd_rel":null})
+            );
+            assert!(matches!(
+                c.ping(write(b"review", "human"))?,
+                ServerFrame::CommandAck { .. }
+            ));
+            // A process cannot start around the other side of an admitted review.
+            assert!(matches!(c.ping(cmd_frame(C::StartManagedProcess{
+                session_id:sid.clone(),workspace_scope_id:sc.clone(),command:"echo blocked".into(),
+                cwd_rel:None,ready_pattern:None,port_hint:None,
+            }))?,ServerFrame::Error{error,..} if error.code==ErrorCode::Conflict));
+            let decision = ToolApprovalResolution::ApprovedOnce;
+            let kind = "ResolveToolApproval";
+            let receipt = attest(
+                &mut c,
+                kind,
+                id.as_str(),
+                entry.rev.get().to_string(),
+                digest(&entry)?,
+                digest(&(kind, &sid, &id, decision, None::<&String>))?,
+            )?;
+            assert!(matches!(
+                c.ping(cmd_frame(C::ResolveToolApproval {
+                    session_id: sid.clone(),
+                    approval_id: id,
+                    resolution: decision,
+                    note: None,
+                    host_approval_receipt_id: Some(receipt)
+                }))?,
+                ServerFrame::CommandAck { .. }
+            ));
+        }
+        let preserved = if manual { "human" } else { "review" };
+        let inode = human.metadata()?.ino();
+        let (mut io, req) = accept_http_json(&listener)?;
+        let value: Value = serde_json::from_str(&last_tool_result(&req))
+            .map_err(|_| format!("proc_start: {}", last_tool_result(&req)))?;
+        let proc_id = value["proc_id"].as_str().ok_or("no process")?;
+        let wait = |name: &str| -> Test {
+            let until = Instant::now() + Duration::from_secs(5);
+            while !ws.join("target").join(name).exists() {
+                if Instant::now() > until {
+                    return Err("barrier".into());
+                }
+                wait_ms(10);
+            }
+            Ok(())
+        };
+        wait("ready")?;
+        if manual {
+            send_sse_tool_call(
+                &mut io,
+                "pcheck",
+                "apply_patch",
+                &json!({"rel_path":"note.txt",
+                "hunks":[{"old_lines":["original"],"new_lines":["patched"]}]}),
+                26,
+            )?;
+        } else {
+            send_sse_tool_call(
+                &mut io,
+                "pcheck",
+                "run_shell",
+                &json!({"command":"rm -rf ./missing_subdir_ok"}),
+                26,
+            )?;
+        }
+        drop(io);
+        let next =
+            wait_for_tool_approval(&mut c, &sid).map_err(|e| format!("patch approval: {e}"))?;
+        let blocked = c.ping(write(preserved.as_bytes(), "forbidden"))?;
+        fs::write(ws.join("target/go"), [])?;
+        wait("done")?;
+        assert!(matches!(blocked,ServerFrame::Error{error,..} if error.code==ErrorCode::Conflict));
+        assert!(matches!(
+            c.ping(cmd_frame(C::StopManagedProcess {
+                session_id: sid.clone(),
+                proc_id: proc_id.into()
+            }))?,
+            ServerFrame::CommandAck { .. }
+        ));
+        if cancel {
+            assert!(matches!(
+                c.ping(cmd_frame(C::CancelTurn {
+                    session_id: sid.clone(),
+                    turn_id: turn.clone()
+                }))?,
+                ServerFrame::CommandAck { .. }
+            ));
+        } else {
+            assert!(matches!(
+                c.ping(cmd_frame(C::ResolveToolApproval {
+                    session_id: sid.clone(),
+                    approval_id: next,
+                    resolution: if manual {
+                        ToolApprovalResolution::ApprovedOnce
+                    } else {
+                        ToolApprovalResolution::Rejected
+                    },
+                    note: None,
+                    host_approval_receipt_id: None
+                }))?,
+                ServerFrame::CommandAck { .. }
+            ));
+            let (mut io, _) = accept_http_json(&listener)?;
+            send_sse_text(&mut io, "done", 32)?;
+        }
+        wait_idle(&mut c, &sid)?;
+        // Cancellation can release the session before the worker commits its checkpoint.
+        let db = rusqlite::Connection::open(home.join(".hexagon/v2/db/main.sqlite"))?;
+        let until = Instant::now() + Duration::from_secs(5);
+        while db
+            .prepare("SELECT 1 FROM wire_records WHERE kind='TurnShadowInterrupted' AND id=?")?
+            .exists([turn.as_str()])?
+        {
+            if Instant::now() > until {
+                return Err("pending shadow not finalized".into());
+            }
+            wait_ms(10);
+        }
+        let answer = c.ping(query_frame(Q::GetTurnDiff {
+            session_id: sid.clone(),
+            turn_id: Some(turn.clone()),
+        }))?;
+        let ServerFrame::QueryResult {
+            result: R::TurnDiff { diff },
+            ..
+        } = answer
+        else {
+            return Err(format!("no diff manual={manual} cancel={cancel} {answer:?}").into());
+        };
+        let ServerFrame::QueryResult {
+            result: R::SessionLoaded { snapshot },
+            ..
+        } = c.ping(query_frame(Q::LoadSession {
+            session_id: sid.clone(),
+            since_seq: None,
+            limit: None,
+        }))?
+        else {
+            return Err("load".into());
+        };
+        let starts = snapshot
+            .entries
+            .iter()
+            .filter_map(|entry| match &entry.kind {
+                hex_protocol::TimelineEntryKind::AssistantMessage { tool_receipts, .. } => {
+                    Some(tool_receipts)
+                }
+                _ => None,
+            })
+            .flatten()
+            .filter(|receipt| receipt.call_id == "pstart")
+            .collect::<Vec<_>>();
+        assert_eq!(starts.len(), 1);
+        assert_eq!(
+            starts[0].status,
+            hex_protocol::ToolExecutionStatus::Committed
+        );
+        assert!(diff.checkpoint_available);
+        assert!(
+            diff.files
+                .iter()
+                .any(|f| f.relative_path == "reports/artifact.log")
+        );
+        assert!(!diff.files.iter().any(|f| f.relative_path == "pause.txt"));
+        assert_eq!(
+            fs::read_to_string(ws.join("note.txt"))?,
+            if manual && !cancel {
+                "patched\n"
+            } else {
+                "original\n"
+            }
+        );
+        assert!(matches!(
+            c.ping(cmd_frame(C::RevertTurnCheckpoint {
+                session_id: sid,
+                turn_id: turn
+            }))?,
+            ServerFrame::CommandAck { .. }
+        ));
+        assert!(!ws.join("reports/artifact.log").exists());
+        assert_eq!(fs::read_to_string(ws.join("note.txt"))?, "original\n");
+        assert_eq!(fs::read(&human)?, preserved.as_bytes());
+        assert_eq!(human.metadata()?.ino(), inode);
+        daemon.shutdown()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn sec2_process_ticket_requires_all_arguments_and_its_own_operation() -> Test {
+    let tmp = TempDir::new()?;
+    let home = private_dir(tmp.path(), "home")?;
+    let ws = private_dir(tmp.path(), "ws")?;
+    fs::write(ws.join("Makefile"), "test:\n\t@touch ran\n")?;
+    let (daemon, mut c, listener, sid, _) = process_fixture(&home, &ws)?;
+
+    raise_autonomy_and_mode(
+        &mut c,
+        &sid,
+        AutonomyTier::L1,
+        SessionPermissionMode::ControlledApproval,
+    )?;
+    let db = rusqlite::Connection::open(home.join(".hexagon/v2/db/main.sqlite"))?;
+    let mut args =
+        json!({"command":"make test","cwd_rel":".","ready_pattern":"","port_hint":34567});
+    let spare = 512 - args.to_string().len();
+    // Escape expansion exercises the encoded byte cap within the 256-byte pattern limit.
+    let remaining = spare - "文".len();
+    args["ready_pattern"] = json!(format!(
+        "文{}{}",
+        "\"".repeat(remaining / 2),
+        "x".repeat(remaining % 2)
+    ));
+    assert_eq!(args.to_string().len(), 512);
+    let mut oversized = args.clone();
+    oversized["ready_pattern"] = json!(format!(
+        "{}z",
+        args["ready_pattern"].as_str().ok_or("pattern")?
+    ));
+    assert_eq!(oversized.to_string().len(), 513);
+    for (tool, input, expect_ticket) in [
+        ("proc_start", args.clone(), true),
+        ("run_shell", json!({"command":"make test"}), true),
+        ("proc_start", oversized, false),
+        (
+            "proc_start",
+            json!({"command":"make test","ready_pattern":"password=fixturecredential"}),
+            false,
+        ),
+    ] {
+        send_msg(&mut c, &sid, "check process approval")?;
+        let (mut io, _) = accept_http_json(&listener)?;
+        send_sse_tool_call(&mut io, "attempt", tool, &input, 20)?;
+        drop(io);
+        if expect_ticket {
+            let (id, entry) = wait_for_tool_approval_entry(&mut c, &sid)?;
+            let NeedsYouDetail::ToolApproval {
+                target, tool_name, ..
+            } = &entry.detail
+            else {
+                return Err("ticket".into());
+            };
+            assert_eq!(tool_name, tool);
+            let raw: String = db.query_row(
+                "SELECT body FROM tool_approvals WHERE id=?",
+                [id.as_str()],
+                |r| r.get(0),
+            )?;
+            let mut variants = vec![];
+            if tool == "proc_start" {
+                assert_eq!(target, &args.to_string());
+                variants.push(("run_shell", "make test".to_owned()));
+                variants.push(("proc_start", "make test".to_owned()));
+                for (field, new) in [
+                    ("command", json!("make tesx")),
+                    ("cwd_rel", json!("a")),
+                    ("ready_pattern", json!("changed")),
+                    ("port_hint", json!(34568)),
+                ] {
+                    let mut changed = args.clone();
+                    changed[field] = new;
+                    variants.push((tool, changed.to_string()));
+                }
+            } else {
+                variants.push(("proc_start", args.to_string()));
+            }
+            for (op, replacement) in variants {
+                let mut changed = entry.clone();
+                let NeedsYouDetail::ToolApproval {
+                    tool_name, target, ..
+                } = &mut changed.detail
+                else {
+                    return Err("entry".into());
+                };
+                *tool_name = op.into();
+                *target = replacement;
+                let mut tampered: Value = serde_json::from_str(&raw)?;
+                tampered["entry"] = serde_json::to_value(&changed)?;
+                let replace = |body: &str| {
+                    db.execute(
+                        "UPDATE tool_approvals SET body=? WHERE id=? AND resolution IS NULL",
+                        rusqlite::params![body, id.as_str()],
+                    )
+                };
+                assert_eq!(replace(&tampered.to_string())?, 1);
+                let label = "ResolveToolApproval";
+                let proof = attest(
+                    &mut c,
+                    label,
+                    id.as_str(),
+                    entry.rev.get().to_string(),
+                    digest(&changed)?,
+                    digest(&(
+                        label,
+                        &sid,
+                        &id,
+                        ToolApprovalResolution::ApprovedOnce,
+                        None::<&String>,
+                    ))?,
+                );
+                assert_eq!(replace(&raw)?, 1);
+                assert!(proof.is_err(), "changed {op} must not attest");
+            }
+            assert!(matches!(
+                c.ping(cmd_frame(C::ResolveToolApproval {
+                    session_id: sid.clone(),
+                    approval_id: id,
+                    resolution: ToolApprovalResolution::Rejected,
+                    note: None,
+                    host_approval_receipt_id: None
+                }))?,
+                ServerFrame::CommandAck { .. }
+            ));
+        }
+        if input["ready_pattern"] == "password=fixturecredential" {
+            // The upstream tool guard rejects this before dispatch or any model follow-up.
+            wait_idle(&mut c, &sid)?;
+            let last:String=db.query_row("SELECT json_extract(body,'$.delta.kind') FROM wire_log WHERE json_extract(body,'$.delta.kind') IS NOT NULL ORDER BY rowid DESC LIMIT 1",[],|r|r.get(0))?;
+            assert_eq!(last, "turn_failed");
+        } else {
+            let (mut io, reply) = accept_http_json(&listener)?;
+            assert!(!last_tool_result(&reply).contains("fixturecredential"));
+            send_sse_text(&mut io, "done", 30)?;
+            wait_idle(&mut c, &sid)?;
+        }
+        assert!(!ws.join("ran").exists());
+        assert!(
+            matches!(c.ping(query_frame(Q::ListManagedProcesses{session_id:sid.clone()}))?,
+            ServerFrame::QueryResult{result:R::ManagedProcessList{processes,..},..} if processes.is_empty())
+        );
+        for table in ["tool_approvals", "wire_log", "wire_timeline"] {
+            assert!(
+                !db.prepare(&format!(
+                    "SELECT 1 FROM {table} WHERE instr(body,'fixturecredential')>0"
+                ))?
+                .exists([])?
+            );
+        }
+    }
+    daemon.shutdown()
+}
+
+#[test]
+fn sec2_proc_start_receipt_survives_immediate_cancel_and_failure_once() -> Test {
+    for (started, cancel) in [(true, true), (true, false), (false, false)] {
+        let tmp = TempDir::new()?;
+        let home = private_dir(tmp.path(), "home")?;
+        let ws = private_dir(tmp.path(), "ws")?;
+        fs::write(ws.join("Makefile"), "test:\n\t@printf started >ran\n")?;
+        let (daemon, mut c, listener, sid, _) = process_fixture(&home, &ws)?;
+        raise_autonomy_and_mode(
+            &mut c,
+            &sid,
+            AutonomyTier::L3,
+            SessionPermissionMode::FullAutonomy,
+        )?;
+        let turn = send_msg(&mut c, &sid, "start a managed process")?;
+        let (mut io, _) = accept_http_json(&listener)?;
+        let port = listener.local_addr()?.port();
+        let mut input = json!({"command":"make test"});
+        if !started {
+            input["port_hint"] = json!(port);
+        }
+        send_sse_tool_call(&mut io, "proc", "proc_start", &input, 20)?;
+        drop(io);
+        let (io, req) = accept_http_json(&listener)?;
+        assert_eq!(last_tool_result(&req).contains("proc_id"), started);
+        if cancel {
+            assert!(matches!(
+                c.ping(cmd_frame(C::CancelTurn {
+                    session_id: sid.clone(),
+                    turn_id: turn
+                }))?,
+                ServerFrame::CommandAck { .. }
+            ));
+        }
+        // EOF after the tool result exercises failure recovery independently of cancellation.
+        drop(io);
+        wait_idle(&mut c, &sid)?;
+        for _ in 0..2 {
+            let ServerFrame::QueryResult {
+                result: R::SessionLoaded { snapshot },
+                ..
+            } = c.ping(query_frame(Q::LoadSession {
+                session_id: sid.clone(),
+                since_seq: None,
+                limit: None,
+            }))?
+            else {
+                return Err("load".into());
+            };
+            let results = snapshot
+                .entries
+                .iter()
+                .filter_map(|entry| match &entry.kind {
+                    hex_protocol::TimelineEntryKind::AssistantMessage { tool_receipts, .. } => {
+                        Some(tool_receipts)
+                    }
+                    _ => None,
+                })
+                .flatten()
+                .filter(|r| r.call_id == "proc")
+                .map(|r| r.status)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                results,
+                [if started {
+                    hex_protocol::ToolExecutionStatus::Committed
+                } else {
+                    hex_protocol::ToolExecutionStatus::Failed
+                }]
+            );
+        }
+        if started {
+            assert!(matches!(
+                c.ping(cmd_frame(C::RetryLastTurn {
+                    session_id: sid.clone(),
+                    command_id: fresh_id().into(),
+                }))?,
+                ServerFrame::Error { .. }
+            ));
+        } else {
+            assert!(!ws.join("ran").exists());
+        }
+        daemon.shutdown()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn sec2_written_before_ready_cancel_owns_one_reversible_launch() -> Test {
+    use std::os::unix::fs::MetadataExt;
+    let tmp = TempDir::new()?;
+    let home = private_dir(tmp.path(), "home")?;
+    let ws = private_dir(tmp.path(), "ws")?;
+    let human = ws.join("pause.txt");
+    fs::write(&human, b"human note\n")?;
+    let inode = human.metadata()?.ino();
+    fs::create_dir(ws.join("target"))?;
+    fs::write(
+        ws.join("Makefile"),
+        "test:\n\t@mkdir reports && mkfifo target/hold && printf started >reports/artifact.log && cat target/hold\n",
+    )?;
+    let (daemon, mut c, listener, sid, _) = process_fixture(&home, &ws)?;
+    raise_autonomy_and_mode(
+        &mut c,
+        &sid,
+        AutonomyTier::L3,
+        SessionPermissionMode::FullAutonomy,
+    )?;
+    let turn = send_msg(&mut c, &sid, "launch then interrupt")?;
+    let (mut io, _) = accept_http_json(&listener)?;
+    send_sse_tool_call(
+        &mut io,
+        "first",
+        "proc_start",
+        &json!({"command":"make test","ready_pattern":"never-ready"}),
+        20,
+    )?;
+    drop(io);
+    let artifact = ws.join("reports/artifact.log");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while fs::read(&artifact).as_deref().ok() != Some(b"started".as_slice()) {
+        if Instant::now() >= deadline {
+            return Err("missing pre-ready artifact".into());
+        }
+        std::thread::yield_now();
+    }
+    assert!(matches!(listener.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
+    assert!(matches!(
+        c.ping(cmd_frame(C::CancelTurn {
+            session_id: sid.clone(),
+            turn_id: turn.clone()
+        }))?,
+        ServerFrame::CommandAck {
+            result: A::TurnCancelAck { .. },
+            ..
+        }
+    ));
+    wait_idle(&mut c, &sid)?;
+    let db = rusqlite::Connection::open(home.join(".hexagon/v2/db/main.sqlite"))?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while db
+        .prepare("SELECT 1 FROM wire_records WHERE kind='TurnShadowInterrupted' AND id=?")?
+        .exists([turn.as_str()])?
+    {
+        if Instant::now() >= deadline {
+            return Err("shadow did not settle".into());
+        }
+        wait_ms(10);
+    }
+    assert!(db.prepare("SELECT 1 FROM wire_log WHERE json_extract(body,'$.delta.kind')='turn_cancelled' AND json_extract(body,'$.delta.turn_id')=?")?.exists([turn.as_str()])?);
+    let ServerFrame::QueryResult {
+        result: R::ManagedProcessList { processes, .. },
+        ..
+    } = c.ping(query_frame(Q::ListManagedProcesses {
+        session_id: sid.clone(),
+    }))?
+    else {
+        return Err("managed process list".into());
+    };
+    assert_eq!(processes.len(), 1);
+    assert_eq!(
+        processes[0].status,
+        hex_protocol::ManagedProcessStatus::Terminated
+    );
+    for _ in 0..2 {
+        let ServerFrame::QueryResult {
+            result: R::SessionLoaded { snapshot },
+            ..
+        } = c.ping(query_frame(Q::LoadSession {
+            session_id: sid.clone(),
+            since_seq: None,
+            limit: None,
+        }))?
+        else {
+            return Err("snapshot".into());
+        };
+        let receipts = snapshot
+            .entries
+            .iter()
+            .filter_map(|e| match &e.kind {
+                hex_protocol::TimelineEntryKind::AssistantMessage {
+                    turn_id,
+                    tool_receipts,
+                    ..
+                } if turn_id == &turn => Some(tool_receipts),
+                _ => None,
+            })
+            .flatten()
+            .filter(|r| r.call_id == "first")
+            .collect::<Vec<_>>();
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0].tool_name, "proc_start");
+        assert_eq!(
+            receipts[0].status,
+            hex_protocol::ToolExecutionStatus::Committed
+        );
+    }
+    assert!(matches!(
+        c.ping(cmd_frame(C::RetryLastTurn {
+            session_id: sid.clone(),
+            command_id: fresh_id().into()
+        }))?,
+        ServerFrame::Error { .. }
+    ));
+    let ServerFrame::QueryResult {
+        result: R::TurnDiff { diff },
+        ..
+    } = c.ping(query_frame(Q::GetTurnDiff {
+        session_id: sid.clone(),
+        turn_id: Some(turn.clone()),
+    }))?
+    else {
+        return Err("turn diff missing".into());
+    };
+    assert!(diff.checkpoint_available);
+    assert_eq!(
+        diff.files
+            .iter()
+            .map(|f| f.relative_path.as_str())
+            .collect::<Vec<_>>(),
+        ["reports/artifact.log"]
+    );
+    assert!(matches!(
+        c.ping(cmd_frame(C::RevertTurnCheckpoint {
+            session_id: sid,
+            turn_id: turn
+        }))?,
+        ServerFrame::CommandAck { .. }
+    ));
+    assert!(!artifact.exists());
+    assert_eq!(fs::read(&human)?, b"human note\n");
+    assert_eq!(human.metadata()?.ino(), inode);
+    daemon.shutdown()
+}
