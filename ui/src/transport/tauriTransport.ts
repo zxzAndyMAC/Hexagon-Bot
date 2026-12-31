@@ -805,6 +805,18 @@ export class TauriTransport implements HexClient {
       if (record.lastSeq !== null && seq <= record.lastSeq) return
       record.lastSeq = seq
       record.handlers.onEvent(frame.payload, seq)
+      if (frame.payload.channel === 'pty_output' && frame.payload.event.kind === 'exited') {
+        const subId = frame.subscription_id
+        if (this.subscriptions.get(subId) === record) {
+          this.subscriptions.delete(subId)
+        }
+        this.retiredSubscriptionIds.add(subId)
+        record.handleState.disposed = true
+        record.handleState.record = null
+        void this.getBridge()
+          .then((bridge) => bridge.invoke<void>('hex_stream_unsubscribe', { subscriptionId: subId }))
+          .catch(() => {})
+      }
       return
     }
 

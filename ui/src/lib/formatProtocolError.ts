@@ -599,6 +599,82 @@ export function isBareProtocolEnumMessage(raw: string): boolean {
   return BARE_ENUM_RE.test(raw.trim())
 }
 
+const BARE_ENUM_TO_CODE: Readonly<Record<string, ProtocolError['code']>> = {
+  backendunavailable: 'backend_unavailable',
+  backend_unavailable: 'backend_unavailable',
+  policyhardrefusal: 'policy_hard_refusal',
+  policy_hard_refusal: 'policy_hard_refusal',
+  authexpired: 'auth_expired',
+  auth_expired: 'auth_expired',
+  quotaexhausted: 'quota_exhausted',
+  quota_exhausted: 'quota_exhausted',
+  ratelimited: 'rate_limited',
+  rate_limited: 'rate_limited',
+  validationfailed: 'validation_failed',
+  validation_failed: 'validation_failed',
+  unauthorized: 'unauthorized',
+  notfound: 'not_found',
+  conflict: 'conflict',
+  backendblocked: 'backend_blocked',
+  backendambiguous: 'backend_ambiguous',
+  contextoverflow: 'context_overflow',
+  unknownsideeffectinflight: 'unknown_side_effect_in_flight',
+  unboundworkspacememorydenied: 'unbound_workspace_memory_denied',
+  secretredactionblocked: 'secret_redaction_blocked',
+  secret_redaction_blocked: 'secret_redaction_blocked',
+  usercancelled: 'user_cancelled',
+  user_cancelled: 'user_cancelled',
+  unsupported: 'unsupported',
+  invalidframe: 'invalid_frame',
+  invalid_frame: 'invalid_frame',
+  maxbothopsreached: 'max_bot_hops_reached',
+  max_bot_hops_reached: 'max_bot_hops_reached',
+  internal: 'internal',
+}
+
+/**
+ * Formats a bare protocol enum string (e.g. `"ValidationFailed"`, `"validation_failed"`,
+ * `"CommandPolicyDenied"`) using `formatProtocolErrorMessage`, inferring the matching
+ * `ProtocolErrorCode` when `codeHint` is absent.
+ */
+export function formatBareProtocolEnumMessage(raw: string, codeHint?: string): string {
+  const trimmed = raw.trim()
+  const inferredCode =
+    (codeHint as ProtocolError['code'] | undefined) ??
+    BARE_ENUM_TO_CODE[trimmed.toLowerCase()] ??
+    'internal'
+  return formatProtocolErrorMessage({
+    code: inferredCode,
+    message: trimmed,
+    retryable: false,
+    recovery_action: { kind: 'none' },
+  })
+}
+
+const SKILL_NAME_VALIDATION_RE =
+  /(?:skill\s+name|name\s+must\s+match|\^\[a-z0-9_-\]\{1,128\}\$|\[a-z0-9_-\]|invalid\s+skill\s+name|skill\s+identifier|name.*(?:128|lowercase|alphanumeric|colon|':'|cannot\s+contain))/i
+const SKILL_TRIGGER_VALIDATION_RE =
+  /(?:trigger[_\s-]?description.*(?:512|byte|bytes|length|long|control|invalid|empty)|skill\s+trigger.*(?:512|byte|control|invalid))/i
+const SKILL_BODY_VALIDATION_RE =
+  /(?:body[_\s-]?markdown.*(?:empty|blank|nul|\\0|null\s+byte|invalid)|skill\s+body.*(?:empty|blank|nul|\\0|null\s+byte|invalid))/i
+
+/** Maps structured backend `CreateSkill` validation field hints into localized messages across all 7 locales. */
+export function matchSkillValidationMessage(error: ProtocolError): string | null {
+  if (error.code !== 'validation_failed') return null
+  const combined = `${stripJsonRpcErrorCode(error.message ?? '')} ${error.details ?? ''}`.trim()
+  if (!combined) return null
+  if (SKILL_NAME_VALIDATION_RE.test(combined)) {
+    return i18n.t('skills.validationNameInvalid')
+  }
+  if (SKILL_TRIGGER_VALIDATION_RE.test(combined)) {
+    return i18n.t('skills.validationTriggerInvalid')
+  }
+  if (SKILL_BODY_VALIDATION_RE.test(combined)) {
+    return i18n.t('skills.validationBodyInvalid')
+  }
+  return null
+}
+
 function matchComposeValidationMessage(error: ProtocolError): string | null {
   if (error.code !== 'validation_failed') return null
   const normalized = stripJsonRpcErrorCode(error.message ?? '')
@@ -2004,6 +2080,11 @@ export function formatProtocolErrorMessage(error: ProtocolError): string {
   const composeValidationMsg = matchComposeValidationMessage(error)
   if (composeValidationMsg) {
     return composeValidationMsg
+  }
+
+  const skillValidationMsg = matchSkillValidationMessage(error)
+  if (skillValidationMsg) {
+    return skillValidationMsg
   }
 
   switch (error.code) {

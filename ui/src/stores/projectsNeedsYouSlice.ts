@@ -396,7 +396,7 @@ export function createProjectsNeedsYouSlice<T extends W3Slice & W3SliceHost>(
         const pe = notifyErr(err)
         if (pe.code !== 'user_cancelled') {
           set((s) => ({
-            lookAroundErrorByBot: { ...s.lookAroundErrorByBot, [botId]: pe.message },
+            lookAroundErrorByBot: { ...s.lookAroundErrorByBot, [botId]: formatProtocolErrorMessage(pe) },
           }) as Partial<T>)
         }
         return false
@@ -426,7 +426,7 @@ export function createProjectsNeedsYouSlice<T extends W3Slice & W3SliceHost>(
         const pe = notifyErr(err)
         if (pe.code !== 'user_cancelled') {
           set((s) => ({
-            lookAroundErrorByBot: { ...s.lookAroundErrorByBot, [botId]: pe.message },
+            lookAroundErrorByBot: { ...s.lookAroundErrorByBot, [botId]: formatProtocolErrorMessage(pe) },
           }) as Partial<T>)
         }
         return false

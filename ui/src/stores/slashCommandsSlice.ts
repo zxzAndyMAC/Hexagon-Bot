@@ -1,5 +1,6 @@
 // Wave 3.4A Custom Slash Commands & Deterministic Prompt Template Expansion Slice.
 import type { BotId, SlashCommandEntry, WorkspaceScopeId } from '@hexagon/protocol-ts'
+import { formatProtocolErrorMessage } from '@/lib/formatProtocolError'
 import { normalizeProtocolError } from '@/transport'
 import type { W3Slice, W3SliceHost } from './w3Types'
 
@@ -86,7 +87,7 @@ export function createSlashCommandsSlice<T extends W3Slice & W3SliceHost>(
         if (get().client !== client || seq !== expandSeq) return null
         set({ slashCommandExpanding: false } as Partial<T>)
         const pe = normalizeProtocolError(err)
-        get().pushToast({ tone: 'err', text: pe.message, code: pe.code })
+        get().pushToast({ tone: 'err', text: formatProtocolErrorMessage(pe), code: pe.code })
         return null
       }
     },

@@ -16,6 +16,7 @@ import type {
 } from '@hexagon/protocol-ts'
 import i18n from '@/i18n'
 import { formatBytes } from '@/lib/formatBytes'
+import { formatProtocolErrorMessage } from '@/lib/formatProtocolError'
 import { createProjectIdeActionController } from '@/lib/projectIdeActions'
 import {
   normalizeProtocolError,
@@ -109,7 +110,7 @@ export function createSettingsOpsSlice<T extends W3Slice & W3SliceHost>(
   const notifyErr = (err: unknown) => {
     const pe = normalizeProtocolError(err)
     if (pe.code === 'user_cancelled') return pe
-    get().pushToast({ tone: 'err', text: pe.message, code: pe.code })
+    get().pushToast({ tone: 'err', text: formatProtocolErrorMessage(pe), code: pe.code })
     return pe
   }
 
@@ -437,7 +438,7 @@ export function createSettingsOpsSlice<T extends W3Slice & W3SliceHost>(
       } catch (err) {
         if (get().client !== client || seq !== noticesSeq) return null
         const pe = normalizeProtocolError(err)
-        set({ thirdPartyNoticesLoading: false, thirdPartyNoticesError: pe.message } as Partial<T>)
+        set({ thirdPartyNoticesLoading: false, thirdPartyNoticesError: formatProtocolErrorMessage(pe) } as Partial<T>)
         return null
       }
     },

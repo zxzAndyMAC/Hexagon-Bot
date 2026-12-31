@@ -10,6 +10,7 @@ import type {
 } from '@hexagon/protocol-ts'
 import i18n from '@/i18n'
 import { resolveEffectiveBotRoute } from '@/lib/botReasoningPrefs'
+import { formatProtocolErrorMessage } from '@/lib/formatProtocolError'
 import { toDaemonWireEffort } from '@/lib/vendorReasoning'
 import { dedupeBoundWorkspaces, isTrustedDaemonWorkspace } from '@/lib/workspaceScope'
 import {
@@ -94,7 +95,7 @@ export function createSessionControlSlice<T extends W3Slice & W3SliceHost>(
   const pushErr = (err: unknown) => {
     const pe = normalizeProtocolError(err)
     if (pe.code !== 'user_cancelled') {
-      get().pushToast({ tone: 'err', text: pe.message, code: pe.code })
+      get().pushToast({ tone: 'err', text: formatProtocolErrorMessage(pe), code: pe.code })
     }
     return pe
   }

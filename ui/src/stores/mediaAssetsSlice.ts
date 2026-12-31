@@ -11,6 +11,7 @@ import {
 } from '@hexagon/protocol-ts'
 import i18n from '@/i18n'
 import { formatBytes } from '@/lib/formatBytes'
+import { formatProtocolErrorMessage } from '@/lib/formatProtocolError'
 import { createTrackedObjectUrl, revokeTrackedObjectUrl } from '@/lib/objectUrlRegistry'
 import type { RichComposerAttachment } from '@/lib/attachments'
 import {
@@ -95,7 +96,7 @@ export function createMediaAssetsSlice<T extends W3Slice & W3SliceHost>(
   const notifyErr = (err: unknown) => {
     const pe = normalizeProtocolError(err)
     if (pe.code === 'user_cancelled') return pe
-    get().pushToast({ tone: 'err', text: pe.message, code: pe.code })
+    get().pushToast({ tone: 'err', text: formatProtocolErrorMessage(pe), code: pe.code })
     return pe
   }
 

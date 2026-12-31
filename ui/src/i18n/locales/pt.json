@@ -987,7 +987,10 @@
     "branchSwitchNotFound": "O branch de destino não existe. Verifique o nome e tente novamente.",
     "branchSwitchNotFoundNamed": "O branch \"{{branch}}\" não existe. Verifique o nome e tente novamente.",
     "branchSwitchAlreadyInWorktree": "Este branch já está em uso em outra árvore de trabalho. Escolha outro branch ou troque essa árvore primeiro.",
-    "branchSwitchAlreadyInWorktreeNamed": "O branch \"{{branch}}\" já está em uso em outra árvore de trabalho. Escolha outro branch ou troque essa árvore primeiro."
+    "branchSwitchAlreadyInWorktreeNamed": "O branch \"{{branch}}\" já está em uso em outra árvore de trabalho. Escolha outro branch ou troque essa árvore primeiro.",
+    "switchWorktree": "Trocar",
+    "worktreeActiveSwitchedToast": "Worktree ativo alterado para {{branch}}",
+    "worktreeSwitchDisabledActiveTurn": "Aguarde a conclusão da tarefa ativa antes de trocar de worktree."
   },
   "mcp": {
     "sectionTitle": "Multiplexador MCP centralizado",
@@ -1040,7 +1043,11 @@
     "deletedToast": "Habilidade \"{{name}}\" excluída.",
     "deleteConflictBound": "Não é possível excluir \"{{name}}\" enquanto estiver vinculada a um bot. Desvincule primeiro.",
     "deleteNotFound": "Não é possível excluir \"{{name}}\" aqui (não encontrada ou descoberta em disco).",
-    "confirmDeleteBtn": "Confirmar exclusão"
+    "confirmDeleteBtn": "Confirmar exclusão",
+    "createFormatHint": "Use letras minúsculas, dígitos, '_' ou '-' (1–128 caracteres). Descrição máx. 512 bytes; as instruções não podem ficar vazias.",
+    "validationNameInvalid": "O nome da habilidade deve ter de 1 a 128 caracteres usando apenas minúsculas, dígitos, '_' ou '-'.",
+    "validationTriggerInvalid": "A descrição do gatilho deve ter no máximo 512 bytes e não conter caracteres de controle.",
+    "validationBodyInvalid": "As instruções da habilidade não podem ficar vazias nem conter caracteres NUL."
   },
   "pty": {
     "title": "Terminal gerenciado",

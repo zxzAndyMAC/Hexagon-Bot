@@ -45,7 +45,7 @@ function SegmentedItem({
       aria-disabled={disabled || undefined}
       onClick={guardInert(disabled, onClick)}
       className={cn(
-        "hx-press hx-focus inline-flex h-6 cursor-pointer items-center gap-[5px] rounded-full px-2.5 text-[12px] whitespace-nowrap text-ink-2 [&_svg]:size-3.5",
+        "hx-press hx-focus appearance-none inline-flex h-6 cursor-pointer items-center gap-[5px] rounded-full px-2.5 text-[12px] whitespace-nowrap text-ink-2 [&_svg]:size-3.5",
         "live:hover:text-ink data-[state=on]:bg-surface data-[state=on]:font-medium data-[state=on]:text-ink data-[state=on]:[--hx-shadow:var(--shadow-btn)]",
         "aria-disabled:cursor-default aria-disabled:opacity-45",
         className

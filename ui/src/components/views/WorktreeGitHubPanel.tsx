@@ -154,6 +154,7 @@ export function WorktreeGitHubPanel({
 }) {
   const { t } = useTranslation()
   const worktreesByScope = useAppStore((s) => s.worktreesByScope)
+  const selectingWorktreeId = useAppStore((s) => s.selectingWorktreeId)
   const reclaimingWorktreeIds = useAppStore((s) => s.reclaimingWorktreeIds)
   const worktreeReclaimNotice = useAppStore((s) => s.worktreeReclaimNotice)
   const gitRemoteByScope = useAppStore((s) => s.gitRemoteByScope)
@@ -163,6 +164,7 @@ export function WorktreeGitHubPanel({
   const refreshWorktrees = useAppStore((s) => s.refreshWorktrees)
   const createManagedWorktree = useAppStore((s) => s.createManagedWorktree)
   const switchWorktreeBranch = useAppStore((s) => s.switchWorktreeBranch)
+  const selectActiveWorktree = useAppStore((s) => s.selectActiveWorktree)
   const reclaimManagedWorktree = useAppStore((s) => s.reclaimManagedWorktree)
   const clearWorktreeReclaimNotice = useAppStore((s) => s.clearWorktreeReclaimNotice)
   const resolveWorkspaceGitRemote = useAppStore((s) => s.resolveWorkspaceGitRemote)
@@ -360,6 +362,10 @@ export function WorktreeGitHubPanel({
               const isManaged = wt.kind === 'managed_worktree'
               const isPrimary = wt.kind === 'shared_checkout' && wt.is_main !== false
               const isCurrent = wt.is_current ?? (index === 0)
+              const isBoundWt = isCurrent || (wt.is_bound != null ? Boolean(wt.is_bound) : wt.kind === 'shared_checkout')
+              const canSwitchActive = isBoundWt && !isCurrent
+              const switchActiveBlocked =
+                Boolean(selectingWorktreeId) || wt.destructive_git_blocked || (wt.active_turn_count ?? 0) > 0
               const canReclaim = isManaged && !isCurrent && !wt.destructive_git_blocked
               const roleLabel = isManaged
                 ? t('git.worktreeManaged')
@@ -392,6 +398,23 @@ export function WorktreeGitHubPanel({
                       )}
                     </div>
                     <div className="flex shrink-0 items-center gap-1">
+                      {canSwitchActive && (
+                        <Button
+                          size="xs"
+                          variant="default"
+                          data-worktree-select-active-btn={wt.worktree_id}
+                          loading={selectingWorktreeId === wt.worktree_id}
+                          disabled={switchActiveBlocked}
+                          title={
+                            wt.destructive_git_blocked || (wt.active_turn_count ?? 0) > 0
+                              ? t('git.worktreeSwitchDisabledActiveTurn')
+                              : undefined
+                          }
+                          onClick={() => void selectActiveWorktree(scopeId, wt.worktree_id)}
+                        >
+                          {t('git.switchWorktree')}
+                        </Button>
+                      )}
                       <Button
                         size="xs"
                         variant="ghost"

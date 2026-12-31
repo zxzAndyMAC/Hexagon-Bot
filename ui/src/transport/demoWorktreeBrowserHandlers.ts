@@ -232,6 +232,9 @@ export function handleDemoWorktreeBrowserQuery(
         const ws = ctx.boundWorkspaces.find((b) => b.scope_id === req.workspace_scope_id)
         if (ws && ws.kind === 'git_repo') {
           const seeded: WorktreeSummary = {
+            is_main: true,
+            is_current: true,
+            is_bound: true,
             worktree_id: `wt-shared-${req.workspace_scope_id.slice(0, 12)}`,
             workspace_scope_id: req.workspace_scope_id,
             kind: 'shared_checkout',
@@ -477,6 +480,9 @@ export function handleDemoWorktreeBrowserCommand(
       const branch = req.branch_name.trim()
       if (!branch) throw new ProtocolErrorException({ code: 'validation_failed', message: 'Branch name cannot be empty', retryable: false, recovery_action: { kind: 'none' } })
       const wt: WorktreeSummary = {
+        is_main: false,
+        is_current: false,
+        is_bound: false,
         worktree_id: ctx.nextId('wt'), workspace_scope_id: req.workspace_scope_id, kind: 'managed_worktree',
         branch_name: branch, head_oid: '0ff1b21', display_label: `worktree · ${branch}`,
         lifecycle: { kind: 'active' }, active_turn_count: 0, destructive_git_blocked: false, active_leases: [],
@@ -495,6 +501,56 @@ export function handleDemoWorktreeBrowserCommand(
       wt.branch_name = req.branch_name.trim() || wt.branch_name
       wt.display_label = wt.kind === 'shared_checkout' ? `hexagon-app (${wt.branch_name})` : `worktree · ${wt.branch_name}`
       return { op: 'worktree_switched', worktree: { ...wt } }
+    }
+
+    case 'select_active_worktree': {
+      const wt = ctx.worktrees.find(
+        (w) => w.workspace_scope_id === req.workspace_scope_id && w.worktree_id === req.worktree_id,
+      )
+      if (!wt) {
+        throw new ProtocolErrorException({
+          code: 'not_found',
+          message: `Worktree ${req.worktree_id} not found`,
+          retryable: false,
+          recovery_action: { kind: 'none' },
+        })
+      }
+      const isBound = wt.is_bound != null ? Boolean(wt.is_bound) : wt.kind === 'shared_checkout'
+      if (!isBound) {
+        throw new ProtocolErrorException({
+          code: 'unauthorized',
+          message: 'Worktree folder must be bound before switching',
+          retryable: false,
+          recovery_action: { kind: 'none' },
+        })
+      }
+      const scopeBusy =
+        wt.destructive_git_blocked ||
+        wt.active_turn_count > 0 ||
+        ctx.worktrees.some(
+          (w) =>
+            w.workspace_scope_id === req.workspace_scope_id &&
+            Boolean(w.is_current) &&
+            (w.destructive_git_blocked || w.active_turn_count > 0),
+        )
+      if (scopeBusy) {
+        throw new ProtocolErrorException({
+          code: 'conflict',
+          message: 'Cannot switch active worktree while an active turn is running',
+          retryable: true,
+          recovery_action: { kind: 'retry' },
+        })
+      }
+      for (const candidate of ctx.worktrees) {
+        if (candidate.workspace_scope_id === req.workspace_scope_id) {
+          candidate.is_current = candidate.worktree_id === wt.worktree_id
+        }
+      }
+      return {
+        op: 'active_worktree_selected',
+        workspace_scope_id: req.workspace_scope_id,
+        worktree: { ...wt, is_current: true, is_bound: true },
+      }
     }
 
     case 'reclaim_managed_worktree': {

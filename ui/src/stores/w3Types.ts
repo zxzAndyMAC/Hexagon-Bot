@@ -439,7 +439,9 @@ export interface AppSettingsSlice {
   systemPermissionsLoading: boolean
   shellPathStatus: ShellPathStatus | null
   notificationPrefs: NotificationPrefs
+  skillCreateError: string | null
 
+  clearSkillCreateError: () => void
   refreshAppSettings: () => Promise<void>
   updateAppSettings: (patch: AppSettingsPatch) => Promise<AppSettings | null>
   setImageGenerationRoute: (route: ModelRoute | null) => Promise<boolean>

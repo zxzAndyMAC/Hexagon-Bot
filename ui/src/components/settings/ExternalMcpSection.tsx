@@ -34,6 +34,7 @@ import {
   type WorkspaceConfigApprovalStatus,
 } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
+import { formatProtocolErrorMessage } from '@/lib/formatProtocolError'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {
@@ -323,7 +324,7 @@ export function ExternalMcpSection() {
           data-ext-mcp-error
           className="rounded-[var(--r-sm)] bg-inset px-3 py-2 text-[12px] text-red-ink ring-1 ring-line"
         >
-          {error.message}
+          {formatProtocolErrorMessage(error)}
         </div>
       )}
 

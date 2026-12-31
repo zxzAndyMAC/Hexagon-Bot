@@ -987,7 +987,10 @@
     "branchSwitchNotFound": "対象のブランチが存在しません。ブランチ名を確認して再試行してください。",
     "branchSwitchNotFoundNamed": "ブランチ「{{branch}}」は存在しません。ブランチ名を確認して再試行してください。",
     "branchSwitchAlreadyInWorktree": "このブランチは別のワークツリーで既にチェックアウトされています。別のブランチを選ぶか、対象ワークツリーを切り替えてください。",
-    "branchSwitchAlreadyInWorktreeNamed": "ブランチ「{{branch}}」は別のワークツリーで既にチェックアウトされています。別のブランチを選ぶか、対象ワークツリーを切り替えてください。"
+    "branchSwitchAlreadyInWorktreeNamed": "ブランチ「{{branch}}」は別のワークツリーで既にチェックアウトされています。別のブランチを選ぶか、対象ワークツリーを切り替えてください。",
+    "switchWorktree": "切替",
+    "worktreeActiveSwitchedToast": "アクティブなワークツリーを {{branch}} に切り替えました",
+    "worktreeSwitchDisabledActiveTurn": "ワークツリーを切り替える前に、実行中のタスクが完了するまでお待ちください。"
   },
   "mcp": {
     "sectionTitle": "集中型 MCP マルチプレクサ",
@@ -1040,7 +1043,11 @@
     "deletedToast": "スキル「{{name}}」を削除しました。",
     "deleteConflictBound": "「{{name}}」はボットで有効なため削除できません。先にバインドを解除してください。",
     "deleteNotFound": "スキル「{{name}}」はここでは削除できません（未登録またはディスク検出）。",
-    "confirmDeleteBtn": "削除を確定"
+    "confirmDeleteBtn": "削除を確定",
+    "createFormatHint": "スキル名は小文字英数字・'_'・'-'（1〜128文字）。トリガー説明は512バイト以内、本文は必須です。",
+    "validationNameInvalid": "スキル名は1〜128文字の小文字英数字・'_'・'-'のみで指定してください。",
+    "validationTriggerInvalid": "トリガー説明は512バイト以内で、制御文字を含めないでください。",
+    "validationBodyInvalid": "スキル本文は空にできず、NUL文字を含めることもできません。"
   },
   "pty": {
     "title": "管理ターミナル",

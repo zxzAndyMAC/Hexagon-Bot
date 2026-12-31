@@ -7,6 +7,7 @@ import { useTranslation } from 'react-i18next'
 import { Download, Link2, Plug, Plus, RefreshCw, Sparkles, Terminal, Trash2, Unlink } from 'lucide-react'
 import type { ConnectorKind, ConnectorStatus, McpServerState, SkillScope } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
+import { validateSkillDraftInput } from '@/stores/appSettingsSlice'
 import { formatBytes } from '@/lib/formatBytes'
 import { readableWorkspaceName } from '@/lib/workspaceScope'
 import { ProviderIcon } from '@/components/ProviderIcon'
@@ -82,6 +83,8 @@ export function ConnectorsMcpSkillsTab({ mode }: { mode: 'connectors' | 'mcp' | 
   const skillManifests = useAppStore((s) => s.skillManifests)
   const boundWorkspaces = useAppStore((s) => s.boundWorkspaces)
   const createSkill = useAppStore((s) => s.createSkill)
+  const skillCreateError = useAppStore((s) => s.skillCreateError)
+  const clearSkillCreateError = useAppStore((s) => s.clearSkillCreateError)
   const deleteSkill = useAppStore((s) => s.deleteSkill)
   const refreshMcpServers = useAppStore((s) => s.refreshMcpServers)
   const refreshSkills = useAppStore((s) => s.refreshSkills)
@@ -99,13 +102,14 @@ export function ConnectorsMcpSkillsTab({ mode }: { mode: 'connectors' | 'mcp' | 
   const [mcpEndpoint, setMcpEndpoint] = useState('')
   const [mcpAdding, setMcpAdding] = useState(false)
 
-  // Create Skill form state (forbids ':' in name & blank body)
+  // Create Skill form state (enforces ^[a-z0-9_-]{1,128}$, trigger <= 512 B, non-empty body)
   const [showCreateSkill, setShowCreateSkill] = useState(false)
   const [skillName, setSkillName] = useState('')
   const [skillTrigger, setSkillTrigger] = useState('')
   const [skillScopeValue, setSkillScopeValue] = useState('global')
   const [skillBody, setSkillBody] = useState('')
   const [skillCreating, setSkillCreating] = useState(false)
+  const [localCreateSkillError, setLocalCreateSkillError] = useState<string | null>(null)
   const [confirmDeleteSkillKey, setConfirmDeleteSkillKey] = useState<string | null>(null)
   const [deletingSkillKey, setDeletingSkillKey] = useState<string | null>(null)
   const [skillDeleteErrorByKey, setSkillDeleteErrorByKey] = useState<Record<string, string | null>>({})
@@ -154,6 +158,17 @@ export function ConnectorsMcpSkillsTab({ mode }: { mode: 'connectors' | 'mcp' | 
   }
 
   const handleCreateSkill = async () => {
+    setLocalCreateSkillError(null)
+    clearSkillCreateError()
+    const validationErrKey = validateSkillDraftInput({
+      name: skillName,
+      trigger_description: skillTrigger,
+      body_markdown: skillBody,
+    })
+    if (validationErrKey) {
+      setLocalCreateSkillError(t(validationErrKey))
+      return
+    }
     setSkillCreating(true)
     const scope: SkillScope = skillScopeValue.startsWith('ws:')
       ? { kind: 'workspace', workspace_scope_id: skillScopeValue.slice(3) }
@@ -171,6 +186,7 @@ export function ConnectorsMcpSkillsTab({ mode }: { mode: 'connectors' | 'mcp' | 
         setSkillTrigger('')
         setSkillScopeValue('global')
         setSkillBody('')
+        setLocalCreateSkillError(null)
       }
     } finally {
       setSkillCreating(false)
@@ -429,7 +445,11 @@ export function ConnectorsMcpSkillsTab({ mode }: { mode: 'connectors' | 'mcp' | 
               size="xs"
               variant="default"
               data-skills-open-create-btn
-              onClick={() => setShowCreateSkill((v) => !v)}
+              onClick={() => {
+                setLocalCreateSkillError(null)
+                clearSkillCreateError()
+                setShowCreateSkill((v) => !v)
+              }}
             >
               <Plus className="size-3" />
               {t('skills.createBtn')}
@@ -449,7 +469,11 @@ export function ConnectorsMcpSkillsTab({ mode }: { mode: 'connectors' | 'mcp' | 
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
               <Input
                 value={skillName}
-                onChange={(e) => setSkillName(e.target.value)}
+                onChange={(e) => {
+                  setSkillName(e.target.value)
+                  if (localCreateSkillError) setLocalCreateSkillError(null)
+                  if (skillCreateError) clearSkillCreateError()
+                }}
                 placeholder={t('skills.namePlaceholder')}
                 aria-label={t('skills.namePlaceholder')}
                 data-skill-name-input
@@ -457,7 +481,11 @@ export function ConnectorsMcpSkillsTab({ mode }: { mode: 'connectors' | 'mcp' | 
               />
               <Input
                 value={skillTrigger}
-                onChange={(e) => setSkillTrigger(e.target.value)}
+                onChange={(e) => {
+                  setSkillTrigger(e.target.value)
+                  if (localCreateSkillError) setLocalCreateSkillError(null)
+                  if (skillCreateError) clearSkillCreateError()
+                }}
                 placeholder={t('skills.triggerPlaceholder')}
                 aria-label={t('skills.triggerPlaceholder')}
                 data-skill-trigger-input
@@ -478,12 +506,19 @@ export function ConnectorsMcpSkillsTab({ mode }: { mode: 'connectors' | 'mcp' | 
                 ]}
               />
             </div>
+            <p data-create-skill-hint className="text-[11px] text-ink-3">
+              {t('skills.createFormatHint')}
+            </p>
             <div className="relative">
               <Textarea
                 ref={skillBodyRef}
                 rows={3}
                 value={skillBody}
-                onChange={(e) => setSkillBody(e.target.value)}
+                onChange={(e) => {
+                  setSkillBody(e.target.value)
+                  if (localCreateSkillError) setLocalCreateSkillError(null)
+                  if (skillCreateError) clearSkillCreateError()
+                }}
                 placeholder={t('skills.bodyPlaceholder')}
                 aria-label={t('skills.bodyPlaceholder')}
                 data-skill-body-input
@@ -493,19 +528,40 @@ export function ConnectorsMcpSkillsTab({ mode }: { mode: 'connectors' | 'mcp' | 
                 id="custom-slash-skill-body"
                 variant="compact-inline"
                 value={skillBody}
-                onChange={setSkillBody}
+                onChange={(next) => {
+                  setSkillBody(next)
+                  if (localCreateSkillError) setLocalCreateSkillError(null)
+                  if (skillCreateError) clearSkillCreateError()
+                }}
                 inputRef={skillBodyRef}
               />
             </div>
+            {(localCreateSkillError ?? skillCreateError) && (
+              <p
+                role="alert"
+                data-create-skill-error
+                className="rounded-[var(--r-sm)] bg-surface px-2.5 py-1.5 text-[11.5px] text-red-ink ring-1 ring-line"
+              >
+                {localCreateSkillError ?? skillCreateError}
+              </p>
+            )}
             <div className="flex justify-end gap-1.5">
-              <Button size="xs" variant="ghost" onClick={() => setShowCreateSkill(false)}>
+              <Button
+                size="xs"
+                variant="ghost"
+                onClick={() => {
+                  setLocalCreateSkillError(null)
+                  clearSkillCreateError()
+                  setShowCreateSkill(false)
+                }}
+              >
                 {t('common.cancel')}
               </Button>
               <Button
                 size="xs"
                 variant="primary"
                 loading={skillCreating}
-                disabled={!skillName.trim() || skillName.includes(':') || !skillBody.trim()}
+                disabled={!skillName.trim() || !skillBody.trim()}
                 data-skill-submit-create-btn
                 onClick={() => void handleCreateSkill()}
               >

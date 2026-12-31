@@ -8,6 +8,7 @@ import type {
   UpgradeStatusSnapshot,
 } from '@hexagon/protocol-ts'
 import i18n from '@/i18n'
+import { formatProtocolErrorMessage } from '@/lib/formatProtocolError'
 import { normalizeProtocolError, requireNativeCommand } from '@/transport'
 import {
   classifyUpgradeError,
@@ -557,7 +558,7 @@ export function createUpgradeOpsSlice<T extends W3Slice & W3SliceHost>(
         if (get().client !== client) return false
         set({ daemonRestartStage: 'idle' } as Partial<T>)
         const pe = normalizeProtocolError(err)
-        if (pe.code !== 'user_cancelled') get().pushToast({ tone: 'err', text: pe.message, code: pe.code })
+        if (pe.code !== 'user_cancelled') get().pushToast({ tone: 'err', text: formatProtocolErrorMessage(pe), code: pe.code })
         return false
       } finally {
         get().endNativePrompt()

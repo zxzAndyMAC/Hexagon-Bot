@@ -487,6 +487,10 @@ export function PtyDrawer() {
   const isTerminated = ptySession?.state === 'terminated'
   const hasAuthoritativeExitCode = !isTerminated && ptyExited != null && ptyExited.exit_code != null
   const latestOsc = !isTerminated && !hasAuthoritativeExitCode ? (ptyOscEvents[ptyOscEvents.length - 1] ?? null) : null
+  const leasePtyExitCode =
+    activeCliLease?.pty_session_id
+      ? (ptyTabs.find((tab) => tab.id === activeCliLease.pty_session_id)?.exited?.exit_code ?? null)
+      : null
   const hasActiveCliLease = Boolean(
     activeSessionId &&
       activeCliLease &&
@@ -758,13 +762,17 @@ export function PtyDrawer() {
               size="xs"
               variant="primary"
               loading={activeCliLeaseBusy || activeCliLeasePhase === 'reconciling_on_exit'}
-              disabled={activeCliLeaseBusy || activeCliLeasePhase === 'quiescing_for_cli'}
+              disabled={
+                activeCliLeaseBusy ||
+                activeCliLeasePhase === 'quiescing_for_cli' ||
+                activeCliLeasePhase === 'reconciling_on_exit'
+              }
               data-pty-return-to-chat-btn
               onClick={() =>
                 void reconcileSessionCliPtyExit(
                   activeSessionId,
                   activeCliLease.lease_id,
-                  ptyExited?.exit_code ?? null,
+                  leasePtyExitCode,
                 )
               }
             >

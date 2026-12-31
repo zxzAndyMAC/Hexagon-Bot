@@ -987,7 +987,10 @@
     "branchSwitchNotFound": "目標分支不存在，請檢查分支名稱後重試。",
     "branchSwitchNotFoundNamed": "分支「{{branch}}」不存在，請檢查分支名稱後重試。",
     "branchSwitchAlreadyInWorktree": "此分支已在其他工作樹中檢出，請改選其他分支或先切換對應工作樹。",
-    "branchSwitchAlreadyInWorktreeNamed": "分支「{{branch}}」已在其他工作樹中檢出，請改選其他分支或先切換對應工作樹。"
+    "branchSwitchAlreadyInWorktreeNamed": "分支「{{branch}}」已在其他工作樹中檢出，請改選其他分支或先切換對應工作樹。",
+    "switchWorktree": "切換",
+    "worktreeActiveSwitchedToast": "已切換使用中的工作樹至 {{branch}}",
+    "worktreeSwitchDisabledActiveTurn": "等待目前任務結束後再切換工作樹。"
   },
   "mcp": {
     "sectionTitle": "集中式 MCP 多工器",
@@ -1040,7 +1043,11 @@
     "deletedToast": "已刪除技能「{{name}}」。",
     "deleteConflictBound": "技能「{{name}}」仍被 Bot 啟用綁定，請先解除綁定後再刪除。",
     "deleteNotFound": "無法刪除「{{name}}」（不存在或為磁碟自動探索的技能）。",
-    "confirmDeleteBtn": "確認刪除"
+    "confirmDeleteBtn": "確認刪除",
+    "createFormatHint": "名稱僅支援小寫字母、數字、底線或連字號（1–128 字元）；觸發說明不超過 512 位元組；內容不可為空。",
+    "validationNameInvalid": "技能名稱須為 1–128 個小寫字母、數字、底線或連字號。",
+    "validationTriggerInvalid": "觸發條件說明不可超過 512 位元組，且不可包含控制字元。",
+    "validationBodyInvalid": "技能說明內容不可為空，且不可包含空字元。"
   },
   "pty": {
     "title": "受管終端",

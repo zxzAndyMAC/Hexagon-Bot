@@ -12,6 +12,7 @@ import {
 } from '@hexagon/protocol-ts'
 import i18n from '@/i18n'
 import { revokeAttachmentObjectUrls } from '@/lib/attachments'
+import { formatProtocolErrorMessage } from '@/lib/formatProtocolError'
 import { normalizeProtocolError } from '@/transport'
 import { writeW3Storage } from './storage'
 import type { W3Slice, W3SliceHost } from './w3Types'
@@ -69,7 +70,7 @@ export function createSessionDeepOpsSlice<T extends W3Slice & W3SliceHost>(
   const pushErr = (err: unknown) => {
     const pe = normalizeProtocolError(err)
     if (pe.code !== 'user_cancelled') {
-      get().pushToast({ tone: 'err', text: pe.message, code: pe.code })
+      get().pushToast({ tone: 'err', text: formatProtocolErrorMessage(pe), code: pe.code })
     }
     return pe
   }

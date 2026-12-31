@@ -5,6 +5,7 @@ import type {
   ProtocolError, SafeU64, SessionId, StreamDeltaEvent, TimelineEntry, UuidV7,
 } from '@hexagon/protocol-ts'
 import i18n from '@/i18n'
+import { formatProtocolErrorMessage } from '@/lib/formatProtocolError'
 import {
   getEpochCapsule, getEpochPolicy, listContextEpochs, manageContextEpoch, normalizeProtocolError,
   rotateContextEpoch, setEpochPolicy, undoEpochRotation, updateEpochCapsule, type HexClient,
@@ -197,7 +198,13 @@ export function createSessionEpochSlice<T extends SessionEpochSliceHost>(
         if (!isFresh(key, seq, client)) return null
         patchBucket(sessionId, (b) => ({ ...b, capsulesById: { ...b.capsulesById, [capsuleId]: capsule } }))
         return capsule
-      } catch (err) { if (get().client === client) get().pushToast({ tone: 'err', text: normalizeProtocolError(err).message }); return null }
+      } catch (err) {
+        if (get().client === client) {
+          const pe = normalizeProtocolError(err)
+          get().pushToast({ tone: 'err', text: formatProtocolErrorMessage(pe), code: pe.code })
+        }
+        return null
+      }
     },
 
     refreshContextEpochPolicy: async (sessionId = null) => {
@@ -232,7 +239,7 @@ export function createSessionEpochSlice<T extends SessionEpochSliceHost>(
         if (isFresh(key, seq, client)) {
           const pErr = normalizeProtocolError(err)
           if (pErr.code === 'unknown_side_effect_in_flight') patchBucket(sessionId, (b) => ({ ...b, busy: false, pendingTransition: { kind: 'queued_fail_closed', startedAtMs: Date.now() } }))
-          else { patchBucket(sessionId, (b) => ({ ...b, busy: false, pendingTransition: null })); get().pushToast({ tone: 'err', text: pErr.message, code: pErr.code }) }
+          else { patchBucket(sessionId, (b) => ({ ...b, busy: false, pendingTransition: null })); get().pushToast({ tone: 'err', text: formatProtocolErrorMessage(pErr), code: pErr.code }) }
         }
         return null
       } finally { busySessions.delete(sessionId) }
@@ -252,7 +259,7 @@ export function createSessionEpochSlice<T extends SessionEpochSliceHost>(
         const pErr = normalizeProtocolError(err)
         if (isFresh(key, seq, client)) { patchBucket(sessionId, (b) => ({ ...b, busy: false })); await syncSnap(client, sessionId) }
         const hasNew = pErr.code === 'conflict' || /UnavailableHasNewMessages/i.test(pErr.message)
-        if (!hasNew && get().client === client) get().pushToast({ tone: 'err', text: pErr.message, code: pErr.code })
+        if (!hasNew && get().client === client) get().pushToast({ tone: 'err', text: formatProtocolErrorMessage(pErr), code: pErr.code })
         return { ok: false, unavailableHasNewMessages: hasNew, error: pErr }
       } finally { busySessions.delete(sessionId) }
     },
@@ -268,7 +275,11 @@ export function createSessionEpochSlice<T extends SessionEpochSliceHost>(
         get().pushToast({ tone: 'ok', text: i18n.t('contextSegment.summaryUpdatedToast') })
         return updated
       } catch (err) {
-        if (isFresh(key, seq, client)) { patchBucket(sessionId, (b) => ({ ...b, busy: false })); get().pushToast({ tone: 'err', text: normalizeProtocolError(err).message }) }
+        if (isFresh(key, seq, client)) {
+          patchBucket(sessionId, (b) => ({ ...b, busy: false }))
+          const pe = normalizeProtocolError(err)
+          get().pushToast({ tone: 'err', text: formatProtocolErrorMessage(pe), code: pe.code })
+        }
         return null
       } finally { busySessions.delete(sessionId) }
     },
@@ -285,7 +296,11 @@ export function createSessionEpochSlice<T extends SessionEpochSliceHost>(
         else patchBucket(sessionId, (b) => ({ ...b, busy: false, policyEffective: saved, policyRoomOverride: opts?.restoreGlobalDefault ? null : saved }))
         return true
       } catch (err) {
-        if (isFresh(key, seq, client)) { if (sessionId) patchBucket(sessionId, (b) => ({ ...b, busy: false })); get().pushToast({ tone: 'err', text: normalizeProtocolError(err).message }) }
+        if (isFresh(key, seq, client)) {
+          if (sessionId) patchBucket(sessionId, (b) => ({ ...b, busy: false }))
+          const pe = normalizeProtocolError(err)
+          get().pushToast({ tone: 'err', text: formatProtocolErrorMessage(pe), code: pe.code })
+        }
         return false
       } finally { busySessions.delete(lockKey) }
     },
@@ -301,7 +316,11 @@ export function createSessionEpochSlice<T extends SessionEpochSliceHost>(
         await get().refreshContextEpochs(sessionId, true)
         return true
       } catch (err) {
-        if (isFresh(key, seq, client)) { patchBucket(sessionId, (b) => ({ ...b, busy: false })); get().pushToast({ tone: 'err', text: normalizeProtocolError(err).message }) }
+        if (isFresh(key, seq, client)) {
+          patchBucket(sessionId, (b) => ({ ...b, busy: false }))
+          const pe = normalizeProtocolError(err)
+          get().pushToast({ tone: 'err', text: formatProtocolErrorMessage(pe), code: pe.code })
+        }
         return false
       } finally { busySessions.delete(sessionId) }
     },

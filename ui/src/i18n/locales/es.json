@@ -987,7 +987,10 @@
     "branchSwitchNotFound": "La rama de destino no existe. Verifica el nombre e inténtalo de nuevo.",
     "branchSwitchNotFoundNamed": "La rama \"{{branch}}\" no existe. Verifica el nombre e inténtalo de nuevo.",
     "branchSwitchAlreadyInWorktree": "Esta rama ya está abierta en otro árbol de trabajo. Elige otra rama o cambia ese árbol primero.",
-    "branchSwitchAlreadyInWorktreeNamed": "La rama \"{{branch}}\" ya está abierta en otro árbol de trabajo. Elige otra rama o cambia ese árbol primero."
+    "branchSwitchAlreadyInWorktreeNamed": "La rama \"{{branch}}\" ya está abierta en otro árbol de trabajo. Elige otra rama o cambia ese árbol primero.",
+    "switchWorktree": "Cambiar",
+    "worktreeActiveSwitchedToast": "Worktree activo cambiado a {{branch}}",
+    "worktreeSwitchDisabledActiveTurn": "Espera a que termine la tarea activa antes de cambiar de worktree."
   },
   "mcp": {
     "sectionTitle": "Multiplexor MCP centralizado",
@@ -1040,7 +1043,11 @@
     "deletedToast": "Habilidad \"{{name}}\" eliminada.",
     "deleteConflictBound": "No se puede eliminar \"{{name}}\" mientras esté habilitada en un bot. Desvincúlala primero.",
     "deleteNotFound": "No se puede eliminar \"{{name}}\" aquí (no existe o se descubrió en disco).",
-    "confirmDeleteBtn": "Confirmar eliminación"
+    "confirmDeleteBtn": "Confirmar eliminación",
+    "createFormatHint": "Usa letras minúsculas, dígitos, '_' o '-' (1–128 caracteres). Descripción máx. 512 bytes; las instrucciones no pueden estar vacías.",
+    "validationNameInvalid": "El nombre de la habilidad debe tener de 1 a 128 caracteres usando solo minúsculas, dígitos, '_' o '-'.",
+    "validationTriggerInvalid": "La descripción de activación no puede superar los 512 bytes ni contener caracteres de control.",
+    "validationBodyInvalid": "Las instrucciones de la habilidad no pueden estar vacías ni contener caracteres NUL."
   },
   "pty": {
     "title": "Terminal gestionada",

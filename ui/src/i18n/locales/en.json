@@ -987,7 +987,10 @@
     "branchSwitchNotFound": "Target branch does not exist.",
     "branchSwitchNotFoundNamed": "Branch \"{{branch}}\" does not exist.",
     "branchSwitchAlreadyInWorktree": "This branch is already checked out in another worktree.",
-    "branchSwitchAlreadyInWorktreeNamed": "Branch \"{{branch}}\" is already checked out in another worktree."
+    "branchSwitchAlreadyInWorktreeNamed": "Branch \"{{branch}}\" is already checked out in another worktree.",
+    "switchWorktree": "Switch",
+    "worktreeActiveSwitchedToast": "Switched active worktree to {{branch}}",
+    "worktreeSwitchDisabledActiveTurn": "Wait for the active task to finish before switching worktrees."
   },
   "mcp": {
     "sectionTitle": "Centralized MCP Multiplexer",
@@ -1040,7 +1043,11 @@
     "deletedToast": "Deleted skill \"{{name}}\".",
     "deleteConflictBound": "Cannot delete \"{{name}}\" while it is still enabled on a bot. Unbind it first.",
     "deleteNotFound": "Skill \"{{name}}\" cannot be deleted here (not found or discovered from disk).",
-    "confirmDeleteBtn": "Confirm Delete"
+    "confirmDeleteBtn": "Confirm Delete",
+    "createFormatHint": "Use lowercase letters, digits, '_' or '-' (1–128 chars). Trigger description max 512 bytes; instructions cannot be blank.",
+    "validationNameInvalid": "Skill name must be 1–128 characters using only lowercase letters, digits, '_' or '-'.",
+    "validationTriggerInvalid": "Trigger description must be 512 bytes or fewer and contain no control characters.",
+    "validationBodyInvalid": "Skill instructions cannot be empty or contain NUL characters."
   },
   "pty": {
     "title": "Managed Terminal",

@@ -900,14 +900,14 @@ describe('D1.4 / D13.1 / D13.3 + INV-V410-SEC11-08: 7-Locale Sidebar Search Zero
     }
   })
 
-  it('enforces 7-locale key parity (3,124 keys), 0 FORBIDDEN_RE, 0 Latin CJK leaks, and 4.12.0 version parity', () => {
-    expect(DEFAULT_APP_VERSION).toBe('4.12.0')
-    expect(APP_VERSION).toBe('4.12.0')
-    expect(uiPackageJson.version).toBe('4.12.0')
+  it('enforces 7-locale key parity (3,131 keys), 0 FORBIDDEN_RE, 0 Latin CJK leaks, and 4.13.0 version parity', () => {
+    expect(DEFAULT_APP_VERSION).toBe('4.13.0')
+    expect(APP_VERSION).toBe('4.13.0')
+    expect(uiPackageJson.version).toBe('4.13.0')
 
     const enFlat = flattenKeys(enLocale)
     const enKeys = Object.keys(enFlat).sort()
-    expect(enKeys).toHaveLength(3124)
+    expect(enKeys).toHaveLength(3131)
 
     const newV411Keys = [
       'sidebar.searchSessionsPlaceholder',
@@ -918,7 +918,7 @@ describe('D1.4 / D13.1 / D13.3 + INV-V410-SEC11-08: 7-Locale Sidebar Search Zero
     for (const [locale, data] of Object.entries(ALL_LOCALES) as Array<[LocaleCode, typeof enLocale]>) {
       const flat = flattenKeys(data)
       const keys = Object.keys(flat).sort()
-      expect(keys, `${locale} key count`).toHaveLength(3124)
+      expect(keys, `${locale} key count`).toHaveLength(3131)
       expect(keys, `${locale} key set`).toEqual(enKeys)
 
       for (const key of newV411Keys) {

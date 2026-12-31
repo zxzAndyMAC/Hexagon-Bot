@@ -20,6 +20,7 @@ import {
 } from '@hexagon/protocol-ts'
 import i18n from '@/i18n'
 import { composeOutgoingMessage } from '@/lib/markdownComposer'
+import { formatProtocolErrorMessage } from '@/lib/formatProtocolError'
 import { normalizeProtocolError } from '@/transport'
 import { canAutoDrainAfterSnapshot, hasUnresolvedTrailingFailure } from './activeRunsSlice'
 import {
@@ -979,7 +980,7 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
         if (get().client === client) {
           const pe = normalizeProtocolError(err)
           if (pe.code !== 'user_cancelled') {
-            get().pushToast({ tone: 'err', text: pe.message, code: pe.code })
+            get().pushToast({ tone: 'err', text: formatProtocolErrorMessage(pe), code: pe.code })
           }
         }
       } finally {
