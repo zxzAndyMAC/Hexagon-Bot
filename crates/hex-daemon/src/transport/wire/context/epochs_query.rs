@@ -77,14 +77,15 @@ pub(super) fn count_user_turns_since(
     after_seq: u64,
 ) -> Result<u64> {
     let mut rows = db.prepare(
-        "SELECT json_extract(body,'$.kind.text') FROM wire_timeline
+        "SELECT json_extract(body,'$.kind.text'),json_array_length(body,'$.kind.attachments') FROM wire_timeline
          WHERE session=?1 AND seq>?2 AND json_extract(body,'$.kind.kind')='user_message'",
     )?;
     let mut count = 0;
-    for text in rows.query_map(params![sid.as_str(), after_seq as i64], |r| {
-        r.get::<_, String>(0)
+    for row in rows.query_map(params![sid.as_str(), after_seq as i64], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
     })? {
-        if !speculative::is_synthetic_wizard_continuation(&text?) {
+        let (text, count_attached) = row?;
+        if !speculative::is_synthetic_wizard_continuation(&text, count_attached != 0) {
             count += 1;
         }
     }

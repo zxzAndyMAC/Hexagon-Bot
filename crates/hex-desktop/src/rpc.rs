@@ -20,7 +20,7 @@ pub fn timeline(entry: &TimelineEntry) -> bool {
             full_text_sha256,
             ..
         } => {
-            return workspace::assistant_text(text, 32768, 0)
+            return workspace::checked_text(text, 32768, workspace::TextKind::Assistant)
                 && match (full_text_bytes, full_text_sha256) {
                     (None, None) => true,
                     (Some(bytes), Some(hash)) => {
@@ -416,7 +416,11 @@ pub fn query(q: &Q, s: &S) -> bool {
                 && offset == start
                 && (1..=MAX_ASSISTANT_FULL_TEXT_BYTES).contains(&total_bytes.get())
                 && sha256_hex(content_sha256.as_str())
-                && workspace::assistant_text(text_chunk, max_bytes.get() as usize, start.get())
+                && workspace::checked_text(
+                    text_chunk,
+                    max_bytes.get() as usize,
+                    workspace::TextKind::Chunk,
+                )
                 && start
                     .checked_add(text_chunk.len() as u64)
                     .is_some_and(|end| {

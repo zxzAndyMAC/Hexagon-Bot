@@ -50,6 +50,14 @@ impl ManagedProcHost {
         Ok(Some(ProcessPause(Arc::clone(self), scope.clone())))
     }
 
+    pub(super) fn discard_failed_slot(&self, slot: &ProcSlot) {
+        if let Ok(mut map) = self.slots.lock()
+            && slot.state.lock().is_ok_and(|s| !s.stop_requested)
+        {
+            map.remove(&slot.meta.proc_id);
+        }
+    }
+
     pub(super) fn install_slot(&self, slot: &Arc<ProcSlot>) -> Result<()> {
         // Lock order `hosts -> slots` serializes slot installation against final-host sweeps.
         let hosts = self.hosts.lock().map_err(|_| Error::Stopped)?;

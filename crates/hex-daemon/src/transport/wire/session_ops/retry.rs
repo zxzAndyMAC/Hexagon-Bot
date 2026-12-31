@@ -133,6 +133,7 @@ pub(in crate::transport::wire) fn plan_retry(
             } => {
                 require(!context::speculative::is_synthetic_wizard_continuation(
                     &text,
+                    !attachments.is_empty(),
                 ))?;
                 latest_user = Some(LatestUser {
                     seq: entry.seq,

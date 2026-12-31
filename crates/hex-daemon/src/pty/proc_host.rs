@@ -150,23 +150,23 @@ impl ManagedProcHost {
         }
     }
     pub fn start_process(&self, req: StartProcRequest) -> Result<StartProcOutcome> {
+        self.start_observed(req, || Ok(()))
+    }
+    pub(crate) fn start_observed(
+        &self,
+        req: StartProcRequest,
+        spawned: impl FnOnce() -> Result<()>,
+    ) -> Result<StartProcOutcome> {
         let cmd_trim = validate_start_proc_req(&req)?;
         if self.is_session_tainted(&req.session_id) {
             return Err(Error::Denied);
         }
         let owner_gen = self.next_owner_gen.fetch_add(1, Ordering::AcqRel);
         let meta = ProcSlotMeta::from_req(&req, cmd_trim, owner_gen, now_ms()?);
-        let proc_id = meta.proc_id.clone();
         let slot = Arc::new(ProcSlot::new(meta, RING_CAP));
         self.install_slot(&slot)?;
-        if let Err(err) = self.spawn_into_slot(&slot, &req) {
-            if let Ok(mut map) = self.slots.lock()
-                && !slot.state.lock().is_ok_and(|s| s.stop_requested)
-            {
-                map.remove(&proc_id);
-            }
-            return Err(err);
-        }
+        self.spawn_into_slot(&slot, &req, spawned)
+            .inspect_err(|_| self.discard_failed_slot(&slot))?;
         let mut ready = req.ready_pattern.is_none();
         if !ready
             && let Ok(g) = slot.ready_signal.0.lock()
@@ -187,7 +187,12 @@ impl ManagedProcHost {
             ready,
         })
     }
-    fn spawn_into_slot(&self, slot: &Arc<ProcSlot>, req: &StartProcRequest) -> Result<()> {
+    fn spawn_into_slot(
+        &self,
+        slot: &Arc<ProcSlot>,
+        req: &StartProcRequest,
+        spawned: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         use ManagedProcessStatus::{Exited, Failed, Ready, Running, Terminated};
         let confirmed = ProcessCleanupStatus::Confirmed;
         if slot.state.lock().is_ok_and(|s| s.stop_requested) {
@@ -201,6 +206,8 @@ impl ManagedProcHost {
                 return Err(err);
             }
         };
+        // The child can already write. Record that fact before readiness or cancellation.
+        let launch = spawned();
         #[cfg(test)]
         if let Some(hook) = self.pre_install_hook.lock().ok().and_then(|h| h.clone()) {
             hook();
@@ -208,7 +215,8 @@ impl ManagedProcHost {
         let pgid = run.owned_group();
         {
             let mut st = slot.state.lock().map_err(|_| Error::Stopped)?;
-            if st.stop_requested || st.terminal {
+            if st.stop_requested || st.terminal || launch.is_err() {
+                st.stop_requested = true;
                 drop((st, reader));
                 let (cleanup, code) = stop_managed_run(run, &slot.ring, self.stop_grace);
                 drop(isolated_home);
@@ -216,6 +224,7 @@ impl ManagedProcHost {
                     self.mark_session_tainted(req.session_id.clone());
                 }
                 slot.finish_terminal(Terminated, cleanup, code);
+                launch?;
                 return Err(Error::Stopped);
             }
             slot.pgid.store(pgid as u64, Ordering::Release);

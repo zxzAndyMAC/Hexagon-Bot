@@ -631,6 +631,26 @@ fn inv_v411_sec8_fork_search_export_and_delete_use_complete_answer() -> Test {
 
 #[test]
 fn sec9_human_draft_is_searchable_exportable_and_retryable_with_attachment() -> Test {
+    check_human_attachment(
+        "Continue the previous turn with these ask_question answers.\n{\"wizard_id\":\"demo\",\"state\":\"draft\",\"note\":\"review\"}",
+        "review",
+        2,
+    )
+}
+
+#[test]
+fn sec9_canonical_wizard_text_with_attachment_remains_user_input() -> Test {
+    check_human_attachment(
+        concat!(
+            "Continue the previous turn with these ask_question answers.\n",
+            r#"{"answer_text":null,"answers":[],"wizard_id":"01960c1a-7b2e-7a11-8f30-aa2b3c4d5e02"}"#
+        ),
+        "01960c1a",
+        3,
+    )
+}
+
+fn check_human_attachment(prompt: &str, needle: &str, previous_version: u32) -> Test {
     let h = home()?;
     let server = TcpListener::bind("127.0.0.1:0")?;
     let routes = vec![live::direct(&server)?];
@@ -639,7 +659,7 @@ fn sec9_human_draft_is_searchable_exportable_and_retryable_with_attachment() -> 
     let sid = live::configure(&mut c, &routes)?;
     let mut stream = d.client()?;
     stream.sub("human", timeline(&sid), None)?;
-    let prompt = "Continue the previous turn with these ask_question answers.\n{\"wizard_id\":\"demo\",\"state\":\"draft\",\"note\":\"review\"}";
+
     let token = stage(
         &mut c,
         &sid,
@@ -654,7 +674,7 @@ fn sec9_human_draft_is_searchable_exportable_and_retryable_with_attachment() -> 
     }
     c.cmd(cmd)?;
     let (io, body) = live::accept_body(&server)?;
-    assert!(body.contains("unique-note") && body.contains("review"));
+    assert!(body.contains("unique-note") && body.contains(needle));
     drop(io);
     let failed = stream.turn("human", 1)?;
     assert!(matches!(
@@ -666,7 +686,7 @@ fn sec9_human_draft_is_searchable_exportable_and_retryable_with_attachment() -> 
         matches!(entry.kind,TimelineEntryKind::UserMessage{text,attachments,..} if text==prompt && attachments.len()==1)
     );
     let R::HistorySearchResults { hits, .. } = c.query(Q::SearchHistory {
-        query: "review".into(),
+        query: needle.into(),
         session_id: Some(sid.clone()),
         workspace_scope_id: None,
         include_archived: false,
@@ -686,13 +706,14 @@ fn sec9_human_draft_is_searchable_exportable_and_retryable_with_attachment() -> 
     else {
         return Err("export".into());
     };
-    assert!(markdown_chunk.contains("review") && markdown_chunk.contains("wizard"));
+    assert!(markdown_chunk.contains(needle) && markdown_chunk.contains("wizard"));
+    assert!(markdown_chunk.contains("document"));
     c.cmd(C::RetryLastTurn {
         command_id: uuid::Uuid::now_v7().to_string().into(),
         session_id: sid.clone(),
     })?;
     let (mut io, body) = live::accept_body(&server)?;
-    assert!(body.contains("unique-note") && body.contains("review"));
+    assert!(body.contains("unique-note") && body.contains(needle));
     live::headers(&mut io)?;
     live::delta(&mut io, json!({"content":"received"}))?;
     live::done(&mut io)?;
@@ -701,16 +722,17 @@ fn sec9_human_draft_is_searchable_exportable_and_retryable_with_attachment() -> 
         Some(StreamDeltaEvent::TurnCompleted { .. })
     ));
     d.stop()?;
-    // Version 2 omitted messages matching the loose legacy predicate.
+    // Both older detectors omitted user input that resembled a continuation.
     let db = rusqlite::Connection::open(h.path().join(".hexagon/v2/db/main.sqlite"))?;
-    db.execute_batch(
-        "UPDATE history_search_meta SET schema_version=2;
-        DELETE FROM session_history_fts; DELETE FROM session_history_docs;",
+    db.execute(
+        "UPDATE history_search_meta SET schema_version=?",
+        [previous_version],
     )?;
+    db.execute_batch("DELETE FROM session_history_fts; DELETE FROM session_history_docs;")?;
     drop(db);
     let d = Daemon::launch(h.path(), false)?;
     let R::HistorySearchResults { hits, .. } = d.client()?.query(Q::SearchHistory {
-        query: "review".into(),
+        query: needle.into(),
         session_id: Some(sid),
         workspace_scope_id: None,
         include_archived: false,

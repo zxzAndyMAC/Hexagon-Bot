@@ -1,0 +1,86 @@
+[
+  [
+    [
+      {
+        "max_bytes": 24576,
+        "offset": 0,
+        "op": "read_timeline_entry_text_chunk",
+        "seq": 2,
+        "session_id": "01a2c82a-66aa-754f-aeb9-ec4625d14279"
+      },
+      {
+        "content_sha256": "e1b8ca6c3cc418c3fa8fe8b49ebd4a668600b75756c0b1908ee431ac710c487b",
+        "done": false,
+        "next_offset": 24574,
+        "offset": 0,
+        "op": "timeline_entry_text_chunk",
+        "seq": 2,
+        "session_id": "01a2c82a-66aa-754f-aeb9-ec4625d14279",
+        "text_chunk": "<prefix>",
+        "total_bytes": 40587
+      }
+    ],
+    [
+      {
+        "max_bytes": 24576,
+        "offset": 24574,
+        "op": "read_timeline_entry_text_chunk",
+        "seq": 2,
+        "session_id": "01a2c82a-66aa-754f-aeb9-ec4625d14279"
+      },
+      {
+        "content_sha256": "e1b8ca6c3cc418c3fa8fe8b49ebd4a668600b75756c0b1908ee431ac710c487b",
+        "done": true,
+        "next_offset": null,
+        "offset": 24574,
+        "op": "timeline_entry_text_chunk",
+        "seq": 2,
+        "session_id": "01a2c82a-66aa-754f-aeb9-ec4625d14279",
+        "text_chunk": "task-manager <suffix>",
+        "total_bytes": 40587
+      }
+    ]
+  ],
+  [
+    [
+      {
+        "max_bytes": 24576,
+        "offset": 0,
+        "op": "read_timeline_entry_text_chunk",
+        "seq": 3,
+        "session_id": "01a2c82a-66aa-754f-aeb9-ec4625d14279"
+      },
+      {
+        "content_sha256": "325fbfe1f986073117aef238a876f64b59a57a17b9374a0123d7be64fd48cc72",
+        "done": false,
+        "next_offset": 24576,
+        "offset": 0,
+        "op": "timeline_entry_text_chunk",
+        "seq": 3,
+        "session_id": "01a2c82a-66aa-754f-aeb9-ec4625d14279",
+        "text_chunk": "<word>ta",
+        "total_bytes": 40587
+      }
+    ],
+    [
+      {
+        "max_bytes": 24576,
+        "offset": 24576,
+        "op": "read_timeline_entry_text_chunk",
+        "seq": 3,
+        "session_id": "01a2c82a-66aa-754f-aeb9-ec4625d14279"
+      },
+      {
+        "content_sha256": "325fbfe1f986073117aef238a876f64b59a57a17b9374a0123d7be64fd48cc72",
+        "done": true,
+        "next_offset": null,
+        "offset": 24576,
+        "op": "timeline_entry_text_chunk",
+        "seq": 3,
+        "session_id": "01a2c82a-66aa-754f-aeb9-ec4625d14279",
+        "text_chunk": "sk-manager <suffix>",
+        "total_bytes": 40587
+      }
+    ]
+  ]
+]

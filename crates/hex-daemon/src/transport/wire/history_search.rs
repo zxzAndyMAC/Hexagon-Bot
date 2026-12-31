@@ -8,8 +8,8 @@ use hex_core::{
 use rusqlite::{OptionalExtension, params};
 use std::{collections::HashMap, time::Instant};
 
-// Restore genuine prompts omitted by the v2 continuation heuristic.
-const SCHEMA_VERSION: i64 = 3;
+// Reindex genuine prompts with attachments previously mistaken for wizard replies.
+const SCHEMA_VERSION: i64 = 4;
 const MAX_SEARCH_PAGE_BYTES: usize = 45 * 1024;
 
 pub(super) fn init(db: &Connection) -> Result<()> {
@@ -161,8 +161,12 @@ pub(super) fn index_entry(
 ) -> Result<()> {
     valid(entry.session_id == s.session_id)?;
     match &entry.kind {
-        TimelineEntryKind::UserMessage { text, .. }
-            if context::speculative::is_synthetic_wizard_continuation(text) =>
+        TimelineEntryKind::UserMessage {
+            text, attachments, ..
+        } if context::speculative::is_synthetic_wizard_continuation(
+            text,
+            !attachments.is_empty(),
+        ) =>
         {
             remove_doc(db, &s.session_id, entry.seq.get(), "user_message")
         }

@@ -846,6 +846,65 @@ async fn sec8_bridge_accepts_public_certificate_and_split_words() -> Test {
     assert!(
         matches!(loaded, QueryResponse::SessionLoaded{snapshot} if snapshot.entries == [entry])
     );
+    // Captured from the daemon's full-answer test. Expand only the repetitive padding.
+    let pairs: Vec<Vec<(QueryRequest, QueryResponse)>> = serde_json::from_str(
+        &include_str!("timeline_chunks.json")
+            .replace("<prefix>", &"a ".repeat(12287))
+            .replace("<word>", &"x".repeat(24574))
+            .replace("<suffix>", &"b ".repeat(8000)),
+    )?;
+    assert_eq!(pairs.len(), 2);
+    for (messages, prefix) in pairs
+        .into_iter()
+        .zip(["a ".repeat(12287), "x".repeat(24574)])
+    {
+        use sha2::{Digest, Sha256};
+        let expected = format!("{prefix}task-manager {}", "b ".repeat(8000));
+        let hash = crate::approval::hex(&Sha256::digest(expected.as_bytes()));
+        let mut joined = String::new();
+        for (q, r) in messages {
+            let QueryResponse::TimelineEntryTextChunk {
+                offset,
+                text_chunk,
+                content_sha256,
+                ..
+            } = exchange(q, r).await?
+            else {
+                return Err("missing chunk".into());
+            };
+            assert_eq!(offset.get(), joined.len() as u64);
+            joined.push_str(&text_chunk);
+            assert_eq!(content_sha256.as_str(), hash);
+        }
+        assert_eq!(joined, expected);
+    }
+    for start in [0u32, 24576] {
+        let offset = SafeU64::from_u32(start);
+        let text = "sk-manager";
+        let request = QueryRequest::ReadTimelineEntryTextChunk {
+            session_id: sid.clone(),
+            seq: 1.into(),
+            offset,
+            max_bytes: 24576.into(),
+        };
+        let response = QueryResponse::TimelineEntryTextChunk {
+            session_id: sid.clone(),
+            seq: 1.into(),
+            offset,
+            total_bytes: (start + text.len() as u32).into(),
+            content_sha256: "a".repeat(64).into(),
+            text_chunk: text.into(),
+            done: true,
+            next_offset: None,
+        };
+        assert_eq!(exchange(request, response.clone()).await?, response);
+    }
+    assert!(!crate::workspace::source_safe_text("sk-manager", 24576));
+    assert!(!crate::workspace::checked_text(
+        "sk-manager",
+        32768,
+        crate::workspace::TextKind::Assistant
+    ));
     let body = format!(
         "{title}{}task-list🙂{}",
         "a".repeat(20000),
@@ -887,6 +946,9 @@ async fn sec8_bridge_accepts_public_certificate_and_split_words() -> Test {
         "AKIAx",
         "ghp_test1234",
         "sk-1234",
+        "sk-aaaaaaaabbbbbbbbccccccccdddddddd",
+        "sk-proj-abcdef",
+        "Authorization: Bearer sk-proj-abcdefghijklmnop",
         "sk-list sk-list",
     ] {
         let max = 24576.into();

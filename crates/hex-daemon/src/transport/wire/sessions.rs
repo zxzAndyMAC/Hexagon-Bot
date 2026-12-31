@@ -247,8 +247,10 @@ pub(super) fn history_entry(
 }
 
 fn project_legacy_wizard(entry: &mut TimelineEntry) {
-    if let TimelineEntryKind::UserMessage { text, .. } = &entry.kind
-        && context::speculative::is_synthetic_wizard_continuation(text)
+    if let TimelineEntryKind::UserMessage {
+        text, attachments, ..
+    } = &entry.kind
+        && context::speculative::is_synthetic_wizard_continuation(text, !attachments.is_empty())
     {
         entry.kind = TimelineEntryKind::SystemNotice {
             code: None,
@@ -256,6 +258,19 @@ fn project_legacy_wizard(entry: &mut TimelineEntry) {
             message: "Ask wizard answered".into(),
         };
     }
+}
+
+// Prefer a token boundary, but a single long identifier must still make progress.
+fn chunk_end(text: &str, start: usize, cap: usize) -> usize {
+    let limit = text.floor_char_boundary(start.saturating_add(cap).min(text.len()));
+    let word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-');
+    if text[limit..].starts_with(word)
+        && text[start..limit].ends_with(word)
+        && let Some((index, c)) = text[start..limit].char_indices().rfind(|(_, c)| !word(*c))
+    {
+        return start + index + c.len_utf8();
+    }
+    limit
 }
 
 pub(super) fn text_chunk(
@@ -293,12 +308,7 @@ pub(super) fn text_chunk(
     };
     let start = offset.get() as usize;
     valid(text.is_char_boundary(start))?;
-    let end = text.floor_char_boundary(
-        start
-            .checked_add(max_bytes.get() as usize)
-            .ok_or(Error::Invalid)?
-            .min(text.len()),
-    );
+    let end = chunk_end(&text, start, max_bytes.get() as usize);
     let done = end == text.len();
     valid(done || end > start)?;
     let response = R::TimelineEntryTextChunk {
@@ -771,6 +781,26 @@ fn inv_v411_sec8_full_answer_boundary_and_corruption_guards() -> Result<()> {
         let loaded = query(db, Q::LoadSession{session_id:sid.clone(),since_seq:None,limit:Some(1)});
         assert!(matches!(loaded, Err(Error::Rpc(ErrorCode::SecretRedactionBlocked))), "{:?}",loaded.err());
         assert_eq!(set_short("short")?,1);
+        let plain = format!("{}task-manager {}", "a ".repeat(12287), "b ".repeat(8000));
+        let long_word = format!("{}task-manager {}", "x".repeat(24574), "b ".repeat(8000));
+        for (body,expected_cut) in [(plain,24574),(long_word,24576)] {
+            let seq=append(db,&mut s,answer(body.clone()))?;
+            let mut read_back=String::new();
+            let mut at=SafeU64::ZERO;
+            loop {
+                let response=text_chunk(db,sid.clone(),seq,at,24576.into())?;
+                assert!(json(&response)?.len()<=records::FRAME_PAYLOAD_BUDGET);
+                let R::TimelineEntryTextChunk {offset, text_chunk, next_offset, done, ..} = response else {return Err(Error::Invalid)};
+                assert_eq!(offset,at);
+                if read_back.is_empty() {assert_eq!(text_chunk.len(),expected_cut);}
+                assert!(!text_chunk.is_empty() && text_chunk.len()<=24576);
+                read_back.push_str(&text_chunk);
+                if done {assert_eq!(next_offset,None);break}
+                at=next_offset.ok_or(Error::Invalid)?;
+                assert_eq!(at.get(),read_back.len() as u64);
+            }
+            assert_eq!(read_back,body);
+        }
         let mut text = "🙂".to_owned();
         text.push_str(&"\t\n".repeat(131064));
         text.push_str("tailkeyword!");
@@ -814,4 +844,27 @@ fn inv_v411_sec8_full_answer_boundary_and_corruption_guards() -> Result<()> {
         assert!(matches!(read(0, 4), Err(Error::Invalid)));
         Ok(())
     })
+}
+
+#[test]
+fn sec8_chunk_progress_at_word_and_scalar_boundaries() {
+    let mut seed = 0x4120_0403u32;
+    let mut text = "🙂".repeat(7);
+    for _ in 0..350 {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        text.push_str(["a", "文", "🙂", "\n", "sk-manager", "__", "-", "!"][(seed >> 29) as usize]);
+    }
+    for cap in 4..=64 {
+        let mut start = 0;
+        while start < text.len() {
+            let end = chunk_end(&text, start, cap);
+            assert!(end > start && end - start <= cap && text.is_char_boundary(end));
+            start = end;
+        }
+    }
+    for tail in ["x", "aa", "文"] {
+        let text = format!("🙂{tail}");
+        assert_eq!(chunk_end(&text, 0, 4), 4);
+        assert_eq!(chunk_end(&text, 4, 4), text.len());
+    }
 }

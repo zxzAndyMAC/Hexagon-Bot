@@ -197,16 +197,18 @@ pub(crate) fn non_secret_text(text: &str) -> bool {
 /// `-----BEGIN `) so ordinary code tokens (`file:`, `api_key`, `token=`, `password=`, `secret=`,
 /// `%2f`) never false-positive.
 pub(crate) fn source_safe_text(text: &str, max_bytes: usize) -> bool {
-    checked_text(text, max_bytes, None)
+    checked_text(text, max_bytes, TextKind::Source)
 }
 
 // Assistant bodies are screened in full before slicing. An interior chunk can
 // start inside a word (e.g. ta|sk-list) or end inside a public PEM heading.
-pub(crate) fn assistant_text(text: &str, max_bytes: usize, offset: u64) -> bool {
-    checked_text(text, max_bytes, Some(offset))
+pub(crate) enum TextKind {
+    Source,
+    Assistant,
+    Chunk,
 }
 
-fn checked_text(text: &str, max_bytes: usize, assistant_offset: Option<u64>) -> bool {
+pub(crate) fn checked_text(text: &str, max_bytes: usize, kind: TextKind) -> bool {
     if text.len() > max_bytes
         || text
             .chars()
@@ -218,7 +220,9 @@ fn checked_text(text: &str, max_bytes: usize, assistant_offset: Option<u64>) -> 
     for (at, header) in lower.match_indices("-----begin ") {
         let tail = &lower[at + header.len()..];
         let public = "certificate-----";
-        if assistant_offset.is_none() || !(tail.starts_with(public) || public.starts_with(tail)) {
+        if matches!(kind, TextKind::Source)
+            || !(tail.starts_with(public) || public.starts_with(tail))
+        {
             return false;
         }
     }
@@ -231,10 +235,12 @@ fn checked_text(text: &str, max_bytes: usize, assistant_offset: Option<u64>) -> 
         }
         let lower_word = word.to_ascii_lowercase();
         if credential_prefix(&lower_word) {
-            if assistant_offset.is_some_and(|n| n > 0)
-                && index == 0
-                && lower_word.strip_prefix("sk-").is_some_and(|tail| {
-                    tail.len() <= 4 && tail.bytes().all(|b| b.is_ascii_alphabetic())
+            // A bare lowercase word can be a suffix of an already screened identifier.
+            // Keep provider namespaces, mixed tokens and key-sized strings fail-closed.
+            if index == 0
+                && matches!(kind, TextKind::Chunk)
+                && word.strip_prefix("sk-").is_some_and(|tail| {
+                    tail.len() < 16 && tail.bytes().all(|b| b.is_ascii_lowercase())
                 })
             {
                 continue;

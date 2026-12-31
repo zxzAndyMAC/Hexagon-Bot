@@ -20,6 +20,7 @@ pub(in crate::transport::wire) struct CacheMeta {
 }
 
 pub(super) struct L2Row {
+    pub has_attachments: bool,
     pub seq: u64,
     pub speaker: PromptTurnRole,
     pub prefix_text: String,
@@ -256,16 +257,21 @@ pub(super) fn read_room_epoch_l2(
         |r| r.get::<_, String>(0),
     )? {
         let entry = sessions::history_entry(db, &s.session_id, row?)?;
-        let (speaker, prefix_text, text) = match entry.kind {
+        let (speaker, prefix_text, text, has_attachments) = match entry.kind {
             TimelineEntryKind::WorkspaceChanged { .. } => break,
-            TimelineEntryKind::UserMessage { text, .. } => {
-                (PromptTurnRole::User, String::new(), text)
-            }
+            TimelineEntryKind::UserMessage {
+                text, attachments, ..
+            } => (
+                PromptTurnRole::User,
+                String::new(),
+                text,
+                !attachments.is_empty(),
+            ),
             TimelineEntryKind::AssistantMessage { bot_id, text, .. } => {
                 let Some(label) = labels.get(&bot_id) else {
                     continue;
                 };
-                (PromptTurnRole::Assistant, label.clone(), text)
+                (PromptTurnRole::Assistant, label.clone(), text, false)
             }
             _ => continue,
         };
@@ -273,6 +279,7 @@ pub(super) fn read_room_epoch_l2(
             rows.push(L2Row {
                 seq: entry.seq.get(),
                 speaker,
+                has_attachments,
                 prefix_text,
                 text,
                 tool_candidate: None,
@@ -334,6 +341,7 @@ pub(super) fn read_visible_l2(
                     None => text.clone(),
                 };
                 rows.push(L2Row {
+                    has_attachments: false,
                     seq,
                     speaker: PromptTurnRole::Assistant,
                     prefix_text: text,
@@ -344,6 +352,7 @@ pub(super) fn read_visible_l2(
             TimelineEntryKind::AssistantMessage { text, .. } if received == Some(true) && own => {
                 own = false;
                 rows.push(L2Row {
+                    has_attachments: false,
                     seq,
                     speaker: PromptTurnRole::User,
                     prefix_text: String::new(),
@@ -351,12 +360,18 @@ pub(super) fn read_visible_l2(
                     tool_candidate: None,
                 });
             }
-            TimelineEntryKind::UserMessage { text, mentions, .. } => {
+            TimelineEntryKind::UserMessage {
+                text,
+                mentions,
+                attachments,
+                ..
+            } => {
                 let vis = received.unwrap_or_else(|| mentions.is_empty() || mentions.contains(bot))
                     && own;
                 own = false;
                 if vis {
                     rows.push(L2Row {
+                        has_attachments: !attachments.is_empty(),
                         seq,
                         speaker: PromptTurnRole::User,
                         prefix_text: String::new(),

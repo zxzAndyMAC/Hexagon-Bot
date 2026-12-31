@@ -2266,3 +2266,151 @@ fn sec2_proc_start_receipt_survives_immediate_cancel_and_failure_once() -> Test 
     }
     Ok(())
 }
+
+#[test]
+fn sec2_written_before_ready_cancel_owns_one_reversible_launch() -> Test {
+    use std::os::unix::fs::MetadataExt;
+    let tmp = TempDir::new()?;
+    let home = private_dir(tmp.path(), "home")?;
+    let ws = private_dir(tmp.path(), "ws")?;
+    let human = ws.join("pause.txt");
+    fs::write(&human, b"human note\n")?;
+    let inode = human.metadata()?.ino();
+    fs::create_dir(ws.join("target"))?;
+    fs::write(
+        ws.join("Makefile"),
+        "test:\n\t@mkdir reports && mkfifo target/hold && printf started >reports/artifact.log && cat target/hold\n",
+    )?;
+    let (daemon, mut c, listener, sid, _) = process_fixture(&home, &ws)?;
+    raise_autonomy_and_mode(
+        &mut c,
+        &sid,
+        AutonomyTier::L3,
+        SessionPermissionMode::FullAutonomy,
+    )?;
+    let turn = send_msg(&mut c, &sid, "launch then interrupt")?;
+    let (mut io, _) = accept_http_json(&listener)?;
+    send_sse_tool_call(
+        &mut io,
+        "first",
+        "proc_start",
+        &json!({"command":"make test","ready_pattern":"never-ready"}),
+        20,
+    )?;
+    drop(io);
+    let artifact = ws.join("reports/artifact.log");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while fs::read(&artifact).as_deref().ok() != Some(b"started".as_slice()) {
+        if Instant::now() >= deadline {
+            return Err("missing pre-ready artifact".into());
+        }
+        std::thread::yield_now();
+    }
+    assert!(matches!(listener.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
+    assert!(matches!(
+        c.ping(cmd_frame(C::CancelTurn {
+            session_id: sid.clone(),
+            turn_id: turn.clone()
+        }))?,
+        ServerFrame::CommandAck {
+            result: A::TurnCancelAck { .. },
+            ..
+        }
+    ));
+    wait_idle(&mut c, &sid)?;
+    let db = rusqlite::Connection::open(home.join(".hexagon/v2/db/main.sqlite"))?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while db
+        .prepare("SELECT 1 FROM wire_records WHERE kind='TurnShadowInterrupted' AND id=?")?
+        .exists([turn.as_str()])?
+    {
+        if Instant::now() >= deadline {
+            return Err("shadow did not settle".into());
+        }
+        wait_ms(10);
+    }
+    assert!(db.prepare("SELECT 1 FROM wire_log WHERE json_extract(body,'$.delta.kind')='turn_cancelled' AND json_extract(body,'$.delta.turn_id')=?")?.exists([turn.as_str()])?);
+    let ServerFrame::QueryResult {
+        result: R::ManagedProcessList { processes, .. },
+        ..
+    } = c.ping(query_frame(Q::ListManagedProcesses {
+        session_id: sid.clone(),
+    }))?
+    else {
+        return Err("managed process list".into());
+    };
+    assert_eq!(processes.len(), 1);
+    assert_eq!(
+        processes[0].status,
+        hex_protocol::ManagedProcessStatus::Terminated
+    );
+    for _ in 0..2 {
+        let ServerFrame::QueryResult {
+            result: R::SessionLoaded { snapshot },
+            ..
+        } = c.ping(query_frame(Q::LoadSession {
+            session_id: sid.clone(),
+            since_seq: None,
+            limit: None,
+        }))?
+        else {
+            return Err("snapshot".into());
+        };
+        let receipts = snapshot
+            .entries
+            .iter()
+            .filter_map(|e| match &e.kind {
+                hex_protocol::TimelineEntryKind::AssistantMessage {
+                    turn_id,
+                    tool_receipts,
+                    ..
+                } if turn_id == &turn => Some(tool_receipts),
+                _ => None,
+            })
+            .flatten()
+            .filter(|r| r.call_id == "first")
+            .collect::<Vec<_>>();
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0].tool_name, "proc_start");
+        assert_eq!(
+            receipts[0].status,
+            hex_protocol::ToolExecutionStatus::Committed
+        );
+    }
+    assert!(matches!(
+        c.ping(cmd_frame(C::RetryLastTurn {
+            session_id: sid.clone(),
+            command_id: fresh_id().into()
+        }))?,
+        ServerFrame::Error { .. }
+    ));
+    let ServerFrame::QueryResult {
+        result: R::TurnDiff { diff },
+        ..
+    } = c.ping(query_frame(Q::GetTurnDiff {
+        session_id: sid.clone(),
+        turn_id: Some(turn.clone()),
+    }))?
+    else {
+        return Err("turn diff missing".into());
+    };
+    assert!(diff.checkpoint_available);
+    assert_eq!(
+        diff.files
+            .iter()
+            .map(|f| f.relative_path.as_str())
+            .collect::<Vec<_>>(),
+        ["reports/artifact.log"]
+    );
+    assert!(matches!(
+        c.ping(cmd_frame(C::RevertTurnCheckpoint {
+            session_id: sid,
+            turn_id: turn
+        }))?,
+        ServerFrame::CommandAck { .. }
+    ));
+    assert!(!artifact.exists());
+    assert_eq!(fs::read(&human)?, b"human note\n");
+    assert_eq!(human.metadata()?.ino(), inode);
+    daemon.shutdown()
+}

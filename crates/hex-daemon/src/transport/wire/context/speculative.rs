@@ -692,7 +692,15 @@ pub(super) fn sanitize_capsule_text(s: &str) -> String {
 pub(in crate::transport::wire) const WIZARD_HEADER: &str =
     "Continue the previous turn with these ask_question answers.";
 
-pub(in crate::transport::wire) fn is_synthetic_wizard_continuation(text: &str) -> bool {
+pub(in crate::transport::wire) fn is_synthetic_wizard_continuation(
+    text: &str,
+    has_attachments: bool,
+) -> bool {
+    // The legacy resume emitter never attached documents to its synthetic turn.
+    !has_attachments && matches_legacy_reply(text)
+}
+
+fn matches_legacy_reply(text: &str) -> bool {
     let Some((WIZARD_HEADER, body)) = text.split_once('\n') else {
         return false;
     };
@@ -834,7 +842,10 @@ fn build_capsule_prompt_excerpt(rows: &[cache::L2Row]) -> String {
     for row in rows
         .iter()
         .rev()
-        .filter(|r| !r.text.trim().is_empty() && !is_synthetic_wizard_continuation(&r.text))
+        .filter(|r| {
+            !r.text.trim().is_empty()
+                && !is_synthetic_wizard_continuation(&r.text, r.has_attachments)
+        })
         .take(12)
     {
         let role = match row.speaker {
@@ -948,7 +959,7 @@ fn fallback_digest(
                 .rev()
                 .filter(|r| {
                     r.speaker == hex_agent::PromptTurnRole::User
-                        && !is_synthetic_wizard_continuation(&r.text)
+                        && !is_synthetic_wizard_continuation(&r.text, r.has_attachments)
                         && !super::epoch_intent::rotation_only(&r.text)
                 })
                 .map(|r| r.text.as_str()),
@@ -1163,6 +1174,7 @@ pub(super) fn update_epoch_capsule_tx(
 fn d84_capsule_bounds_apply_after_redaction_and_include_roles() {
     let mut rows: Vec<_> = (0..14)
         .map(|seq| cache::L2Row {
+            has_attachments: false,
             seq,
             speaker: hex_agent::PromptTurnRole::User,
             prefix_text: String::new(),
@@ -1477,9 +1489,7 @@ fn inv_v411_sec9_legacy_shape_and_room_decision_bounds() {
         serde_json::json!({"state":"cancelled","wizard_id":id}),
         serde_json::json!({"answer_text":"blue","answers":[],"wizard_id":id}),
     ] {
-        assert!(is_synthetic_wizard_continuation(&format!(
-            "{WIZARD_HEADER}\n{payload}"
-        )));
+        assert!(matches_legacy_reply(&format!("{WIZARD_HEADER}\n{payload}")));
     }
     for payload in [
         serde_json::json!({"wizard_id":"w","answers":[]}),
@@ -1489,24 +1499,22 @@ fn inv_v411_sec9_legacy_shape_and_room_decision_bounds() {
         serde_json::json!({"wizard_id":id,"state":"draft"}),
         serde_json::json!({"wizard_id":"demo","state":"draft","note":"review"}),
     ] {
-        assert!(!is_synthetic_wizard_continuation(&format!(
+        assert!(!matches_legacy_reply(&format!(
             "{WIZARD_HEADER}\n{payload}"
         )));
     }
-    assert!(is_synthetic_wizard_continuation(&legacy));
+    assert!(is_synthetic_wizard_continuation(&legacy, false));
+    assert!(!is_synthetic_wizard_continuation(&legacy, true));
     let mut seed = 0x4120_0006_u32;
     for _ in 0..64 {
         seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
         let mut body = serde_json::json!({"wizard_id":id,"answers":[{"question_id":"q","selected_option_ids":[seed.to_string()]}],"answer_text":null});
-        assert!(is_synthetic_wizard_continuation(&format!(
-            "{WIZARD_HEADER}\n{body}"
-        )));
+        assert!(matches_legacy_reply(&format!("{WIZARD_HEADER}\n{body}")));
         body["answers"][0][format!("extra{seed}")] = serde_json::json!(null);
-        assert!(!is_synthetic_wizard_continuation(&format!(
-            "{WIZARD_HEADER}\n{body}"
-        )));
+        assert!(!matches_legacy_reply(&format!("{WIZARD_HEADER}\n{body}")));
     }
-    let rows = [cache::L2Row {
+    let mut rows = [cache::L2Row {
+        has_attachments: false,
         seq: 1,
         speaker: hex_agent::PromptTurnRole::User,
         prefix_text: String::new(),
@@ -1514,13 +1522,15 @@ fn inv_v411_sec9_legacy_shape_and_room_decision_bounds() {
         tool_candidate: None,
     }];
     assert!(build_capsule_prompt_excerpt(&rows).is_empty());
+    rows[0].has_attachments = true;
+    assert!(build_capsule_prompt_excerpt(&rows).contains(WIZARD_HEADER));
     for text in [
         WIZARD_HEADER.to_string(),
         format!("I said {legacy}"),
         format!("{legacy}\nplease continue"),
         format!("{WIZARD_HEADER}\n{{\"answers\":[]}}"),
     ] {
-        assert!(!is_synthetic_wizard_continuation(&text));
+        assert!(!matches_legacy_reply(&text));
     }
     let mut semantic = vec!["other".to_owned(); 4];
     let mut room: Vec<_> = (0..4).map(|i| format!("owner A: {i}")).collect();
