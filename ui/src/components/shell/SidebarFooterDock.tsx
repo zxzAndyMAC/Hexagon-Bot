@@ -12,6 +12,7 @@ import {
   formatLiveRateText,
   formatLiveTtftMs,
   ingestLiveRateSample,
+  type LiveRateActiveContext,
   type LiveRateCompletionFallback,
   type LiveRateSample,
 } from '@/lib/liveRateTail'
@@ -21,17 +22,98 @@ import { KeepAwakeMenuPortal, QuickMenuPortal, QuotaHoverCardPortal } from './Si
 
 type FooterMenuKind = 'awake' | 'quick' | null
 
+function collectStreamingTurns(st: {
+  activeSessionId: string | null
+  liveTurns: ReturnType<typeof useAppStore.getState>['liveTurns']
+  liveTurnsBySession?: ReturnType<typeof useAppStore.getState>['liveTurnsBySession']
+}) {
+  const result = []
+  const seen = new Set<string>()
+  const primary = st.activeSessionId ? st.liveTurns[st.activeSessionId] : undefined
+  if (primary && primary.status === 'streaming') {
+    seen.add(`${primary.session_id}:${primary.turn_id}`)
+    result.push(primary)
+  }
+  for (const turn of Object.values(st.liveTurns)) {
+    if (!turn || turn.status !== 'streaming') continue
+    const key = `${turn.session_id}:${turn.turn_id}`
+    if (!seen.has(key)) {
+      seen.add(key)
+      result.push(turn)
+    }
+  }
+  for (const map of Object.values(st.liveTurnsBySession ?? {})) {
+    if (!map) continue
+    for (const turn of Object.values(map)) {
+      if (!turn || turn.status !== 'streaming') continue
+      const key = `${turn.session_id}:${turn.turn_id}`
+      if (!seen.has(key)) {
+        seen.add(key)
+        result.push(turn)
+      }
+    }
+  }
+  return result
+}
+
+function extractActiveContext(st: {
+  activeRuns: ReturnType<typeof useAppStore.getState>['activeRuns']
+  activeSessionId: string | null
+  liveTurns: ReturnType<typeof useAppStore.getState>['liveTurns']
+  liveTurnsBySession?: ReturnType<typeof useAppStore.getState>['liveTurnsBySession']
+}): LiveRateActiveContext {
+  const streamingTurns = collectStreamingTurns(st)
+  const active = st.activeRuns.length > 0 || streamingTurns.length > 0
+  if (!active) return { active: false, phase: null, liveTtftMs: null }
+  const primaryRun =
+    (st.activeSessionId ? st.activeRuns.find((r) => r.session_id === st.activeSessionId) : undefined) ??
+    st.activeRuns[0]
+  const primaryTurn = streamingTurns[0]
+  const liveTtftMs =
+    streamingTurns.find((t) => t.ttft_ms != null && t.ttft_ms > 0)?.ttft_ms ?? null
+  const isThinking =
+    (primaryRun?.phase === 'thinking' && !(primaryTurn && primaryTurn.text.length > 0)) ||
+    (primaryRun == null && Boolean(primaryTurn && primaryTurn.text.length === 0 && primaryTurn.reasoning.length > 0))
+  return {
+    active: true,
+    phase: isThinking ? 'thinking' : 'streaming',
+    liveTtftMs,
+  }
+}
+
 function extractCompletionFallback(st: ReturnType<typeof useAppStore.getState>): LiveRateCompletionFallback {
   const activeTurn = st.activeSessionId ? st.liveTurns[st.activeSessionId] : undefined
   const matchedTurn =
     activeTurn?.live_tok_per_sec != null && activeTurn.live_tok_per_sec > 0
       ? activeTurn
       : Object.values(st.liveTurns).find((turn) => turn.live_tok_per_sec != null && turn.live_tok_per_sec > 0)
+  const streamingTurns = collectStreamingTurns(st)
+  const liveTtft = streamingTurns.find((t) => t.ttft_ms != null && t.ttft_ms > 0)?.ttft_ms ?? null
   const avgTtft = st.usageReport?.kpi.avg_ttft_ms
+  const fallbackTtft =
+    liveTtft ??
+    st.lastCompletedRate?.ttftMs ??
+    (avgTtft != null && avgTtft > 0 ? avgTtft : null)
+
+  if (matchedTurn && matchedTurn.live_tok_per_sec != null && matchedTurn.live_tok_per_sec > 0) {
+    return {
+      tokPerSec: matchedTurn.live_tok_per_sec,
+      ttftMs: matchedTurn.ttft_ms ?? fallbackTtft,
+      turnKey: `${matchedTurn.session_id}:${matchedTurn.turn_id}`,
+    }
+  }
+  if (st.lastCompletedRate && st.lastCompletedRate.tokPerSec > 0) {
+    return {
+      tokPerSec: st.lastCompletedRate.tokPerSec,
+      ttftMs: st.lastCompletedRate.ttftMs ?? fallbackTtft,
+      turnKey: st.lastCompletedRate.turnKey,
+      observedAtMs: st.lastCompletedRate.observedAtMs,
+    }
+  }
   return {
-    tokPerSec: matchedTurn?.live_tok_per_sec ?? null,
-    ttftMs: avgTtft != null && avgTtft > 0 ? avgTtft : null,
-    turnKey: matchedTurn ? `${matchedTurn.session_id}:${matchedTurn.turn_id}` : null,
+    tokPerSec: null,
+    ttftMs: fallbackTtft,
+    turnKey: null,
   }
 }
 
@@ -49,6 +131,9 @@ export function SidebarFooterDock({ collapsed }: { collapsed: boolean }) {
   const keepAwakeState = useAppStore((s) => s.keepAwakeState)
   const setKeepAwakeMode = useAppStore((s) => s.setKeepAwakeMode)
   const activeRuns = useAppStore((s) => s.activeRuns)
+  const activeSessionId = useAppStore((s) => s.activeSessionId)
+  const liveTurns = useAppStore((s) => s.liveTurns)
+  const liveTurnsBySession = useAppStore((s) => s.liveTurnsBySession)
   const jumpToActiveRun = useAppStore((s) => s.jumpToActiveRun)
   const stopActiveRun = useAppStore((s) => s.stopActiveRun)
   const debugLoggingEnabled = useAppStore((s) => Boolean(s.debugLogStatus?.enabled))
@@ -110,7 +195,13 @@ export function SidebarFooterDock({ collapsed }: { collapsed: boolean }) {
     return useAppStore.subscribe(syncFromStore)
   }, [])
 
-  const rateView = evaluateLiveRatePhase(rateState.sample, rateState.nowMs)
+  const activeContext = extractActiveContext({
+    activeRuns,
+    activeSessionId,
+    liveTurns,
+    liveTurnsBySession,
+  })
+  const rateView = evaluateLiveRatePhase(rateState.sample, rateState.nowMs, activeContext)
 
   useEffect(() => {
     if (rateView.nextTransitionMs == null) return
@@ -234,7 +325,10 @@ export function SidebarFooterDock({ collapsed }: { collapsed: boolean }) {
     }
   }, [openMenu, quotaPinned])
 
-  const tokPerSec = formatLiveRateText(rateView, t('sidebar.usageCardIdle'))
+  const tokPerSec = formatLiveRateText(rateView, t('sidebar.usageCardIdle'), {
+    streaming: t('activeRuns.phase.streaming'),
+    thinking: t('activeRuns.phase.thinking'),
+  })
   const ttftLabel = rateView.phase !== 'idle' ? formatLiveTtftMs(rateView.ttftMs) : null
   const rateAriaTitle = ttftLabel ? `${tokPerSec} · ${t('quota.ttftShort', { ms: ttftLabel })}` : tokPerSec
   const awakeMode: KeepAwakeMode = keepAwakeState?.mode ?? 'auto_while_active'
@@ -304,7 +398,7 @@ export function SidebarFooterDock({ collapsed }: { collapsed: boolean }) {
               'hx-focus relative inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-sm)] transition-colors',
               quotaPinned
                 ? 'bg-hover-2 text-ink ring-1 ring-line-strong'
-                : rateView.phase === 'active'
+                : rateView.phase === 'active' || rateView.phase === 'streaming'
                   ? 'text-ink hover:bg-hover'
                   : 'text-ink-3 hover:bg-hover hover:text-ink',
             ].join(' ')}
@@ -337,7 +431,7 @@ export function SidebarFooterDock({ collapsed }: { collapsed: boolean }) {
             <span className="flex min-w-0 items-baseline gap-1.5 truncate">
               <span
                 data-live-rate-value
-                className={`truncate font-mono tabular-nums ${rateView.phase === 'active' ? 'font-medium text-ink' : 'font-normal text-ink-3'}`}
+                className={`truncate font-mono tabular-nums ${rateView.phase === 'active' || rateView.phase === 'streaming' ? 'font-medium text-ink' : 'font-normal text-ink-3'}`}
               >
                 {tokPerSec}
               </span>

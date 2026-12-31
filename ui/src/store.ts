@@ -57,7 +57,6 @@ import {
   type SoulPolishMode,
   type SoulPolishResult,
   type StreamDeltaEvent,
-  type ToolReceiptSummary,
   type TurnId,
   type UpgradeStatusSnapshot,
   type UsageAttributionDimension,
@@ -77,7 +76,7 @@ import { inlineArtifactPool } from './components/artifacts/inlineArtifactPool'
 import { clearHighlightCache } from './lib/codeHighlight'
 import { clearSessionScrollAnchors } from './hooks/useStickToBottom'
 import { createStreamDeltaCoalescer, pickPreferredDefaultBot, upsertSnapshotWithLru } from './stores/streamDeltaCoalescer'
-import type { ComposerQueueV45Extensions } from './stores/composerQueueSlice'
+import type { ComposerQueueV45Extensions, LiveTurnSlot } from './stores/composerQueueSlice'
 import type { MediaAssetsV47Extensions } from './stores/mediaAssetsSlice'
 import { projectPrimaryLiveTurn } from './stores/composerQueueSlice'
 import type { SendMessageCommandV45 } from './lib/v45AdditiveProtocol'
@@ -188,22 +187,7 @@ export interface ConfirmReq {
   run: (inputValue?: string) => unknown | Promise<unknown>
 }
 
-export interface LiveTurnState {
-  session_id: SessionId
-  turn_id: TurnId
-  bot_id: BotId
-  attempt_epoch: SafeU64
-  last_seq: SafeU64
-  backend_id: BackendId
-  model_id: string
-  text: string
-  reasoning: string
-  reasoning_elapsed_ms: SafeU64
-  live_tok_per_sec: number | null
-  tool_receipts: ToolReceiptSummary[]
-  status: 'streaming' | 'completed' | 'failed' | 'cancelled'
-  error: ProtocolError | null
-}
+export type LiveTurnState = LiveTurnSlot
 
 export interface SessionInlineError {
   session_id: SessionId
@@ -967,6 +951,7 @@ export const useAppStore = create<AppState>((set, get) => {
           reasoning: cur.reasoning + b.reasoningDelta,
           reasoning_elapsed_ms: b.reasoningElapsedMs ?? cur.reasoning_elapsed_ms,
           live_tok_per_sec: b.liveTokPerSec ?? cur.live_tok_per_sec,
+          ttft_ms: cur.ttft_ms ?? (b.firstTextAtMs != null && cur.started_at_local_ms != null ? Math.max(1, b.firstTextAtMs - cur.started_at_local_ms) : null),
         }
         if (nextBySess === s.liveTurnsBySession) nextBySess = { ...s.liveTurnsBySession }
         nextBySess[b.sessionId] = { ...(nextBySess[b.sessionId] ?? {}), [b.turnId]: updated }
@@ -2922,6 +2907,7 @@ export const useAppStore = create<AppState>((set, get) => {
         if ((get().recoveryQueue?.entries.length ?? 0) > 0) void get().refreshRecoveryCheckpoints(false)
         const blockedByInFlightDispatch = get().isQueueDispatchInFlight(sessionId)
         const currentLive = get().liveTurnsBySession[sessionId]?.[delta.turn_id] ?? get().liveTurns[sessionId]
+        if (delta.live_tok_per_sec != null && delta.live_tok_per_sec > 0) get().recordCompletedTurnRate(sessionId, delta.turn_id, delta.live_tok_per_sec, currentLive?.ttft_ms ?? null)
         const matchesActiveLive = !currentLive || currentLive.turn_id === delta.turn_id
         if (blockedByInFlightDispatch && matchesActiveLive) {
           get().markTurnCompletedWhileSteering(sessionId, delta.turn_id)

@@ -327,7 +327,8 @@
     "systemNoticeGroupLoopStopped": "Se detectó un bucle en el grupo. Se detuvo el traspaso automático.",
     "systemNoticeGroupHandoffUnavailable": "El traspaso de grupo no está disponible.",
     "systemNoticeSpendLimitStopped": "El límite de gasto o un precio desconocido detuvo esta solicitud.",
-    "systemNoticeMemoryRollbackConflict": "Conflictos al revertir memoria en el turno {{turnId}}: conservado [{{details}}]"
+    "systemNoticeMemoryRollbackConflict": "Conflictos al revertir memoria en el turno {{turnId}}: conservado [{{details}}]",
+    "systemNoticeAskWizardAnswered": "Preguntas respondidas. Continuando con la tarea."
   },
   "bots": {
     "composePlaceholder": "Describe en una frase el Bot o grupo que deseas crear…",
@@ -832,6 +833,7 @@
     "worktreePrimary": "Copia principal",
     "worktreeLinked": "Worktree vinculado",
     "worktreeCurrent": "Actual",
+    "worktreePolicyHint": "Los árboles de trabajo aislados se guardan en ~/.hexagon-worktrees. Para mostrar uno vinculado externo existente, impórtalo con «Añadir proyecto».",
     "worktreeManaged": "Worktree aislado",
     "worktreeQuiescing": "Deteniendo",
     "worktreeTrashed": "En papelera",

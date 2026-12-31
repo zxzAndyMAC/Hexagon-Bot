@@ -10,6 +10,7 @@ import { useAppStore } from '@/store'
 import { formatBytes } from '@/lib/formatBytes'
 import { readableWorkspaceName } from '@/lib/workspaceScope'
 import { ProviderIcon } from '@/components/ProviderIcon'
+import { GitHubAvatar } from '@/components/ui/GitHubAvatar'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Dot } from '@/components/ui/dot'
@@ -702,7 +703,24 @@ export function ConnectorsMcpSkillsTab({ mode }: { mode: 'connectors' | 'mcp' | 
               className="flex min-w-0 items-center justify-between gap-2.5 rounded-[var(--r-card)] bg-surface p-3 shadow-[var(--shadow-card)]"
             >
               <div className="flex min-w-0 items-center gap-2.5">
-                <ProviderIcon iconKey={existing?.brand_key ?? item.brandKey} size={24} />
+                {item.kind === 'github' && isConnected && existing ? (
+                  <span className="relative inline-flex shrink-0" data-connector-github-avatar>
+                    <GitHubAvatar
+                      size={28}
+                      avatarHash={existing.avatar_hash}
+                      handle={existing.account_display}
+                      title={existing.account_display ?? existing.display_name}
+                    />
+                    <span
+                      aria-hidden="true"
+                      className="pointer-events-none absolute -right-0.5 -bottom-0.5 inline-flex size-3.5 items-center justify-center overflow-hidden rounded-full bg-surface ring-1 ring-line-soft"
+                    >
+                      <ProviderIcon iconKey="github" size={14} />
+                    </span>
+                  </span>
+                ) : (
+                  <ProviderIcon iconKey={existing?.brand_key ?? item.brandKey} size={24} />
+                )}
                 <div className="min-w-0">
                   <div className="flex items-center gap-1.5">
                     <span className="truncate text-[12.5px] font-medium text-ink">

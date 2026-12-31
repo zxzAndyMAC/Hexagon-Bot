@@ -2,7 +2,14 @@
 // Single authoritative projection feeding ONLY the 3 existing UI surfaces:
 // 1) SidebarSessionsList, 2) GroupTasksDrawer, 3) SidebarFooterDock + Keep Awake popovers.
 // Zero 4th monitor panel, zero polling timers, zero idle wakeups when 0 runs are active.
-import type { ActiveRunEntry, CanonicalSessionSnapshot, SafeU64, SessionId } from '@hexagon/protocol-ts'
+import type {
+  ActiveRunEntry,
+  CanonicalSessionSnapshot,
+  SafeU64,
+  SessionId,
+  WorkspaceScopeId,
+  WorktreeSummary,
+} from '@hexagon/protocol-ts'
 import type { StreamSubscriptionHandle } from '@/transport'
 import { findLastUserIndexInActiveEpoch } from './sessionEpochSlice'
 import type { QueuePausedReason, W3Slice, W3SliceHost } from './w3Types'
@@ -177,6 +184,7 @@ export function createActiveRunsSlice<T extends W3Slice & W3SliceHost>(
     set((s) => {
       const ext = s as unknown as {
         liveTurnsBySession?: Record<SessionId, Record<string, unknown>>
+        worktreesByScope?: Record<WorkspaceScopeId, WorktreeSummary[]>
       }
       const shouldResetRunning = (sid: SessionId): boolean =>
         !nextRunIds.has(sid) &&
@@ -214,6 +222,61 @@ export function createActiveRunsSlice<T extends W3Slice & W3SliceHost>(
         }
       }
 
+      // V411 §7 (INV-V411-SEC7-02, 07): Clear stale worktreesByScope.active_turn_count and
+      // turn_start leases on non-busy scopes while strictly preserving destructive_git_blocked.
+      const worktreesByScope = ext.worktreesByScope
+      let worktreesChanged = false
+      let nextWorktreesByScope = worktreesByScope
+      if (worktreesByScope && Object.keys(worktreesByScope).length > 0) {
+        const busyScopeIds = new Set<WorkspaceScopeId>()
+        const sessionById = new Map(nextSessions.map((sess) => [sess.session_id, sess]))
+        for (const run of runs) {
+          const directScope = (run as ActiveRunEntry & { workspace_scope_id?: WorkspaceScopeId | null })
+            .workspace_scope_id
+          if (directScope) {
+            busyScopeIds.add(directScope)
+            continue
+          }
+          const ws = nextSnapshots[run.session_id]?.summary.workspace ?? sessionById.get(run.session_id)?.workspace
+          if (ws && ws.kind !== 'unbound') busyScopeIds.add(ws.scope_id)
+        }
+        for (const sess of nextSessions) {
+          if (!sess.is_running) continue
+          const ws = nextSnapshots[sess.session_id]?.summary.workspace ?? sess.workspace
+          if (ws.kind !== 'unbound') busyScopeIds.add(ws.scope_id)
+        }
+        for (const snap of Object.values(nextSnapshots)) {
+          if (!snap) continue
+          if (!snap.summary.is_running && (snap.active_turns?.length ?? 0) === 0) continue
+          if (snap.summary.workspace.kind !== 'unbound') busyScopeIds.add(snap.summary.workspace.scope_id)
+        }
+
+        for (const [scopeId, list] of Object.entries(worktreesByScope)) {
+          if (busyScopeIds.has(scopeId) || !list || list.length === 0) continue
+          let scopeDirty = false
+          const nextList = list.map((wt) => {
+            const hasStaleTurnCount = (wt.active_turn_count ?? 0) > 0
+            const hasTurnStartLease = wt.active_leases.some((l) => l.slot === 'turn_start')
+            if (!hasStaleTurnCount && !hasTurnStartLease) return wt
+            scopeDirty = true
+            return {
+              ...wt,
+              active_turn_count: 0,
+              active_leases: hasTurnStartLease
+                ? wt.active_leases.filter((l) => l.slot !== 'turn_start')
+                : wt.active_leases,
+            }
+          })
+          if (scopeDirty) {
+            if (!worktreesChanged) {
+              nextWorktreesByScope = { ...worktreesByScope }
+              worktreesChanged = true
+            }
+            nextWorktreesByScope![scopeId] = nextList
+          }
+        }
+      }
+
       const patch: Partial<T> = {
         activeRuns: runs,
         activeRunsSnapshotAtMs: snapshotAtMs,
@@ -223,6 +286,10 @@ export function createActiveRunsSlice<T extends W3Slice & W3SliceHost>(
       }
       if (snapshotsChanged) {
         patch.snapshots = nextSnapshots
+      }
+      if (worktreesChanged && nextWorktreesByScope) {
+        ;(patch as unknown as { worktreesByScope: Record<WorkspaceScopeId, WorktreeSummary[]> }).worktreesByScope =
+          nextWorktreesByScope
       }
       return patch
     })

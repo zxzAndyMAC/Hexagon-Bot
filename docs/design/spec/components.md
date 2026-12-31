@@ -253,6 +253,12 @@
 | 加载 | 自定义图加载中先显示首字色块 | 同浅色 |
 | 错误 | 图片读取失败回退首字色块，toast 报原因 | 同浅色 |
 
+- **外部账号头像（补设计，`item:980` `<GitHubAvatar />`）**：
+  - **结构与尺寸**：纯圆形（`rounded-full`），`1px` 细描边（`ring-1 ring-line-soft`），底色 `--inset`、回退文字 `--ink-2`、`object-cover`；支持 `20px`（紧凑顶栏 / 弹窗描述 / 能力徽章）、`24px`（中号）、`28px`（设置页连接器卡片主视觉，可叠加 `14px` 品牌角标），零新增令牌。
+  - **安全边界（CSP 零放宽）**：仅渲染守护进程消毒重编码后的本地 `blob:` URL（复用 `ReadAvatar` 分块读取与 `mediaAssetsSlice` 缓存）；严禁渲染 `https://` 外链地址。
+  - **回退策略**：`blob:` 未加载、离线、404 或解码失败时，有 `@handle` 退回去除前导 `@` 后的首字形大写（`firstGrapheme`），无 `@handle` 退回 `<ProviderIcon iconKey="github" />`；同一 `avatarHash` 至多尝试拉取一次，绝不弹错或死循环重试。
+  - **生命周期**：解绑连接器、切换账号或刷新连接器列表发现旧 `avatar_hash` 移除/替换且无其他实体引用时，立即 `URL.revokeObjectURL` 释放缓存，杜绝跨账号残留。
+
 ### A13b 服务商图标 ProviderIcon（补设计，owner-followups-1015 #23，followups 第 12 项 2026-10-18 负责人裁决）
 
 - **结构**：方框 16 / 20 / 28，品牌 SVG 原样画满方框（`object-contain`，不裁、不染色、不加底——品牌图形不走 currentColor token，同文件类型图标的编辑器惯例，foundations §7）。深浅两版同时挂，按 `html[data-theme]` 的 `dark:` 变体切显隐：浅色主题显示浅色版，深色主题显示深色版；**缺深色版用浅色版**；上游只有单色图（`<key>.svg`）的当浅色版。

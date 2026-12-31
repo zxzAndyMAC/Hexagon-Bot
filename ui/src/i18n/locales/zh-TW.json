@@ -327,7 +327,8 @@
     "systemNoticeGroupLoopStopped": "偵測到群聊迴圈，已停止自動轉交。",
     "systemNoticeGroupHandoffUnavailable": "群聊轉交目前不可用。",
     "systemNoticeSpendLimitStopped": "消費上限或未知定價已中止本次請求。",
-    "systemNoticeMemoryRollbackConflict": "輪次 {{turnId}} 存在記憶回滾衝突：已保留 [{{details}}]"
+    "systemNoticeMemoryRollbackConflict": "輪次 {{turnId}} 存在記憶回滾衝突：已保留 [{{details}}]",
+    "systemNoticeAskWizardAnswered": "已提交問卷回答，繼續目前任務。"
   },
   "bots": {
     "composePlaceholder": "用一句話描述想要的 Bot 或協作群組…",
@@ -832,6 +833,7 @@
     "worktreePrimary": "主工作目錄",
     "worktreeLinked": "關聯工作樹",
     "worktreeCurrent": "目前",
+    "worktreePolicyHint": "獨立工作樹存放在 ~/.hexagon-worktrees。如需顯示既有的外部關聯工作樹，請透過「新增專案」匯入資料夾。",
     "worktreeManaged": "獨立工作樹",
     "worktreeQuiescing": "靜默排空中",
     "worktreeTrashed": "已移至回收區",

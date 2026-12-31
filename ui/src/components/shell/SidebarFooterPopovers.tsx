@@ -88,7 +88,7 @@ export function QuotaHoverCardPortal({
         <div className="flex min-w-0 items-baseline gap-1.5">
           <span
             data-quota-hover-rate
-            className={`font-mono text-[13px] font-semibold tabular-nums ${liveRatePhase === 'active' ? 'text-ink' : 'text-ink-3'}`}
+            className={`font-mono text-[13px] font-semibold tabular-nums ${liveRatePhase === 'active' || liveRatePhase === 'streaming' ? 'text-ink' : 'text-ink-3'}`}
           >
             {tokPerSec}
           </span>

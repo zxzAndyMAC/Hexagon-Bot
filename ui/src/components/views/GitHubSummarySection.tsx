@@ -17,6 +17,7 @@ import { Icon } from '@/components/Icon'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Dot } from '@/components/ui/dot'
+import { GitHubAvatar } from '@/components/ui/GitHubAvatar'
 import { Switch } from '@/components/ui/switch'
 
 export interface CheckRunLampMeta {
@@ -78,6 +79,7 @@ export function GitHubSummarySection({
 }: GitHubSummarySectionProps) {
   const { t } = useTranslation()
   const activeSessionId = useAppStore((s) => s.activeSessionId)
+  const connectors = useAppStore((s) => s.connectors)
   const githubSummaryByScope = useAppStore((s) => s.githubSummaryByScope)
   const githubLoading = useAppStore((s) => s.githubLoading)
   const githubPrWatchByKey = useAppStore((s) => s.githubPrWatchByKey)
@@ -101,6 +103,7 @@ export function GitHubSummarySection({
   const repoSlug = resolvedRemote ? `${resolvedRemote.owner}/${resolvedRemote.repo}` : null
   const isGheHost = Boolean(resolvedRemote && resolvedRemote.host.toLowerCase() !== 'github.com')
   const githubSummary = repoSlug ? (githubSummaryByScope[scopeId] ?? null) : null
+  const connectedGitHub = connectors.find((c) => c.kind === 'github' && c.status === 'connected') ?? null
 
   const handleToggleCheckLogs = (runId: number) => {
     if (!repoSlug) return
@@ -133,6 +136,29 @@ export function GitHubSummarySection({
             <Badge variant="neutral" data-github-remote-host={resolvedRemote.host} className="font-mono text-[10.5px]">
               {resolvedRemote.host}
             </Badge>
+          )}
+          {connectedGitHub && (
+            <span
+              data-github-summary-account
+              title={connectedGitHub.account_display ?? connectedGitHub.display_name}
+              className={
+                compact || !connectedGitHub.account_display
+                  ? 'inline-flex shrink-0 items-center'
+                  : 'inline-flex min-w-0 items-center gap-1 rounded-full bg-inset py-0.5 pr-2 pl-0.5 text-[11px] font-normal text-ink-2 ring-1 ring-line-soft'
+              }
+            >
+              <GitHubAvatar
+                size={20}
+                avatarHash={connectedGitHub.avatar_hash}
+                handle={connectedGitHub.account_display}
+                title={connectedGitHub.account_display ?? connectedGitHub.display_name}
+              />
+              {!compact && connectedGitHub.account_display && (
+                <span className="max-w-[120px] truncate font-mono text-[10.5px] text-ink-2">
+                  {connectedGitHub.account_display}
+                </span>
+              )}
+            </span>
           )}
         </div>
         <div className="flex items-center gap-1">

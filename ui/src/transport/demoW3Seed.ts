@@ -143,6 +143,7 @@ export function makeDemoConnectors(): ConnectorView[] {
       display_name: 'GitHub',
       status: 'connected',
       account_display: '@hexagon-dev',
+      avatar_hash: DEMO_GITHUB_AVATAR_HASH,
       scopes: ['repo', 'pull_requests', 'checks:read'],
       brand_key: 'github',
       rev: 1,
@@ -445,6 +446,8 @@ export function demoSha256Hex(text: string): string {
   const part = (n: number) => (n >>> 0).toString(16).padStart(8, '0')
   return `${part(h1)}${part(h2)}${part(h1 ^ 0x9e3779b9)}${part(h2 ^ 0x85ebca6b)}`.repeat(2).slice(0, 64)
 }
+
+export const DEMO_GITHUB_AVATAR_HASH = demoSha256Hex('demo-github-connector-avatar')
 
 export function makeDemoWorkspaceFiles(): DemoWorkspaceFile[] {
   const files: { rel_path: string; content_utf8: string; git_status?: string | null }[] = [

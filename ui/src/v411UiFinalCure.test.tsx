@@ -8,9 +8,9 @@
 // - V410 §11 (INV-V410-SEC11-05..08): 3-class worktree badges, current badge, fail-closed reclaim
 //   button visibility, BranchWorktreePopover deduplication + current-only active-turn guard,
 //   worktreeGitHubSlice non-current sibling branch isolation.
-// - D1.4 / D13.1 / D13.3 + 4.11.0 Version Parity: 7-locale short sidebar search placeholders,
+// - D1.4 / D13.1 / D13.3 + 4.12.0 Version Parity: 7-locale short sidebar search placeholders,
 //   preserved descriptive aria-label, compact 240px sidebar layout, 7-locale parity (3,114 keys),
-//   0 FORBIDDEN_RE, 0 Latin CJK leaks, and 4.11.0 version alignment.
+//   0 FORBIDDEN_RE, 0 Latin CJK leaks, and 4.12.0 version alignment.
 // @vitest-environment happy-dom
 import { act, type ReactElement } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
@@ -861,7 +861,7 @@ describe('V410 §11 (INV-V410-SEC11-05..08): 3-Class Worktree Labels, Reclaim Sa
   })
 })
 
-describe('D1.4 / D13.1 / D13.3 + INV-V410-SEC11-08: 7-Locale Sidebar Search Zero Truncation, Locale Parity & 4.11.0 Version Parity', () => {
+describe('D1.4 / D13.1 / D13.3 + INV-V410-SEC11-08: 7-Locale Sidebar Search Zero Truncation, Locale Parity & 4.12.0 Version Parity', () => {
   it('locks crisp 7-locale sidebar search placeholders, preserves full descriptive aria-label, and applies compact narrow-sidebar classes', async () => {
     const expectedPlaceholders: Record<LocaleCode, string> = {
       en: 'Search...',
@@ -900,14 +900,14 @@ describe('D1.4 / D13.1 / D13.3 + INV-V410-SEC11-08: 7-Locale Sidebar Search Zero
     }
   })
 
-  it('enforces 7-locale key parity (3,114 keys), 0 FORBIDDEN_RE, 0 Latin CJK leaks, and 4.11.0 version parity', () => {
-    expect(DEFAULT_APP_VERSION).toBe('4.11.0')
-    expect(APP_VERSION).toBe('4.11.0')
-    expect(uiPackageJson.version).toBe('4.11.0')
+  it('enforces 7-locale key parity (3,116 keys), 0 FORBIDDEN_RE, 0 Latin CJK leaks, and 4.12.0 version parity', () => {
+    expect(DEFAULT_APP_VERSION).toBe('4.12.0')
+    expect(APP_VERSION).toBe('4.12.0')
+    expect(uiPackageJson.version).toBe('4.12.0')
 
     const enFlat = flattenKeys(enLocale)
     const enKeys = Object.keys(enFlat).sort()
-    expect(enKeys).toHaveLength(3114)
+    expect(enKeys).toHaveLength(3116)
 
     const newV411Keys = [
       'sidebar.searchSessionsPlaceholder',
@@ -918,7 +918,7 @@ describe('D1.4 / D13.1 / D13.3 + INV-V410-SEC11-08: 7-Locale Sidebar Search Zero
     for (const [locale, data] of Object.entries(ALL_LOCALES) as Array<[LocaleCode, typeof enLocale]>) {
       const flat = flattenKeys(data)
       const keys = Object.keys(flat).sort()
-      expect(keys, `${locale} key count`).toHaveLength(3114)
+      expect(keys, `${locale} key count`).toHaveLength(3116)
       expect(keys, `${locale} key set`).toEqual(enKeys)
 
       for (const key of newV411Keys) {

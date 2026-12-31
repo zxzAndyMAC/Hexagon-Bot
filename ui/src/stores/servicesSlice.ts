@@ -18,6 +18,22 @@ export function createServicesSlice<T extends W3Slice & W3SliceHost>(
     return pe
   }
 
+  const revokeUnreferencedConnectorAvatarHashes = (hashes: Iterable<string>) => {
+    const state = get()
+    const seen = new Set<string>()
+    for (const hash of hashes) {
+      if (!hash || seen.has(hash)) continue
+      seen.add(hash)
+      const stillReferenced =
+        state.bots.some((b) => b.avatar?.hash === hash) ||
+        state.groups.some((g) => g.avatar?.hash === hash) ||
+        state.connectors.some((c) => c.avatar_hash === hash)
+      if (!stillReferenced) {
+        state.revokeCachedAvatarUrl(hash)
+      }
+    }
+  }
+
   return {
     providerPresets: [],
     services: [],
@@ -243,7 +259,13 @@ export function createServicesSlice<T extends W3Slice & W3SliceHost>(
     refreshConnectors: async () => {
       try {
         const res = await get().client.query({ op: 'list_connectors' })
-        if (res.op === 'connector_list') set({ connectors: res.connectors } as Partial<T>)
+        if (res.op === 'connector_list') {
+          const prevHashes = get()
+            .connectors.map((c) => c.avatar_hash)
+            .filter((h): h is string => Boolean(h))
+          set({ connectors: res.connectors } as Partial<T>)
+          revokeUnreferencedConnectorAvatarHashes(prevHashes)
+        }
       } catch (err) {
         notifyErr(err)
       }
@@ -286,9 +308,13 @@ export function createServicesSlice<T extends W3Slice & W3SliceHost>(
         }
         set({ connectorAuthPendingId: null } as Partial<T>)
         if (compRes.op === 'connector_auth_completed') {
+          const prevHash = get().connectors.find((c) => c.id === compRes.connector.id)?.avatar_hash ?? null
           set((s) => ({
             connectors: [...s.connectors.filter((c) => c.id !== compRes.connector.id), compRes.connector],
           }) as Partial<T>)
+          if (prevHash && prevHash !== compRes.connector.avatar_hash) {
+            revokeUnreferencedConnectorAvatarHashes([prevHash])
+          }
           get().pushToast({ tone: 'ok', text: i18n.t('connectors.connectedToast', { name: compRes.connector.display_name }) })
           return compRes.connector
         }
@@ -302,12 +328,23 @@ export function createServicesSlice<T extends W3Slice & W3SliceHost>(
 
     disconnectConnector: async (connectorId, expectedRev) => {
       try {
+        const prevHash = get().connectors.find((c) => c.id === connectorId)?.avatar_hash ?? null
         const res = await get().client.command({
           op: 'disconnect_connector',
           connector_id: connectorId,
           expected_rev: expectedRev,
         })
         if (res.op === 'connector_disconnected') {
+          set((s) => ({
+            connectors: s.connectors.map((c) =>
+              c.id === connectorId
+                ? { ...c, status: 'disconnected', account_display: null, avatar_hash: null }
+                : c,
+            ),
+          }) as Partial<T>)
+          if (prevHash) {
+            revokeUnreferencedConnectorAvatarHashes([prevHash])
+          }
           await get().refreshConnectors()
           get().pushToast({ tone: 'ok', text: i18n.t('connectors.disconnectedToast') })
           return true

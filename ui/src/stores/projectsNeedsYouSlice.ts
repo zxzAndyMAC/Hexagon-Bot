@@ -261,40 +261,82 @@ export function createProjectsNeedsYouSlice<T extends W3Slice & W3SliceHost>(
             const nextNeedsYou = s.needsYouEntries.filter(
               (e) => !(e.detail.kind === 'tool_approval' && e.detail.approval_id === approvalId),
             )
-            const liveTurns = (
-              s as unknown as {
-                liveTurns?: Record<string, { tool_receipts: ToolReceiptSummary[] } | undefined>
-              }
-            ).liveTurns
-            const live = liveTurns?.[sessionId]
-            if (!live) {
-              return { needsYouEntries: nextNeedsYou } as Partial<T>
+            type LiveTurnWithReceipts = { turn_id?: string; tool_receipts: ToolReceiptSummary[] }
+            const ext = s as unknown as {
+              liveTurns?: Record<string, LiveTurnWithReceipts | undefined>
+              liveTurnsBySession?: Record<string, Record<string, LiveTurnWithReceipts | undefined> | undefined>
             }
-            let updatedAny = false
-            const nextReceipts = live.tool_receipts.map((receipt) => {
-              if (
-                receipt.payload?.kind === 'approval' &&
-                receipt.payload.approval_id === approvalId
-              ) {
-                updatedAny = true
-                return {
-                  ...receipt,
-                  status: resolution === 'rejected' ? ('failed' as const) : ('running' as const),
-                  payload: { ...receipt.payload, resolution },
+            const updateReceipts = (receipts: ToolReceiptSummary[]) => {
+              let changed = false
+              const next = receipts.map((receipt) => {
+                if (
+                  receipt.payload?.kind === 'approval' &&
+                  receipt.payload.approval_id === approvalId
+                ) {
+                  changed = true
+                  return {
+                    ...receipt,
+                    status: resolution === 'rejected' ? ('failed' as const) : ('running' as const),
+                    payload: { ...receipt.payload, resolution },
+                  }
+                }
+                return receipt
+              })
+              return { changed, next }
+            }
+
+            const liveTurns = ext.liveTurns
+            const liveTurnsBySession = ext.liveTurnsBySession
+            const live = liveTurns?.[sessionId]
+            const sessTurnsMap = liveTurnsBySession?.[sessionId]
+
+            let nextLiveTurns = liveTurns
+            let nextLiveTurnsBySession = liveTurnsBySession
+
+            if (live) {
+              const { changed, next } = updateReceipts(live.tool_receipts)
+              if (changed) {
+                const updatedLive = { ...live, tool_receipts: next }
+                nextLiveTurns = { ...liveTurns, [sessionId]: updatedLive }
+                if (live.turn_id && sessTurnsMap?.[live.turn_id]) {
+                  nextLiveTurnsBySession = {
+                    ...liveTurnsBySession,
+                    [sessionId]: { ...sessTurnsMap, [live.turn_id]: updatedLive },
+                  }
                 }
               }
-              return receipt
-            })
-            if (!updatedAny) {
-              return { needsYouEntries: nextNeedsYou } as Partial<T>
             }
-            return {
-              needsYouEntries: nextNeedsYou,
-              liveTurns: {
-                ...liveTurns,
-                [sessionId]: { ...live, tool_receipts: nextReceipts },
-              },
-            } as unknown as Partial<T>
+
+            if (sessTurnsMap) {
+              let mapChanged = false
+              const baseSessMap = nextLiveTurnsBySession?.[sessionId] ?? sessTurnsMap
+              const nextSessMap: Record<string, LiveTurnWithReceipts | undefined> = { ...baseSessMap }
+              for (const [tid, slot] of Object.entries(baseSessMap)) {
+                if (!slot) continue
+                const { changed, next } = updateReceipts(slot.tool_receipts)
+                if (changed) {
+                  const updatedSlot = { ...slot, tool_receipts: next }
+                  nextSessMap[tid] = updatedSlot
+                  mapChanged = true
+                  if (live && live.turn_id === tid && nextLiveTurns === liveTurns) {
+                    nextLiveTurns = { ...liveTurns, [sessionId]: updatedSlot }
+                  }
+                }
+              }
+              if (mapChanged) {
+                nextLiveTurnsBySession = {
+                  ...(nextLiveTurnsBySession ?? liveTurnsBySession),
+                  [sessionId]: nextSessMap,
+                }
+              }
+            }
+
+            const patch: Record<string, unknown> = { needsYouEntries: nextNeedsYou }
+            if (nextLiveTurns !== liveTurns) patch.liveTurns = nextLiveTurns
+            if (nextLiveTurnsBySession !== liveTurnsBySession) {
+              patch.liveTurnsBySession = nextLiveTurnsBySession
+            }
+            return patch as Partial<T>
           })
           if (resolution !== 'rejected') {
             const st = get()
@@ -309,6 +351,15 @@ export function createProjectsNeedsYouSlice<T extends W3Slice & W3SliceHost>(
       } catch (err) {
         set({ resolvingToolApprovalId: null } as Partial<T>)
         const pe = notifyErr(err)
+        if (
+          pe.code === 'unauthorized' ||
+          pe.code === 'not_found' ||
+          pe.code === 'stale_attempt_epoch' ||
+          pe.code === 'conflict'
+        ) {
+          void get().refreshNeedsYou(null)
+          void get().refreshSessionSnapshot(sessionId)
+        }
         return pe.code === 'user_cancelled' ? 'cancelled' : 'failed'
       }
     },
