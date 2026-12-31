@@ -1037,15 +1037,15 @@ describe('V412 §11 (INV-V412-SEC11-07..08): Same-scope sibling worktree switchi
 // =============================================================================
 // 5. 4.13.0 Version Parity, 7-Locale 3,131-Key Symmetry & store.ts Cap
 // =============================================================================
-describe('4.13.0 Version Parity, 7-Locale 3,131-Key Symmetry & Governance Guardrails', () => {
-  it('enforces APP_VERSION === 4.13.0, 7-locale 3,131-key parity, 0 FORBIDDEN_RE, 0 Latin CJK leaks, and store.ts <= 4280 lines', async () => {
+describe('4.13.0 Version Parity, 7-Locale 3,176-Key Symmetry & Governance Guardrails', () => {
+  it('enforces APP_VERSION === 4.13.0, 7-locale 3,176-key parity, 0 FORBIDDEN_RE, 0 Latin CJK leaks, and store.ts <= 4280 lines', async () => {
     expect(DEFAULT_APP_VERSION).toBe('4.13.0')
     expect(APP_VERSION).toBe('4.13.0')
     expect(uiPackageJson.version).toBe('4.13.0')
 
     const enFlat = flattenKeys(enLocale)
     const enKeys = Object.keys(enFlat).sort()
-    expect(enKeys).toHaveLength(3131)
+    expect(enKeys).toHaveLength(3176)
 
     const newBatch2Keys = [
       'skills.createFormatHint',
@@ -1060,7 +1060,7 @@ describe('4.13.0 Version Parity, 7-Locale 3,131-Key Symmetry & Governance Guardr
     for (const [locale, data] of Object.entries(ALL_LOCALES) as Array<[LocaleCode, typeof enLocale]>) {
       const flat = flattenKeys(data)
       const keys = Object.keys(flat).sort()
-      expect(keys, `${locale} key count`).toHaveLength(3131)
+      expect(keys, `${locale} key count`).toHaveLength(3176)
       expect(keys, `${locale} key set`).toEqual(enKeys)
       for (const k of newBatch2Keys) {
         const val = flat[k]

@@ -234,8 +234,8 @@ export function WorkspaceSearchPane({ sessionId, scopeId, focusNonce }: Workspac
             {bucket.codeSearchLoading
               ? t('search.searching')
               : t('ide.searchResultCount', {
-                  matches: bucket.codeSearchMatches.length,
-                  files: grouped.length,
+                  matches: t('ide.searchMatchesPart', { count: bucket.codeSearchMatches.length }),
+                  files: t('ide.searchFilesPart', { count: grouped.length }),
                 })}
           </span>
           {bucket.codeSearchTruncated && (

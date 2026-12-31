@@ -461,41 +461,52 @@ describe('USAGE-TPS-P1-UI: SidebarFooterPopovers & UsageAnalyticsTab rendering',
     // 2. UsageAnalyticsTab
     vi.useFakeTimers()
     vi.setSystemTime(now)
+    const origRefreshQuota = useAppStore.getState().refreshQuotaWindows
+    const refreshQuotaSpy = vi.fn(async () => {})
     useAppStore.setState({
       backends: [codex, agy, claude, gemini],
       quotaWindows: [staleWeekly],
+      quotaRefreshing: false,
+      refreshQuotaWindows: refreshQuotaSpy,
       usageMicroCard: { live_tok_per_sec: 48.2, measurement_source: 'exact', timestamp_ms: now },
       usageReport: makeReport(),
     })
 
-    const el = await mountNode(<UsageAnalyticsTab />)
-    const codexCard = el.querySelector('[data-subscription-quota-card="codex-cli"]')!
-    expect(codexCard.getAttribute('data-quota-state')).toBe('stale_cached')
-    expect(codexCard.querySelector('[data-quota-window-duration]')?.textContent).toBe('7d')
-    expect(codexCard.querySelector('[data-quota-observed-at]')?.textContent).toContain('3m')
-    expect(codexCard.querySelector('[data-quota-burn-rate-eta]')?.textContent).toContain('2h')
+    try {
+      const el = await mountNode(<UsageAnalyticsTab />)
+      expect(refreshQuotaSpy).toHaveBeenCalledWith(null, { forceRefresh: true })
+      const codexCard = el.querySelector('[data-subscription-quota-card="codex-cli"]')!
+      expect(codexCard.getAttribute('data-quota-state')).toBe('stale_cached')
+      expect(codexCard.querySelector('[data-quota-window-duration]')?.textContent).toBe('7d')
+      expect(codexCard.querySelector('[data-quota-observed-at]')?.textContent).toContain('3m')
+      expect(codexCard.querySelector('[data-quota-burn-rate-eta]')?.textContent).toContain('2h')
 
-    // Exact KPI tok/s has NO ~; avg_ttft_ms === 0 renders clean --
-    const kpiRate = el.querySelector('[data-kpi-throughput-value]')!
-    expect(kpiRate.textContent).toBe('48.2 tok/s')
-    expect(kpiRate.textContent).not.toContain('~')
-    expect(el.querySelector('[data-kpi-avg-ttft]')?.textContent).toBe('Avg TTFT --')
+      // Exact KPI tok/s has NO ~; avg_ttft_ms === 0 renders clean --
+      const kpiRate = el.querySelector('[data-kpi-throughput-value]')!
+      expect(kpiRate.textContent).toBe('48.2 tok/s')
+      expect(kpiRate.textContent).not.toContain('~')
+      expect(el.querySelector('[data-kpi-avg-ttft]')?.textContent).toBe('Avg TTFT --')
 
-    // Switch to estimated source -> renders ~ prefix; positive avg_ttft_ms -> renders ms
-    await act(async () => {
-      useAppStore.setState({
-        usageMicroCard: { live_tok_per_sec: 48.2, measurement_source: 'estimated', timestamp_ms: now },
-        usageReport: makeReport({ kpi: { ...makeReport().kpi, avg_ttft_ms: 512 } }),
+      // Switch to estimated source -> renders ~ prefix; positive avg_ttft_ms -> renders ms
+      await act(async () => {
+        useAppStore.setState({
+          usageMicroCard: { live_tok_per_sec: 48.2, measurement_source: 'estimated', timestamp_ms: now },
+          usageReport: makeReport({ kpi: { ...makeReport().kpi, avg_ttft_ms: 512 } }),
+        })
       })
-    })
-    expect(el.querySelector('[data-kpi-throughput-value]')?.textContent).toBe('~48.2 tok/s')
-    expect(el.querySelector('[data-kpi-avg-ttft]')?.textContent).toBe('Avg TTFT 512ms')
+      expect(el.querySelector('[data-kpi-throughput-value]')?.textContent).toBe('~48.2 tok/s')
+      expect(el.querySelector('[data-kpi-avg-ttft]')?.textContent).toBe('Avg TTFT 512ms')
 
-    // Claude card shows opt-in statusLine guidance with zero forbidden credential references
-    const claudeCard = el.querySelector('[data-subscription-quota-card="claude-code"]')!
-    expect(claudeCard.getAttribute('data-quota-state')).toBe('opt_in_status_line')
-    expect(claudeCard.textContent).toContain('statusLine')
-    expect(claudeCard.textContent ?? '').not.toMatch(FORBIDDEN_CREDENTIAL_RE)
+      // Claude card shows opt-in statusLine guidance with zero forbidden credential references
+      const claudeCard = el.querySelector('[data-subscription-quota-card="claude-code"]')!
+      expect(claudeCard.getAttribute('data-quota-state')).toBe('opt_in_status_line')
+      expect(claudeCard.textContent).toContain('statusLine')
+      expect(claudeCard.textContent ?? '').not.toMatch(FORBIDDEN_CREDENTIAL_RE)
+    } finally {
+      await act(async () => {
+        useAppStore.setState({ refreshQuotaWindows: origRefreshQuota })
+      })
+    }
   })
 })
 

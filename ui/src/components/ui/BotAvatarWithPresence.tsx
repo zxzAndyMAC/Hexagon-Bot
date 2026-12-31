@@ -1,9 +1,9 @@
 // D31 + D37 6-State Bot Avatar Presence System (`idle | working | queued | needs_you | error | offline`).
-// Morandi muted letter-avatars (`color-mix(in oklch, color 62%, var(--ink-2))`) or custom uploaded image.
+// Morandi muted letter-avatars (62% agent swatch + `--tooltip-bg`) or custom uploaded image.
 import type { CSSProperties } from 'react'
 import { Camera } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
-import { agentSwatch } from '@/colors'
+import { agentAvatarBg } from '@/colors'
 import { firstGrapheme } from '@/lib/grapheme'
 
 export type BotPresenceStatus = 'idle' | 'working' | 'queued' | 'needs_you' | 'error' | 'offline'
@@ -61,7 +61,6 @@ export function BotAvatarWithPresence({
   const { t } = useTranslation()
   const spec = VARIANT_SPEC[variant]
   const cutoutVar = CUTOUT_VAR[cutoutBg]
-  const swatch = colorToken && colorToken.startsWith('var(') ? colorToken : agentSwatch(colorToken || id)
   const radiusClass =
     variant === 'cluster'
       ? 'rounded-full'
@@ -78,7 +77,7 @@ export function BotAvatarWithPresence({
     height: spec.px,
     background: customAvatar?.dataUrl
       ? 'var(--inset)'
-      : `color-mix(in oklch, ${swatch} 62%, var(--ink-2))`,
+      : agentAvatarBg(colorToken, id),
     boxShadow: variant === 'cluster' ? `0 0 0 2px ${cutoutVar}` : undefined,
   }
 

@@ -492,3 +492,32 @@ export function buildHonestQuotaCards(
 
   return cards
 }
+
+function isFiveHourWindow(w: QuotaWindow): boolean {
+  const id = w.window_id.trim().toLowerCase()
+  if (id === 'five_hour' || id === '5h' || id.includes('five_hour') || id.includes('5h')) return true
+  return w.duration_s != null && w.duration_s >= 14_400 && w.duration_s <= 21_600
+}
+
+function isSevenDayWindow(w: QuotaWindow): boolean {
+  const id = w.window_id.trim().toLowerCase()
+  if (id === 'seven_day' || id === '7d' || id.includes('seven_day') || id.includes('7d') || id.includes('weekly')) {
+    return true
+  }
+  return w.duration_s != null && w.duration_s >= 5 * 86_400 && w.duration_s <= 8 * 86_400
+}
+
+/**
+ * V412 §13E: Returns true when any authenticated CLI quota card is stale, awaiting observation,
+ * or retains a 7d window without a 5h window (e.g. expired 5h cache) and warrants an on-demand refresh.
+ */
+export function needsOnDemandQuotaRefresh(cards: readonly HonestBackendQuotaCard[]): boolean {
+  return cards.some((card) => {
+    if (card.signedOut || card.backend?.kind === 'direct_llm' || !card.quotaQuerySupported) return false
+    if (card.state === 'stale_cached' || card.state === 'awaiting_observation') return true
+    if (card.state === 'verified_live' && card.windows.length > 0) {
+      return card.windows.some(isSevenDayWindow) && !card.windows.some(isFiveHourWindow)
+    }
+    return false
+  })
+}

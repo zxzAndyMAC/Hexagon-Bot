@@ -2367,8 +2367,19 @@ describe('W15-W2A-UI (Wave 1.5 + Wave 2A · 5 Super-Subsystems Behavioral Covera
     expect(skillsSection.querySelector('[data-skill-manifest="tdd-guard"]')).not.toBeNull()
 
     // Close Settings and verify View 2: Bot detail uses 5 horizontal tabs + toggleable Bot Skills strip under Capabilities
+    // Align selected bot's default workspace with the demo repo so workspace-scoped `tdd-guard` is in scope (V412 §10).
     await act(async () => {
-      useAppStore.setState({ settingsOpen: false })
+      const demoScopeId = useAppStore.getState().boundWorkspaces[0]?.scope_id ?? null
+      useAppStore.setState((s) => ({
+        settingsOpen: false,
+        bots: demoScopeId
+          ? s.bots.map((b) =>
+              b.bot_id === s.selectedBotId || b.bot_id === s.bots[0]?.bot_id
+                ? { ...b, default_workspace_id: demoScopeId }
+                : b,
+            )
+          : s.bots,
+      }))
       useAppStore.getState().setActiveView('bots')
     })
     await flush()
@@ -3444,12 +3455,27 @@ describe('W2-QA-FIX-UI Regressions (Defects 1-6 + B1/B2/B4 Alignment)', () => {
     ).toBeNull()
 
     await act(async () => {
-      useAppStore.setState({ settingsOpen: false })
+      const wsScopeId =
+        workspaceSkill.scope.kind === 'workspace' ? workspaceSkill.scope.workspace_scope_id : null
+      useAppStore.setState((s) => ({
+        settingsOpen: false,
+        bots: wsScopeId
+          ? s.bots.map((b) =>
+              b.bot_id === s.selectedBotId || b.bot_id === s.bots[0]?.bot_id
+                ? { ...b, default_workspace_id: wsScopeId }
+                : b,
+            )
+          : s.bots,
+      }))
       useAppStore.getState().setActiveView('bots')
     })
     await flush()
     await act(async () => {
       el.querySelector<HTMLButtonElement>('[data-bot-tab="capabilities"]')!.click()
+    })
+    await flush()
+    await act(async () => {
+      useAppStore.setState({ skillManifests: [globalSkill, workspaceSkill], toasts: [] })
     })
     await flush()
     expect(

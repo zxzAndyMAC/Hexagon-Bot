@@ -1,6 +1,6 @@
 // Usage & Cost Analytics Tab (P0-3): 5h/7d dual-window subscription cards, 4 KPI cards,
 // single-hue stacked AreaChart, and 3-dimension attribution table with click-to-jump.
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Area, AreaChart, CartesianGrid, XAxis, YAxis } from 'recharts'
 import type { MeasurementSource, UsageAttributionDimension, UsageWindow } from '@hexagon/protocol-ts'
@@ -13,6 +13,7 @@ import {
   formatObservedAge,
   formatQuotaResetCountdown,
   isQuotaWindowStale,
+  needsOnDemandQuotaRefresh,
   partitionQuotaWindows,
 } from '@/lib/quotaWindows'
 import { toastOk } from '@/toast'
@@ -40,6 +41,12 @@ import {
   triggerFileDownload,
 } from './enginesHelpers'
 
+let lastUsageMountQuotaAutoRefresh: {
+  client: unknown
+  windows: unknown
+  atMs: number
+} | null = null
+
 export function UsageAnalyticsTab() {
   const { t } = useTranslation()
   const backends = useAppStore((s) => s.backends)
@@ -60,6 +67,35 @@ export function UsageAnalyticsTab() {
 
   const [nowMs, setNowMs] = useState(() => Date.now())
   const { vendorWindows } = useMemo(() => partitionQuotaWindows(quotaWindows), [quotaWindows])
+
+  // V412 §13E: On-demand quota refresh on mount when any authenticated CLI card is stale,
+  // awaiting observation, or missing 5h while holding 7d (0 timers, StrictMode-safe).
+  useEffect(() => {
+    const st = useAppStore.getState()
+    if (st.quotaRefreshing) return
+    const now = Date.now()
+    if (
+      lastUsageMountQuotaAutoRefresh &&
+      lastUsageMountQuotaAutoRefresh.client === st.client &&
+      lastUsageMountQuotaAutoRefresh.windows === st.quotaWindows &&
+      now - lastUsageMountQuotaAutoRefresh.atMs < 50
+    ) {
+      return
+    }
+    const { vendorWindows: currentVendorWindows } = partitionQuotaWindows(st.quotaWindows)
+    const cards = buildHonestQuotaCards(
+      st.backends,
+      currentVendorWindows,
+      st.usageReport,
+      st.lastBackendModelUsageReport,
+      st.usageDimension,
+      now,
+    )
+    if (needsOnDemandQuotaRefresh(cards)) {
+      lastUsageMountQuotaAutoRefresh = { client: st.client, windows: st.quotaWindows, atMs: now }
+      void st.refreshQuotaWindows(null, { forceRefresh: true })
+    }
+  }, [])
 
   const honestQuotaCards = useMemo(
     () =>

@@ -19,10 +19,16 @@ const SIZES = {
   40: "size-10 rounded-[11px] text-[16px]",
 } as const
 
-// c1–c8 写成字面量（Tailwind 只扫源码文本）
+// c1–c8 写成字面量（Tailwind 只扫源码文本），V412 §13B 混入恒暗 --tooltip-bg 确保双主题白字 WCAG AA
 const SWATCH = [
-  "bg-[var(--agent-c1)]", "bg-[var(--agent-c2)]", "bg-[var(--agent-c3)]", "bg-[var(--agent-c4)]",
-  "bg-[var(--agent-c5)]", "bg-[var(--agent-c6)]", "bg-[var(--agent-c7)]", "bg-[var(--agent-c8)]",
+  "bg-[color-mix(in_oklch,var(--agent-c1)_62%,var(--tooltip-bg))]",
+  "bg-[color-mix(in_oklch,var(--agent-c2)_62%,var(--tooltip-bg))]",
+  "bg-[color-mix(in_oklch,var(--agent-c3)_62%,var(--tooltip-bg))]",
+  "bg-[color-mix(in_oklch,var(--agent-c4)_62%,var(--tooltip-bg))]",
+  "bg-[color-mix(in_oklch,var(--agent-c5)_62%,var(--tooltip-bg))]",
+  "bg-[color-mix(in_oklch,var(--agent-c6)_62%,var(--tooltip-bg))]",
+  "bg-[color-mix(in_oklch,var(--agent-c7)_62%,var(--tooltip-bg))]",
+  "bg-[color-mix(in_oklch,var(--agent-c8)_62%,var(--tooltip-bg))]",
 ]
 
 const statusVariants = cva(

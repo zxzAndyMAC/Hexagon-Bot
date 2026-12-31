@@ -14,7 +14,6 @@ import {
   type DoubaoTtsResourceId,
   type PersonaOverlay,
   type SpeechDiagnosticCode,
-  type TimelineEntry,
   type TtsEngineId,
 } from '@hexagon/protocol-ts'
 
@@ -267,129 +266,10 @@ export function validateSpeakerId(raw: string): SpeakerIdValidation {
   return { ok: true, trimmed }
 }
 
-export interface PassiveHiringSuggestion {
-  roleTitleKey: string
-  customTitle?: string | null
-  roleIntent: string
-  summaryKey: string
-  customSummary?: string | null
-  suggestedSkills: string[]
-  sourceSeq?: number
-}
-
-const HIRING_GAP_RE =
-  /(?:还缺什么角色|缺一个|补一个|招一个|招个|招名|招位|招募|招聘|雇(?:个|一个|一名|一位)?|面试(?:一个|个|一名|一位)|增补.*?(?:角色|岗位|工程师|评审)|(?:请|帮我|想|要|可以|能)?(?:找个|找一个|找一名|新建一个|新建一名|建一个|配一个|配个|请个|请一个)[^，。！？,.!?\n;；:：]{0,20}?(?:领班|专家|助手|员工|评审|顾问|架构师|工程师|分析师|设计师|讲解员|主持人|测试|写手|专员|经理|运维|文案|客服|bot|agent)|need a (?:[A-Za-z0-9_-]+\s+){0,5}(?:specialist|reviewer|engineer|bot|agent|host|narrator|writer|analyst|designer|manager|ops|copywriter|support)|missing role|hire a )/i
-
-const CODE_SEARCH_FALSE_POSITIVE_RE =
-  /(?:找个|找一个|找一名|查找|搜索)[^，。！？,.!?\n;；:：]{0,14}(?:函数|文件|代码|配置|接口|变量|日志|报错|符号|类名|方法|bug)/i
-
-const QA_HIRING_RE = /\b(?:qa|test(?:ing|er)?|regression|e2e|quality\s+assurance)\b|测试|回归|质检|验收/i
-const FRONTEND_HIRING_RE = /\b(?:ui|ux|css|frontend|react)\b|前端/i
-const RUST_SECURITY_HIRING_RE = /\b(?:rust|audio|security)\b|音频|安全/i
-
-function extractNamedRoleFromIntent(text: string): string | null {
-  const zhMatch =
-    /(?:招一个|招个|招名|招位|缺一个|补一个|招募(?:一个|一名|一位)?|招聘(?:一个|一名|一位)?|雇(?:一个|一名|一位|个)?|面试(?:一个|一名|一位|个)|增补(?:一个|一名)?|需要(?:一个|一名)?|(?:请|帮我|想)?(?:找个|找一个|找一名|新建一个|新建一名|建一个|配一个|配个|请个|请一个))\s*([^，。！？,.!?\n;；:：]{2,28})/.exec(
-      text,
-    )
-  if (zhMatch?.[1]) {
-    const cleaned = zhMatch[1]
-      .replace(/^(?:专门|专业|懂|负责|做)\s*/, '')
-      .replace(/(?:来.*|负责.*|帮忙.*|吧|吗|呢)$/, '')
-      .trim()
-    if (cleaned.length >= 2 && cleaned.length <= 24) return cleaned
-  }
-  const enMatch =
-    /(?:need|hire)\s+an?\s+(?:dedicated\s+)?([A-Za-z0-9][A-Za-z0-9 &/_-]{1,40}?)(?=\s+(?:on|for|to|who|that)\b|[.,!?;:\n]|$)/i.exec(
-      text,
-    )
-  if (enMatch?.[1]) {
-    const cleaned = enMatch[1].trim()
-    if (cleaned.length >= 2) return cleaned
-  }
-  return null
-}
-
-function classifyHiringCandidate(
-  compact: string,
-  fromAssistant: boolean,
-): PassiveHiringSuggestion | null {
-  // INV-V44-11: Extract named role FIRST before generic keyword heuristics so named roles win immediately,
-  // and NEVER copy raw assistant_message text into `roleIntent`.
-  const namedRole = extractNamedRoleFromIntent(compact)
-  const roleTextForDomain = namedRole ?? compact
-  const safeRoleIntent = fromAssistant ? (namedRole ?? '') : compact
-
-  if (RUST_SECURITY_HIRING_RE.test(roleTextForDomain)) {
-    return {
-      roleTitleKey: 'hiring.suggestRustTitle',
-      roleIntent: safeRoleIntent || 'Rust security reviewer',
-      summaryKey: 'hiring.suggestRustSummary',
-      suggestedSkills: ['rust-audit', 'security-review'],
-    }
-  }
-  if (FRONTEND_HIRING_RE.test(roleTextForDomain)) {
-    return {
-      roleTitleKey: 'hiring.suggestFrontendTitle',
-      roleIntent: safeRoleIntent || 'Frontend specialist',
-      summaryKey: 'hiring.suggestFrontendSummary',
-      suggestedSkills: ['design-tokens', 'a11y-check'],
-    }
-  }
-  if (QA_HIRING_RE.test(roleTextForDomain)) {
-    return {
-      roleTitleKey: 'hiring.suggestQaTitle',
-      roleIntent: safeRoleIntent || 'QA regression reviewer',
-      summaryKey: 'hiring.suggestQaSummary',
-      suggestedSkills: ['test-matrix', 'regression-audit'],
-    }
-  }
-  if (namedRole) {
-    return {
-      roleTitleKey: 'hiring.suggestCustomTitle',
-      customTitle: namedRole,
-      roleIntent: safeRoleIntent || namedRole,
-      summaryKey: 'hiring.suggestCustomSummary',
-      customSummary: fromAssistant ? namedRole : compact,
-      suggestedSkills: [],
-    }
-  }
-  if (fromAssistant) return null
-  return {
-    roleTitleKey: 'hiring.suggestCustomTitle',
-    customTitle: null,
-    roleIntent: compact,
-    summaryKey: 'hiring.suggestCustomSummary',
-    customSummary: compact,
-    suggestedSkills: [],
-  }
-}
-
-export function detectPassiveHiringSuggestion(entries: readonly TimelineEntry[]): PassiveHiringSuggestion | null {
-  if (entries.length === 0) return null
-  const recent = entries.slice(-6)
-  // Pass 1 (priority): scan `user_message` entries first so user intent always beats assistant prose.
-  for (let i = recent.length - 1; i >= 0; i -= 1) {
-    const entry = recent[i]
-    if (entry.kind.kind !== 'user_message') continue
-    const text = entry.kind.text.trim()
-    if (!text || CODE_SEARCH_FALSE_POSITIVE_RE.test(text) || !HIRING_GAP_RE.test(text)) continue
-    const compact = text.replace(/\s+/g, ' ').slice(0, 180)
-    const matched = classifyHiringCandidate(compact, false)
-    if (matched) return { ...matched, sourceSeq: entry.seq }
-  }
-  // Pass 2 (fallback): inspect `assistant_message` ONLY if no user message triggered, and NEVER leak raw assistant reply into `roleIntent`.
-  for (let i = recent.length - 1; i >= 0; i -= 1) {
-    const entry = recent[i]
-    if (entry.kind.kind !== 'assistant_message') continue
-    const text = entry.kind.text.trim()
-    if (!text || CODE_SEARCH_FALSE_POSITIVE_RE.test(text) || !HIRING_GAP_RE.test(text)) continue
-    const compact = text.replace(/\s+/g, ' ').slice(0, 180)
-    const matched = classifyHiringCandidate(compact, true)
-    if (matched) return { ...matched, sourceSeq: entry.seq }
-  }
-  return null
-}
+export {
+  detectPassiveHiringSuggestion,
+  type PassiveHiringSuggestion,
+} from './passiveHiringDetector'
 
 export function isHiringDraftUnfinished(state: string | null | undefined): boolean {
   return state === 'drafting' || state === 'pre_studying' || state === 'interviewing' || state === 'peer_reviewing'

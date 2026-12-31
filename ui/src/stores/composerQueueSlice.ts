@@ -446,8 +446,27 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
       )
       const wasDispatched = Boolean(dispatchedTurnIdsBySession.get(sessionId)?.has(turnId))
       dispatchedTurnIdsBySession.get(sessionId)?.delete(turnId)
+      const pruneCancelledApprovals = (
+        entries: T['needsYouEntries'],
+        pruneUntrackedTurn: boolean,
+      ): T['needsYouEntries'] | null => {
+        const filtered = entries.filter((entry) => {
+          if (entry.detail.kind !== 'tool_approval') return true
+          if (entry.detail.session_id !== sessionId) return true
+          if (entry.detail.turn_id != null) return entry.detail.turn_id !== turnId
+          return !pruneUntrackedTurn
+        })
+        return filtered.length !== entries.length ? filtered : null
+      }
       if (!hasActiveTurn && !wasDispatched) {
         const remainingCount = Object.keys(ext.liveTurnsBySession?.[sessionId] ?? {}).length
+        if (outcome === 'cancelled') {
+          set((s) => {
+            const pruned = pruneCancelledApprovals(s.needsYouEntries, remainingCount === 0)
+            return pruned ? ({ needsYouEntries: pruned } as Partial<T>) : ({} as Partial<T>)
+          })
+          void get().refreshNeedsYou(null).catch(() => {})
+        }
         return { remainingCount, waveHadFailure: Boolean(waveHadFailureBySession.get(sessionId)) }
       }
       if (outcome === 'failed' || opts?.errorCode === 'unknown_side_effect_in_flight') {
@@ -471,9 +490,14 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
         else if (!nextLive[sessionId] || (nextLive[sessionId] as LiveTurnSlot).turn_id === turnId) {
           delete nextLive[sessionId]
         }
+        const prunedNeedsYou =
+          outcome === 'cancelled'
+            ? pruneCancelledApprovals(s.needsYouEntries, remainingCount === 0)
+            : null
         return {
           liveTurnsBySession: nextBySess,
           liveTurns: nextLive,
+          ...(prunedNeedsYou ? { needsYouEntries: prunedNeedsYou } : {}),
           ...(remainingCount === 0
             ? {
                 sessions: s.sessions.map((x) =>
@@ -483,6 +507,9 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
             : {}),
         } as unknown as Partial<T>
       })
+      if (outcome === 'cancelled') {
+        void get().refreshNeedsYou(null).catch(() => {})
+      }
       const waveHadFailure = Boolean(waveHadFailureBySession.get(sessionId))
       const waveWasCancelled = Boolean(waveWasCancelledBySession.get(sessionId))
       const curPaused = getExt().queuePausedReasonBySession?.[sessionId] ?? null

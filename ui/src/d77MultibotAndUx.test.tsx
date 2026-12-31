@@ -1338,7 +1338,9 @@ describe('D77-6 Group 7 (v1.1): EnginesToolbarAndUpdates check-updates receipt, 
         pt: ptLocale,
       }
       const d77Keys: Array<[string, string]> = [
-        ['group', 'perBotRoutesCapsule'],
+        ['group', 'perBotRoutesCapsule_zero'],
+        ['group', 'perBotRoutesCapsule_one'],
+        ['group', 'perBotRoutesCapsule_other'],
         ['group', 'memberRoutesTitle'],
         ['group', 'manageGroupRoutes'],
         ['chat', 'messageTooLargeNotice'],

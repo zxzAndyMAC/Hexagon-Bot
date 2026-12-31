@@ -419,7 +419,10 @@ export function KeepAwakeMenuPortal({
         <div className="mt-1.5 border-t border-line-soft pt-1.5" data-keep-awake-active-runs>
           <div className="flex flex-col gap-0.5">
             {activeRuns.slice(0, 3).map((run) => {
-              const tool = run.current_tool_name ?? t(`activeRuns.phase.${run.phase}`)
+              const tool =
+                run.phase === 'waiting_approval'
+                  ? t('activeRuns.phase.waiting_approval')
+                  : (run.current_tool_name ?? t(`activeRuns.phase.${run.phase}`))
               return (
                 <div
                   key={`${run.session_id}:${run.turn_id}`}

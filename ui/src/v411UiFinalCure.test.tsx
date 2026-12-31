@@ -907,7 +907,7 @@ describe('D1.4 / D13.1 / D13.3 + INV-V410-SEC11-08: 7-Locale Sidebar Search Zero
 
     const enFlat = flattenKeys(enLocale)
     const enKeys = Object.keys(enFlat).sort()
-    expect(enKeys).toHaveLength(3131)
+    expect(enKeys).toHaveLength(3176)
 
     const newV411Keys = [
       'sidebar.searchSessionsPlaceholder',
@@ -918,7 +918,7 @@ describe('D1.4 / D13.1 / D13.3 + INV-V410-SEC11-08: 7-Locale Sidebar Search Zero
     for (const [locale, data] of Object.entries(ALL_LOCALES) as Array<[LocaleCode, typeof enLocale]>) {
       const flat = flattenKeys(data)
       const keys = Object.keys(flat).sort()
-      expect(keys, `${locale} key count`).toHaveLength(3131)
+      expect(keys, `${locale} key count`).toHaveLength(3176)
       expect(keys, `${locale} key set`).toEqual(enKeys)
 
       for (const key of newV411Keys) {

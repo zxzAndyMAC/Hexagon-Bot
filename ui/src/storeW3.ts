@@ -117,6 +117,7 @@ export function createW3Slice<T extends W3Slice & W3SliceHost>(
         appSettingsRes,
         hiringRes,
         speechCfgRes,
+        wsSetsRes,
       ] = await Promise.all([
         client.query({ op: 'list_projects', include_archived: false }).catch(() => null),
         client.query({ op: 'list_provider_presets' }).catch(() => null),
@@ -131,6 +132,7 @@ export function createW3Slice<T extends W3Slice & W3SliceHost>(
         client.query({ op: 'get_app_settings' }).catch(() => null),
         client.query({ op: 'get_active_hiring_session' }).catch(() => null),
         client.query({ op: 'get_speech_config' }).catch(() => null),
+        client.query({ op: 'list_workspace_sets' }).catch(() => null),
       ])
       if (get().client !== client) return
       set({
@@ -158,6 +160,9 @@ export function createW3Slice<T extends W3Slice & W3SliceHost>(
           hiringRes && hiringRes.op === 'active_hiring_session' ? (hiringRes.session ?? null) : get().hiringSession,
         speechConfig:
           speechCfgRes && speechCfgRes.op === 'speech_config' ? speechCfgRes.config : get().speechConfig,
+        ...(wsSetsRes && wsSetsRes.op === 'workspace_set_list'
+          ? { workspaceSets: wsSetsRes.sets, workspaceSetsLoaded: true }
+          : {}),
       } as Partial<T>)
     },
   }

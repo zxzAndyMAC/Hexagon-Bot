@@ -20,3 +20,35 @@ const AGENT_VARS = [
   'var(--agent-c5)', 'var(--agent-c6)', 'var(--agent-c7)', 'var(--agent-c8)',
 ] as const
 export const agentVar = (agentId: string): string => AGENT_VARS[agentSwatch(agentId) - 1]
+
+const VALID_CSS_VAR_RE = /^var\(--[\w-]+\)$/
+const SHORT_SWATCH_RE = /^(?:--agent-)?c([1-8])$/i
+
+/**
+ * V412 §13B: Normalizes `c1..c8`, `--agent-c1..c8`, a valid CSS custom-property expression,
+ * or an arbitrary agent id hash to a guaranteed CSS variable reference — NEVER bare digits.
+ */
+export function resolveAgentColorVar(
+  tokenOrId: string | null | undefined,
+  fallbackId?: string,
+): string {
+  const trimmed = tokenOrId?.trim() ?? ''
+  if (trimmed) {
+    if (VALID_CSS_VAR_RE.test(trimmed)) return trimmed
+    const shortMatch = SHORT_SWATCH_RE.exec(trimmed)
+    if (shortMatch) return AGENT_VARS[Number(shortMatch[1]) - 1]
+    return agentVar(trimmed)
+  }
+  return agentVar(fallbackId?.trim() || 'agent')
+}
+
+/**
+ * V412 §13B: WCAG AA light+dark letter-avatar background (`>= 5.97:1` light, `>= 6.91:1` dark)
+ * using only existing semantic tokens (`--agent-c1..c8` + always-dark `--tooltip-bg`).
+ */
+export function agentAvatarBg(
+  tokenOrId: string | null | undefined,
+  fallbackId?: string,
+): string {
+  return `color-mix(in oklch, ${resolveAgentColorVar(tokenOrId, fallbackId)} 62%, var(--tooltip-bg))`
+}

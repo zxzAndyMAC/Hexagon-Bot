@@ -90,6 +90,8 @@ export function createActiveRunsSlice<T extends W3Slice & W3SliceHost>(
   let activeSub: StreamSubscriptionHandle | null = null
   let activeSubClient: unknown = null
   let lastKnownRunSessionIds = new Set<SessionId>()
+  let lastKnownActiveTurnKeys = new Set<string>()
+  let lastKnownWaitingApprovalTurnIds = new Set<string>()
   const pendingBackgroundDrainChecks = new Set<SessionId>()
 
   const getQueueExt = () =>
@@ -179,8 +181,16 @@ export function createActiveRunsSlice<T extends W3Slice & W3SliceHost>(
     const cur = get().activeRunsSnapshotAtMs
     if (cur !== null && snapshotAtMs < cur) return false
     const prevRunIds = new Set(lastKnownRunSessionIds)
+    const prevActiveTurnKeys = new Set(lastKnownActiveTurnKeys)
+    const prevWaitingTurnIds = new Set(lastKnownWaitingApprovalTurnIds)
     const nextRunIds = new Set(runs.map((r) => r.session_id))
+    const nextActiveTurnKeys = new Set(runs.map((r) => `${r.session_id}:${r.turn_id}`))
+    const nextWaitingTurnIds = new Set(
+      runs.filter((r) => r.phase === 'waiting_approval').map((r) => `${r.session_id}:${r.turn_id}`),
+    )
     lastKnownRunSessionIds = nextRunIds
+    lastKnownActiveTurnKeys = nextActiveTurnKeys
+    lastKnownWaitingApprovalTurnIds = nextWaitingTurnIds
     set((s) => {
       const ext = s as unknown as {
         liveTurnsBySession?: Record<SessionId, Record<string, unknown>>
@@ -294,6 +304,38 @@ export function createActiveRunsSlice<T extends W3Slice & W3SliceHost>(
       return patch
     })
     scheduleBackgroundAutoDrainChecks(prevRunIds, runs)
+    // V412 §13A: Sync NeedsYou on waiting_approval edge transitions or when a cancelled/completed
+    // run leaves activeRuns while a matching tool_approval still lingers in needsYouEntries (0 timers).
+    let shouldRefreshNeedsYou = false
+    for (const waitingKey of nextWaitingTurnIds) {
+      if (!prevWaitingTurnIds.has(waitingKey)) {
+        shouldRefreshNeedsYou = true
+        break
+      }
+    }
+    if (!shouldRefreshNeedsYou) {
+      const entries = get().needsYouEntries ?? []
+      for (const entry of entries) {
+        if (entry.detail.kind !== 'tool_approval') continue
+        const sid = entry.detail.session_id
+        const tid = entry.detail.turn_id
+        if (tid != null) {
+          const key = `${sid}:${tid}`
+          const leftWaiting = prevWaitingTurnIds.has(key) && !nextWaitingTurnIds.has(key)
+          const leftActive = prevActiveTurnKeys.has(key) && !nextActiveTurnKeys.has(key)
+          if (leftWaiting || leftActive) {
+            shouldRefreshNeedsYou = true
+            break
+          }
+        } else if (prevRunIds.has(sid) && !nextRunIds.has(sid)) {
+          shouldRefreshNeedsYou = true
+          break
+        }
+      }
+    }
+    if (shouldRefreshNeedsYou) {
+      void get().refreshNeedsYou(null).catch(() => {})
+    }
     return true
   }
 
@@ -371,6 +413,8 @@ export function createActiveRunsSlice<T extends W3Slice & W3SliceHost>(
       runsEpoch += 1
       listSeq += 1
       lastKnownRunSessionIds = new Set()
+      lastKnownActiveTurnKeys = new Set()
+      lastKnownWaitingApprovalTurnIds = new Set()
       pendingBackgroundDrainChecks.clear()
       set({
         activeRuns: [],
