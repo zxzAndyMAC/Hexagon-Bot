@@ -1451,6 +1451,264 @@ mod tests {
         pool.release_cli(&id);
         assert!(!pool.cli_exit_confirmed(&id));
     }
+
+    #[test]
+    fn inv_v413_sec8_whitebox_pinned_exited_job_survives_reap_and_16_slot_eviction() -> Result<()> {
+        use std::sync::Weak;
+
+        let dir = tempfile::tempdir()?;
+        let data_root = dir.path().join("data");
+        std::fs::create_dir_all(&data_root)?;
+        let main = Store::open(&data_root)?;
+        let epoch = safe(1)?;
+        let enabled = false;
+        let telemetry = crate::telemetry_store::Telemetry::open(&data_root)?;
+        let assets = Arc::new(crate::assets::AssetStore::open(&data_root)?);
+        let logs = crate::transport::logs::Logs::new(&data_root, enabled, main.clone())?;
+        let changes = super::Changes::default();
+        struct NoopStore;
+        impl crate::platform::SecretStore for NoopStore {
+            fn put(&self, _: Uuid, _: &[u8]) -> Result<()> {
+                Ok(())
+            }
+            fn read(&self, _: Uuid) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+                Err(Error::Denied)
+            }
+            fn remove(&self, _: Uuid) -> Result<()> {
+                Ok(())
+            }
+        }
+        let vault = Arc::new(crate::platform::Vault::new(
+            Box::new(NoopStore) as crate::platform::LocalStore
+        ));
+        let key = [0x42u8; 32];
+        let providers = super::Providers::stored(key, &main, vault.clone(), Default::default())?;
+        let runtime_state = super::w3_runtime::State::load(&main)?;
+        let host =
+            crate::transport::HostServices::default().with_home_dir(dir.path().to_path_buf());
+        let quota_collector = crate::telemetry_store::collectors::ReadOnlyQuotaCollector::new(
+            host.quota_source_factory.clone(),
+        );
+        let kernel = Kernel {
+            turn_host: Default::default(),
+            assets,
+            hiring: Arc::new(crate::hiring::HiringRuntime::default()),
+            voice: Arc::new(crate::voice::VoiceRuntime::new()),
+            receipts: Default::default(),
+            drafts: Default::default(),
+            resources: super::Resources::default(),
+            app_update: Default::default(),
+            quota_collector,
+            host,
+            epoch,
+            backends: Default::default(),
+            cua: Default::default(),
+            logs: logs.clone(),
+            turns: super::Engine::new(
+                main.clone(),
+                changes.clone(),
+                logs,
+                telemetry.clone(),
+                providers.clone(),
+                runtime_state.clone(),
+                None,
+            )?,
+            runtime_state,
+            online: None,
+            providers,
+            changes,
+            cleanup_check: || true,
+            vault,
+            accounts: Default::default(),
+            plans: Default::default(),
+            composer: None,
+            installer: None,
+            owners: crate::transport::runtime::Owners::default(),
+            native: Default::default(),
+            gate: crate::auth::AuthGate::new(key),
+            store: main,
+            telemetry,
+        };
+
+        let challenge = kernel.gate.challenge()?;
+        let sig = ring::hmac::sign(
+            &ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &key),
+            challenge.bytes(),
+        );
+        let mut proof = [0u8; 32];
+        proof.copy_from_slice(sig.as_ref());
+        let session = kernel.gate.accept(challenge, &proof)?;
+        let owner = kernel.owner(&session, None, None)?;
+
+        let mut dummy_term = Terminal::managed_exec(
+            std::path::Path::new("/usr/bin/true"),
+            &[],
+            dir.path(),
+            None,
+            PtyDimensions { cols: 80, rows: 24 },
+            &[],
+            "whitebox-dummy".into(),
+        )?;
+
+        let target_pty_id = PtySessionId::new(Uuid::now_v7().to_string());
+        let mut target_log = Log::default();
+        target_log.push(E::OutputChunk {
+            pty_session_id: target_pty_id.clone(),
+            seq: safe(1)?,
+            data: "pinned-slow-sub-payload\n".into(),
+            backpressure: None,
+            timestamp_ms: now()?,
+        })?;
+        target_log.push(E::Exited {
+            pty_session_id: target_pty_id.clone(),
+            seq: safe(2)?,
+            exit_code: Some(0),
+            cleanup: Cleanup::Confirmed,
+            timestamp_ms: now()?,
+        })?;
+        assert!(target_log.exit.is_some());
+
+        let target_job = Arc::new(Job {
+            pgid: 0,
+            owner: owner.clone(),
+            input: dummy_term.input()?,
+            express: AtomicUsize::new(0),
+            sending: Mutex::new(()),
+            stop: Arc::new(AtomicBool::new(true)),
+            cli_held: AtomicBool::new(false),
+            subscribers: AtomicUsize::new(0),
+            log: Arc::new(Mutex::new(target_log)),
+            tail: None,
+            thread: Mutex::new(None),
+        });
+        let job_weak: Weak<Job> = Arc::downgrade(&target_job);
+        kernel
+            .resources
+            .terminals
+            .jobs
+            .lock()
+            .map_err(|_| Error::Stopped)?
+            .insert(target_pty_id.clone(), target_job);
+
+        // 1. Pin exited target Job via active PtySubGuard.
+        let guard = kernel
+            .attach_pty_subscriber(&session, &target_pty_id)
+            .ok_or(Error::Stopped)?;
+        assert_eq!(guard.0.subscribers.load(Ordering::Acquire), 1);
+        assert!(guard.0.pinned());
+
+        // 2. Idle reap_exited() MUST retain the exited target Job while pinned.
+        kernel.resources.terminals.reap_exited();
+        assert!(
+            kernel
+                .resources
+                .terminals
+                .jobs
+                .lock()
+                .map_err(|_| Error::Stopped)?
+                .contains_key(&target_pty_id),
+            "idle reap_exited() must retain exited target job while pinned by PtySubGuard"
+        );
+
+        // 3. Fill all 16 live pool slots so Pool::evict_for_slot runs and deterministically
+        //    evicts target_pty_id from Pool.jobs while PtySubGuard still retains Arc<Job>.
+        let make_live_job = || -> Result<Arc<Job>> {
+            Ok(Arc::new(Job {
+                pgid: 0,
+                owner: owner.clone(),
+                input: dummy_term.input()?,
+                express: AtomicUsize::new(0),
+                sending: Mutex::new(()),
+                stop: Arc::new(AtomicBool::new(false)),
+                cli_held: AtomicBool::new(false),
+                subscribers: AtomicUsize::new(0),
+                log: Arc::new(Mutex::new(Log::default())),
+                tail: None,
+                thread: Mutex::new(None),
+            }))
+        };
+        {
+            let mut jobs = kernel
+                .resources
+                .terminals
+                .jobs
+                .lock()
+                .map_err(|_| Error::Stopped)?;
+            for _ in 0..15 {
+                let live_id = PtySessionId::new(Uuid::now_v7().to_string());
+                jobs.insert(live_id, make_live_job()?);
+            }
+            assert_eq!(jobs.len(), 16);
+            Pool::evict_for_slot(&mut jobs);
+            assert!(
+                !jobs.contains_key(&target_pty_id),
+                "16-slot evict_for_slot must deterministically evict exited target_pty_id from Pool.jobs"
+            );
+            assert_eq!(jobs.len(), 15);
+            let sixteenth_id = PtySessionId::new(Uuid::now_v7().to_string());
+            jobs.insert(sixteenth_id, make_live_job()?);
+            assert_eq!(jobs.len(), 16);
+        }
+
+        // Fresh subscriber without PtySubGuard sees (head=0, None) -> ResyncRequired(0).
+        let (fresh_head, fresh_next) = kernel.pty_page(&session, &target_pty_id, safe(1)?, None)?;
+        assert_eq!(fresh_head, SafeU64::ZERO);
+        assert!(fresh_next.is_none());
+
+        // 4. Slow subscriber reads pty_page via held PtySubGuard from its original cursor (0)
+        //    and receives OutputChunk followed by EXACTLY ONE Exited (never ResyncRequired).
+        let mut cursor = SafeU64::ZERO;
+        let mut exits = 0usize;
+        let mut saw_payload = false;
+        loop {
+            let (head, next) = kernel.pty_page(&session, &target_pty_id, cursor, Some(&guard))?;
+            match next {
+                Some((seq, StreamPayload::PtyOutput { event })) => {
+                    assert_eq!(seq.get(), cursor.get() + 1);
+                    cursor = seq;
+                    match event {
+                        E::OutputChunk { data, .. } => {
+                            assert_eq!(data, "pinned-slow-sub-payload\n");
+                            saw_payload = true;
+                        }
+                        E::Exited {
+                            exit_code, cleanup, ..
+                        } => {
+                            assert_eq!(exit_code, Some(0));
+                            assert_eq!(cleanup, Cleanup::Confirmed);
+                            exits += 1;
+                        }
+                        E::Osc7501 { .. } => {}
+                    }
+                }
+                Some(_) => return Err(Error::Invalid),
+                None => {
+                    // head == cursor guarantees streams::pump NEVER emits ResyncRequired.
+                    assert_eq!(head, cursor);
+                    break;
+                }
+            }
+        }
+        assert!(saw_payload);
+        assert_eq!(exits, 1);
+
+        // 5. Dropping PtySubGuard releases the final Arc<Job> (zero handle/Arc leak).
+        drop(guard);
+        assert!(
+            job_weak.upgrade().is_none(),
+            "dropping PtySubGuard after pool eviction must release the final Arc<Job>"
+        );
+
+        kernel
+            .resources
+            .terminals
+            .jobs
+            .lock()
+            .map_err(|_| Error::Stopped)?
+            .clear();
+        let _ = dummy_term.stop();
+        Ok(())
+    }
     proptest! {
         #![proptest_config(ProptestConfig {
             cases: 48,

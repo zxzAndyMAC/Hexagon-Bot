@@ -1401,14 +1401,60 @@ async fn inv_v412_sec4_09_eight_slot_history_hydrates_six_plus_cross_chunk_messa
         snapshot.entries = build_entries(&sid_a, &bodies_a);
         snapshot.head_seq = SafeU64::from_u32(bodies_a.len() as u32);
     }
-    exchange(&m_a, load_q_a, load_r_a).await?;
+    let QueryResponse::SessionLoaded {
+        snapshot: snapshot_a,
+    } = exchange(&m_a, load_q_a, load_r_a).await?
+    else {
+        return Err("expected SessionLoaded for peer A".into());
+    };
+    assert_eq!(snapshot_a.entries.len(), bodies_a.len());
+    // Extract initial prefixes & hashes strictly from the actual LoadSession snapshot response.
+    let mut assembled: Vec<String> = Vec::with_capacity(bodies_a.len());
+    let mut snapshot_hashes: Vec<Sha256Hex> = Vec::with_capacity(bodies_a.len());
+    let mut offsets: Vec<Option<usize>> = Vec::with_capacity(bodies_a.len());
+    for (idx, entry) in snapshot_a.entries.iter().enumerate() {
+        let expected_seq = (idx as u64) + 1;
+        assert_eq!(entry.seq.get(), expected_seq);
+        assert_eq!(entry.session_id, sid_a);
+        let TimelineEntryKind::AssistantMessage {
+            text,
+            full_text_bytes: Some(total),
+            full_text_sha256: Some(hash),
+            ..
+        } = &entry.kind
+        else {
+            return Err(format!("expected AssistantMessage prefix for seq {expected_seq}").into());
+        };
+        assert_eq!(total.get() as usize, bodies_a[idx].len());
+        assert_eq!(hash.as_str(), sha256_hex_str(&bodies_a[idx]));
+        offsets.push(Some(text.len()));
+        assembled.push(text.clone());
+        snapshot_hashes.push(hash.clone());
+    }
 
     let (load_q_b, mut load_r_b) = load_history(&sid_b, &body_b, preview_len);
     if let QueryResponse::SessionLoaded { snapshot } = &mut load_r_b {
         snapshot.entries = build_entries(&sid_b, std::slice::from_ref(&body_b));
         snapshot.head_seq = SafeU64::from_u32(1);
     }
-    exchange(&m_b, load_q_b, load_r_b).await?;
+    let QueryResponse::SessionLoaded {
+        snapshot: snapshot_b,
+    } = exchange(&m_b, load_q_b, load_r_b).await?
+    else {
+        return Err("expected SessionLoaded for peer B".into());
+    };
+    assert_eq!(snapshot_b.entries.len(), 1);
+    let TimelineEntryKind::AssistantMessage {
+        text: prefix_b,
+        full_text_bytes: Some(total_b),
+        full_text_sha256: Some(hash_b),
+        ..
+    } = &snapshot_b.entries[0].kind
+    else {
+        return Err("expected AssistantMessage prefix for peer B".into());
+    };
+    assert_eq!(total_b.get() as usize, body_b.len());
+    assert_eq!(hash_b.as_str(), sha256_hex_str(&body_b));
 
     // Per-peer isolation: peer B has NOT loaded peer A's `ta` prefix, so hydrating peer A's
     // `sk-manager-v2` continuation chunk on peer B MUST fail closed!
@@ -1436,21 +1482,15 @@ async fn inv_v412_sec4_09_eight_slot_history_hydrates_six_plus_cross_chunk_messa
     );
 
     // Interleave multi-chunk deferred reads across all 7 (>32 KiB) messages simultaneously
-    // on peer A, verifying every seam stays cached, chunk reassembly is exact, and SHA-256 matches.
-    let mut offsets = vec![preview_len; bodies_a.len()];
-    let mut assembled: Vec<String> = bodies_a
-        .iter()
-        .map(|b| b[..preview_len].to_owned())
-        .collect();
-    while offsets.iter().zip(&bodies_a).any(|(&off, b)| off < b.len()) {
+    // on peer A, reassembling strictly from actual bridge return values and verifying SHA-256.
+    while offsets.iter().any(Option::is_some) {
         for (idx, body) in bodies_a.iter().enumerate() {
-            let off = offsets[idx];
-            if off >= body.len() {
+            let Some(off) = offsets[idx] else {
                 continue;
-            }
+            };
             let seq = (idx as u64) + 1;
             let end = body.floor_char_boundary((off + chunk_size).min(body.len()));
-            let done = end == body.len();
+            let done_expected = end == body.len();
             let q = QueryRequest::ReadTimelineEntryTextChunk {
                 session_id: sid_a.clone(),
                 seq: SafeU64::new(seq).unwrap_or(SafeU64::ZERO),
@@ -1464,33 +1504,75 @@ async fn inv_v412_sec4_09_eight_slot_history_hydrates_six_plus_cross_chunk_messa
                 total_bytes: SafeU64::from_u32(body.len() as u32),
                 offset: SafeU64::from_u32(off as u32),
                 text_chunk: body[off..end].to_owned(),
-                next_offset: (!done).then_some(SafeU64::from_u32(end as u32)),
-                done,
+                next_offset: (!done_expected).then_some(SafeU64::from_u32(end as u32)),
+                done: done_expected,
             };
             let reply = history_reply(&m_a, q, r, false).await?;
-            assert!(
-                reply.is_ok(),
-                "peer A seq {seq} offset {off}..{end} must stay cached in 8-slot History"
-            );
-            assembled[idx].push_str(&body[off..end]);
-            offsets[idx] = end;
+            let Ok(QueryResponse::TimelineEntryTextChunk {
+                session_id: ret_sid,
+                seq: ret_seq,
+                offset: ret_offset,
+                total_bytes: ret_total,
+                content_sha256: ret_sha256,
+                text_chunk: ret_chunk,
+                next_offset: ret_next_offset,
+                done: ret_done,
+            }) = reply
+            else {
+                return Err(format!(
+                    "peer A seq {seq} offset {off}..{end} must stay cached in 8-slot History: {reply:?}"
+                )
+                .into());
+            };
+            assert_eq!(ret_sid, sid_a);
+            assert_eq!(ret_seq.get(), seq);
+            assert_eq!(ret_offset.get() as usize, assembled[idx].len());
+            assert_eq!(ret_total.get() as usize, body.len());
+            assert_eq!(ret_sha256, snapshot_hashes[idx]);
+            assembled[idx].push_str(&ret_chunk);
+            if ret_done {
+                assert_eq!(ret_next_offset, None);
+                offsets[idx] = None;
+            } else {
+                let next = ret_next_offset
+                    .ok_or_else(|| format!("missing next_offset for peer A seq {seq}"))?;
+                assert_eq!(assembled[idx].len() as u64, next.get());
+                offsets[idx] = Some(next.get() as usize);
+            }
         }
     }
-    for (idx, (got, want)) in assembled.iter().zip(&bodies_a).enumerate() {
+    for (idx, ((got, want), snap_hash)) in assembled
+        .iter()
+        .zip(&bodies_a)
+        .zip(&snapshot_hashes)
+        .enumerate()
+    {
         assert_eq!(got, want, "reassembled message {} mismatch", idx + 1);
-        assert_eq!(sha256_hex_str(got), sha256_hex_str(want));
+        let actual_hash = sha256_hex_str(got);
+        assert_eq!(
+            actual_hash,
+            sha256_hex_str(want),
+            "reassembled message {} SHA-256 mismatch against expected",
+            idx + 1
+        );
+        assert_eq!(
+            actual_hash,
+            snap_hash.as_str(),
+            "reassembled message {} SHA-256 mismatch against snapshot full_text_sha256",
+            idx + 1
+        );
     }
 
-    // Peer B's own >32 KiB cross-chunk message still hydrates cleanly in its own History.
-    let mut off_b = preview_len;
-    let mut got_b = body_b[..preview_len].to_owned();
-    while off_b < body_b.len() {
-        let end = body_b.floor_char_boundary((off_b + chunk_size).min(body_b.len()));
-        let done = end == body_b.len();
+    // Peer B's own >32 KiB cross-chunk message still hydrates cleanly strictly from bridge returns.
+    let mut off_b = Some(prefix_b.len());
+    let mut got_b = prefix_b.clone();
+    while let Some(off) = off_b {
+        let end = body_b.floor_char_boundary((off + chunk_size).min(body_b.len()));
+        let done_expected = end == body_b.len();
         let q = QueryRequest::ReadTimelineEntryTextChunk {
             session_id: sid_b.clone(),
             seq: SafeU64::from_u32(1),
-            offset: SafeU64::from_u32(off_b as u32),
+            offset: SafeU64::from_u32(off as u32),
             max_bytes: SafeU64::from_u32(chunk_size as u32),
         };
         let r = QueryResponse::TimelineEntryTextChunk {
@@ -1498,16 +1580,43 @@ async fn inv_v412_sec4_09_eight_slot_history_hydrates_six_plus_cross_chunk_messa
             seq: SafeU64::from_u32(1),
             content_sha256: Sha256Hex::new(sha256_hex_str(&body_b)),
             total_bytes: SafeU64::from_u32(body_b.len() as u32),
-            offset: SafeU64::from_u32(off_b as u32),
-            text_chunk: body_b[off_b..end].to_owned(),
-            next_offset: (!done).then_some(SafeU64::from_u32(end as u32)),
-            done,
+            offset: SafeU64::from_u32(off as u32),
+            text_chunk: body_b[off..end].to_owned(),
+            next_offset: (!done_expected).then_some(SafeU64::from_u32(end as u32)),
+            done: done_expected,
         };
-        assert!(history_reply(&m_b, q, r, false).await?.is_ok());
-        got_b.push_str(&body_b[off_b..end]);
-        off_b = end;
+        let reply = history_reply(&m_b, q, r, false).await?;
+        let Ok(QueryResponse::TimelineEntryTextChunk {
+            session_id: ret_sid,
+            seq: ret_seq,
+            offset: ret_offset,
+            total_bytes: ret_total,
+            content_sha256: ret_sha256,
+            text_chunk: ret_chunk,
+            next_offset: ret_next_offset,
+            done: ret_done,
+        }) = reply
+        else {
+            return Err(format!("peer B chunk {off}..{end} failed: {reply:?}").into());
+        };
+        assert_eq!(ret_sid, sid_b);
+        assert_eq!(ret_seq.get(), 1);
+        assert_eq!(ret_offset.get() as usize, got_b.len());
+        assert_eq!(ret_total.get() as usize, body_b.len());
+        assert_eq!(ret_sha256, *hash_b);
+        got_b.push_str(&ret_chunk);
+        if ret_done {
+            assert_eq!(ret_next_offset, None);
+            off_b = None;
+        } else {
+            let next = ret_next_offset.ok_or("missing next_offset for peer B")?;
+            assert_eq!(got_b.len() as u64, next.get());
+            off_b = Some(next.get() as usize);
+        }
     }
     assert_eq!(got_b, body_b);
+    assert_eq!(sha256_hex_str(&got_b), sha256_hex_str(&body_b));
+    assert_eq!(sha256_hex_str(&got_b), hash_b.as_str());
     Ok(())
 }
 

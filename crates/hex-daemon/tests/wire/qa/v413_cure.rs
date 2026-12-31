@@ -493,44 +493,139 @@ fn inv_v413_sec8_slow_pty_subscriber_full_pool_and_reap_delivers_exited_once() -
     let scope_id = w.scope_id().ok_or("scope")?.clone();
     let sid = session(&d, w)?;
 
-    // Start target PTY #0 and subscribe BEFORE reading any output (slow subscriber).
+    // Start target PTY #0 (slot 1 of 16) and subscribe BEFORE reading any output (slow subscriber).
     let slow_pty = terminal(&mut d.client()?, Some(sid.clone()), Some(scope_id.clone()))?;
     let mut slow_sub = output(&d, &slow_pty)?;
-    write(&mut d.client()?, &slow_pty, "echo slow_ok && exit 0\n")?;
-    std::thread::sleep(Duration::from_millis(250));
 
-    // Churn 16+ additional PTYs (full 16-slot pool pressure + eviction) while slow_sub
-    // has NOT yet drained PTY #0's Exited event!
-    for i in 0..17 {
-        let pty = terminal(&mut d.client()?, Some(sid.clone()), Some(scope_id.clone()))?;
-        write(
+    // Keep 15 concurrent live non-target helper PTYs simultaneously alive alongside slow_pty
+    // so all 16 slots of `Pool.jobs` are occupied right now.
+    let mut live_ptys = Vec::with_capacity(16);
+    for _ in 0..15 {
+        live_ptys.push(terminal(
             &mut d.client()?,
-            &pty,
-            &format!("echo churn_{i} && exit 0\n"),
-        )?;
-        let mut sub = output(&d, &pty)?;
-        let mut seq = 1u64;
-        loop {
-            let ev = pty_event(&mut sub, seq)?;
-            seq += 1;
-            if matches!(ev, PtyStreamEvent::Exited { .. }) {
-                break;
+            Some(sid.clone()),
+            Some(scope_id.clone()),
+        )?);
+    }
+    assert_eq!(
+        d.client()?.call(C::StartPtySession {
+            session_id: Some(sid.clone()),
+            workspace_scope_id: Some(scope_id.clone()),
+            dimensions: PtyDimensions { cols: 80, rows: 24 },
+            initial_label: None,
+        })?,
+        Err(ErrorCode::QuotaExhausted),
+        "16 live slots (slow_pty + 15 helpers) must saturate Pool.jobs"
+    );
+
+    // Emit ~27 KiB (< 64 KiB Log cap, < 256 events, > 16 KiB AF_UNIX socket buffer so server
+    // backpressures with PtySubGuard still held and Exited undrained) then exit 0.
+    let cmd = "awk 'BEGIN{s=\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\";for(i=0;i<180;i++)printf \"slow_v413_%03d_%s\\n\",i,s}' && exit 0\n";
+    write(&mut d.client()?, &slow_pty, cmd)?;
+
+    // Once slow_pty exits, starting a 16th concurrent live non-target PTY forces `evict_for_slot`
+    // to deterministically evict `slow_pty` from `Pool.jobs` while `slow_sub` is still open!
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let sixteenth = loop {
+        match d.client()?.call(C::StartPtySession {
+            session_id: Some(sid.clone()),
+            workspace_scope_id: Some(scope_id.clone()),
+            dimensions: PtyDimensions { cols: 80, rows: 24 },
+            initial_label: None,
+        })? {
+            Ok(A::PtySessionStarted { pty }) => break pty.pty_session_id,
+            Err(ErrorCode::QuotaExhausted) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            other => {
+                return Err(format!(
+                    "expected 16th live PTY to evict exited slow_pty, got: {other:?}"
+                )
+                .into());
             }
         }
-    }
+    };
+    live_ptys.push(sixteenth);
+    assert_eq!(live_ptys.len(), 16);
 
-    // Slow subscriber MUST still receive PTY #0's Exited event exactly once (never ResyncRequired).
+    // All 16 slots are now occupied by concurrent live non-target PTYs:
+    // (a) a 17th PTY fails with QuotaExhausted,
+    // (b) ResizePtySession(slow_pty) returns NotFound, and
+    // (c) a fresh Subscribe(since: 1) on slow_pty returns ResyncRequired(0) — proving slow_pty
+    //     is genuinely evicted from Pool.jobs while slow_sub has not yet drained Exited!
+    assert_eq!(
+        d.client()?.call(C::StartPtySession {
+            session_id: Some(sid.clone()),
+            workspace_scope_id: Some(scope_id.clone()),
+            dimensions: PtyDimensions { cols: 80, rows: 24 },
+            initial_label: None,
+        })?,
+        Err(ErrorCode::QuotaExhausted)
+    );
+    assert_eq!(
+        d.client()?.call(C::ResizePtySession {
+            pty_session_id: slow_pty.clone(),
+            dimensions: PtyDimensions { cols: 90, rows: 30 },
+        })?,
+        Err(ErrorCode::NotFound),
+        "slow_pty must be evicted from Pool.jobs by the 16 concurrent live PTYs"
+    );
+    let mut probe_sub = d.client()?;
+    probe_sub.sub(
+        "probe-evicted-pty",
+        StreamTopic::PtyOutput {
+            pty_session_id: slow_pty.clone(),
+        },
+        Some(1.into()),
+    )?;
+    let probe_frame = probe_sub.read()?;
+    assert!(
+        matches!(
+            probe_frame,
+            ServerFrame::ResyncRequired {
+                current_head_seq,
+                ..
+            } if current_head_seq == SafeU64::ZERO
+        ),
+        "fresh subscribe with since>0 after pool eviction must return ResyncRequired(0), got: {probe_frame:?}"
+    );
+
+    // Now let the original slow subscriber read from its original cursor (seq 1..):
+    // it MUST receive all output and EXACTLY ONE Exited event with ZERO ResyncRequired frames.
     let mut seq = 1u64;
     let mut exits = 0usize;
+    let mut collected = String::new();
     loop {
-        let ev = pty_event(&mut slow_sub, seq)?;
-        seq += 1;
-        if matches!(ev, PtyStreamEvent::Exited { .. }) {
-            exits += 1;
-            break;
+        match slow_sub.read::<ServerFrame>()? {
+            ServerFrame::StreamEvent {
+                subscription_id,
+                seq: got_seq,
+                payload: StreamPayload::PtyOutput { event },
+                ..
+            } => {
+                assert_eq!(subscription_id.as_str(), "pty");
+                assert_eq!(got_seq.get(), seq);
+                seq += 1;
+                match event {
+                    PtyStreamEvent::OutputChunk { data, .. } => collected.push_str(&data),
+                    PtyStreamEvent::Exited { .. } => {
+                        exits += 1;
+                        break;
+                    }
+                    PtyStreamEvent::Osc7501 { .. } => {}
+                }
+            }
+            ServerFrame::ResyncRequired { .. } => {
+                return Err("slow subscriber must NEVER receive ResyncRequired".into());
+            }
+            other => return Err(format!("unexpected frame on slow_sub: {other:?}").into()),
         }
     }
     assert_eq!(exits, 1);
+    assert!(
+        collected.contains("slow_v413_179_"),
+        "slow subscriber must receive complete output before Exited"
+    );
     let _ = d.client()?.cmd(C::SetDebugLogging { enabled: false })?;
     slow_sub
         .0
@@ -549,6 +644,25 @@ fn inv_v413_sec8_slow_pty_subscriber_full_pool_and_reap_delivers_exited_once() -
         ),
         "slow subscriber must get Exited exactly once without spurious ResyncRequired: {after:?}"
     );
+
+    // Clean up all 16 concurrent live helper PTYs and prove zero leaked pool slots/handles.
+    for pty in live_ptys {
+        assert!(matches!(
+            d.client()?.cmd(C::TerminatePtySession {
+                pty_session_id: pty,
+                force: false,
+            })?,
+            A::PtySessionTerminated { .. }
+        ));
+    }
+    let fresh_pty = terminal(&mut d.client()?, Some(sid), Some(scope_id))?;
+    assert!(matches!(
+        d.client()?.cmd(C::TerminatePtySession {
+            pty_session_id: fresh_pty,
+            force: false,
+        })?,
+        A::PtySessionTerminated { .. }
+    ));
 
     // Post-restart fresh Subscribe { since: Some(1) } MUST still return ResyncRequired(head=0).
     d.stop()?;
@@ -579,8 +693,8 @@ fn inv_v413_sec8_slow_pty_subscriber_full_pool_and_reap_delivers_exited_once() -
 fn inv_v413_sec11_select_active_worktree_summary_failure_zero_mutation() -> Test {
     let h = home()?;
     let main = repo(h.path())?;
-    fs::write(main.join("only-main.txt"), "main-body\n")?;
-    git(&main, &["add", "only-main.txt"])?;
+    fs::write(main.join("root-marker.txt"), "MAIN-ROOT-ONLY\n")?;
+    git(&main, &["add", "root-marker.txt"])?;
     git(
         &main,
         &[
@@ -605,7 +719,23 @@ fn inv_v413_sec11_select_active_worktree_summary_failure_zero_mutation() -> Test
             ext.to_str().ok_or("ext")?,
         ],
     )?;
-    fs::write(ext.join("only-ext.txt"), "ext-body\n")?;
+    // Place genuinely distinct files/contents in `main` vs `ext` AFTER creating `ext`:
+    // - `only-ext.txt` exists ONLY in `ext` and NEVER in `main`;
+    // - `only-main.txt` exists ONLY in `main` and NEVER in `ext`;
+    // - `root-marker.txt` holds `"MAIN-ROOT-ONLY\n"` in `main` vs `"EXT-ROOT-ONLY\n"` in `ext`.
+    fs::write(main.join("only-main.txt"), "main-only-body\n")?;
+    fs::write(ext.join("only-ext.txt"), "ext-only-body\n")?;
+    fs::write(ext.join("root-marker.txt"), "EXT-ROOT-ONLY\n")?;
+    assert!(!main.join("only-ext.txt").exists());
+    assert!(!ext.join("only-main.txt").exists());
+    assert_eq!(
+        fs::read_to_string(main.join("root-marker.txt"))?,
+        "MAIN-ROOT-ONLY\n"
+    );
+    assert_eq!(
+        fs::read_to_string(ext.join("root-marker.txt"))?,
+        "EXT-ROOT-ONLY\n"
+    );
 
     let d = desktop(h.path())?;
     let w = pick(&d, &main)?;
@@ -623,6 +753,19 @@ fn inv_v413_sec11_select_active_worktree_summary_failure_zero_mutation() -> Test
         .find(|t| t.branch_name == "valid_ext")
         .ok_or("ext")?
         .clone();
+
+    // Sanity check: while `ext` is current, root-marker.txt reads EXT-ROOT-ONLY and only-ext.txt exists.
+    let R::WorkspaceFileContent { file, .. } = d.client()?.query(Q::ReadWorkspaceFile {
+        session_id: sid.clone(),
+        scope_id: scope_id.clone(),
+        rel_path: "root-marker.txt".into(),
+        max_bytes: None,
+    })?
+    else {
+        return Err("expected ext root-marker before switching to main".into());
+    };
+    assert_eq!(file.content_utf8, "EXT-ROOT-ONLY\n");
+
     // Switch active root to main and keep wt_ext cached in resources.trees.entries.
     d.client()?.cmd(C::SelectActiveWorktree {
         workspace_scope_id: scope_id.clone(),
@@ -637,35 +780,78 @@ fn inv_v413_sec11_select_active_worktree_summary_failure_zero_mutation() -> Test
     assert_eq!(
         d.client()?.call(C::SelectActiveWorktree {
             workspace_scope_id: scope_id.clone(),
-            worktree_id: wt_ext.worktree_id,
+            worktree_id: wt_ext.worktree_id.clone(),
         })?,
         Err(ErrorCode::SecretRedactionBlocked)
     );
 
-    // Immediate query MUST prove active root is still `main` (zero DB/cache mutation).
-    let R::WorkspaceFileContent { file, .. } = d.client()?.query(Q::ReadWorkspaceFile {
-        session_id: sid.clone(),
-        scope_id: scope_id.clone(),
-        rel_path: "only-main.txt".into(),
-        max_bytes: None,
-    })?
-    else {
-        return Err("expected main active immediately after failed select".into());
+    let assert_main_active = |daemon: &Daemon, check_summary: bool| -> Test {
+        // 1. Reading `only-ext.txt` MUST fail with NotFound (proves `ext` is NOT active).
+        refused(
+            daemon,
+            Q::ReadWorkspaceFile {
+                session_id: sid.clone(),
+                scope_id: scope_id.clone(),
+                rel_path: "only-ext.txt".into(),
+                max_bytes: None,
+            },
+            ErrorCode::NotFound,
+        )?;
+        // 2. Reading `root-marker.txt` MUST return `main`'s unique content (and != `ext`'s).
+        let R::WorkspaceFileContent { file, .. } =
+            daemon.client()?.query(Q::ReadWorkspaceFile {
+                session_id: sid.clone(),
+                scope_id: scope_id.clone(),
+                rel_path: "root-marker.txt".into(),
+                max_bytes: None,
+            })?
+        else {
+            return Err("expected main root-marker.txt".into());
+        };
+        assert_eq!(file.content_utf8, "MAIN-ROOT-ONLY\n");
+        assert_ne!(file.content_utf8, "EXT-ROOT-ONLY\n");
+        // Also verify `only-main.txt` is readable from `main`.
+        let R::WorkspaceFileContent { file, .. } =
+            daemon.client()?.query(Q::ReadWorkspaceFile {
+                session_id: sid.clone(),
+                scope_id: scope_id.clone(),
+                rel_path: "only-main.txt".into(),
+                max_bytes: None,
+            })?
+        else {
+            return Err("expected only-main.txt".into());
+        };
+        assert_eq!(file.content_utf8, "main-only-body\n");
+        // 3. Active worktree summary MUST report `main` (`is_current == true`, `is_main == true`).
+        if check_summary {
+            let current_list = trees(&mut daemon.client()?, &scope_id)?;
+            let main_summary = current_list
+                .iter()
+                .find(|t| t.worktree_id == wt_main.worktree_id)
+                .ok_or("main summary")?;
+            let ext_summary = current_list
+                .iter()
+                .find(|t| t.worktree_id == wt_ext.worktree_id)
+                .ok_or("ext summary")?;
+            assert_eq!(main_summary.is_current, Some(true));
+            assert_eq!(main_summary.is_main, Some(true));
+            assert_eq!(ext_summary.is_current, Some(false));
+            assert_eq!(ext_summary.is_main, Some(false));
+        }
+        Ok(())
     };
-    assert_eq!(file.content_utf8, "main-body\n");
 
-    // Post-restart query MUST ALSO prove SQLite persisted active root is still `main`.
+    // Immediate proof BEFORE restoring ext's branch (zero daemon/DB/git mutation):
+    assert_main_active(&d, false)?;
+    // Restore ext's branch name purely in git (zero daemon RPC mutation) so ListWorktrees
+    // can enumerate both worktrees and prove active worktree summary is still `main`.
+    git(&ext, &["branch", "-m", "valid_ext"])?;
+    assert_main_active(&d, true)?;
+
+    // Post-restart proof MUST ALSO confirm SQLite persisted active root is still `main`
+    // (distinct files, NotFound on `only-ext.txt`, and `ListWorktrees` active summary).
     d.stop()?;
     let d = desktop(h.path())?;
-    let R::WorkspaceFileContent { file, .. } = d.client()?.query(Q::ReadWorkspaceFile {
-        session_id: sid,
-        scope_id,
-        rel_path: "only-main.txt".into(),
-        max_bytes: None,
-    })?
-    else {
-        return Err("expected main active after restart".into());
-    };
-    assert_eq!(file.content_utf8, "main-body\n");
+    assert_main_active(&d, true)?;
     d.stop()
 }
