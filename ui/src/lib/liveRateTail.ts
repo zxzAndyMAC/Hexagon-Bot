@@ -22,9 +22,16 @@ export interface LiveRateCompletionFallback {
   observedAtMs?: number | null
 }
 
+export type LiveRateActivePhase =
+  | 'waiting_approval'
+  | 'thinking'
+  | 'streaming'
+  | 'tool_executing'
+  | 'compacting'
+
 export interface LiveRateActiveContext {
   active: boolean
-  phase?: 'thinking' | 'streaming' | string | null
+  phase?: LiveRateActivePhase | string | null
   liveTtftMs?: number | null
 }
 
@@ -34,7 +41,7 @@ export interface LiveRateView {
   measurementSource: MeasurementSource
   ttftMs: number | null
   nextTransitionMs: number | null
-  activePhase?: 'thinking' | 'streaming' | string | null
+  activePhase?: LiveRateActivePhase | string | null
 }
 
 const positiveFinite = (n: number | null | undefined): number | null =>
@@ -78,6 +85,18 @@ export function evaluateLiveRatePhase(
   activeContext?: LiveRateActiveContext | null,
 ): LiveRateView {
   const liveTtft = positiveFinite(activeContext?.liveTtftMs)
+  // V412 §13A: waiting_approval takes absolute priority BEFORE the <8s TPS sample check
+  // so stale tok/s or "Generating..." never mask an active approval gate.
+  if (activeContext?.active && activeContext.phase === 'waiting_approval') {
+    return {
+      phase: 'streaming',
+      tokPerSec: null,
+      measurementSource: 'exact',
+      ttftMs: liveTtft ?? null,
+      nextTransitionMs: null,
+      activePhase: 'waiting_approval',
+    }
+  }
   if (sample && positiveFinite(sample.tokPerSec) != null) {
     const elapsed = Math.max(0, nowMs - sample.observedAtMs)
     if (elapsed <= LIVE_RATE_ACTIVE_MS) {
@@ -138,11 +157,26 @@ export function evaluateLiveRatePhase(
 export function formatLiveRateText(
   view: LiveRateView,
   idleLabel: string,
-  streamingLabels?: { streaming?: string; thinking?: string },
+  streamingLabels?: {
+    streaming?: string
+    thinking?: string
+    waitingApproval?: string
+    toolExecuting?: string
+    compacting?: string
+  },
 ): string {
   if (view.phase === 'streaming') {
+    if (view.activePhase === 'waiting_approval' && streamingLabels?.waitingApproval) {
+      return streamingLabels.waitingApproval
+    }
     if (view.activePhase === 'thinking' && streamingLabels?.thinking) {
       return streamingLabels.thinking
+    }
+    if (view.activePhase === 'compacting' && streamingLabels?.compacting) {
+      return streamingLabels.compacting
+    }
+    if (view.activePhase === 'tool_executing' && streamingLabels?.toolExecuting) {
+      return streamingLabels.toolExecuting
     }
     return streamingLabels?.streaming ?? idleLabel
   }

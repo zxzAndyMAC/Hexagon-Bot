@@ -890,7 +890,9 @@ describe('D81-UI-POLISH Regression Suite (Demo v3.7.17)', () => {
     const enFlat = flattenLocale(enLocale)
     const d81Keys = [
       'providers.statusVerified',
-      'providers.statusReady',
+      'providers.statusReady_zero',
+      'providers.statusReady_one',
+      'providers.statusReady_other',
       'providers.deleteInUseError',
       'voice.removeCredential',
       'voice.credentialRemovedToast',
@@ -916,10 +918,14 @@ describe('D81-UI-POLISH Regression Suite (Demo v3.7.17)', () => {
         expect(d59ForbiddenRe.test(val), `${lang}:${key} D59 forbidden word`).toBe(false)
       }
       expect(placeholdersOf(flat.get('providers.statusVerified')!), `${lang}:statusVerified no until`).toEqual(['ms'])
-      expect(placeholdersOf(flat.get('providers.statusReady')!), `${lang}:statusReady placeholders`).toEqual([
+      expect(placeholdersOf(flat.get('providers.statusReady_one')!), `${lang}:statusReady_one placeholders`).toEqual([
         'count',
         'ms',
       ])
+      expect(
+        placeholdersOf(flat.get('providers.statusReady_other')!),
+        `${lang}:statusReady_other placeholders`,
+      ).toEqual(['count', 'ms'])
     }
   })
 })

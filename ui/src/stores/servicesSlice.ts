@@ -1,7 +1,7 @@
 // Services, Connectors, Quotas, Keep Awake, Backend Updates, CLI & Model Selection Slice (<= 360 lines).
 import type { BackendId, BackendUpdateInfo } from '@hexagon/protocol-ts'
 import i18n from '@/i18n'
-import { formatServiceConflictMessage } from '@/lib/formatProtocolError'
+import { formatProtocolErrorMessage, formatServiceConflictMessage } from '@/lib/formatProtocolError'
 import { normalizeProtocolError, requireNativeCommand, shouldRouteTestServiceNative } from '@/transport'
 import { nextW3CommandId } from './storage'
 import type { ServicesSlice, W3Slice, W3SliceHost } from './w3Types'
@@ -13,7 +13,8 @@ export function createServicesSlice<T extends W3Slice & W3SliceHost>(
   const notifyErr = (err: unknown) => {
     const pe = normalizeProtocolError(err)
     if (pe.code === 'user_cancelled') return pe
-    const text = pe.code === 'conflict' ? formatServiceConflictMessage(pe.message) : pe.message
+    const text =
+      pe.code === 'conflict' ? formatServiceConflictMessage(pe.message) : formatProtocolErrorMessage(pe)
     get().pushToast({ tone: 'err', text, code: pe.code })
     return pe
   }

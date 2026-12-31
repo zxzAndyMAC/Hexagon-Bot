@@ -397,7 +397,9 @@ export function SidebarSessionsList() {
                         const isRunning = isSessionRunning(sess)
                         const confirmingStop = confirmStopSessionId === sess.session_id && Boolean(activeRun)
                         const runToolLabel = activeRun
-                          ? activeRun.current_tool_name ?? t(`activeRuns.phase.${activeRun.phase}`)
+                          ? activeRun.phase === 'waiting_approval'
+                            ? t('activeRuns.phase.waiting_approval')
+                            : (activeRun.current_tool_name ?? t(`activeRuns.phase.${activeRun.phase}`))
                           : null
                         return (
                           <ContextMenu key={sess.session_id}>

@@ -80,11 +80,30 @@ export function UnifiedThreadsView() {
   const [selectedIndex, setSelectedIndex] = useState(0)
   const [workspaceSelectOpen, setWorkspaceSelectOpen] = useState(false)
   const [engineSelectOpen, setEngineSelectOpen] = useState(false)
+  const dialogRef = useRef<HTMLDivElement | null>(null)
   const listBoxRef = useRef<HTMLDivElement | null>(null)
+  const rowRefs = useRef<Map<string, HTMLButtonElement>>(new Map())
   const pendingFocusResultsRef = useRef(false)
+  const focusGuardTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const openRef = useRef(open)
+  const selectOpenRef = useRef(workspaceSelectOpen || engineSelectOpen)
   const currentFilterKey = unifiedThreadsFilterKey(filter)
   const [prevFilterKey, setPrevFilterKey] = useState(currentFilterKey)
   const [prevOpen, setPrevOpen] = useState(open)
+
+  useEffect(() => {
+    openRef.current = open
+    selectOpenRef.current = workspaceSelectOpen || engineSelectOpen
+  }, [open, workspaceSelectOpen, engineSelectOpen])
+
+  const clearFocusGuardTimer = useCallback(() => {
+    if (focusGuardTimerRef.current !== null) {
+      clearTimeout(focusGuardTimerRef.current)
+      focusGuardTimerRef.current = null
+    }
+  }, [])
+
+  useEffect(() => clearFocusGuardTimer, [clearFocusGuardTimer])
 
   if (prevFilterKey !== currentFilterKey) {
     setPrevFilterKey(currentFilterKey)
@@ -128,40 +147,71 @@ export function UnifiedThreadsView() {
   useEffect(() => {
     if (!open) {
       pendingFocusResultsRef.current = false
+      clearFocusGuardTimer()
       return
     }
     pendingFocusResultsRef.current = true
     void refreshUnifiedThreads({ append: false })
-  }, [open, filter.statusFacet, filter.workspaceScopeId, filter.backendId, refreshUnifiedThreads])
+  }, [
+    open,
+    filter.statusFacet,
+    filter.workspaceScopeId,
+    filter.backendId,
+    refreshUnifiedThreads,
+    clearFocusGuardTimer,
+  ])
 
   const clampedIdx = rows.length > 0 ? Math.min(selectedIndex, rows.length - 1) : 0
+  const selectedSessionId = rows[clampedIdx]?.session_id ?? null
 
-  const focusResultsTarget = useCallback(() => {
-    const box = listBoxRef.current
-    if (!box) return
-    const rowButtons = box.querySelectorAll<HTMLButtonElement>('[data-unified-thread-row]')
-    const targetRow = rowButtons[clampedIdx] ?? rowButtons[0]
-    if (!loading && loadedFilterKey === currentFilterKey && targetRow) {
-      targetRow.focus({ preventScroll: true })
-      pendingFocusResultsRef.current = false
-      return
-    }
-    box.focus({ preventScroll: true })
-  }, [loading, loadedFilterKey, currentFilterKey, clampedIdx])
+  const focusResultsTarget = useCallback(
+    (explicitSessionId?: string | null) => {
+      const box = listBoxRef.current
+      if (!box) return
+      const targetId = explicitSessionId ?? selectedSessionId
+      const targetRow =
+        (targetId ? rowRefs.current.get(targetId) : undefined) ??
+        box.querySelector<HTMLButtonElement>('[data-unified-thread-row]')
+      if (!loading && loadedFilterKey === currentFilterKey && targetRow) {
+        targetRow.focus({ preventScroll: true })
+        pendingFocusResultsRef.current = false
+        return
+      }
+      box.focus({ preventScroll: true })
+    },
+    [loading, loadedFilterKey, currentFilterKey, selectedSessionId],
+  )
 
   useEffect(() => {
     if (!open || !pendingFocusResultsRef.current) return
     if (loading || loadedFilterKey !== currentFilterKey) return
-    const box = listBoxRef.current
-    const rowButtons = box?.querySelectorAll<HTMLButtonElement>('[data-unified-thread-row]')
-    const targetRow = rowButtons?.[clampedIdx] ?? rowButtons?.[0]
-    if (targetRow) {
-      targetRow.focus({ preventScroll: true })
-    } else {
-      box?.focus({ preventScroll: true })
-    }
-    pendingFocusResultsRef.current = false
-  }, [open, loading, loadedFilterKey, currentFilterKey, rows.length, clampedIdx])
+    if (workspaceSelectOpen || engineSelectOpen) return
+    focusResultsTarget()
+  }, [
+    open,
+    loading,
+    loadedFilterKey,
+    currentFilterKey,
+    rows.length,
+    selectedSessionId,
+    workspaceSelectOpen,
+    engineSelectOpen,
+    focusResultsTarget,
+  ])
+
+  const scheduleFocusRecoveryGuard = useCallback(() => {
+    clearFocusGuardTimer()
+    focusGuardTimerRef.current = setTimeout(() => {
+      focusGuardTimerRef.current = null
+      if (!openRef.current || selectOpenRef.current) return
+      const activeEl = document.activeElement
+      const dialogEl = dialogRef.current
+      if (!dialogEl) return
+      if (!dialogEl.contains(activeEl) || activeEl === dialogEl) {
+        focusResultsTarget()
+      }
+    }, 0)
+  }, [clearFocusGuardTimer, focusResultsTarget])
 
   const openThread = async (sessionId: string) => {
     setOpen(false)
@@ -172,12 +222,14 @@ export function UnifiedThreadsView() {
   return (
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogContent
+        ref={dialogRef}
         data-slot="unified-threads-view"
         className="flex h-[min(640px,84vh)] w-[min(760px,calc(100vw-32px))] flex-col overflow-hidden p-0"
         onOpenAutoFocus={(e) => {
           e.preventDefault()
           pendingFocusResultsRef.current = true
           focusResultsTarget()
+          scheduleFocusRecoveryGuard()
         }}
         onKeyDown={(e) => {
           if (e.defaultPrevented || isComposingEvent(e)) return
@@ -201,28 +253,30 @@ export function UnifiedThreadsView() {
             e.preventDefault()
             const nextIdx = rows.length > 0 ? Math.min(rows.length - 1, clampedIdx + 1) : 0
             setSelectedIndex(nextIdx)
-            if (isThreadListTarget) {
-              listBoxRef.current
-                ?.querySelectorAll<HTMLButtonElement>('[data-unified-thread-row]')
-                [nextIdx]?.focus({ preventScroll: true })
+            const nextRow = rows[nextIdx]
+            if (nextRow) {
+              rowRefs.current.get(nextRow.session_id)?.focus({ preventScroll: true })
             }
           } else if (e.key === 'ArrowUp') {
             e.preventDefault()
             const nextIdx = Math.max(0, clampedIdx - 1)
             setSelectedIndex(nextIdx)
-            if (isThreadListTarget) {
-              listBoxRef.current
-                ?.querySelectorAll<HTMLButtonElement>('[data-unified-thread-row]')
-                [nextIdx]?.focus({ preventScroll: true })
+            const nextRow = rows[nextIdx]
+            if (nextRow) {
+              rowRefs.current.get(nextRow.session_id)?.focus({ preventScroll: true })
             }
-          } else if (
-            e.key === 'Enter' &&
-            !loading &&
-            loadedFilterKey === currentFilterKey &&
-            rows[clampedIdx]
-          ) {
+          } else if (e.key === 'Enter') {
             e.preventDefault()
-            void openThread(rows[clampedIdx].session_id)
+            e.stopPropagation()
+            if (loading || loadedFilterKey !== currentFilterKey) return
+            const focusedRowId =
+              target
+                ?.closest<HTMLElement>('[data-unified-thread-row]')
+                ?.getAttribute('data-unified-thread-row') ?? null
+            const targetSessionId = focusedRowId ?? rows[clampedIdx]?.session_id ?? null
+            if (targetSessionId) {
+              void openThread(targetSessionId)
+            }
           } else if (e.key === 'Escape') {
             e.preventDefault()
             setOpen(false)
@@ -246,7 +300,15 @@ export function UnifiedThreadsView() {
                 size="xs"
                 variant="ghost"
                 loading={loading}
-                onClick={() => void refreshUnifiedThreads({ append: false })}
+                data-threads-refresh-btn
+                onClick={() => {
+                  pendingFocusResultsRef.current = true
+                  void refreshUnifiedThreads({ append: false }).then(() => {
+                    if (openRef.current && !selectOpenRef.current) {
+                      focusResultsTarget()
+                    }
+                  })
+                }}
               >
                 <RefreshCw className="size-3" />
               </Button>
@@ -270,10 +332,14 @@ export function UnifiedThreadsView() {
                   variant={active ? 'primary' : 'default'}
                   data-threads-facet={item.value}
                   onClick={() => {
+                    const nextFacet = item.value === 'all' ? null : item.value
+                    pendingFocusResultsRef.current = true
                     setSelectedIndex(0)
-                    setUnifiedThreadsFilter({
-                      statusFacet: item.value === 'all' ? null : item.value,
-                    })
+                    if (nextFacet === filter.statusFacet) {
+                      focusResultsTarget(rows[0]?.session_id ?? null)
+                    } else {
+                      setUnifiedThreadsFilter({ statusFacet: nextFacet })
+                    }
                   }}
                 >
                   {t(item.labelKey)}
@@ -349,6 +415,7 @@ export function UnifiedThreadsView() {
           data-unified-threads-listbox
           className="min-h-0 flex-1 overflow-y-auto px-5 py-3 outline-none"
           role="listbox"
+          aria-activedescendant={selectedSessionId ? `unified-thread-opt-${selectedSessionId}` : undefined}
           aria-label={t('p2b.unifiedThreadsTitle')}
         >
           {rows.length === 0 ? (
@@ -370,17 +437,23 @@ export function UnifiedThreadsView() {
                 return (
                   <button
                     key={row.session_id}
+                    ref={(el) => {
+                      if (el) rowRefs.current.set(row.session_id, el)
+                      else rowRefs.current.delete(row.session_id)
+                    }}
+                    id={`unified-thread-opt-${row.session_id}`}
                     type="button"
                     role="option"
+                    tabIndex={selected ? 0 : -1}
                     aria-selected={selected}
                     data-unified-thread-row={row.session_id}
                     data-thread-backend-id={row.backend_id ?? undefined}
                     data-selected={selected ? 'true' : 'false'}
+                    onFocus={() => setSelectedIndex(idx)}
                     onMouseEnter={(e) => {
+                      if (workspaceSelectOpen || engineSelectOpen) return
                       setSelectedIndex(idx)
-                      if (!workspaceSelectOpen && !engineSelectOpen) {
-                        e.currentTarget.focus({ preventScroll: true })
-                      }
+                      e.currentTarget.focus({ preventScroll: true })
                     }}
                     onClick={() => void openThread(row.session_id)}
                     className={[

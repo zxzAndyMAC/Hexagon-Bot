@@ -192,6 +192,7 @@ async function loadDefaultBridge(): Promise<TauriBridge> {
 
 const CLIENT_VALIDATED_QUERY_OPS = new Set<QueryRequest['op']>([
   'read_workspace_file_chunk',
+  'read_timeline_entry_text_chunk',
   'resolve_workspace_git_remote',
   'fetch_git_hub_failed_check_logs',
   'list_managed_processes',
@@ -804,6 +805,18 @@ export class TauriTransport implements HexClient {
       if (record.lastSeq !== null && seq <= record.lastSeq) return
       record.lastSeq = seq
       record.handlers.onEvent(frame.payload, seq)
+      if (frame.payload.channel === 'pty_output' && frame.payload.event.kind === 'exited') {
+        const subId = frame.subscription_id
+        if (this.subscriptions.get(subId) === record) {
+          this.subscriptions.delete(subId)
+        }
+        this.retiredSubscriptionIds.add(subId)
+        record.handleState.disposed = true
+        record.handleState.record = null
+        void this.getBridge()
+          .then((bridge) => bridge.invoke<void>('hex_stream_unsubscribe', { subscriptionId: subId }))
+          .catch(() => {})
+      }
       return
     }
 

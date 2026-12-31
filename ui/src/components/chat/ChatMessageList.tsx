@@ -12,11 +12,13 @@ import type {
   Bot,
   BotId,
   SessionId,
+  SessionPermissionMode,
   TimelineEntry,
   ToolApprovalResolution,
   ToolReceiptSummary,
   WorkspaceScopeId,
 } from '@hexagon/protocol-ts'
+import type { EntryFullTextHydrationError } from '@/stores/sessionSnapshotLoader'
 import type { CustomAvatarMeta } from '@/components/ui/BotAvatarWithPresence'
 import {
   captureVirtualizedTopAnchor,
@@ -49,13 +51,15 @@ export interface LiveTurnViewModel {
   text: string
 }
 
-/** Sessions above this entry count or total char budget enable anchored Virtuoso virtualization (INV-V43-11). */
+/** Sessions above this entry count or (>= min rows && total char budget) enable anchored Virtuoso virtualization. */
 export const CHAT_VIRTUALIZE_THRESHOLD = 24
 export const CHAT_VIRTUALIZE_CHAR_THRESHOLD = 16_000
+export const CHAT_VIRTUALIZE_MIN_ROWS_FOR_CHAR_BUDGET = 8
 const VIRTUAL_INITIAL_ITEM_CAP = 24
 const AT_BOTTOM_THRESHOLD_PX = 48
 const VIRTUOSO_RESTORE_MAX_ATTEMPTS = 6
 const VIRTUOSO_RESTORE_TIMEOUT_MS = 1500
+const VIRTUOSO_BLANK_CIRCUIT_TIMEOUT_MS = 250
 
 type VirtuosoRestoreMode = 'none' | 'anchor' | 'bottom'
 
@@ -74,6 +78,9 @@ interface VirtuosoListContext {
   highlightedCallId: string | null
   resolvingToolApprovalId: string | null
   workspaceRootPath?: string | null
+  workspaceScopeId?: WorkspaceScopeId | null
+  effectivePermissionMode?: SessionPermissionMode | null
+  workspaceBound?: boolean
   onOpenFile?: (path: string, line?: number) => void
   onOpenLocalPreviewFile?: (href: string) => void | Promise<void>
   onResolveApproval?: (args: {
@@ -111,6 +118,9 @@ function VirtuosoLiveTurnFooter({ context }: { context?: VirtuosoListContext }) 
             highlightedCallId={context.highlightedCallId}
             resolvingToolApprovalId={context.resolvingToolApprovalId}
             workspaceRootPath={context.workspaceRootPath}
+            workspaceScopeId={context.workspaceScopeId}
+            effectivePermissionMode={context.effectivePermissionMode}
+            workspaceBound={context.workspaceBound}
             onOpenFile={context.onOpenFile}
             onOpenLocalPreviewFile={context.onOpenLocalPreviewFile}
             onResolveApproval={context.onResolveApproval}
@@ -164,6 +174,23 @@ function getAnchoredItemDriftPx(
   return itemRect.top - scrollerRect.top - targetOffsetPx
 }
 
+function isVirtuosoScrollerAtBottom(
+  scroller: HTMLElement | undefined,
+  lastRange: { startIndex: number; endIndex: number } | null,
+  rowCount: number,
+): boolean {
+  if (rowCount <= 0) return true
+  if (!lastRange || lastRange.endIndex < rowCount - 2) return false
+  if (!scroller) return true
+  if (scroller.scrollHeight > scroller.clientHeight) {
+    return scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= AT_BOTTOM_THRESHOLD_PX
+  }
+  if (scroller.clientHeight > 0) {
+    return scroller.querySelector('[data-index]') !== null
+  }
+  return true
+}
+
 function resolveRestoreTargetIdx(
   savedAnchor: SessionScrollAnchor | null,
   rows: ReadonlyArray<{ entry: TimelineEntry }>,
@@ -197,6 +224,10 @@ export function ChatMessageList({
   onForkFromHere,
   workspaceRootPath,
   workspaceScopeId,
+  effectivePermissionMode,
+  workspaceBound,
+  hydrationErrorsBySeq,
+  onRetryFullTextHydration,
   onOpenFile,
   onOpenLocalPreviewFile,
   onResolveApproval,
@@ -223,6 +254,10 @@ export function ChatMessageList({
   onForkFromHere?: (seq: number) => Promise<unknown>
   workspaceRootPath?: string | null
   workspaceScopeId?: WorkspaceScopeId | null
+  effectivePermissionMode?: SessionPermissionMode | null
+  workspaceBound?: boolean
+  hydrationErrorsBySeq?: Readonly<Record<number, EntryFullTextHydrationError>>
+  onRetryFullTextHydration?: (seq: number) => Promise<boolean> | void
   onOpenFile?: (path: string, line?: number) => void
   onOpenLocalPreviewFile?: (href: string) => void | Promise<void>
   onResolveApproval?: (args: {
@@ -277,6 +312,7 @@ export function ChatMessageList({
   })
   const [isAtBottom, setIsAtBottom] = useState(() => !initialScrolledUp)
   const [archivedExpanded, setArchivedExpanded] = useState(false)
+  const [blankFallbackSessions, setBlankFallbackSessions] = useState<Record<string, boolean>>({})
   const isTestDom = typeof navigator !== 'undefined' && /HappyDOM|jsdom/i.test(navigator.userAgent)
 
   const { expandedRotationIds, contextEpochs, pendingTransition } = contextEpochBucket
@@ -387,9 +423,122 @@ export function ChatMessageList({
   }, [entries])
 
   const scrollParent = scrollHost.el
-  const isVirtualized =
-    entries.length > CHAT_VIRTUALIZE_THRESHOLD || totalEntryChars > CHAT_VIRTUALIZE_CHAR_THRESHOLD
+  const sessionFallbackKey = sessionId ?? '__none__'
+  const wantsVirtualized =
+    entries.length > CHAT_VIRTUALIZE_THRESHOLD ||
+    (entries.length >= CHAT_VIRTUALIZE_MIN_ROWS_FOR_CHAR_BUDGET &&
+      totalEntryChars > CHAT_VIRTUALIZE_CHAR_THRESHOLD)
+  const isVirtualized = wantsVirtualized && !blankFallbackSessions[sessionFallbackKey]
   const hostProvidesScrollPill = Boolean(scrollParent?.matches('[data-slot="chat-scroll-region"]'))
+
+  // V413 (§4 / INV-V412-SEC4-07): 2-rAF / 250ms blank-list self-healing circuit breaker.
+  // If Virtuoso renders 0 `[data-index]` children while visibleRows > 0, reset scrollTop = 0 first;
+  // if still 0 after 1 more frame / 250ms, fall back this session to normal-flow flex.
+  useEffect(() => {
+    if (!isVirtualized || !scrollHost.resolved || visibleRows.length === 0) return
+    let cancelled = false
+    let stage1Ran = false
+    let stage2Ran = false
+    let raf1: number | null = null
+    let raf2: number | null = null
+    let raf3: number | null = null
+    let timer1: ReturnType<typeof setTimeout> | null = null
+    let timer2: ReturnType<typeof setTimeout> | null = null
+
+    const hasRenderedVirtuosoItems = () => {
+      const root = listRef.current
+      if (!root) return true
+      const itemList = root.querySelector('[data-testid="virtuoso-item-list"]')
+      if (!itemList) return false
+      return itemList.querySelector('[data-index]') !== null
+    }
+
+    const clearHandles = () => {
+      if (raf1 !== null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf1)
+      if (raf2 !== null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf2)
+      if (raf3 !== null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf3)
+      if (timer1 !== null) clearTimeout(timer1)
+      if (timer2 !== null) clearTimeout(timer2)
+      raf1 = null
+      raf2 = null
+      raf3 = null
+      timer1 = null
+      timer2 = null
+    }
+
+    const runStage2 = () => {
+      if (cancelled || stage2Ran) return
+      stage2Ran = true
+      clearHandles()
+      if (hasRenderedVirtuosoItems()) return
+      setBlankFallbackSessions((prev) =>
+        prev[sessionFallbackKey] ? prev : { ...prev, [sessionFallbackKey]: true },
+      )
+    }
+
+    const runStage1 = () => {
+      if (cancelled || stage1Ran) return
+      stage1Ran = true
+      if (raf1 !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(raf1)
+        raf1 = null
+      }
+      if (raf2 !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(raf2)
+        raf2 = null
+      }
+      if (timer1 !== null) {
+        clearTimeout(timer1)
+        timer1 = null
+      }
+      if (hasRenderedVirtuosoItems()) return
+      const scroller = scrollParentRef.current
+      if (scroller) {
+        scroller.scrollTop = 0
+        prevScrollTopRef.current = 0
+        try {
+          scroller.dispatchEvent(new Event('scroll'))
+        } catch {
+          // Ignore synthetic scroll dispatch failures in headless DOMs.
+        }
+      }
+      timer2 = setTimeout(() => {
+        timer2 = null
+        if (cancelled || stage2Ran) return
+        if (typeof requestAnimationFrame === 'function') {
+          raf3 = requestAnimationFrame(() => {
+            raf3 = null
+            runStage2()
+          })
+        } else {
+          runStage2()
+        }
+      }, VIRTUOSO_BLANK_CIRCUIT_TIMEOUT_MS)
+    }
+
+    // Wait 250ms + 2 rAFs before Stage 1 so slow ResizeObserver/layout cycles never false-trigger.
+    timer1 = setTimeout(() => {
+      timer1 = null
+      if (cancelled || stage1Ran) return
+      if (typeof requestAnimationFrame === 'function') {
+        raf1 = requestAnimationFrame(() => {
+          raf1 = null
+          if (cancelled || stage1Ran) return
+          raf2 = requestAnimationFrame(() => {
+            raf2 = null
+            runStage1()
+          })
+        })
+      } else {
+        runStage1()
+      }
+    }, VIRTUOSO_BLANK_CIRCUIT_TIMEOUT_MS)
+
+    return () => {
+      cancelled = true
+      clearHandles()
+    }
+  }, [isVirtualized, scrollHost.resolved, sessionFallbackKey, visibleRows.length])
 
   const handleListRef = useCallback((node: HTMLDivElement | null) => {
     listRef.current = node
@@ -733,7 +882,7 @@ export function ChatMessageList({
         const curLastIdx = Math.max(0, visibleRowCountRef.current - 1)
         const lastRange = lastVirtuosoRangeRef.current
         if (
-          (lastRange !== null && lastRange.endIndex >= visibleRowCountRef.current - 2) ||
+          isVirtuosoScrollerAtBottom(curScroller, lastRange, visibleRowCountRef.current) ||
           restoreAttemptsRef.current >= VIRTUOSO_RESTORE_MAX_ATTEMPTS
         ) {
           clearVirtuosoRestoreGuard()
@@ -1234,6 +1383,10 @@ export function ChatMessageList({
             onForkFromHere={onForkFromHere}
             workspaceRootPath={workspaceRootPath}
             workspaceScopeId={workspaceScopeId}
+            effectivePermissionMode={effectivePermissionMode}
+            workspaceBound={workspaceBound}
+            fullTextHydrationError={hydrationErrorsBySeq?.[entry.seq] ?? null}
+            onRetryFullTextHydration={onRetryFullTextHydration}
             onOpenFile={onOpenFile}
             onOpenLocalPreviewFile={onOpenLocalPreviewFile}
             onResolveApproval={onResolveApproval}
@@ -1271,6 +1424,10 @@ export function ChatMessageList({
       onForkFromHere,
       workspaceRootPath,
       workspaceScopeId,
+      effectivePermissionMode,
+      workspaceBound,
+      hydrationErrorsBySeq,
+      onRetryFullTextHydration,
       onOpenFile,
       onOpenLocalPreviewFile,
       onResolveApproval,
@@ -1302,6 +1459,8 @@ export function ChatMessageList({
       resolvingToolApprovalId,
       workspaceRootPath,
       workspaceScopeId,
+      effectivePermissionMode,
+      workspaceBound,
       onOpenFile,
       onOpenLocalPreviewFile,
       onResolveApproval,
@@ -1322,6 +1481,8 @@ export function ChatMessageList({
       resolvingToolApprovalId,
       workspaceRootPath,
       workspaceScopeId,
+      effectivePermissionMode,
+      workspaceBound,
       onOpenFile,
       onOpenLocalPreviewFile,
       onResolveApproval,
@@ -1399,7 +1560,7 @@ export function ChatMessageList({
           return
         }
         if (
-          range.endIndex >= visibleRows.length - 2 ||
+          isVirtuosoScrollerAtBottom(scrollParentRef.current, range, visibleRows.length) ||
           restoreAttemptsRef.current >= VIRTUOSO_RESTORE_MAX_ATTEMPTS
         ) {
           clearVirtuosoRestoreGuard()
@@ -1544,7 +1705,7 @@ export function ChatMessageList({
             atBottomStateChange={handleVirtuosoAtBottomChange}
             atBottomThreshold={AT_BOTTOM_THRESHOLD_PX}
             increaseViewportBy={{ top: 320, bottom: 320 }}
-            style={scrollParent ? undefined : { height: '100%', minHeight: 240 }}
+            style={scrollParent ? { minHeight: 1 } : { height: '100%', minHeight: 240 }}
           />
         )
       ) : (
@@ -1575,6 +1736,9 @@ export function ChatMessageList({
                 highlightedCallId={highlightedCallId}
                 resolvingToolApprovalId={resolvingToolApprovalId}
                 workspaceRootPath={workspaceRootPath}
+                workspaceScopeId={workspaceScopeId}
+                effectivePermissionMode={effectivePermissionMode}
+                workspaceBound={workspaceBound}
                 onOpenFile={onOpenFile}
                 onOpenLocalPreviewFile={onOpenLocalPreviewFile}
                 onResolveApproval={onResolveApproval}

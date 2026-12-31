@@ -18,6 +18,7 @@ import type {
   WizardContextRef,
 } from '@hexagon/protocol-ts'
 import i18n from '@/i18n'
+import { formatProtocolErrorMessage } from '@/lib/formatProtocolError'
 import { normalizeProtocolError, type HexClient } from '@/transport/client'
 
 export const EMPTY_ASK_WIZARD_IDS: readonly UuidV7[] = Object.freeze([])
@@ -432,7 +433,7 @@ export function createAskCollabSlice<T extends AskCollabSliceHost>(
           set((s) => ({
             askWizardErrorById: { ...s.askWizardErrorById, [wizardId]: pe },
           }) as Partial<T>)
-          if (pe.code !== 'user_cancelled') get().pushToast({ tone: 'err', text: pe.message, code: pe.code })
+          if (pe.code !== 'user_cancelled') get().pushToast({ tone: 'err', text: formatProtocolErrorMessage(pe), code: pe.code })
         }
         return null
       } finally {
@@ -467,7 +468,7 @@ export function createAskCollabSlice<T extends AskCollabSliceHost>(
           set((s) => ({
             askWizardErrorById: { ...s.askWizardErrorById, [wizardId]: pe },
           }) as Partial<T>)
-          if (pe.code !== 'user_cancelled') get().pushToast({ tone: 'err', text: pe.message, code: pe.code })
+          if (pe.code !== 'user_cancelled') get().pushToast({ tone: 'err', text: formatProtocolErrorMessage(pe), code: pe.code })
         }
         return null
       } finally {
@@ -583,7 +584,7 @@ export function createAskCollabSlice<T extends AskCollabSliceHost>(
           set((s) => ({
             questionBubbleErrorById: { ...s.questionBubbleErrorById, [bubbleId]: pe },
           }) as Partial<T>)
-          if (pe.code !== 'user_cancelled') get().pushToast({ tone: 'err', text: pe.message, code: pe.code })
+          if (pe.code !== 'user_cancelled') get().pushToast({ tone: 'err', text: formatProtocolErrorMessage(pe), code: pe.code })
         }
         return null
       } finally {
@@ -629,7 +630,7 @@ export function createAskCollabSlice<T extends AskCollabSliceHost>(
           set((s) => ({
             questionBubbleErrorById: { ...s.questionBubbleErrorById, [bubbleId]: pe },
           }) as Partial<T>)
-          if (pe.code !== 'user_cancelled') get().pushToast({ tone: 'err', text: pe.message, code: pe.code })
+          if (pe.code !== 'user_cancelled') get().pushToast({ tone: 'err', text: formatProtocolErrorMessage(pe), code: pe.code })
         }
         return false
       } finally {

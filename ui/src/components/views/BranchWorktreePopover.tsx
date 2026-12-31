@@ -30,12 +30,14 @@ type NavEntry =
   | {
       kind: 'worktree'
       id: string
+      worktreeId: string | null
       label: string
       sublabel: string
       targetScope: WorkspaceScope | null
       isCurrent: boolean
       isDirty: boolean
       unbound: boolean
+      isSameScopeSwitch: boolean
     }
   | { kind: 'branch'; id: string; name: string; isCurrent: boolean; upstream: string | null }
 
@@ -59,6 +61,7 @@ export function BranchWorktreePopover({
   const refreshGitWorkingStatus = useAppStore((s) => s.refreshGitWorkingStatus)
   const refreshWorktrees = useAppStore((s) => s.refreshWorktrees)
   const createManagedWorktree = useAppStore((s) => s.createManagedWorktree)
+  const selectActiveWorktree = useAppStore((s) => s.selectActiveWorktree)
   const switchGitBranch = useAppStore((s) => s.switchGitBranch)
   const createGitBranch = useAppStore((s) => s.createGitBranch)
   const clearBranchSwitchNotice = useAppStore((s) => s.clearBranchSwitchNotice)
@@ -160,9 +163,14 @@ export function BranchWorktreePopover({
         wt.is_current != null
           ? Boolean(wt.is_current)
           : wt.worktree_id === scopeId || (wt.kind === 'shared_checkout' && idx === 0)
+      const isBoundWt =
+        isCurrentWt ||
+        (wt.is_bound != null ? Boolean(wt.is_bound) : wt.kind === 'shared_checkout')
+      const currentScopeObj =
+        sameRepoBound.find((bw) => bw.scope_id === scopeId) ??
+        (workspace.kind === 'git_repo' ? workspace : null)
       const boundMatch = isCurrentWt
-        ? (sameRepoBound.find((bw) => bw.scope_id === scopeId) ??
-          (workspace.kind === 'git_repo' ? workspace : null))
+        ? currentScopeObj
         : (sameRepoBound.find(
             (bw) =>
               bw.scope_id !== scopeId &&
@@ -172,11 +180,14 @@ export function BranchWorktreePopover({
                 bw.display_name === wt.display_label),
           ) ?? null)
 
+      const isSameScopeSwitch = !isCurrentWt && boundMatch === null && isBoundWt
       const itemId = isCurrentWt
         ? (boundMatch?.scope_id ?? scopeId)
         : boundMatch
           ? boundMatch.scope_id
-          : `unbound:${wt.worktree_id}`
+          : isSameScopeSwitch
+            ? wt.worktree_id
+            : `unbound:${wt.worktree_id}`
       if (boundMatch) seenIds.add(boundMatch.scope_id)
       const isCurrent = isCurrentWt || Boolean(boundMatch && boundMatch.scope_id === scopeId)
       const wtBucket = boundMatch ? gitSearchByScope[boundMatch.scope_id] : undefined
@@ -186,12 +197,14 @@ export function BranchWorktreePopover({
       out.push({
         kind: 'worktree',
         id: itemId,
+        worktreeId: wt.worktree_id,
         label: wt.branch_name,
         sublabel: wt.display_label,
-        targetScope: boundMatch,
+        targetScope: boundMatch ?? (isSameScopeSwitch ? currentScopeObj : null),
         isCurrent,
         isDirty,
-        unbound: boundMatch === null,
+        unbound: !isBoundWt && boundMatch === null,
+        isSameScopeSwitch,
       })
     }
 
@@ -204,6 +217,7 @@ export function BranchWorktreePopover({
       out.push({
         kind: 'worktree',
         id: bw.scope_id,
+        worktreeId: null,
         label: bw.branch ?? bw.display_name,
         sublabel: bw.display_name,
         targetScope: bw,
@@ -212,6 +226,7 @@ export function BranchWorktreePopover({
           ? isWorkingTreeDirty || hasUnsavedIdeDrafts
           : Boolean((bwBucket?.gitStatus?.entries?.length ?? 0) > 0),
         unbound: false,
+        isSameScopeSwitch: false,
       })
     }
 
@@ -296,9 +311,29 @@ export function BranchWorktreePopover({
     void executeBranchSwitch(targetBranch, false)
   }
 
+  const executeSelectActiveWorktree = async (targetScopeId: WorkspaceScopeId, targetWorktreeId: string) => {
+    if (isBusy || isDestructiveGitBlocked) return
+    setBusy(true)
+    try {
+      const selected = await selectActiveWorktree(targetScopeId, targetWorktreeId)
+      if (selected) setOpen(false)
+    } finally {
+      setBusy(false)
+    }
+  }
+
   const handleSelectWorktree = (item: Extract<NavEntry, { kind: 'worktree' }>) => {
-    if (item.unbound || !item.targetScope) return
-    if (!sessionId || item.isCurrent) {
+    if (item.unbound) return
+    if (item.isCurrent) {
+      setOpen(false)
+      return
+    }
+    if (item.isSameScopeSwitch) {
+      if (!scopeId || !item.worktreeId || isDestructiveGitBlocked || isBusy) return
+      void executeSelectActiveWorktree(scopeId, item.worktreeId)
+      return
+    }
+    if (!sessionId || !item.targetScope) {
       setOpen(false)
       return
     }
@@ -671,21 +706,29 @@ export function BranchWorktreePopover({
 
             {worktreeItems.map((wt, idx) => {
               const isActive = idx === safeActiveIndex
+              const isTurnDisabled = wt.isSameScopeSwitch && (isDestructiveGitBlocked || isBusy)
+              const isRowDisabled = wt.unbound || isTurnDisabled
               return (
                 <button
                   key={wt.id}
                   type="button"
                   data-branch-worktree-item={wt.id}
                   data-branch-worktree-unbound={wt.unbound ? 'true' : undefined}
-                  disabled={wt.unbound}
-                  title={wt.unbound ? t('git.worktreeBindRequiredHint') : undefined}
+                  disabled={isRowDisabled}
+                  title={
+                    wt.unbound
+                      ? t('git.worktreeBindRequiredHint')
+                      : wt.isSameScopeSwitch && isDestructiveGitBlocked
+                        ? t('git.worktreeSwitchDisabledActiveTurn')
+                        : undefined
+                  }
                   onMouseEnter={() => {
-                    if (!wt.unbound) setActiveIndex(idx)
+                    if (!isRowDisabled) setActiveIndex(idx)
                   }}
                   onClick={() => handleSelectWorktree(wt)}
                   className={[
                     'hx-focus flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2 py-1.5 text-left text-[12px] transition-colors disabled:cursor-not-allowed disabled:opacity-50',
-                    isActive && !wt.unbound ? 'bg-hover-2 text-ink' : 'text-ink-2 hover:bg-hover hover:text-ink',
+                    isActive && !isRowDisabled ? 'bg-hover-2 text-ink' : 'text-ink-2 hover:bg-hover hover:text-ink',
                   ].join(' ')}
                 >
                   <GitBranch className="size-3 shrink-0 text-ink-3" />

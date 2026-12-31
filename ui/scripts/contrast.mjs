@@ -52,22 +52,69 @@ export function contrastRatio(fg, bg) {
   return (hi + 0.05) / (lo + 0.05)
 }
 
-/** 取出一个选择器块里的 `--x: value;` 声明。只认块首选择器文本完全相同的块（可多块合并）。 */
+/** 取出一个选择器块里的 `--x: value;` 声明。当 selectorStart 为 `:root,` 时同时合并独立 `:root {` 共享块。 */
 export function readThemeVars(css, selectorStart) {
   const vars = {}
   const re = /([^{}]+)\{([^{}]*)\}/g
   for (const m of css.matchAll(re)) {
-    const sel = m[1].replace(/\/\*[\s\S]*?\*\//g, '').trim()
-    if (!sel.startsWith(selectorStart)) continue
+    const sel = m[1].replace(/\/\*[\s\S]*?\*\//g, '').split(';').pop().trim()
+    const matches =
+      sel.startsWith(selectorStart) || (selectorStart === ':root,' && sel === ':root')
+    if (!matches) continue
     const body = m[2].replace(/\/\*[\s\S]*?\*\//g, '')
     for (const d of body.matchAll(/(--[\w-]+)\s*:\s*([^;]+);/g)) vars[d[1]] = d[2].trim()
   }
   return vars
 }
 
-/** 解析颜色值：oklch 字面量、`white`、或 `var(--x)` 链。解析不了抛错（表里写错 token 也要红）。 */
+function resolveOklch(name, vars, seen = new Set()) {
+  const trimmed = name.trim()
+  const ref = /^var\((--[\w-]+)\)$/.exec(trimmed)
+  if (ref) {
+    if (seen.has(ref[1])) throw new Error(`token ${name} 循环引用`)
+    seen.add(ref[1])
+    return resolveOklch(ref[1], vars, seen)
+  }
+  const raw = trimmed.startsWith('--') ? vars[trimmed] : trimmed
+  if (raw === undefined) throw new Error(`token ${trimmed} 未定义`)
+  const rawRef = /^var\((--[\w-]+)\)$/.exec(raw.trim())
+  if (rawRef) {
+    if (seen.has(rawRef[1])) throw new Error(`token ${trimmed} 循环引用`)
+    seen.add(rawRef[1])
+    return resolveOklch(rawRef[1], vars, seen)
+  }
+  const p = parseOklch(raw)
+  if (!p) throw new Error(`token ${trimmed} 的值「${raw}」不是 oklch`)
+  return p
+}
+
+/** 解析颜色值：oklch 字面量、`white`、`color-mix(in oklch, ...)`、或 `var(--x)` 链。解析不了抛错。 */
 export function resolveColor(name, vars, seen = new Set()) {
   if (name === 'white') return { rgb: [1, 1, 1], a: 1 }
+  const mix =
+    /^color-mix\(\s*in\s+oklch\s*,\s*([^,]+?)\s+([\d.]+)%\s*,\s*([^,]+?)(?:\s+([\d.]+)%)?\s*\)$/.exec(
+      name.trim(),
+    )
+  if (mix) {
+    const c1 = resolveOklch(mix[1], vars, new Set(seen))
+    const c2 = resolveOklch(mix[3], vars, new Set(seen))
+    const p1Raw = Number(mix[2]) / 100
+    const p2Raw = mix[4] !== undefined ? Number(mix[4]) / 100 : 1 - p1Raw
+    const sum = p1Raw + p2Raw
+    const w1 = sum > 0 ? p1Raw / sum : 0.5
+    const w2 = sum > 0 ? p2Raw / sum : 0.5
+    const a = c1.a * w1 + c2.a * w2
+    const l = c1.l * w1 + c2.l * w2
+    const c = c1.c * w1 + c2.c * w2
+    let h
+    if (c1.c === 0) h = c2.h
+    else if (c2.c === 0) h = c1.h
+    else {
+      const dh = (((c2.h - c1.h) % 360) + 540) % 360 - 180
+      h = (c1.h + dh * w2 + 360) % 360
+    }
+    return oklchToSrgb({ l, c, h, a })
+  }
   const raw = name.startsWith('--') ? vars[name] : name
   if (raw === undefined) throw new Error(`token ${name} 未定义`)
   const ref = /^var\((--[\w-]+)\)$/.exec(raw)
@@ -103,11 +150,13 @@ export function evaluate(vars, rows) {
 const AA = 4.5
 
 const SEMANTIC = ['green', 'orange', 'red', 'violet']
+const AGENT_SWATCHES = ['c1', 'c2', 'c3', 'c4', 'c5', 'c6', 'c7', 'c8']
 
 /**
  * 「文字 token × 底 token × 阈值」表（深浅两套共用一张，token 值各取各的）。
  * 覆盖面按规范 foundations「对比度」：辅助文字 --ink-3 落在三种主要底上；主按钮与危险按钮白字；
- * 语义 -ink 落在胶囊淡底（叠在卡片面上）与卡片面本身（行内语义文字）；--accent-ink 同理。
+ * 语义 -ink 落在胶囊淡底（叠在卡片面上）与卡片面本身（行内语义文字）；--accent-ink 同理；
+ * 以及 V412 §13B 全部 8 组 Agent/Group 头像白字底（62% --agent-c1..c8 + --tooltip-bg）。
  * 豁免（不进表）：分割线、装饰线、禁用控件；基色 --green 等只给点 / 图标 / 填充，图标的 3:1 不在本表。
  */
 export const CONTRAST_TABLE = [
@@ -126,6 +175,11 @@ export const CONTRAST_TABLE = [
     { fg: `--${c}-ink`, bg: '--surface', min: AA },
     { fg: `--${c}-ink`, bg: '--canvas', min: AA },
   ]),
+  ...AGENT_SWATCHES.map((c) => ({
+    fg: 'white',
+    bg: `color-mix(in oklch, var(--agent-${c}) 62%, var(--tooltip-bg))`,
+    min: AA,
+  })),
 ]
 
 export const THEMES = [

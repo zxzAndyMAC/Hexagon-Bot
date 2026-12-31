@@ -6,6 +6,7 @@
 // - Reversible AI polish preserves `raw_text` & insertion offsets for 1-click toggle and Cmd+Z undo.
 import type { VoiceSettings } from '@hexagon/protocol-ts'
 import i18n from '@/i18n'
+import { formatProtocolErrorMessage } from '@/lib/formatProtocolError'
 import {
   normalizeProtocolError,
   ProtocolErrorException,
@@ -104,7 +105,7 @@ export function createVoiceSlice<T extends W3Slice & W3SliceHost>(
   const pushErr = (err: unknown) => {
     const pe = normalizeProtocolError(err)
     if (pe.code === 'user_cancelled') return pe
-    get().pushToast({ tone: 'err', text: pe.message, code: pe.code })
+    get().pushToast({ tone: 'err', text: formatProtocolErrorMessage(pe), code: pe.code })
     return pe
   }
 
@@ -312,7 +313,7 @@ export function createVoiceSlice<T extends W3Slice & W3SliceHost>(
           set({ voiceCapturePhase: 'idle', voiceError: null } as Partial<T>)
           return false
         }
-        set({ voiceCapturePhase: 'idle', voiceError: pe.message } as Partial<T>)
+        set({ voiceCapturePhase: 'idle', voiceError: formatProtocolErrorMessage(pe) } as Partial<T>)
         pushErr(pe)
         return false
       } finally {
@@ -434,7 +435,7 @@ export function createVoiceSlice<T extends W3Slice & W3SliceHost>(
           voiceRms: 0,
           voiceRmsHistory: [],
           voiceElapsedMs: 0,
-          voiceError: pe.code === 'user_cancelled' ? null : pe.message,
+          voiceError: pe.code === 'user_cancelled' ? null : formatProtocolErrorMessage(pe),
         } as unknown as Partial<T>)
         if (pe.code !== 'user_cancelled') pushErr(pe)
         return null

@@ -5,6 +5,7 @@ import { GitBranch, Pencil } from 'lucide-react'
 import type {
   MessageAttachment,
   SessionId,
+  SessionPermissionMode,
   SwitchoverReason,
   SwitchoverTraceEvent,
   ToolApprovalResolution,
@@ -42,6 +43,8 @@ export function ToolReceiptList({
   receipts,
   turnId,
   sessionId,
+  effectivePermissionMode,
+  workspaceBound,
   forcedExpandedCalls,
   highlightedCallId,
   resolvingApprovalId,
@@ -51,6 +54,8 @@ export function ToolReceiptList({
   receipts: ToolReceiptSummary[]
   turnId: string
   sessionId: SessionId | null
+  effectivePermissionMode?: SessionPermissionMode | null
+  workspaceBound?: boolean
   forcedExpandedCalls: Record<string, boolean>
   highlightedCallId: string | null
   resolvingApprovalId: string | null
@@ -91,6 +96,8 @@ export function ToolReceiptList({
             receipt={seg.item}
             turnId={turnId}
             sessionId={sessionId}
+            effectivePermissionMode={effectivePermissionMode}
+            workspaceBound={workspaceBound}
             forcedExpanded={Boolean(forcedExpandedCalls[seg.item.call_id])}
             highlighted={highlightedCallId === seg.item.call_id}
             resolvingApprovalId={resolvingApprovalId}

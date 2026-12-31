@@ -69,4 +69,15 @@ describe('index.css 对比度断言表', () => {
   it('表里写了未定义的 token 直接抛错，不当通过', () => {
     expect(() => checkContrast(css, [{ fg: '--nope', bg: '--surface', min: 4.5 }])).toThrow(/--nope/)
   })
+
+  it('V412 §13B: 全部 8 组 Agent 头像白字底纳入 CONTRAST_TABLE 且深浅双主题达标；退回 --ink-2 即红', () => {
+    const fgs = new Set(CONTRAST_TABLE.map((r) => `${r.fg}@${r.bg}`))
+    for (let i = 1; i <= 8; i += 1) {
+      expect(fgs.has(`white@color-mix(in oklch, var(--agent-c${i}) 62%, var(--tooltip-bg))`)).toBe(true)
+    }
+    const legacyBad = checkContrast(css, [
+      { fg: 'white', bg: 'color-mix(in oklch, var(--agent-c5) 62%, var(--ink-2))', min: 4.5 },
+    ])
+    expect(legacyBad.length).toBeGreaterThanOrEqual(2)
+  })
 })

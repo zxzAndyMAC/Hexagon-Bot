@@ -4,7 +4,7 @@
 import type { CSSProperties } from 'react'
 import { Camera, Users } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
-import { agentSwatch } from '@/colors'
+import { agentAvatarBg } from '@/colors'
 import { firstGrapheme } from '@/lib/grapheme'
 import type { BotPresenceStatus, CustomAvatarMeta, CutoutBg } from './BotAvatarWithPresence'
 
@@ -144,16 +144,13 @@ export function GroupAvatar({
       : spec.radiusClass
 
   const renderTile = (member: GroupAvatarMember, isSingle = false) => {
-    const swatch = member.colorToken && member.colorToken.startsWith('var(')
-      ? member.colorToken
-      : agentSwatch(member.colorToken || member.id)
     return (
       <span
         key={member.id}
         style={{
           background: member.customAvatar?.dataUrl
             ? 'var(--surface)'
-            : `color-mix(in oklch, ${swatch} 62%, var(--ink-2))`,
+            : agentAvatarBg(member.colorToken, member.id),
         }}
         className={`grid size-full place-items-center overflow-hidden font-semibold text-white select-none ${spec.cellRadiusClass}`}
       >

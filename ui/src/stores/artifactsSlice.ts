@@ -3,6 +3,7 @@
 // and fail-closed native export (`hex_export_artifact` in Tauri; Blob download with immediate revoke in Demo/Web).
 import type { SessionId } from '@hexagon/protocol-ts'
 import i18n from '@/i18n'
+import { formatProtocolErrorMessage } from '@/lib/formatProtocolError'
 import {
   normalizeProtocolError,
   ProtocolErrorException,
@@ -208,7 +209,7 @@ export function createArtifactsSlice<T extends W3Slice & W3SliceHost>(
               recovery_action: { kind: 'none' },
             }),
           )
-          get().pushToast({ tone: 'err', text: pe.message, code: pe.code })
+          get().pushToast({ tone: 'err', text: formatProtocolErrorMessage(pe), code: pe.code })
           return false
         }
         try {
@@ -221,7 +222,7 @@ export function createArtifactsSlice<T extends W3Slice & W3SliceHost>(
         } catch (err) {
           const pe = normalizeProtocolError(err)
           if (pe.code !== 'user_cancelled') {
-            get().pushToast({ tone: 'err', text: pe.message, code: pe.code })
+            get().pushToast({ tone: 'err', text: formatProtocolErrorMessage(pe), code: pe.code })
           }
           return false
         }

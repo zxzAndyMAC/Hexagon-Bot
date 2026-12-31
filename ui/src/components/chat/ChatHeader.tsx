@@ -127,6 +127,7 @@ export function ChatHeader({
     sessionId ? (s.claudeEpochRecommendationBySession[sessionId] ?? null) : null,
   )
   const cliAdapterManifests = useAppStore((s) => s.cliAdapterManifests)
+  const refreshCliInteropLease = useAppStore((s) => s.refreshCliInteropLease)
   const switchSessionToCliPty = useAppStore((s) => s.switchSessionToCliPty)
   const reconcileSessionCliPtyExit = useAppStore((s) => s.reconcileSessionCliPtyExit)
   const triggerClaudeDriftNewEpoch = useAppStore((s) => s.triggerClaudeDriftNewEpoch)
@@ -168,6 +169,11 @@ export function ChatHeader({
     if (!sessionId || isColdStart) return
     void refreshContextEpochs(sessionId, true)
   }, [sessionId, isColdStart, snapshotDividerCount, refreshContextEpochs])
+
+  useEffect(() => {
+    if (!sessionId || isColdStart) return
+    void refreshCliInteropLease(sessionId)
+  }, [sessionId, isColdStart, refreshCliInteropLease])
 
   const distinctSegmentNos = new Set(
     contextEpochBucket.contextEpochs.filter((item) => item.status !== 'reverted').map((item) => item.epoch_no),

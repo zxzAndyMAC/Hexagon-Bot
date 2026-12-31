@@ -4,13 +4,16 @@
 // Zero hardcoded org names: resolves authoritative remote via `resolve_workspace_git_remote`.
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
+import { Link2 } from 'lucide-react'
 import type {
   WorkspaceScope,
   WorktreeReclaimOutcome,
   WorktreeSummary,
 } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
+import { readableWorkspaceName } from '@/lib/workspaceScope'
 import { validateGitBranchName } from '@/stores/gitSearchSlice'
+import { EMPTY_WORKSPACE_SETS, selectPrimaryWorkspaceSet } from '@/stores/workspaceWorkbenchSlice'
 import { selectActiveWorktreeHeadOid } from '@/stores/worktreeGitHubSlice'
 import { Icon } from '@/components/Icon'
 import { Button } from '@/components/ui/button'
@@ -154,15 +157,19 @@ export function WorktreeGitHubPanel({
 }) {
   const { t } = useTranslation()
   const worktreesByScope = useAppStore((s) => s.worktreesByScope)
+  const selectingWorktreeId = useAppStore((s) => s.selectingWorktreeId)
   const reclaimingWorktreeIds = useAppStore((s) => s.reclaimingWorktreeIds)
   const worktreeReclaimNotice = useAppStore((s) => s.worktreeReclaimNotice)
   const gitRemoteByScope = useAppStore((s) => s.gitRemoteByScope)
   const gitRemoteLoadedByScope = useAppStore((s) => s.gitRemoteLoadedByScope)
   const githubHeadShaByScope = useAppStore((s) => s.githubHeadShaByScope)
+  const workspaceSets = useAppStore((s) => s.workspaceSets ?? EMPTY_WORKSPACE_SETS)
+  const setActiveView = useAppStore((s) => s.setActiveView)
 
   const refreshWorktrees = useAppStore((s) => s.refreshWorktrees)
   const createManagedWorktree = useAppStore((s) => s.createManagedWorktree)
   const switchWorktreeBranch = useAppStore((s) => s.switchWorktreeBranch)
+  const selectActiveWorktree = useAppStore((s) => s.selectActiveWorktree)
   const reclaimManagedWorktree = useAppStore((s) => s.reclaimManagedWorktree)
   const clearWorktreeReclaimNotice = useAppStore((s) => s.clearWorktreeReclaimNotice)
   const resolveWorkspaceGitRemote = useAppStore((s) => s.resolveWorkspaceGitRemote)
@@ -263,6 +270,8 @@ export function WorktreeGitHubPanel({
   }
 
   const worktrees: WorktreeSummary[] = worktreesByScope[scopeId] ?? []
+  const activeWorkspaceSet = selectPrimaryWorkspaceSet(workspaceSets, scopeId)
+  const linkedRoots = activeWorkspaceSet?.linked_roots ?? []
   const activeWorktrees = worktrees.filter((w) => w.lifecycle.kind === 'active')
   const scopedReclaimNotice =
     worktreeReclaimNotice && worktreeReclaimNotice.workspaceScopeId === scopeId
@@ -286,6 +295,53 @@ export function WorktreeGitHubPanel({
     >
       {/* Section 0: Working-Tree Source Control (P1-1) */}
       <SourceControlPanel workspace={gitWorkspace} compact={compact} />
+
+      {/* Section 0.5: D9.4 Active Multi-Repo WorkspaceSet (non-compact right Git panel) */}
+      {!compact && activeWorkspaceSet && (
+        <section
+          data-slot="git-workspace-set-section"
+          className="flex flex-col gap-1.5 rounded-[var(--r-sm)] bg-inset px-2.5 py-2 shadow-[inset_0_0_0_1px_var(--line-soft)]"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex min-w-0 items-center gap-1.5 text-[12px] font-medium text-ink">
+              <Link2 className="size-3.5 shrink-0 text-ink-2" aria-hidden="true" />
+              <span className="truncate">{activeWorkspaceSet.display_name}</span>
+            </div>
+            <Button
+              size="xs"
+              variant="ghost"
+              data-git-workspace-set-manage-btn
+              onClick={() => setActiveView('projects')}
+            >
+              {t('p2b.workspaceSetManage')}
+            </Button>
+          </div>
+          <div className="flex items-center justify-between gap-2 text-[11px] text-ink-2">
+            <span className="min-w-0 truncate font-mono">
+              {readableWorkspaceName(gitWorkspace, scopeId)}
+            </span>
+            <Badge variant="neutral">{t('p2b.workspaceSetPrimaryLabel')}</Badge>
+          </div>
+          {linkedRoots.length > 0 && (
+            <div className="flex flex-col gap-1 border-t border-line-soft/70 pt-1">
+              {linkedRoots.map((root) => (
+                <div
+                  key={`${root.alias}:${root.workspace_scope_id}`}
+                  data-git-workspace-set-linked-row={root.alias}
+                  className="flex items-center justify-between gap-2 text-[11px] text-ink-2"
+                >
+                  <span className="min-w-0 truncate font-mono">
+                    {root.alias}:// · {root.read_only ? t('p2b.readOnlyShort') : t('p2b.readWriteShort')}
+                  </span>
+                  {root.display_name && (
+                    <span className="shrink-0 truncate text-[10.5px] text-ink-3">{root.display_name}</span>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
 
       {/* Section 1: Git Worktrees */}
       <section className="flex flex-col gap-2" data-slot="git-worktrees-section">
@@ -360,6 +416,10 @@ export function WorktreeGitHubPanel({
               const isManaged = wt.kind === 'managed_worktree'
               const isPrimary = wt.kind === 'shared_checkout' && wt.is_main !== false
               const isCurrent = wt.is_current ?? (index === 0)
+              const isBoundWt = isCurrent || (wt.is_bound != null ? Boolean(wt.is_bound) : wt.kind === 'shared_checkout')
+              const canSwitchActive = isBoundWt && !isCurrent
+              const switchActiveBlocked =
+                Boolean(selectingWorktreeId) || wt.destructive_git_blocked || (wt.active_turn_count ?? 0) > 0
               const canReclaim = isManaged && !isCurrent && !wt.destructive_git_blocked
               const roleLabel = isManaged
                 ? t('git.worktreeManaged')
@@ -392,6 +452,23 @@ export function WorktreeGitHubPanel({
                       )}
                     </div>
                     <div className="flex shrink-0 items-center gap-1">
+                      {canSwitchActive && (
+                        <Button
+                          size="xs"
+                          variant="default"
+                          data-worktree-select-active-btn={wt.worktree_id}
+                          loading={selectingWorktreeId === wt.worktree_id}
+                          disabled={switchActiveBlocked}
+                          title={
+                            wt.destructive_git_blocked || (wt.active_turn_count ?? 0) > 0
+                              ? t('git.worktreeSwitchDisabledActiveTurn')
+                              : undefined
+                          }
+                          onClick={() => void selectActiveWorktree(scopeId, wt.worktree_id)}
+                        >
+                          {t('git.switchWorktree')}
+                        </Button>
+                      )}
                       <Button
                         size="xs"
                         variant="ghost"

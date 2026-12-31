@@ -320,6 +320,7 @@ export function resolveBackendDisplayName(
 
 export interface EnginesD61SliceHost extends EnginesD61Slice {
   client: HexClient
+  activeSessionId?: SessionId | null
   backends?: AgentBackendStatus[]
   pushToast: (t: { tone: 'info' | 'ok' | 'err'; text: string; code?: string }) => number
   setPtyDrawerOpen: (open: boolean) => void
@@ -340,18 +341,29 @@ export function createEnginesD61Slice<T extends EnginesD61SliceHost>(
   set: (partial: Partial<T> | ((state: T) => Partial<T>)) => void,
   get: () => T,
 ): EnginesD61Slice {
-  const reqSeq = new Map<string, number>()
+  const querySeq = new Map<string, number>()
+  const mutationSeq = new Map<string, number>()
   const leaseBusySessions = new Set<string>()
   const manifestBusyIds = new Set<string>()
 
-  const bump = (key: string): number => {
-    const next = (reqSeq.get(key) ?? 0) + 1
-    reqSeq.set(key, next)
+  const bumpQuery = (key: string): number => {
+    const next = (querySeq.get(key) ?? 0) + 1
+    querySeq.set(key, next)
     return next
   }
 
-  const isFresh = (key: string, seq: number, client: HexClient): boolean =>
-    get().client === client && reqSeq.get(key) === seq
+  const isQueryFresh = (key: string, seq: number, client: HexClient): boolean =>
+    get().client === client && querySeq.get(key) === seq
+
+  const bumpMutation = (key: string): number => {
+    const next = (mutationSeq.get(key) ?? 0) + 1
+    mutationSeq.set(key, next)
+    bumpQuery(key)
+    return next
+  }
+
+  const isMutationFresh = (key: string, seq: number, client: HexClient): boolean =>
+    get().client === client && mutationSeq.get(key) === seq
 
   const setLeaseBusy = (sessionId: SessionId, busy: boolean) => {
     if (busy) leaseBusySessions.add(sessionId)
@@ -427,16 +439,33 @@ export function createEnginesD61Slice<T extends EnginesD61SliceHost>(
     },
 
     refreshCliInteropLease: async (sessionId) => {
+      if (leaseBusySessions.has(sessionId)) {
+        return get().cliLeaseBySession[sessionId] ?? null
+      }
       const client = get().client
       const key = `lease:${sessionId}`
-      const seq = bump(key)
+      const mutAtStart = mutationSeq.get(key) ?? 0
+      const seq = bumpQuery(key)
       set((s) => ({
         cliLeaseLoadingBySession: { ...s.cliLeaseLoadingBySession, [sessionId]: true },
       }) as Partial<T>)
       try {
         const res = await client.query({ op: 'get_cli_interop_lease', session_id: sessionId })
-        if (!isFresh(key, seq, client)) return null
-        if (res.op !== 'cli_interop_lease_detail') return null
+        if (
+          !isQueryFresh(key, seq, client) ||
+          leaseBusySessions.has(sessionId) ||
+          (mutationSeq.get(key) ?? 0) !== mutAtStart
+        ) {
+          return null
+        }
+        if (res.op !== 'cli_interop_lease_detail') {
+          set((s) => {
+            const nextLoading = { ...s.cliLeaseLoadingBySession }
+            delete nextLoading[sessionId]
+            return { cliLeaseLoadingBySession: nextLoading } as Partial<T>
+          })
+          return null
+        }
         const lease = res.lease ?? null
         set((s) => {
           const nextLoading = { ...s.cliLeaseLoadingBySession }
@@ -453,13 +482,30 @@ export function createEnginesD61Slice<T extends EnginesD61SliceHost>(
         })
         return lease
       } catch (err) {
-        if (!isFresh(key, seq, client)) return null
+        if (
+          !isQueryFresh(key, seq, client) ||
+          leaseBusySessions.has(sessionId) ||
+          (mutationSeq.get(key) ?? 0) !== mutAtStart
+        ) {
+          return null
+        }
         const pe = normalizeProtocolError(err)
         set((s) => {
           const nextLoading = { ...s.cliLeaseLoadingBySession }
           delete nextLoading[sessionId]
+          const curPhase = s.cliLeasePhaseBySession[sessionId]
+          const isStrandedTransition =
+            curPhase === 'quiescing_for_cli' || curPhase === 'reconciling_on_exit'
           return {
             cliLeaseLoadingBySession: nextLoading,
+            ...(isStrandedTransition
+              ? {
+                  cliLeasePhaseBySession: {
+                    ...s.cliLeasePhaseBySession,
+                    [sessionId]: s.cliLeaseBySession[sessionId]?.state ?? 'structured_active',
+                  },
+                }
+              : {}),
             cliLeaseErrorBySession: {
               ...s.cliLeaseErrorBySession,
               [sessionId]: pe.code === 'unsupported' ? null : pe,
@@ -482,7 +528,7 @@ export function createEnginesD61Slice<T extends EnginesD61SliceHost>(
       }
       const client = get().client
       const key = `lease:${sessionId}`
-      const seq = bump(key)
+      const seq = bumpMutation(key)
       setLeaseBusy(sessionId, true)
       set((s) => ({
         cliLeasePhaseBySession: { ...s.cliLeasePhaseBySession, [sessionId]: 'quiescing_for_cli' },
@@ -497,8 +543,16 @@ export function createEnginesD61Slice<T extends EnginesD61SliceHost>(
           cols: opts?.cols ?? 100,
           rows: opts?.rows ?? 24,
         })
-        if (!isFresh(key, seq, client)) return null
-        if (res.op !== 'cli_pty_switched') return null
+        if (!isMutationFresh(key, seq, client)) return null
+        if (res.op !== 'cli_pty_switched') {
+          set((s) => ({
+            cliLeasePhaseBySession: {
+              ...s.cliLeasePhaseBySession,
+              [sessionId]: s.cliLeaseBySession[sessionId]?.state ?? 'structured_active',
+            },
+          }) as Partial<T>)
+          return null
+        }
         const lease = res.lease
         const cols = opts?.cols ?? 100
         const rows = opts?.rows ?? 24
@@ -531,7 +585,7 @@ export function createEnginesD61Slice<T extends EnginesD61SliceHost>(
         }
         return lease
       } catch (err) {
-        if (isFresh(key, seq, client)) {
+        if (isMutationFresh(key, seq, client)) {
           const pe = normalizeProtocolError(err)
           set((s) => ({
             cliLeasePhaseBySession: { ...s.cliLeasePhaseBySession, [sessionId]: 'error' },
@@ -553,7 +607,7 @@ export function createEnginesD61Slice<T extends EnginesD61SliceHost>(
 
       const client = get().client
       const key = `lease:${sessionId}`
-      const seq = bump(key)
+      const seq = bumpMutation(key)
       setLeaseBusy(sessionId, true)
       set((s) => ({
         cliLeasePhaseBySession: { ...s.cliLeasePhaseBySession, [sessionId]: 'reconciling_on_exit' },
@@ -566,8 +620,16 @@ export function createEnginesD61Slice<T extends EnginesD61SliceHost>(
           lease_id: targetLeaseId,
           exit_code: exitCode,
         })
-        if (!isFresh(key, seq, client)) return null
-        if (res.op !== 'cli_pty_exit_reconciled') return null
+        if (!isMutationFresh(key, seq, client)) return null
+        if (res.op !== 'cli_pty_exit_reconciled') {
+          set((s) => ({
+            cliLeasePhaseBySession: {
+              ...s.cliLeasePhaseBySession,
+              [sessionId]: s.cliLeaseBySession[sessionId]?.state ?? 'structured_active',
+            },
+          }) as Partial<T>)
+          return null
+        }
         const { lease, summary } = res
         set((s) => ({
           cliLeaseBySession: { ...s.cliLeaseBySession, [sessionId]: lease },
@@ -590,7 +652,7 @@ export function createEnginesD61Slice<T extends EnginesD61SliceHost>(
         }
         return summary
       } catch (err) {
-        if (isFresh(key, seq, client)) {
+        if (isMutationFresh(key, seq, client)) {
           const pe = normalizeProtocolError(err)
           set((s) => ({
             cliLeasePhaseBySession: { ...s.cliLeasePhaseBySession, [sessionId]: 'error' },
@@ -647,11 +709,11 @@ export function createEnginesD61Slice<T extends EnginesD61SliceHost>(
     refreshCliAdapterManifests: async () => {
       const client = get().client
       const key = 'manifests:list'
-      const seq = bump(key)
+      const seq = bumpQuery(key)
       set({ cliAdapterManifestsLoading: true, cliAdapterManifestsError: null } as Partial<T>)
       try {
         const res = await client.query({ op: 'list_cli_adapter_manifests' })
-        if (!isFresh(key, seq, client)) return get().cliAdapterManifests
+        if (!isQueryFresh(key, seq, client)) return get().cliAdapterManifests
         if (res.op !== 'cli_adapter_manifest_list') {
           set({ cliAdapterManifestsLoading: false } as Partial<T>)
           return get().cliAdapterManifests
@@ -664,7 +726,7 @@ export function createEnginesD61Slice<T extends EnginesD61SliceHost>(
         } as Partial<T>)
         return res.manifests
       } catch (err) {
-        if (!isFresh(key, seq, client)) return get().cliAdapterManifests
+        if (!isQueryFresh(key, seq, client)) return get().cliAdapterManifests
         const pe = normalizeProtocolError(err)
         set({
           cliAdapterManifestsLoading: false,
@@ -756,21 +818,46 @@ export function createEnginesD61Slice<T extends EnginesD61SliceHost>(
     },
 
     resetEnginesD61Transient: () => {
-      reqSeq.clear()
-      leaseBusySessions.clear()
+      // Clear ONLY query sequences on resync; NEVER clear `mutationSeq` or active
+      // `leaseBusySessions` so in-flight `CliPtyExitReconciled` / `CliPtySwitched` acks survive resync.
+      querySeq.clear()
       manifestBusyIds.clear()
+      const preservedBusy: Record<SessionId, boolean> = {}
+      for (const sid of leaseBusySessions) {
+        preservedBusy[sid] = true
+      }
       set({
         cliLeaseLoadingBySession: {},
-        cliLeaseBusyBySession: {},
+        cliLeaseBusyBySession: preservedBusy,
         cliLeaseErrorBySession: {},
         cliAdapterManifestsLoading: false,
         cliAdapterManifestsError: null,
         cliAdapterManifestBusyById: {},
       } as Partial<T>)
+
+      const st = get()
+      const toRefresh = new Set<SessionId>()
+      if (st.activeSessionId && !leaseBusySessions.has(st.activeSessionId)) {
+        toRefresh.add(st.activeSessionId)
+      }
+      for (const [sid, lease] of Object.entries(st.cliLeaseBySession)) {
+        if (lease && lease.state !== 'structured_active' && !leaseBusySessions.has(sid)) {
+          toRefresh.add(sid)
+        }
+      }
+      for (const [sid, phase] of Object.entries(st.cliLeasePhaseBySession)) {
+        if (phase && phase !== 'structured_active' && !leaseBusySessions.has(sid)) {
+          toRefresh.add(sid)
+        }
+      }
+      for (const sid of toRefresh) {
+        void st.refreshCliInteropLease(sid)
+      }
     },
 
     resetEnginesD61State: () => {
-      reqSeq.clear()
+      querySeq.clear()
+      mutationSeq.clear()
       leaseBusySessions.clear()
       manifestBusyIds.clear()
       const patch: Partial<EnginesD61Slice> = {

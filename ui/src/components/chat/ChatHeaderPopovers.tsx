@@ -1,8 +1,10 @@
 // Extracted Target Bot/Group & Workspace/Branch Popovers for ChatHeader (P0-1 / D40).
 import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
+import { Link2 } from 'lucide-react'
 import type { BotId, SessionId, WorkspaceScope } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
+import { EMPTY_WORKSPACE_SETS, selectPrimaryWorkspaceSet } from '@/stores/workspaceWorkbenchSlice'
 import { stripLeadingEmoji } from '@/lib/grapheme'
 import { useAvatarResolver } from '@/lib/useResolvedAvatar'
 import { makeDemoWorkspaceFromPath, readableWorkspaceName, type BoundWorkspaceScope } from '@/lib/workspaceScope'
@@ -168,7 +170,18 @@ export function ChatWorkspacePopover({
   const detachWorkspace = useAppStore((s) => s.detachWorkspace)
   const setSidecarTab = useAppStore((s) => s.setSidecarTab)
   const setSidecarOpen = useAppStore((s) => s.setSidecarOpen)
+  const setActiveView = useAppStore((s) => s.setActiveView)
+  const workspaceSets = useAppStore((s) => s.workspaceSets ?? EMPTY_WORKSPACE_SETS)
   const [workspaceInput, setWorkspaceInput] = useState('')
+
+  const activeWorkspaceSet = useMemo(
+    () =>
+      workspace.kind !== 'unbound'
+        ? selectPrimaryWorkspaceSet(workspaceSets, workspace.scope_id)
+        : null,
+    [workspace, workspaceSets],
+  )
+  const linkedRoots = activeWorkspaceSet?.linked_roots ?? []
 
   return (
     <Popover open={open} onOpenChange={onOpenChange}>
@@ -216,6 +229,19 @@ export function ChatWorkspacePopover({
                     {workspace.dirty_count === 1
                       ? t('chat.workspaceDirtyOne', { count: workspace.dirty_count })
                       : t('chat.workspaceDirty', { count: workspace.dirty_count })}
+                  </span>
+                )}
+                {activeWorkspaceSet && linkedRoots.length > 0 && (
+                  <span
+                    data-workspace-set-badge
+                    aria-label={t('p2b.workspaceSetBadgeAria', {
+                      name: activeWorkspaceSet.display_name,
+                      count: linkedRoots.length,
+                    })}
+                    className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-surface px-1.5 py-0.5 font-mono text-[10px] text-ink-2 ring-1 ring-line-soft"
+                  >
+                    <Link2 className="size-2.5 shrink-0 text-ink-3" aria-hidden="true" />
+                    <span>+{linkedRoots.length}</span>
                   </span>
                 )}
               </button>
@@ -317,6 +343,55 @@ export function ChatWorkspacePopover({
                 setSidecarOpen(true)
               }}
             />
+          )}
+
+          {activeWorkspaceSet && workspace.kind !== 'unbound' && (
+            <div
+              data-slot="workspace-set-active-strip"
+              className="flex flex-col gap-1.5 rounded-[var(--r-xs)] bg-inset px-2.5 py-2 ring-1 ring-line-soft"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-1.5 text-[11.5px] font-medium text-ink">
+                  <Link2 className="size-3 shrink-0 text-ink-2" aria-hidden="true" />
+                  <span className="truncate">{activeWorkspaceSet.display_name}</span>
+                </div>
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  data-workspace-set-manage-btn
+                  onClick={() => {
+                    onOpenChange(false)
+                    setActiveView('projects')
+                  }}
+                >
+                  {t('p2b.workspaceSetManage')}
+                </Button>
+              </div>
+              <div className="flex items-center justify-between gap-2 text-[11px] text-ink-2">
+                <span className="truncate font-mono">
+                  {readableWorkspaceName(workspace, t('chat.workspaceBoundLabel'))}
+                </span>
+                <span className="shrink-0 text-[10.5px] text-ink-3">{t('p2b.workspaceSetPrimaryLabel')}</span>
+              </div>
+              {linkedRoots.length > 0 && (
+                <div className="flex flex-col gap-1 border-t border-line-soft/70 pt-1">
+                  {linkedRoots.map((root) => (
+                    <div
+                      key={`${root.alias}:${root.workspace_scope_id}`}
+                      data-workspace-set-linked-row={root.alias}
+                      className="flex items-center justify-between gap-2 text-[11px] text-ink-2"
+                    >
+                      <span className="min-w-0 truncate font-mono">
+                        {root.alias}:// · {root.read_only ? t('p2b.readOnlyShort') : t('p2b.readWriteShort')}
+                      </span>
+                      {root.display_name && (
+                        <span className="shrink-0 truncate text-[10.5px] text-ink-3">{root.display_name}</span>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
           )}
 
           {workspace.kind !== 'unbound' && sessionId && (

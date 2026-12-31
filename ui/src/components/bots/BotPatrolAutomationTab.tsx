@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next'
 import { Compass, Play, Sparkles } from 'lucide-react'
 import type { Bot, LookAroundCadence, LookAroundConfig } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
+import { formatProtocolErrorMessage } from '@/lib/formatProtocolError'
 import { normalizeProtocolError } from '@/transport/client'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { StyledSelect } from '@/components/ui/native-select'
@@ -66,7 +67,7 @@ export function BotPatrolAutomationTab({ bot }: { bot: Bot }) {
         setLocalError(latestErr ?? t('bots.lookAroundSaveError'))
       }
     } catch (err) {
-      setLocalError(normalizeProtocolError(err).message)
+      setLocalError(formatProtocolErrorMessage(normalizeProtocolError(err)))
     }
   }
 
@@ -85,7 +86,7 @@ export function BotPatrolAutomationTab({ bot }: { bot: Bot }) {
         setLocalError(latestErr ?? t('bots.lookAroundSaveError'))
       }
     } catch (err) {
-      setLocalError(normalizeProtocolError(err).message)
+      setLocalError(formatProtocolErrorMessage(normalizeProtocolError(err)))
     }
   }
 
@@ -99,7 +100,7 @@ export function BotPatrolAutomationTab({ bot }: { bot: Bot }) {
         setLocalError(latestErr ?? t('bots.lookAroundSaveError'))
       }
     } catch (err) {
-      setLocalError(normalizeProtocolError(err).message)
+      setLocalError(formatProtocolErrorMessage(normalizeProtocolError(err)))
     } finally {
       setPatrolling(false)
     }

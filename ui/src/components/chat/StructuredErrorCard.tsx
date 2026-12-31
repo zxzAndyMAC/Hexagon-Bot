@@ -8,6 +8,36 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible'
 
+const CAUSE_TOKEN_RE = /\[cause=[^\]]+\]/g
+
+function splitCauseDiagnosticDetails(rawDetails: string | null): {
+  causeText: string | null
+  remainingDetails: string | null
+} {
+  if (!rawDetails) return { causeText: null, remainingDetails: null }
+  const causeTokens: string[] = []
+  const seen = new Set<string>()
+  const keptLines: string[] = []
+  for (const rawLine of rawDetails.split(/\r?\n/)) {
+    const stripped = rawLine
+      .replace(CAUSE_TOKEN_RE, (match) => {
+        const trimmed = match.trim()
+        if (trimmed && !seen.has(trimmed)) {
+          seen.add(trimmed)
+          causeTokens.push(trimmed)
+        }
+        return ' '
+      })
+      .replace(/[ \t]{2,}/g, ' ')
+      .trim()
+    if (stripped) keptLines.push(stripped)
+  }
+  return {
+    causeText: causeTokens.length > 0 ? causeTokens.join(' ') : null,
+    remainingDetails: keptLines.length > 0 ? keptLines.join('\n') : null,
+  }
+}
+
 export interface StructuredErrorCardProps {
   model: StructuredErrorModel
   slotName?: string
@@ -38,6 +68,7 @@ export function StructuredErrorCard({
     if (timerRef.current) clearTimeout(timerRef.current)
   }, [])
 
+  const { causeText, remainingDetails } = splitCauseDiagnosticDetails(model.rawDetails)
   const hasTechnicalDetails = Boolean(model.rawCode || model.rawDetails)
   const copyPayload = [model.rawCode && `code: ${model.rawCode}`, model.rawDetails && `details: ${model.rawDetails}`]
     .filter(Boolean)
@@ -195,9 +226,17 @@ export function StructuredErrorCard({
                   <div data-inline-error-code>
                     <span className="text-ink-3">{t('common.errorCodeLabel')}: </span>
                     <span className="text-ink">{model.rawCode}</span>
+                    {causeText && <span className="text-ink-3"> · {causeText}</span>}
                   </div>
                 )}
-                {model.rawDetails && <div className="whitespace-pre-wrap text-ink-3">{model.rawDetails}</div>}
+                {causeText && (
+                  <div data-inline-error-cause className="text-ink-2">
+                    {causeText}
+                  </div>
+                )}
+                {remainingDetails && (
+                  <div className="whitespace-pre-wrap text-ink-3">{remainingDetails}</div>
+                )}
               </div>
               {copyPayload && (
                 <button

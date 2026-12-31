@@ -7,11 +7,13 @@ import type {
   BotId,
   ReasoningFold,
   SessionId,
+  SessionPermissionMode,
   TimelineEntry,
   ToolApprovalResolution,
   ToolReceiptSummary,
   WorkspaceScopeId,
 } from '@hexagon/protocol-ts'
+import type { EntryFullTextHydrationError } from '@/stores/sessionSnapshotLoader'
 import { stripLeadingEmoji } from '@/lib/grapheme'
 import { readableWorkspaceName } from '@/lib/workspaceScope'
 import {
@@ -109,6 +111,10 @@ export interface ChatMessageItemProps {
   onForkFromHere?: (seq: number) => Promise<unknown>
   workspaceRootPath?: string | null
   workspaceScopeId?: WorkspaceScopeId | null
+  effectivePermissionMode?: SessionPermissionMode | null
+  workspaceBound?: boolean
+  fullTextHydrationError?: EntryFullTextHydrationError | null
+  onRetryFullTextHydration?: (seq: number) => Promise<boolean> | void
   onOpenFile?: (path: string, line?: number) => void
   onOpenLocalPreviewFile?: (href: string) => void | Promise<void>
   onResolveApproval?: (args: {
@@ -177,6 +183,8 @@ function SystemNoticeMessageItem({
   entry,
   sessionId,
   isGroupChat,
+  effectivePermissionMode,
+  workspaceBound,
   spacingClass,
   spacingKind,
   highlightRing,
@@ -188,6 +196,8 @@ function SystemNoticeMessageItem({
   entry: TimelineEntry & { kind: Extract<TimelineEntry['kind'], { kind: 'system_notice' }> }
   sessionId: SessionId | null
   isGroupChat: boolean
+  effectivePermissionMode?: SessionPermissionMode | null
+  workspaceBound?: boolean
   spacingClass: string
   spacingKind: 'cross' | 'same' | 'first'
   highlightRing: string
@@ -264,6 +274,8 @@ function SystemNoticeMessageItem({
           : undefined,
       backends,
       hideSwitchBackend: effectiveIsGroupChat,
+      effectivePermissionMode,
+      workspaceBound,
     })
     const isRetryableCategory =
       model.category === 'backend_blocked' ||
@@ -425,7 +437,7 @@ export const ChatMessageItem = memo(function ChatMessageItem({
   resolvingToolApprovalId,
   onReply,
   onRetry,
-  onEditAndRegenerate, onForkFromHere, workspaceRootPath, workspaceScopeId: propWorkspaceScopeId, onOpenFile, onOpenLocalPreviewFile, onResolveApproval,
+  onEditAndRegenerate, onForkFromHere, workspaceRootPath, workspaceScopeId: propWorkspaceScopeId, effectivePermissionMode, workspaceBound, fullTextHydrationError, onRetryFullTextHydration, onOpenFile, onOpenLocalPreviewFile, onResolveApproval,
   onContinueTruncatedTurn,
   continuingTruncated = false,
   prevSegmentCount = 0,
@@ -450,6 +462,7 @@ export const ChatMessageItem = memo(function ChatMessageItem({
   const [editing, setEditing] = useState(false)
   const [editDraft, setEditDraft] = useState('')
   const [submittingEdit, setSubmittingEdit] = useState(false)
+  const [retryingFullText, setRetryingFullText] = useState(false)
   const [dedupedReceipts, setDedupedReceipts] = useState<Record<string, { fp: string; relPath: string }>>({})
   const k = entry.kind
   const inlinePrefix = `msg-${sessionId ?? 's'}-${entry.seq}`
@@ -648,6 +661,8 @@ export const ChatMessageItem = memo(function ChatMessageItem({
         entry={entry as TimelineEntry & { kind: Extract<TimelineEntry['kind'], { kind: 'system_notice' }> }}
         sessionId={sessionId}
         isGroupChat={isGroupChat}
+        effectivePermissionMode={effectivePermissionMode}
+        workspaceBound={workspaceBound}
         spacingClass={spacingClass}
         spacingKind={spacingKind}
         highlightRing={highlightRing}
@@ -777,7 +792,11 @@ export const ChatMessageItem = memo(function ChatMessageItem({
   const roleLabel = botObj?.soul?.markdown?.startsWith('# ')
     ? botObj.soul.markdown.split('\n')[0].replace(/^#\s+/, '')
     : null
-  const localizedRejection = localizeAssistantRejectionText(k.text)
+  const permissionHintCtx =
+    effectivePermissionMode !== undefined || workspaceBound !== undefined
+      ? { effectivePermissionMode, workspaceBound }
+      : undefined
+  const localizedRejection = localizeAssistantRejectionText(k.text, permissionHintCtx)
   const isRejectedActionSentinel = k.text.trim() === REJECTED_ACTION_SENTINEL || localizedRejection !== null
   const displayAssistantText = localizedRejection ?? k.text
   const resolvedBotLabel = botName(k.bot_id, k.backend_id)
@@ -864,6 +883,8 @@ export const ChatMessageItem = memo(function ChatMessageItem({
             receipts={k.tool_receipts}
             turnId={k.turn_id}
             sessionId={sessionId}
+            effectivePermissionMode={effectivePermissionMode}
+            workspaceBound={workspaceBound}
             forcedExpandedCalls={forcedExpandedCalls}
             highlightedCallId={highlightedCallId}
             resolvingApprovalId={resolvingToolApprovalId}
@@ -923,6 +944,35 @@ export const ChatMessageItem = memo(function ChatMessageItem({
               </MarkdownBody>
             </MessageContextMenu>
           )}
+          {fullTextHydrationError && (
+            <div
+              role="status"
+              data-slot="assistant-full-text-status"
+              data-hydration-error-code={fullTextHydrationError.code}
+              className="mt-1 flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-sm)] bg-inset px-3 py-2 text-[12px] text-ink-2 ring-1 ring-line-soft"
+            >
+              <span>{t('chat.fullTextHydrationFailed')}</span>
+              {onRetryFullTextHydration && (
+                <Button
+                  size="xs"
+                  variant="default"
+                  loading={retryingFullText}
+                  disabled={retryingFullText}
+                  data-retry-full-text=""
+                  onClick={async () => {
+                    setRetryingFullText(true)
+                    try {
+                      await onRetryFullTextHydration(entry.seq)
+                    } finally {
+                      setRetryingFullText(false)
+                    }
+                  }}
+                >
+                  {t('chat.fullTextHydrationRetry')}
+                </Button>
+              )}
+            </div>
+          )}
           {sessionId && k.turn_id && (
             <CompletedTurnSubmittedWizards sessionId={sessionId} turnId={k.turn_id} onOpenFile={onOpenFile} />
           )}
@@ -954,7 +1004,7 @@ export const LiveTurnMessageItem = memo(function LiveTurnMessageItem({
   forcedExpandedCalls,
   highlightedCallId,
   resolvingToolApprovalId,
-  workspaceRootPath, workspaceScopeId: propWorkspaceScopeId, onOpenFile, onOpenLocalPreviewFile, onResolveApproval,
+  workspaceRootPath, workspaceScopeId: propWorkspaceScopeId, effectivePermissionMode, workspaceBound, onOpenFile, onOpenLocalPreviewFile, onResolveApproval,
 }: {
   liveTurn: {
     turn_id: string
@@ -980,6 +1030,8 @@ export const LiveTurnMessageItem = memo(function LiveTurnMessageItem({
   resolvingToolApprovalId: string | null
   workspaceRootPath?: string | null
   workspaceScopeId?: WorkspaceScopeId | null
+  effectivePermissionMode?: SessionPermissionMode | null
+  workspaceBound?: boolean
   onOpenFile?: (path: string, line?: number) => void
   onOpenLocalPreviewFile?: (href: string) => void | Promise<void>
   onResolveApproval?: (args: {
@@ -1034,7 +1086,12 @@ export const LiveTurnMessageItem = memo(function LiveTurnMessageItem({
   const label = botObj
     ? formatBotDisplayNameForUi(botObj, fallbackChains, backends, 'Hexagon', liveTurn.backend_id)
     : liveTurn.bot_id
-  const displayLiveText = localizeAssistantRejectionText(liveTurn.text) ?? liveTurn.text
+  const livePermissionHintCtx =
+    effectivePermissionMode !== undefined || workspaceBound !== undefined
+      ? { effectivePermissionMode, workspaceBound }
+      : undefined
+  const displayLiveText =
+    localizeAssistantRejectionText(liveTurn.text, livePermissionHintCtx) ?? liveTurn.text
 
   return (
     <article
@@ -1092,6 +1149,8 @@ export const LiveTurnMessageItem = memo(function LiveTurnMessageItem({
             receipts={liveTurn.tool_receipts}
             turnId={liveTurn.turn_id}
             sessionId={sessionId}
+            effectivePermissionMode={effectivePermissionMode}
+            workspaceBound={workspaceBound}
             forcedExpandedCalls={forcedExpandedCalls}
             highlightedCallId={highlightedCallId}
             resolvingApprovalId={resolvingToolApprovalId}

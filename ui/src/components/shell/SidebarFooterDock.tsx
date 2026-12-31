@@ -16,7 +16,11 @@ import {
   type LiveRateCompletionFallback,
   type LiveRateSample,
 } from '@/lib/liveRateTail'
-import { partitionQuotaWindows } from '@/lib/quotaWindows'
+import {
+  buildHonestQuotaCards,
+  needsOnDemandQuotaRefresh,
+  partitionQuotaWindows,
+} from '@/lib/quotaWindows'
 import { computeUpwardPopoverStyle } from './popoverPosition'
 import { KeepAwakeMenuPortal, QuickMenuPortal, QuotaHoverCardPortal } from './SidebarFooterPopovers'
 
@@ -56,11 +60,26 @@ function collectStreamingTurns(st: {
   return result
 }
 
+function hasPendingApprovalReceipt(
+  turns: ReturnType<typeof collectStreamingTurns>,
+): boolean {
+  return turns.some((turn) =>
+    turn.tool_receipts.some(
+      (r) =>
+        r.payload?.kind === 'approval' &&
+        r.payload.resolution == null &&
+        r.status !== 'committed' &&
+        r.status !== 'failed',
+    ),
+  )
+}
+
 function extractActiveContext(st: {
   activeRuns: ReturnType<typeof useAppStore.getState>['activeRuns']
   activeSessionId: string | null
   liveTurns: ReturnType<typeof useAppStore.getState>['liveTurns']
   liveTurnsBySession?: ReturnType<typeof useAppStore.getState>['liveTurnsBySession']
+  getObservedTurnTtftByTurnId?: ReturnType<typeof useAppStore.getState>['getObservedTurnTtftByTurnId']
 }): LiveRateActiveContext {
   const streamingTurns = collectStreamingTurns(st)
   const active = st.activeRuns.length > 0 || streamingTurns.length > 0
@@ -69,14 +88,46 @@ function extractActiveContext(st: {
     (st.activeSessionId ? st.activeRuns.find((r) => r.session_id === st.activeSessionId) : undefined) ??
     st.activeRuns[0]
   const primaryTurn = streamingTurns[0]
+  const primaryRunTtft =
+    primaryRun?.ttft_ms != null && primaryRun.ttft_ms > 0
+      ? primaryRun.ttft_ms
+      : primaryRun
+        ? (st.getObservedTurnTtftByTurnId?.(primaryRun.turn_id) ?? null)
+        : null
   const liveTtftMs =
-    streamingTurns.find((t) => t.ttft_ms != null && t.ttft_ms > 0)?.ttft_ms ?? null
+    streamingTurns.find((t) => t.ttft_ms != null && t.ttft_ms > 0)?.ttft_ms ??
+    primaryRunTtft ??
+    null
+  const scopedTurns = primaryRun
+    ? streamingTurns.filter((t) => t.session_id === primaryRun.session_id)
+    : streamingTurns
+  const isWaitingApproval =
+    primaryRun?.phase === 'waiting_approval' ||
+    hasPendingApprovalReceipt(scopedTurns.length > 0 ? scopedTurns : streamingTurns)
+  if (isWaitingApproval) {
+    return {
+      active: true,
+      phase: 'waiting_approval',
+      liveTtftMs,
+    }
+  }
+  if (primaryRun?.phase === 'compacting') {
+    return {
+      active: true,
+      phase: 'compacting',
+      liveTtftMs,
+    }
+  }
   const isThinking =
     (primaryRun?.phase === 'thinking' && !(primaryTurn && primaryTurn.text.length > 0)) ||
     (primaryRun == null && Boolean(primaryTurn && primaryTurn.text.length === 0 && primaryTurn.reasoning.length > 0))
   return {
     active: true,
-    phase: isThinking ? 'thinking' : 'streaming',
+    phase: isThinking
+      ? 'thinking'
+      : primaryRun?.phase === 'tool_executing'
+        ? 'tool_executing'
+        : 'streaming',
     liveTtftMs,
   }
 }
@@ -88,7 +139,19 @@ function extractCompletionFallback(st: ReturnType<typeof useAppStore.getState>):
       ? activeTurn
       : Object.values(st.liveTurns).find((turn) => turn.live_tok_per_sec != null && turn.live_tok_per_sec > 0)
   const streamingTurns = collectStreamingTurns(st)
-  const liveTtft = streamingTurns.find((t) => t.ttft_ms != null && t.ttft_ms > 0)?.ttft_ms ?? null
+  const primaryRun =
+    (st.activeSessionId ? st.activeRuns.find((r) => r.session_id === st.activeSessionId) : undefined) ??
+    st.activeRuns[0]
+  const primaryRunTtft =
+    primaryRun?.ttft_ms != null && primaryRun.ttft_ms > 0
+      ? primaryRun.ttft_ms
+      : primaryRun
+        ? (st.getObservedTurnTtftByTurnId?.(primaryRun.turn_id) ?? null)
+        : null
+  const liveTtft =
+    streamingTurns.find((t) => t.ttft_ms != null && t.ttft_ms > 0)?.ttft_ms ??
+    primaryRunTtft ??
+    null
   const avgTtft = st.usageReport?.kpi.avg_ttft_ms
   const fallbackTtft =
     liveTtft ??
@@ -200,6 +263,7 @@ export function SidebarFooterDock({ collapsed }: { collapsed: boolean }) {
     activeSessionId,
     liveTurns,
     liveTurnsBySession,
+    getObservedTurnTtftByTurnId: useAppStore.getState().getObservedTurnTtftByTurnId,
   })
   const rateView = evaluateLiveRatePhase(rateState.sample, rateState.nowMs, activeContext)
 
@@ -224,8 +288,31 @@ export function SidebarFooterDock({ collapsed }: { collapsed: boolean }) {
   const popRef = useRef<HTMLDivElement | null>(null)
   const hoverOpenTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const hoverCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const prevQuotaVisibleRef = useRef(false)
 
   const quotaVisible = quotaHoverOpen || quotaPinned
+
+  // V412 §13E: On-demand quota refresh when popover opens (false -> true) and any authenticated
+  // CLI card is stale_cached, awaiting_observation, or missing 5h while holding 7d (0 timers).
+  useEffect(() => {
+    const wasVisible = prevQuotaVisibleRef.current
+    prevQuotaVisibleRef.current = quotaVisible
+    if (wasVisible || !quotaVisible) return
+    const st = useAppStore.getState()
+    if (st.quotaRefreshing) return
+    const { vendorWindows: currentVendorWindows } = partitionQuotaWindows(st.quotaWindows)
+    const cards = buildHonestQuotaCards(
+      st.backends,
+      currentVendorWindows,
+      st.usageReport,
+      st.lastBackendModelUsageReport,
+      st.usageDimension,
+      Date.now(),
+    )
+    if (needsOnDemandQuotaRefresh(cards)) {
+      void st.refreshQuotaWindows(null, { forceRefresh: true })
+    }
+  }, [quotaVisible])
 
   const clearQuotaTimers = () => {
     if (hoverOpenTimerRef.current) {
@@ -328,6 +415,8 @@ export function SidebarFooterDock({ collapsed }: { collapsed: boolean }) {
   const tokPerSec = formatLiveRateText(rateView, t('sidebar.usageCardIdle'), {
     streaming: t('activeRuns.phase.streaming'),
     thinking: t('activeRuns.phase.thinking'),
+    waitingApproval: t('activeRuns.phase.waiting_approval'),
+    compacting: t('activeRuns.phase.compacting'),
   })
   const ttftLabel = rateView.phase !== 'idle' ? formatLiveTtftMs(rateView.ttftMs) : null
   const rateAriaTitle = ttftLabel ? `${tokPerSec} · ${t('quota.ttftShort', { ms: ttftLabel })}` : tokPerSec
@@ -568,7 +657,10 @@ export function SidebarFooterDock({ collapsed }: { collapsed: boolean }) {
             {activeRuns.length > 0 && (
               <div className="mt-2 flex flex-col gap-1 border-t border-line-soft pt-1.5" data-keep-awake-tip-runs>
                 {activeRuns.slice(0, 3).map((run) => {
-                  const tool = run.current_tool_name ?? t(`activeRuns.phase.${run.phase}`)
+                  const tool =
+                    run.phase === 'waiting_approval'
+                      ? t('activeRuns.phase.waiting_approval')
+                      : (run.current_tool_name ?? t(`activeRuns.phase.${run.phase}`))
                   return (
                     <div
                       key={`${run.session_id}:${run.turn_id}`}

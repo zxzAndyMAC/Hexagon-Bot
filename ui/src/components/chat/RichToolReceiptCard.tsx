@@ -4,7 +4,13 @@
 import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Ban, Check, CircleMinus, XCircle } from 'lucide-react'
-import type { SessionId, ToolApprovalResolution, ToolReceiptPayload, ToolReceiptSummary } from '@hexagon/protocol-ts'
+import type {
+  SessionId,
+  SessionPermissionMode,
+  ToolApprovalResolution,
+  ToolReceiptPayload,
+  ToolReceiptSummary,
+} from '@hexagon/protocol-ts'
 import {
   cleanAffectedTargetSummary,
   extractToolExitCode,
@@ -31,6 +37,8 @@ export interface RichToolReceiptCardProps {
   receipt: ToolReceiptSummary
   turnId: string
   sessionId: SessionId | null
+  effectivePermissionMode?: SessionPermissionMode | null
+  workspaceBound?: boolean
   forcedExpanded?: boolean
   highlighted?: boolean
   resolvingApprovalId?: string | null
@@ -47,6 +55,8 @@ export function RichToolReceiptCard({
   receipt,
   turnId,
   sessionId,
+  effectivePermissionMode,
+  workspaceBound,
   forcedExpanded = false,
   highlighted = false,
   resolvingApprovalId = null,
@@ -118,9 +128,13 @@ export function RichToolReceiptCard({
     receipt.tool_name === 'native_permission_denied'
       ? `${receipt.tool_name}: ${receipt.summary}`
       : receipt.summary
+  const permissionHintCtx =
+    effectivePermissionMode !== undefined || workspaceBound !== undefined
+      ? { effectivePermissionMode, workspaceBound }
+      : undefined
   const systemRejection =
     isFailed || receipt.tool_name === 'native_permission_denied'
-      ? matchSystemRejectionMessage(rejectionProbe)
+      ? matchSystemRejectionMessage(rejectionProbe, permissionHintCtx)
       : null
 
   const localizedSummary = localizeToolReceiptSummary(receipt.summary, {

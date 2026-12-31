@@ -20,6 +20,7 @@ import {
 } from '@hexagon/protocol-ts'
 import i18n from '@/i18n'
 import { composeOutgoingMessage } from '@/lib/markdownComposer'
+import { formatProtocolErrorMessage } from '@/lib/formatProtocolError'
 import { normalizeProtocolError } from '@/transport'
 import { canAutoDrainAfterSnapshot, hasUnresolvedTrailingFailure } from './activeRunsSlice'
 import {
@@ -28,6 +29,7 @@ import {
   writePersistedDraft,
 } from './draftPersistence'
 import { readW3Storage, writeW3Storage } from './storage'
+import type { CoalescedLiveDelta } from './streamDeltaCoalescer'
 import type {
   ComposerQueueSlice,
   ComposerSendSnapshot,
@@ -86,6 +88,15 @@ export interface ComposerQueueV45Extensions {
   getPendingRetireQueuedItemId: (sessionId: SessionId) => string | null
   recordInitialSnapshotHeadSeq: (sessionId: SessionId, headSeq: SafeU64) => void
   registerDispatchedTurns: (sessionId: SessionId, turnIds: readonly TurnId[]) => void
+  isReplayedActiveTurnStarted: (sessionId: SessionId, turnId: TurnId) => boolean
+  recordObservedTurnTtft: (
+    turnId: TurnId,
+    attemptEpoch: SafeU64,
+    ttftMs: number | null | undefined,
+  ) => void
+  getObservedTurnTtft: (turnId: TurnId, attemptEpoch: SafeU64) => number | null
+  getObservedTurnTtftByTurnId: (turnId: TurnId) => number | null
+  resolveLiveTurnTtft: (cur: LiveTurnSlot, batch: CoalescedLiveDelta) => number | null
   isStaleReplayedTurnStarted: (
     sessionId: SessionId,
     turnId: TurnId,
@@ -124,6 +135,7 @@ export function projectPrimaryLiveTurn(
 
 const MAX_PROMPT_HISTORY_PER_SESSION = 50
 const PROMPT_HISTORY_KEY = 'promptHistoryBySession'
+export const OBSERVED_TTFT_LRU_CAP = 256 as const
 
 const utf8Encoder = new TextEncoder()
 function utf8ByteLength(text: string): number {
@@ -151,6 +163,43 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
   }
   const initialSnapshotBaselineBySession = new Map<SessionId, SessionSnapshotBaseline>()
   const dispatchedTurnIdsBySession = new Map<SessionId, Set<TurnId>>()
+  const observedTtftByTurn = new Map<string, number>()
+
+  const ttftCacheKey = (turnId: TurnId, attemptEpoch: SafeU64) => `${turnId}:${attemptEpoch}`
+
+  const recordObservedTurnTtftInternal = (
+    turnId: TurnId,
+    attemptEpoch: SafeU64,
+    ttftMs: number | null | undefined,
+  ) => {
+    if (ttftMs == null || !Number.isFinite(ttftMs) || ttftMs <= 0) return
+    const key = ttftCacheKey(turnId, attemptEpoch)
+    if (observedTtftByTurn.has(key)) observedTtftByTurn.delete(key)
+    observedTtftByTurn.set(key, ttftMs)
+    while (observedTtftByTurn.size > OBSERVED_TTFT_LRU_CAP) {
+      const oldest = observedTtftByTurn.keys().next().value
+      if (oldest === undefined) break
+      observedTtftByTurn.delete(oldest)
+    }
+  }
+
+  const getObservedTurnTtftInternal = (turnId: TurnId, attemptEpoch: SafeU64): number | null => {
+    const key = ttftCacheKey(turnId, attemptEpoch)
+    const val = observedTtftByTurn.get(key)
+    if (val === undefined) return null
+    observedTtftByTurn.delete(key)
+    observedTtftByTurn.set(key, val)
+    return val
+  }
+
+  const getObservedTurnTtftByTurnIdInternal = (turnId: TurnId): number | null => {
+    const prefix = `${turnId}:`
+    let matched: number | null = null
+    for (const [k, v] of observedTtftByTurn.entries()) {
+      if (k.startsWith(prefix)) matched = v
+    }
+    return matched
+  }
   const recordBaselineFromSnapshot = (sessionId: SessionId, snapshot: CanonicalSessionSnapshot) => {
     const activeTurnIds = new Set<TurnId>((snapshot.active_turns ?? []).map((t) => t.turn_id))
     const committedTurnIds = new Set<TurnId>()
@@ -250,6 +299,51 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
       setPaused(sessionId, null)
     },
 
+    isReplayedActiveTurnStarted: (sessionId: SessionId, turnId: TurnId) => {
+      const baseline = initialSnapshotBaselineBySession.get(sessionId)
+      if (baseline?.activeTurnIds.has(turnId)) return true
+      if (dispatchedTurnIdsBySession.get(sessionId)?.has(turnId)) return false
+      if (!baseline) return false
+      return (get().activeRuns ?? []).some(
+        (r) =>
+          r.session_id === sessionId &&
+          r.turn_id === turnId &&
+          r.started_at_ms <= baseline.updatedAtMs,
+      )
+    },
+
+    recordObservedTurnTtft: recordObservedTurnTtftInternal,
+    getObservedTurnTtft: getObservedTurnTtftInternal,
+    getObservedTurnTtftByTurnId: getObservedTurnTtftByTurnIdInternal,
+
+    resolveLiveTurnTtft: (cur: LiveTurnSlot, batch: CoalescedLiveDelta) => {
+      // Priority 1: Daemon-authoritative monotonic TTFT from first non-empty text_delta.
+      if (
+        batch.authoritativeTtftMs != null &&
+        Number.isFinite(batch.authoritativeTtftMs) &&
+        batch.authoritativeTtftMs > 0
+      ) {
+        recordObservedTurnTtftInternal(batch.turnId, batch.attemptEpoch, batch.authoritativeTtftMs)
+        return batch.authoritativeTtftMs
+      }
+      // Priority 2: Already latched for this attempt epoch or Scenario A observed cache.
+      const sameEpoch = !batch.resetText && batch.attemptEpoch === cur.attempt_epoch
+      if (sameEpoch && cur.ttft_ms != null && Number.isFinite(cur.ttft_ms) && cur.ttft_ms > 0) {
+        recordObservedTurnTtftInternal(batch.turnId, batch.attemptEpoch, cur.ttft_ms)
+        return cur.ttft_ms
+      }
+      const cached = getObservedTurnTtftInternal(batch.turnId, batch.attemptEpoch)
+      if (cached != null && cached > 0) return cached
+      // Priority 3: Local monotonic-ish delta ONLY when this turn was NOT replayed (`started_at_local_ms != null`).
+      if (batch.firstTextAtMs != null && cur.started_at_local_ms != null) {
+        const measured = Math.max(1, batch.firstTextAtMs - cur.started_at_local_ms)
+        recordObservedTurnTtftInternal(batch.turnId, batch.attemptEpoch, measured)
+        return measured
+      }
+      // Priority 4: Honest null — never fabricate TTFT from IPC replay latency.
+      return null
+    },
+
     isStaleReplayedTurnStarted: (
       sessionId: SessionId,
       turnId: TurnId,
@@ -295,10 +389,31 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
         waveHadFailureBySession.set(sessionId, false)
         waveWasCancelledBySession.set(sessionId, false)
       }
-      const stamped: LiveTurnSlot =
-        fresh.started_at_local_ms != null
-          ? fresh
-          : { ...fresh, started_at_local_ms: Date.now(), ttft_ms: fresh.ttft_ms ?? null }
+      const replayed = getExt().isReplayedActiveTurnStarted(sessionId, turnId)
+      const activeRunTtft =
+        (get().activeRuns ?? []).find(
+          (r) => r.session_id === sessionId && r.turn_id === turnId && r.ttft_ms != null && r.ttft_ms > 0,
+        )?.ttft_ms ?? null
+      const observedTtft = getObservedTurnTtftInternal(turnId, fresh.attempt_epoch)
+      const hydratedTtft =
+        (fresh.ttft_ms != null && Number.isFinite(fresh.ttft_ms) && fresh.ttft_ms > 0
+          ? fresh.ttft_ms
+          : null) ??
+        activeRunTtft ??
+        observedTtft ??
+        null
+      if (hydratedTtft != null && hydratedTtft > 0) {
+        recordObservedTurnTtftInternal(turnId, fresh.attempt_epoch, hydratedTtft)
+      }
+      const stamped: LiveTurnSlot = {
+        ...fresh,
+        started_at_local_ms: replayed
+          ? null
+          : fresh.started_at_local_ms !== undefined
+            ? fresh.started_at_local_ms
+            : Date.now(),
+        ttft_ms: hydratedTtft,
+      }
       set((s) => {
         const curBySess = (s as unknown as Partial<ComposerQueueV45Extensions>).liveTurnsBySession ?? {}
         const nextSessTurns = { ...(curBySess[sessionId] ?? {}), [turnId]: stamped }
@@ -331,8 +446,27 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
       )
       const wasDispatched = Boolean(dispatchedTurnIdsBySession.get(sessionId)?.has(turnId))
       dispatchedTurnIdsBySession.get(sessionId)?.delete(turnId)
+      const pruneCancelledApprovals = (
+        entries: T['needsYouEntries'],
+        pruneUntrackedTurn: boolean,
+      ): T['needsYouEntries'] | null => {
+        const filtered = entries.filter((entry) => {
+          if (entry.detail.kind !== 'tool_approval') return true
+          if (entry.detail.session_id !== sessionId) return true
+          if (entry.detail.turn_id != null) return entry.detail.turn_id !== turnId
+          return !pruneUntrackedTurn
+        })
+        return filtered.length !== entries.length ? filtered : null
+      }
       if (!hasActiveTurn && !wasDispatched) {
         const remainingCount = Object.keys(ext.liveTurnsBySession?.[sessionId] ?? {}).length
+        if (outcome === 'cancelled') {
+          set((s) => {
+            const pruned = pruneCancelledApprovals(s.needsYouEntries, remainingCount === 0)
+            return pruned ? ({ needsYouEntries: pruned } as Partial<T>) : ({} as Partial<T>)
+          })
+          void get().refreshNeedsYou(null).catch(() => {})
+        }
         return { remainingCount, waveHadFailure: Boolean(waveHadFailureBySession.get(sessionId)) }
       }
       if (outcome === 'failed' || opts?.errorCode === 'unknown_side_effect_in_flight') {
@@ -356,9 +490,14 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
         else if (!nextLive[sessionId] || (nextLive[sessionId] as LiveTurnSlot).turn_id === turnId) {
           delete nextLive[sessionId]
         }
+        const prunedNeedsYou =
+          outcome === 'cancelled'
+            ? pruneCancelledApprovals(s.needsYouEntries, remainingCount === 0)
+            : null
         return {
           liveTurnsBySession: nextBySess,
           liveTurns: nextLive,
+          ...(prunedNeedsYou ? { needsYouEntries: prunedNeedsYou } : {}),
           ...(remainingCount === 0
             ? {
                 sessions: s.sessions.map((x) =>
@@ -368,6 +507,9 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
             : {}),
         } as unknown as Partial<T>
       })
+      if (outcome === 'cancelled') {
+        void get().refreshNeedsYou(null).catch(() => {})
+      }
       const waveHadFailure = Boolean(waveHadFailureBySession.get(sessionId))
       const waveWasCancelled = Boolean(waveWasCancelledBySession.get(sessionId))
       const curPaused = getExt().queuePausedReasonBySession?.[sessionId] ?? null
@@ -501,6 +643,7 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
       waveWasCancelledBySession.clear()
       initialSnapshotBaselineBySession.clear()
       dispatchedTurnIdsBySession.clear()
+      observedTtftByTurn.clear()
       draftHandlers.resetDraftPersistenceTransient()
       set({
         queuePausedReasonBySession: {},
@@ -864,7 +1007,7 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
         if (get().client === client) {
           const pe = normalizeProtocolError(err)
           if (pe.code !== 'user_cancelled') {
-            get().pushToast({ tone: 'err', text: pe.message, code: pe.code })
+            get().pushToast({ tone: 'err', text: formatProtocolErrorMessage(pe), code: pe.code })
           }
         }
       } finally {

@@ -11,7 +11,7 @@ import { Spinner } from "@/components/ui/spinner"
 import { guardInert } from "@/lib/inert"
 
 const buttonVariants = cva(
-  "hx-press hx-focus inline-flex shrink-0 cursor-pointer select-none items-center justify-center gap-1.5 whitespace-nowrap rounded-full font-medium aria-disabled:cursor-default aria-disabled:opacity-45 aria-busy:cursor-default [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4",
+  "hx-press hx-focus appearance-none inline-flex shrink-0 cursor-pointer select-none items-center justify-center gap-1.5 whitespace-nowrap rounded-full font-medium aria-disabled:cursor-default aria-disabled:opacity-45 aria-busy:cursor-default [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4",
   {
     variants: {
       variant: {

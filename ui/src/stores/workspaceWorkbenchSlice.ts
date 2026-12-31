@@ -76,6 +76,18 @@ export function formatCrossRepoUri(alias: string, relPath = 'src/index.ts'): str
   return `${alias}://${cleanRel}`
 }
 
+/**
+ * V412 §13E: Selects the WorkspaceSet whose unique primary checkout matches `scopeId`
+ * (aligned with backend `bindings_for_checkout`).
+ */
+export function selectPrimaryWorkspaceSet(
+  sets: readonly WorkspaceSetView[],
+  scopeId: WorkspaceScopeId | null | undefined,
+): WorkspaceSetView | null {
+  if (!scopeId || sets.length === 0) return null
+  return sets.find((item) => item.primary_scope_id === scopeId) ?? null
+}
+
 export type SafeCloneUrlErrorCode =
   | 'empty'
   | 'too_long'

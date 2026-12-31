@@ -12,6 +12,8 @@ import { StyledSelect } from '@/components/ui/native-select'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Dot } from '@/components/ui/dot'
+import { Segmented, SegmentedItem } from '@/components/ui/toggle-group'
+import { Spinner } from '@/components/ui/spinner'
 import { GitHubAvatar } from '@/components/ui/GitHubAvatar'
 import { toastError, toastOk } from '@/toast'
 
@@ -69,7 +71,18 @@ export function BotCapabilitiesTab({
     return skillBindings.filter((b) => b.target.kind === 'bot' && b.target.bot_id === bot.bot_id)
   }, [botScopedBindings, skillBindings, bot.bot_id])
 
-  const hasWorkspaceSkills = skillManifests.some((sk) => sk.scope.kind === 'workspace')
+  const visibleSkillManifests = useMemo(() => {
+    return skillManifests.filter((sk) => {
+      if (sk.scope.kind === 'global') return true
+      if (sk.scope.kind === 'bot') return sk.scope.bot_id === bot.bot_id
+      return (
+        effectiveWorkspaceScopeId != null &&
+        sk.scope.workspace_scope_id === effectiveWorkspaceScopeId
+      )
+    })
+  }, [skillManifests, effectiveWorkspaceScopeId, bot.bot_id])
+
+  const hasWorkspaceSkills = visibleSkillManifests.some((sk) => sk.scope.kind === 'workspace')
 
   const handlePermissionChange = async (nextKind: 'standard_workspace' | 'read_only') => {
     if (savingPerm || bot.tool_permissions.kind === nextKind) return
@@ -100,6 +113,12 @@ export function BotCapabilitiesTab({
         default_workspace_id: nextScopeId ? (nextScopeId as WorkspaceScopeId) : null,
       })
       if (saved) {
+        const nextEffectiveScopeId =
+          saved.default_workspace_id ??
+          (activeWorkspaceScope && activeWorkspaceScope.kind !== 'unbound'
+            ? activeWorkspaceScope.scope_id
+            : null)
+        void refreshSkills(nextEffectiveScopeId, saved.bot_id, { preserveManifests: false })
         toastOk(t('bots.defaultWorkspaceSaved'))
       } else {
         toastError(t('bots.defaultWorkspaceSaveFailed'))
@@ -128,29 +147,32 @@ export function BotCapabilitiesTab({
           <p className="text-[11.5px] text-ink-3">{t('bots.toolPermissionsDesc')}</p>
         </CardHeader>
         <CardContent className="flex flex-wrap items-center gap-2 pt-0">
-          {(
-            [
-              { kind: 'standard_workspace' as const, label: t('bots.permStandardWorkspace') },
-              { kind: 'read_only' as const, label: t('bots.permReadOnly') },
-            ] as const
-          ).map((opt) => {
-            const selected = bot.tool_permissions.kind === opt.kind
-            return (
-              <Button
+          <Segmented
+            aria-label={t('bots.toolPermissionsLabel')}
+            value={bot.tool_permissions.kind}
+            onValueChange={(next) => {
+              if (next === 'standard_workspace' || next === 'read_only') {
+                void handlePermissionChange(next)
+              }
+            }}
+          >
+            {(
+              [
+                { kind: 'standard_workspace' as const, label: t('bots.permStandardWorkspace') },
+                { kind: 'read_only' as const, label: t('bots.permReadOnly') },
+              ] as const
+            ).map((opt) => (
+              <SegmentedItem
                 key={opt.kind}
-                type="button"
-                size="xs"
-                variant={selected ? 'primary' : 'default'}
-                loading={savingPerm && !selected}
+                value={opt.kind}
                 disabled={savingPerm}
-                aria-pressed={selected}
                 data-bot-permission-option={opt.kind}
-                onClick={() => void handlePermissionChange(opt.kind)}
               >
                 {opt.label}
-              </Button>
-            )
-          })}
+              </SegmentedItem>
+            ))}
+          </Segmented>
+          {savingPerm && <Spinner size={12} />}
           {permFeedback && (
             <span
               role={permFeedback.tone === 'err' ? 'alert' : 'status'}
@@ -178,11 +200,11 @@ export function BotCapabilitiesTab({
           <p className="text-[11.5px] text-ink-3">{t('skills.botStripHint')}</p>
         </CardHeader>
         <CardContent className="flex flex-col gap-2 pt-0">
-          {skillManifests.length === 0 ? (
+          {visibleSkillManifests.length === 0 ? (
             <span className="text-[12px] text-ink-3">{t('skills.empty')}</span>
           ) : (
             <div className="flex flex-wrap gap-1.5">
-              {skillManifests.map((sk) => {
+              {visibleSkillManifests.map((sk) => {
                 const isBound = effectiveSkillBindings.some(
                   (b) =>
                     b.target.kind === 'bot' &&
@@ -220,7 +242,7 @@ export function BotCapabilitiesTab({
               })}
             </div>
           )}
-          {(skillManifests.length === 0 || !hasWorkspaceSkills) && (
+          {(visibleSkillManifests.length === 0 || !hasWorkspaceSkills) && (
             <p data-skills-workspace-rebind-hint className="text-[11.5px] text-ink-3">
               {t('skills.workspaceReselectHint')}
             </p>

@@ -21,6 +21,7 @@ import {
   type TurnId,
 } from '@hexagon/protocol-ts'
 import i18n from '@/i18n'
+import { formatProtocolErrorMessage } from '@/lib/formatProtocolError'
 import {
   normalizeProtocolError,
   requireNativeCommand,
@@ -215,7 +216,7 @@ export function createGroupTasksSlice<T extends GroupTasksSliceHost>(
 
   const pushErr = (err: unknown) => {
     const pe = normalizeProtocolError(err)
-    if (pe.code !== 'user_cancelled') get().pushToast({ tone: 'err', text: pe.message, code: pe.code })
+    if (pe.code !== 'user_cancelled') get().pushToast({ tone: 'err', text: formatProtocolErrorMessage(pe), code: pe.code })
     return pe
   }
 
@@ -546,7 +547,7 @@ export function createGroupTasksSlice<T extends GroupTasksSliceHost>(
             if (get().client !== client) return null
             set((s) => ({
               groupTaskForceCloseBusy: false,
-              groupTaskCloseGuardError: pe.message,
+              groupTaskCloseGuardError: formatProtocolErrorMessage(pe),
               groupTaskCloseGuard:
                 s.groupTaskCloseGuard &&
                 s.groupTaskCloseGuard.task.task_id === taskId &&
@@ -557,7 +558,7 @@ export function createGroupTasksSlice<T extends GroupTasksSliceHost>(
           } else {
             set({
               groupTaskForceCloseBusy: false,
-              groupTaskCloseGuardError: pe.code === 'user_cancelled' ? null : pe.message,
+              groupTaskCloseGuardError: pe.code === 'user_cancelled' ? null : formatProtocolErrorMessage(pe),
             } as Partial<T>)
           }
         }

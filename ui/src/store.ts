@@ -827,6 +827,7 @@ export const useAppStore = create<AppState>((set, get) => {
         activeSessionId
           ? loadFullSessionSnapshot(client, activeSessionId, {
               isStale: () => get().client !== client || get().activeSessionId !== activeSessionId,
+              onHydrationErrors: (errs) => { if (get().client === client && get().activeSessionId === activeSessionId) get().setSessionHydrationErrors(activeSessionId, errs) },
             }).catch(() => null)
           : Promise.resolve(null),
       ])
@@ -951,7 +952,7 @@ export const useAppStore = create<AppState>((set, get) => {
           reasoning: cur.reasoning + b.reasoningDelta,
           reasoning_elapsed_ms: b.reasoningElapsedMs ?? cur.reasoning_elapsed_ms,
           live_tok_per_sec: b.liveTokPerSec ?? cur.live_tok_per_sec,
-          ttft_ms: cur.ttft_ms ?? (b.firstTextAtMs != null && cur.started_at_local_ms != null ? Math.max(1, b.firstTextAtMs - cur.started_at_local_ms) : null),
+          ttft_ms: get().resolveLiveTurnTtft(cur, b),
         }
         if (nextBySess === s.liveTurnsBySession) nextBySess = { ...s.liveTurnsBySession }
         nextBySess[b.sessionId] = { ...(nextBySess[b.sessionId] ?? {}), [b.turnId]: updated }
@@ -2119,14 +2120,15 @@ export const useAppStore = create<AppState>((set, get) => {
     }
     const token = ++sessionLoadToken
     set((s) => {
+      const loadingPatch = s.snapshots[sessionId] ? { loadingSessionId: null } : { loadingSessionId: sessionId }
       if (!prevSessionId || prevSessionId === sessionId || (!s.liveTurns[prevSessionId] && !s.liveTurnsBySession[prevSessionId])) {
-        return { activeSessionId: sessionId }
+        return { activeSessionId: sessionId, ...loadingPatch }
       }
       const nextLive = { ...s.liveTurns }
       const nextBySess = { ...s.liveTurnsBySession }
       delete nextLive[prevSessionId]
       delete nextBySess[prevSessionId]
-      return { activeSessionId: sessionId, liveTurns: nextLive, liveTurnsBySession: nextBySess }
+      return { activeSessionId: sessionId, ...loadingPatch, liveTurns: nextLive, liveTurnsBySession: nextBySess }
     })
     if (get().activeView === 'chat') {
       void get().syncNotificationContext(sessionId)
@@ -2141,45 +2143,37 @@ export const useAppStore = create<AppState>((set, get) => {
       await prev.unsubscribe().catch(() => {})
     }
 
+    const isLoadStale = () => token !== sessionLoadToken || transportSessionEpoch !== epoch || get().client !== client || get().activeSessionId !== sessionId
+    const commitSelectedSnap = (nextSnap: CanonicalSessionSnapshot) => set((s) => {
+      const mergedSnap = applyMonotonicSnapshotPlans(s.snapshots[sessionId], nextSnap, s.planVersionById)
+      const fromGlobal = s.cuaGlobalSnapshot
+        ? (s.cuaGlobalSnapshot.active_runs.find((r) => r.session_id === sessionId) ?? s.cuaGlobalSnapshot.active_runs[0] ?? null)
+        : s.cuaSnapshot
+      return {
+        snapshots: upsertSnapshotWithLru(s.snapshots, sessionId, mergedSnap.snapshot, [s.activeSessionId, sessionId, ...s.splitPaneSessionIds]),
+        planVersionById: mergedSnap.planVersionById,
+        sessionErrors: clearSessionError(s.sessionErrors, sessionId),
+        cuaSnapshot: nextSnap.active_cua ?? fromGlobal,
+        loadingSessionId: s.loadingSessionId === sessionId ? null : s.loadingSessionId,
+        permissionModeBySession: nextSnap.summary.permission_mode
+          ? { ...s.permissionModeBySession, [sessionId]: nextSnap.summary.permission_mode }
+          : s.permissionModeBySession,
+      }
+    })
+
     try {
       const [snap] = await Promise.all([
         loadFullSessionSnapshot(client, sessionId, {
-          isStale: () =>
-            token !== sessionLoadToken ||
-            transportSessionEpoch !== epoch ||
-            get().client !== client ||
-            get().activeSessionId !== sessionId,
+          isStale: isLoadStale,
+          onBaseSnapshot: (baseSnap) => { if (!isLoadStale()) commitSelectedSnap(baseSnap) },
+          onHydrationErrors: (errs) => { if (!isLoadStale()) get().setSessionHydrationErrors(sessionId, errs) },
         }),
         get().hydrateSessionDraft(sessionId),
       ])
-      // Race isolation: drop stale load_session result if user already switched away or transport changed.
-      if (
-        token !== sessionLoadToken ||
-        transportSessionEpoch !== epoch ||
-        get().client !== client ||
-        get().activeSessionId !== sessionId
-      ) {
-        return
-      }
+      if (isLoadStale()) return
 
       if (snap) {
-        set((s) => {
-          const mergedSnap = applyMonotonicSnapshotPlans(s.snapshots[sessionId], snap, s.planVersionById)
-          const fromGlobal = s.cuaGlobalSnapshot
-            ? (s.cuaGlobalSnapshot.active_runs.find((r) => r.session_id === sessionId) ??
-                s.cuaGlobalSnapshot.active_runs[0] ??
-                null)
-            : s.cuaSnapshot
-          return {
-            snapshots: upsertSnapshotWithLru(s.snapshots, sessionId, mergedSnap.snapshot, [s.activeSessionId, sessionId, ...s.splitPaneSessionIds]),
-            planVersionById: mergedSnap.planVersionById,
-            sessionErrors: clearSessionError(s.sessionErrors, sessionId),
-            cuaSnapshot: snap.active_cua ?? fromGlobal,
-            permissionModeBySession: snap.summary.permission_mode
-              ? { ...s.permissionModeBySession, [sessionId]: snap.summary.permission_mode }
-              : s.permissionModeBySession,
-          }
-        })
+        commitSelectedSnap(snap)
         get().reconcileSessionQueueAfterSnapshot(sessionId, snap, { autoDrain: true, recordInitialHeadSeq: true })
         void get().refreshAskWizards(sessionId, true)
         void get().refreshQuestionBubbles(sessionId, false)
@@ -2218,6 +2212,8 @@ export const useAppStore = create<AppState>((set, get) => {
           [sessionId]: { session_id: sessionId, error: normalizeProtocolError(err) },
         },
       }))
+    } finally {
+      if (token === sessionLoadToken && get().loadingSessionId === sessionId) set({ loadingSessionId: null })
     }
   },
 
@@ -2907,7 +2903,7 @@ export const useAppStore = create<AppState>((set, get) => {
         if ((get().recoveryQueue?.entries.length ?? 0) > 0) void get().refreshRecoveryCheckpoints(false)
         const blockedByInFlightDispatch = get().isQueueDispatchInFlight(sessionId)
         const currentLive = get().liveTurnsBySession[sessionId]?.[delta.turn_id] ?? get().liveTurns[sessionId]
-        if (delta.live_tok_per_sec != null && delta.live_tok_per_sec > 0) get().recordCompletedTurnRate(sessionId, delta.turn_id, delta.live_tok_per_sec, currentLive?.ttft_ms ?? null)
+        if (delta.live_tok_per_sec != null && delta.live_tok_per_sec > 0) get().recordCompletedTurnRate(sessionId, delta.turn_id, delta.live_tok_per_sec, currentLive?.ttft_ms ?? get().getObservedTurnTtft(delta.turn_id, delta.attempt_epoch))
         const matchesActiveLive = !currentLive || currentLive.turn_id === delta.turn_id
         if (blockedByInFlightDispatch && matchesActiveLive) {
           get().markTurnCompletedWhileSteering(sessionId, delta.turn_id)

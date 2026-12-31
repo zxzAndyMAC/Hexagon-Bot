@@ -7,6 +7,7 @@
 import { useEffect, useLayoutEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toastError } from '../toast'
+import { formatBareProtocolEnumMessage, isBareProtocolEnumMessage } from '../lib/formatProtocolError'
 import { useUiStore } from '../store'
 import { bindingFor, matches } from '../keymap'
 import { SIDEBAR_COLLAPSED_WIDTH } from '../layout'
@@ -170,12 +171,17 @@ export function ToastHost() {
       style={{ top: `${topOffset}px`, left: `${mainLeft}px`, right: 0 }}
       className="pointer-events-none fixed z-[90] flex flex-col items-center gap-2 px-4"
     >
-      {visibleToasts.map((item) => (
+      {visibleToasts.map((item) => {
+        const displayText =
+          item.tone === 'err' && isBareProtocolEnumMessage(item.text)
+            ? formatBareProtocolEnumMessage(item.text, item.code)
+            : item.text
+        return (
         <ToastPill
           key={item.id}
           tone={item.tone}
           icon={item.icon}
-          text={item.text}
+          text={displayText}
           code={item.code}
           action={item.action?.label}
           dismissLabel={closeLabel}
@@ -192,7 +198,8 @@ export function ToastHost() {
               : undefined
           }
         />
-      ))}
+        )
+      })}
     </section>
   )
 }

@@ -20,6 +20,7 @@ import type {
   WorkspaceScopeId,
 } from '@hexagon/protocol-ts'
 import i18n from '@/i18n'
+import { formatProtocolErrorMessage } from '@/lib/formatProtocolError'
 import {
   normalizeProtocolError,
   requireNativeCommand,
@@ -81,6 +82,41 @@ const DEFAULT_NOTIFICATION_PREFS: NotificationPrefs = {
   mutedSessions: {},
 }
 
+export const SKILL_NAME_RE = /^[a-z0-9_-]{1,128}$/
+export const MAX_SKILL_TRIGGER_BYTES = 512
+
+function hasAsciiControlChar(raw: string): boolean {
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i)
+    if (code <= 0x1f || code === 0x7f) return true
+  }
+  return false
+}
+
+/**
+ * Client-side pre-validation aligned with `manifests::identity` & `hex-desktop::rpc::CreateSkill`:
+ * returns a localized i18n key when invalid, or `null` when valid.
+ */
+export function validateSkillDraftInput(input: {
+  name: string
+  trigger_description: string
+  body_markdown: string
+}): 'skills.validationNameInvalid' | 'skills.validationTriggerInvalid' | 'skills.validationBodyInvalid' | null {
+  const trimmedName = input.name.trim()
+  if (!SKILL_NAME_RE.test(trimmedName)) {
+    return 'skills.validationNameInvalid'
+  }
+  const trimmedTrigger = input.trigger_description.trim()
+  const triggerBytes = new TextEncoder().encode(trimmedTrigger).length
+  if (triggerBytes > MAX_SKILL_TRIGGER_BYTES || hasAsciiControlChar(trimmedTrigger)) {
+    return 'skills.validationTriggerInvalid'
+  }
+  if (!input.body_markdown.trim() || input.body_markdown.includes('\0')) {
+    return 'skills.validationBodyInvalid'
+  }
+  return null
+}
+
 export function createAppSettingsSlice<T extends W3Slice & W3SliceHost>(
   set: (partial: Partial<T> | ((state: T) => Partial<T>)) => void,
   get: () => T,
@@ -88,7 +124,7 @@ export function createAppSettingsSlice<T extends W3Slice & W3SliceHost>(
   const notifyErr = (err: unknown) => {
     const pe = normalizeProtocolError(err)
     if (pe.code === 'user_cancelled') return pe
-    get().pushToast({ tone: 'err', text: pe.message, code: pe.code })
+    get().pushToast({ tone: 'err', text: formatProtocolErrorMessage(pe), code: pe.code })
     return pe
   }
 
@@ -100,6 +136,8 @@ export function createAppSettingsSlice<T extends W3Slice & W3SliceHost>(
     systemPermissionsLoading: false,
     shellPathStatus: null,
     notificationPrefs: readW3Storage<NotificationPrefs>('notificationPrefs', DEFAULT_NOTIFICATION_PREFS),
+    skillCreateError: null,
+    clearSkillCreateError: () => set({ skillCreateError: null } as Partial<T>),
 
     refreshAppSettings: async () => {
       try {
@@ -335,11 +373,15 @@ export function createAppSettingsSlice<T extends W3Slice & W3SliceHost>(
       slash_command?: SlashCommandSummary | null
       lifecycle_hook?: LifecycleHookSpecSummary | null
     }) => {
-      const trimmedName = input.name.trim()
-      if (!trimmedName || trimmedName.includes(':') || !input.body_markdown.trim()) {
-        get().pushToast({ tone: 'err', text: i18n.t('skills.createInvalid') })
+      set({ skillCreateError: null } as Partial<T>)
+      const validationErrKey = validateSkillDraftInput(input)
+      if (validationErrKey) {
+        const msg = i18n.t(validationErrKey)
+        set({ skillCreateError: msg } as Partial<T>)
+        get().pushToast({ tone: 'err', text: msg })
         return null
       }
+      const trimmedName = input.name.trim()
       const client = get().client
       get().beginNativePrompt()
       try {
@@ -356,13 +398,17 @@ export function createAppSettingsSlice<T extends W3Slice & W3SliceHost>(
         // ALWAYS route CreateSkill to hex_native_command (fail-closed if unavailable).
         const res = await requireNativeCommand(client, 'create_skill')(req)
         if (res.op === 'skill_created') {
+          set({ skillCreateError: null } as Partial<T>)
           await get().refreshSkills()
           get().pushToast({ tone: 'ok', text: i18n.t('skills.createdToast', { name: res.skill.name }) })
           return res.skill
         }
         return null
       } catch (err) {
-        notifyErr(err)
+        const pe = notifyErr(err)
+        if (pe.code !== 'user_cancelled') {
+          set({ skillCreateError: formatProtocolErrorMessage(pe) } as Partial<T>)
+        }
         return null
       } finally {
         get().endNativePrompt()

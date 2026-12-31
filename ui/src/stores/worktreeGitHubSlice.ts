@@ -32,6 +32,7 @@ export type CreateGitHubPrResult =
 
 export interface WorktreeGitHubSlice {
   worktreesByScope: Record<WorkspaceScopeId, WorktreeSummary[]>
+  selectingWorktreeId: WorktreeId | null
   reclaimingWorktreeIds: Record<WorktreeId, boolean>
   worktreeReclaimNotice: { workspaceScopeId: WorkspaceScopeId; worktreeId: WorktreeId; outcome: WorktreeReclaimOutcome } | null
   gitRemoteByScope: Record<WorkspaceScopeId, GitRemoteInfo | null>
@@ -51,6 +52,7 @@ export interface WorktreeGitHubSlice {
   refreshWorktrees: (workspaceScopeId: WorkspaceScopeId) => Promise<WorktreeSummary[]>
   createManagedWorktree: (workspaceScopeId: WorkspaceScopeId, branchName: string, baseRef?: string | null) => Promise<WorktreeSummary | null>
   switchWorktreeBranch: (worktreeId: WorktreeId, workspaceScopeId: WorkspaceScopeId, branchName: string) => Promise<WorktreeSummary | null>
+  selectActiveWorktree: (workspaceScopeId: WorkspaceScopeId, worktreeId: WorktreeId) => Promise<WorktreeSummary | null>
   reclaimManagedWorktree: (worktreeId: WorktreeId, workspaceScopeId: WorkspaceScopeId, stage?: WorktreeReclaimStage) => Promise<WorktreeReclaimOutcome | null>
   clearWorktreeReclaimNotice: () => void
   resolveWorkspaceGitRemote: (workspaceScopeId: WorkspaceScopeId) => Promise<GitRemoteInfo | null>
@@ -90,6 +92,8 @@ export interface WorktreeGitHubHostState extends WorktreeGitHubSlice {
     opts?: { cursor?: string | null; limit?: number | null; append?: boolean },
   ) => Promise<unknown>
   reconcileIdeTabsForCheckout?: IdeWorkspaceSlice['reconcileIdeTabsForCheckout']
+  onLinkedWorktreeBound?: (scopeId: WorkspaceScopeId) => Promise<void>
+  bumpWorkspaceTreeVersion?: (scopeId: WorkspaceScopeId) => void
 }
 
 export function checkLogCacheKey(repository: string, runId: SafeU64): string {
@@ -135,7 +139,7 @@ export function createWorktreeGitHubSlice<T extends WorktreeGitHubHostState>(
   }
 
   return {
-    worktreesByScope: {}, reclaimingWorktreeIds: {}, worktreeReclaimNotice: null,
+    worktreesByScope: {}, selectingWorktreeId: null, reclaimingWorktreeIds: {}, worktreeReclaimNotice: null,
     gitRemoteByScope: {}, gitRemoteLoadedByScope: {}, githubHeadShaByScope: {},
     githubSummaryByScope: {}, githubLoading: false, githubPrWatchByKey: {},
     githubWatchPendingByKey: {}, githubFailedCheckLogsByRunId: {},
@@ -251,6 +255,101 @@ export function createWorktreeGitHubSlice<T extends WorktreeGitHubHostState>(
           }
         }
         return null
+      }
+    },
+
+    selectActiveWorktree: async (workspaceScopeId, worktreeId) => {
+      if (get().selectingWorktreeId) return null
+      const client = get().client
+      set({ selectingWorktreeId: worktreeId } as Partial<T>)
+      try {
+        const res = await client.command({
+          op: 'select_active_worktree',
+          workspace_scope_id: workspaceScopeId,
+          worktree_id: worktreeId,
+        })
+        if (get().client !== client || res.op !== 'active_worktree_selected') return null
+        const selected = res.worktree
+        const prevWorktrees = get().worktreesByScope[workspaceScopeId] ?? []
+        const prevHeadOid = selectActiveWorktreeHeadOid(prevWorktrees)
+        const hasMatch = prevWorktrees.some((w) => w.worktree_id === selected.worktree_id)
+        const nextWorktrees = hasMatch
+          ? prevWorktrees.map((w) =>
+              w.worktree_id === selected.worktree_id
+                ? { ...selected, is_current: true }
+                : { ...w, is_current: false },
+            )
+          : [{ ...selected, is_current: true }, ...prevWorktrees.map((w) => ({ ...w, is_current: false }))]
+        set((s) => {
+          const patch: Partial<T> = {
+            worktreesByScope: { ...s.worktreesByScope, [workspaceScopeId]: nextWorktrees },
+          } as Partial<T>
+          if (selected.branch_name) {
+            const bucket = s.gitSearchByScope?.[workspaceScopeId]
+            if (bucket?.gitStatus) {
+              patch.gitSearchByScope = {
+                ...s.gitSearchByScope,
+                [workspaceScopeId]: {
+                  ...bucket,
+                  gitStatus: { ...bucket.gitStatus, branch: selected.branch_name },
+                },
+              } as T['gitSearchByScope']
+            }
+            const ideStatus = s.ideGitStatusByScope?.[workspaceScopeId]
+            if (ideStatus) {
+              patch.ideGitStatusByScope = {
+                ...s.ideGitStatusByScope,
+                [workspaceScopeId]: { ...ideStatus, branch: selected.branch_name },
+              } as T['ideGitStatusByScope']
+            }
+          }
+          return patch
+        })
+        const nextHeadOid = selected.head_oid?.trim() || selectActiveWorktreeHeadOid(nextWorktrees, selected.branch_name)
+        if (nextHeadOid && prevHeadOid && nextHeadOid !== prevHeadOid) {
+          const remote = get().gitRemoteByScope[workspaceScopeId]
+          const repoSlug = remote ? `${remote.owner}/${remote.repo}` : null
+          get().invalidateGitHubCheckState(workspaceScopeId, nextHeadOid, repoSlug)
+        } else if (nextHeadOid && !prevHeadOid) {
+          set((s) => ({ githubHeadShaByScope: { ...s.githubHeadShaByScope, [workspaceScopeId]: nextHeadOid } }) as Partial<T>)
+        }
+
+        const host = get()
+        if (host.onLinkedWorktreeBound) {
+          await host.onLinkedWorktreeBound(workspaceScopeId)
+        } else {
+          await Promise.allSettled([
+            host.refreshWorktrees(workspaceScopeId),
+            host.refreshGitWorkingStatus?.(workspaceScopeId),
+          ])
+          await host.reconcileIdeTabsForCheckout?.(
+            workspaceScopeId,
+            computeWorkspaceCheckoutSig(workspaceScopeId, get()),
+            { reason: 'worktree_changed', force: true },
+          )
+        }
+        if (get().client !== client) return selected
+        await Promise.allSettled([
+          get().listGitBranches?.(workspaceScopeId),
+          get().loadGitCommitLog?.(workspaceScopeId, { limit: 15 }),
+        ])
+        if (get().client !== client) return selected
+        get().bumpWorkspaceTreeVersion?.(workspaceScopeId)
+        get().pushToast({
+          tone: 'ok',
+          text: i18n.t('git.worktreeActiveSwitchedToast', { branch: selected.branch_name }),
+        })
+        return selected
+      } catch (err) {
+        if (get().client === client) {
+          const pe = normalizeProtocolError(err)
+          if (pe.code !== 'user_cancelled') deps.pushErrorToast(pe)
+        }
+        return null
+      } finally {
+        if (get().client === client && get().selectingWorktreeId === worktreeId) {
+          set({ selectingWorktreeId: null } as Partial<T>)
+        }
       }
     },
 
