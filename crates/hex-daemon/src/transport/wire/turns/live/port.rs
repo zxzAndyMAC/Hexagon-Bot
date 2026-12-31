@@ -1429,16 +1429,16 @@ impl agent::RuntimeHost for Host {
         }
         self.project(state, effects, event)
             .map_err(|err| match err {
-                Error::Invalid
-                    if matches!(
-                        event.map(|e| &e.payload),
-                        Some(agent::Payload::Intent { .. } | agent::Payload::Usage { .. })
-                    ) =>
-                {
-                    agent::AgentError::InvalidFrame
-                }
+                Error::Invalid => agent::AgentError::InvalidFrame,
                 Error::Stale => agent::AgentError::Stale,
-                _ => Denied,
+                Error::Timeout => agent::AgentError::Timeout,
+                Error::OutcomeUnknown => agent::AgentError::UnknownWrite,
+                Error::Database(_) | Error::Stopped => agent::AgentError::Unavailable,
+                Error::Denied
+                | Error::Rpc(ErrorCode::PolicyHardRefusal | ErrorCode::SecretRedactionBlocked) => {
+                    Denied
+                }
+                _ => agent::AgentError::Unavailable,
             })
     }
 }

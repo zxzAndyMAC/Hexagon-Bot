@@ -205,7 +205,8 @@ fn parse_agy_groups(
     for group in command["data"]["groups"].as_array().into_iter().flatten() {
         for bucket in group["buckets"].as_array().into_iter().flatten() {
             let key = match bucket["window"].as_str() {
-                Some("5h") => (WINDOW_ID_FIVE_HOUR, FIVE_HOUR_SECS),
+                Some("5h" | "five_hour") => (WINDOW_ID_FIVE_HOUR, FIVE_HOUR_SECS),
+                Some(w) if w.ends_with("-5h") => (WINDOW_ID_FIVE_HOUR, FIVE_HOUR_SECS),
                 Some("weekly") => (WINDOW_ID_SEVEN_DAY, SEVEN_DAY_SECS),
                 _ => continue,
             };
@@ -217,11 +218,12 @@ fn parse_agy_groups(
             }
             let reset_at = match &bucket["reset_time"] {
                 Value::Null => None,
+                Value::String(s) if s.trim().is_empty() => None,
                 Value::String(s) => {
                     let Some(ms) = crate::time_parse::parse_rfc3339_ms(s) else {
                         continue;
                     };
-                    Some(now.saturating_add(ms.saturating_sub(wall.as_u64())))
+                    (ms > wall.as_u64()).then(|| now.saturating_add(ms - wall.as_u64()))
                 }
                 _ => continue,
             };
@@ -790,4 +792,86 @@ fn codex_bucket_duration_and_reset_are_independent_of_position() {
             assert!(read(data).windows.is_empty());
         }
     }
+}
+
+#[test]
+fn inv_v412_sec13_06_agy_5h_and_reset_time_normalization() {
+    let scope = BillingScope {
+        host_id: hex_core::ExecutionHostId::local_host(),
+        provider: "agy".into(),
+        account_key: "a".into(),
+        pool_id: PoolId::new("a".to_owned()),
+    };
+    let now = LogicalTime::new(10_000);
+    // wall = 2026-12-30T20:00:00Z = 1798660800000 ms
+    let wall_ms = crate::time_parse::parse_rfc3339_ms("2026-12-30T20:00:00Z").unwrap_or(0);
+    assert!(wall_ms > 0);
+    let wall = hex_core::TimestampMs::new(wall_ms);
+
+    // 1. Empty reset_time "" and past reset_time (<= wall) normalize to None without dropping 5h/weekly.
+    let v = serde_json::json!({
+        "command": {
+            "name": "usage",
+            "data": {
+                "groups": [{
+                    "buckets": [
+                        { "window": "5h", "remaining_fraction": 0.4, "reset_time": "" },
+                        { "window": "weekly", "remaining_fraction": 0.72, "reset_time": "2026-12-30T19:00:00Z" },
+                        { "window": "7d", "remaining_fraction": 0.1, "reset_time": "2026-12-31T20:00:00Z" }
+                    ]
+                }]
+            }
+        }
+    });
+    let snap = parse(
+        scope.clone(),
+        Source::AgyUsageCli,
+        &v,
+        now,
+        wall,
+        60_000,
+        Revision::initial(),
+    );
+    assert_eq!(snap.windows.len(), 2);
+    let five = snap
+        .windows
+        .iter()
+        .find(|w| w.window_id == WINDOW_ID_FIVE_HOUR);
+    let seven = snap
+        .windows
+        .iter()
+        .find(|w| w.window_id == WINDOW_ID_SEVEN_DAY);
+    assert!(five.is_some());
+    assert!(seven.is_some());
+    assert_eq!(five.and_then(|w| w.reset_at), None);
+    assert_eq!(five.and_then(|w| w.used_bps), BasisPoints::new(6_000));
+    assert_eq!(seven.and_then(|w| w.reset_at), None);
+    assert_eq!(seven.and_then(|w| w.used_bps), BasisPoints::new(2_800));
+
+    // 2. Accept "five_hour" and "*-5h" aliases, preserve future reset_at, reject "7d".
+    let v2 = serde_json::json!({
+        "command": {
+            "name": "usage",
+            "data": {
+                "groups": [
+                    { "buckets": [{ "window": "five_hour", "remaining_fraction": 0.8, "reset_time": "2026-12-30T21:00:00Z" }] },
+                    { "buckets": [{ "window": "pro-5h", "remaining_fraction": 0.5, "reset_time": "" }] },
+                    { "buckets": [{ "window": "7d", "remaining_fraction": 0.2, "reset_time": "2026-12-31T20:00:00Z" }] }
+                ]
+            }
+        }
+    });
+    let snap2 = parse(
+        scope,
+        Source::AgyUsageCli,
+        &v2,
+        now,
+        wall,
+        60_000,
+        Revision::initial(),
+    );
+    assert_eq!(snap2.windows.len(), 1);
+    assert_eq!(snap2.windows[0].window_id, WINDOW_ID_FIVE_HOUR);
+    assert_eq!(snap2.windows[0].used_bps, BasisPoints::new(5_000));
+    assert_eq!(snap2.windows[0].reset_at, None);
 }

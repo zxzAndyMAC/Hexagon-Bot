@@ -1071,6 +1071,7 @@ fn serve_configured(
         let _ = socket.shutdown(Shutdown::Both);
         let _ = h.join();
     }
+    kernel.shutdown_cli_ptys();
     kernel.resources.teardown_managed_procs();
     kernel.expire_deposits(true).and(mcp_res)
 }

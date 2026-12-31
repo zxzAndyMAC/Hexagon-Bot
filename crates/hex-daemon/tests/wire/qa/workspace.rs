@@ -304,7 +304,18 @@ fn qa_skill_restart_requires_revalidated_native_pick() -> Test {
     let malformed = skill(&main.join(".hexagon"), "qa-malformed")?;
     fs::write(&malformed, "missing YAML")?;
     assert_eq!(skills(&d, None, None)?, all);
-    assert!(d.client()?.call(bind.clone())?.is_err());
+    let bind_malformed = C::BindBotSkill {
+        bot_id: match &bind {
+            C::BindBotSkill { bot_id, .. } => bot_id.clone(),
+            _ => return Err("bind".into()),
+        },
+        workspace_scope_id: Some(id.clone()),
+        skill_name: "qa-malformed".into(),
+        content_digest: hex_core::sha256(b"missing YAML").to_hex().into(),
+        credential_ref: None,
+    };
+    assert!(d.client()?.call(bind_malformed)?.is_err());
+    assert!(d.client()?.call(bind.clone())?.is_ok());
     fs::remove_file(malformed)?;
     assert_eq!(pick(&d, &main)?, w);
     for scope in [None, Some(id)] {

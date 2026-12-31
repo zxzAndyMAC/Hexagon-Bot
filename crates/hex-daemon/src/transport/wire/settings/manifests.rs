@@ -35,12 +35,16 @@ fn validate_slash(s: &SlashCommandSummary) -> Result<()> {
 }
 
 fn identity(db: &Connection, name: &str, scope: &SkillScope) -> Result<(String, Option<String>)> {
-    valid(
-        (1..=128).contains(&name.len())
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-".contains(&b)),
-    )?;
+    if !((1..=128).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-".contains(&b)))
+    {
+        return Err(Error::Public(
+            ErrorCode::ValidationFailed,
+            "Skill name must be 1-128 lowercase ASCII letters, digits, underscores, or hyphens",
+        ));
+    }
     clean(name)?;
     let generation = match scope {
         SkillScope::Workspace { workspace_scope_id } => {
@@ -90,12 +94,18 @@ pub(super) fn create(db: &Connection, c: C) -> Result<A> {
         return Err(Error::Invalid);
     };
     let (id, generation) = identity(db, &name, &scope)?;
-    valid(
-        trigger_description.len() <= 512
-            && !trigger_description.chars().any(char::is_control)
-            && !body_markdown.trim().is_empty()
-            && !body_markdown.contains('\0'),
-    )?;
+    if trigger_description.len() > 512 || trigger_description.chars().any(char::is_control) {
+        return Err(Error::Public(
+            ErrorCode::ValidationFailed,
+            "Skill trigger description must be <= 512 bytes without control characters",
+        ));
+    }
+    if body_markdown.trim().is_empty() || body_markdown.contains('\0') {
+        return Err(Error::Public(
+            ErrorCode::ValidationFailed,
+            "Skill markdown body must be non-empty without NUL bytes",
+        ));
+    }
     clean(&trigger_description)?;
     hex_core::SecretRedactor::new()
         .inspect(&body_markdown)

@@ -856,13 +856,28 @@ impl Host {
                         origin: agent::Origin::Live,
                         payload,
                     })
-                    .map_err(|err| map_agent_error(err, None, false))?;
+                    .map_err(|err| {
+                        let redacted = host.redaction_blocked.replace(false);
+                        map_agent_error(err, None, redacted)
+                    })?;
             }
             Ok(())
         };
         let mut host_stream = false;
+        let mut host_stream_redaction = false;
+        let record_drain_err =
+            |err: &Error, host_stream: &mut bool, host_stream_redaction: &mut bool| {
+                if acp_mode {
+                    *host_stream = true;
+                    if matches!(err, Error::Rpc(ErrorCode::SecretRedactionBlocked)) {
+                        *host_stream_redaction = true;
+                    }
+                }
+            };
         let result = bridge.serve(install, prompt_text, images.as_deref(), || {
-            drain(self, runtime, &mut seq, &bridge.channel).inspect_err(|_| host_stream = acp_mode)
+            drain(self, runtime, &mut seq, &bridge.channel).inspect_err(|err| {
+                record_drain_err(err, &mut host_stream, &mut host_stream_redaction)
+            })
         });
         self.native_spawn_attempted = bridge.registered.load(Ordering::Acquire);
         let mcp_seen = launcher.as_ref().map(|g| g.tool_observed());
@@ -919,10 +934,25 @@ impl Host {
         };
         // A peer may exit between ticks. Final events use the same registered failure path.
         let result = result.and_then(|reply| {
-            drain(self, runtime, &mut seq, &bridge.channel)
-                .inspect_err(|_| host_stream = acp_mode)?;
+            drain(self, runtime, &mut seq, &bridge.channel).inspect_err(|err| {
+                record_drain_err(err, &mut host_stream, &mut host_stream_redaction)
+            })?;
             Ok(reply)
         });
+        let agent_output_redacted = !host_stream
+            && matches!(
+                bridge.acp_diagnostic.get(),
+                Some(
+                    agent::live::AcpDiagnostic::DeniedOutput
+                        | agent::live::AcpDiagnostic::HostStreamRedaction
+                )
+            );
+        let result = match result {
+            Err(Error::Rpc(ErrorCode::PolicyHardRefusal)) if agent_output_redacted => {
+                Err(Error::Rpc(ErrorCode::SecretRedactionBlocked))
+            }
+            other => other,
+        };
         let revoked_without_effect =
             !bridge.channel.current() && !bridge.effect_dispatched.load(Ordering::Acquire);
         if result.is_err() {
@@ -965,7 +995,9 @@ impl Host {
             return Err(Error::OutcomeUnknown);
         }
         // A successful truncation is not the cause of a subsequent host failure.
-        let cause = if host_stream {
+        let cause = if host_stream_redaction || agent_output_redacted {
+            Some(agent::live::AcpDiagnostic::HostStreamRedaction)
+        } else if host_stream {
             Some(agent::live::AcpDiagnostic::HostStream)
         } else {
             bridge
@@ -974,9 +1006,11 @@ impl Host {
                 .and_then(|_| bridge.acp_diagnostic.get())
                 .copied()
         };
-        // An empty message keeps the standard wording. Leave cancellation to restart recovery.
+        // An empty message keeps the standard wording. Leave shutdown cancellation to restart recovery.
+        let restart_cancel =
+            self.token.is_cancelled() && self.services.shutting_down.load(Ordering::Acquire);
         if result.is_err()
-            && !self.token.is_cancelled()
+            && !restart_cancel
             && let Some(cause) = cause
         {
             self.native_failure_notice = Some(FailureNotice {
@@ -1076,7 +1110,10 @@ impl Host {
                             origin: agent::Origin::Live,
                             payload: agent::Payload::Delta("native".into(), suffix.to_owned()),
                         })
-                        .map_err(|err| map_agent_error(err, None, false))?;
+                        .map_err(|err| {
+                            let redacted = self.redaction_blocked.replace(false);
+                            map_agent_error(err, None, redacted)
+                        })?;
                 }
             }
             require(bridge.channel.current() && !bridge.parent.is_cancelled())?;
@@ -1089,13 +1126,45 @@ impl Host {
                     origin: agent::Origin::Live,
                     payload: agent::Payload::Terminal(agent::Stop::Completed),
                 })
-                .map_err(|err| map_agent_error(err, None, false))?;
+                .map_err(|err| {
+                    let redacted = self.redaction_blocked.replace(false);
+                    map_agent_error(err, None, redacted)
+                })?;
             Ok(())
         })();
         self.coalescer.close();
         self.lease.take();
         if let Err(err) = settled {
-            self.finish_turn_shadow_checkpoint_with_diff(true, "native_failure")?;
+            let settled_cause = acp_mode.then_some(
+                if matches!(err, Error::Rpc(ErrorCode::SecretRedactionBlocked)) {
+                    agent::live::AcpDiagnostic::HostStreamRedaction
+                } else {
+                    agent::live::AcpDiagnostic::HostSettled
+                },
+            );
+            let paths = self.finish_turn_shadow_checkpoint_with_diff(true, "native_failure")?;
+            let writes = bridge.write_paths.into_inner().unwrap_or_default();
+            let active = self.lane.active.clone();
+            let through = self.through;
+            let visible = self.take_visible_output();
+            let notice = self.rt.store.db.write(move |db| {
+                let current = Active::get(db, &active.turn_id)?;
+                preserve_native_failure_state(
+                    db,
+                    &current,
+                    through,
+                    &visible,
+                    (&paths, &writes),
+                    false,
+                    settled_cause,
+                )
+            })?;
+            self.native_failure_notice = notice.or_else(|| {
+                settled_cause.map(|cause| FailureNotice {
+                    message: String::new(),
+                    cause: Some(cause),
+                })
+            });
             return Err(err);
         }
         Ok(agent::Stop::Completed)

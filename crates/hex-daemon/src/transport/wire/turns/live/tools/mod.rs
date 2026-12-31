@@ -71,6 +71,199 @@ pub(in crate::transport::wire::turns::live) fn skill_operand(path: &str) -> bool
     hex_core::privacy_shield::is_safe_workspace_skill_path(rel, false)
 }
 
+pub(in crate::transport::wire::turns::live) fn skill_discovery_operand(path: &str) -> bool {
+    if path.is_empty()
+        || path.contains("//")
+        || path.starts_with("././")
+        || path.starts_with('~')
+        || path.contains(['$', '`'])
+        || path.split('/').any(|p| p == "..")
+    {
+        return false;
+    }
+    let trimmed = path.strip_suffix('/').unwrap_or(path);
+    let norm = trimmed.strip_prefix("./").unwrap_or(trimmed);
+    norm == ".hexagon/skills" || norm.ends_with("/.hexagon/skills")
+}
+
+/// Strictly allowlists read-only directory discovery of `.hexagon/skills` without
+/// revealing arbitrary non-`SKILL.md` files under `<skill-dir>/*` or `.hexagon/*`.
+pub(crate) fn workspace_skill_discovery(cmd: &str) -> bool {
+    let Some(segs) = shell_lex::lex_static_bucket_tokens(cmd) else {
+        return false;
+    };
+    if cmd.contains(['<', '>']) || cmd.contains("||") || segs.is_empty() {
+        return false;
+    }
+    let mut discovered = false;
+    for s in &segs {
+        let bin = shell_risk::std_bin(&s.command);
+        let Some(paths) = shell_risk::inspection_paths(s) else {
+            return false;
+        };
+        if !s.env_assigns.is_empty() || !s.redirects.is_empty() {
+            return false;
+        }
+        if s.after_pipe {
+            if !matches!(bin, "sort" | "uniq" | "head" | "tail" | "wc") || !paths.is_empty() {
+                return false;
+            }
+            continue;
+        }
+        if paths.is_empty() || paths.iter().any(|p| !skill_discovery_operand(p)) {
+            return false;
+        }
+        let ok = match bin {
+            "ls" => {
+                let mut dd = false;
+                s.args.iter().all(|a| {
+                    if !dd && a == "--" {
+                        dd = true;
+                        true
+                    } else if dd || !a.starts_with('-') {
+                        true
+                    } else if a == "--recursive" {
+                        false
+                    } else if a.starts_with("--") {
+                        matches!(a.as_str(), "--color=never" | "--all")
+                    } else {
+                        !a[1..].contains('R')
+                    }
+                })
+            }
+            "find" => is_safe_skill_discovery_find(&s.args),
+            "rg" => is_safe_skill_discovery_rg(&s.args),
+            _ => false,
+        };
+        if !ok {
+            return false;
+        }
+        discovered = true;
+    }
+    discovered
+}
+
+pub(super) fn is_safe_skill_discovery_find(args: &[String]) -> bool {
+    let mut it = args.iter().map(String::as_str).peekable();
+    while it.next_if(|a| matches!(*a, "-P" | "-E" | "-x")).is_some() {}
+    let mut dirs = 0usize;
+    while let Some(p) = it.next_if(|a| !a.starts_with('-') && *a != "!") {
+        if !skill_discovery_operand(p) {
+            return false;
+        }
+        dirs += 1;
+    }
+    if dirs == 0 {
+        return false;
+    }
+    let (mut has_name_skill, mut maxdepth, mut type_arg, mut seen_print) =
+        (false, None::<&str>, None::<&str>, false);
+    while let Some(arg) = it.next() {
+        if seen_print {
+            return false;
+        }
+        match arg {
+            "-name" => {
+                if it.next() != Some("SKILL.md") {
+                    return false;
+                }
+                has_name_skill = true;
+            }
+            "-type" => {
+                let Some(t @ ("f" | "d")) = it.next() else {
+                    return false;
+                };
+                if type_arg.replace(t).is_some_and(|prev| prev != t) {
+                    return false;
+                }
+            }
+            "-maxdepth" => {
+                let Some(d @ ("1" | "2")) = it.next() else {
+                    return false;
+                };
+                if maxdepth.replace(d).is_some_and(|prev| prev != d) {
+                    return false;
+                }
+            }
+            "-mindepth" => {
+                if !matches!(it.next(), Some("1" | "2")) {
+                    return false;
+                }
+            }
+            "-print" => {
+                let filtered = (has_name_skill && type_arg != Some("d"))
+                    || (!has_name_skill && maxdepth == Some("1") && type_arg != Some("f"));
+                if !filtered {
+                    return false;
+                }
+                seen_print = true;
+            }
+            _ => return false,
+        }
+    }
+    (has_name_skill && type_arg != Some("d"))
+        || (!has_name_skill && maxdepth == Some("1") && type_arg != Some("f"))
+}
+
+fn is_safe_skill_discovery_rg(args: &[String]) -> bool {
+    const ALLOWED_GLOBS: &[&str] = &["SKILL.md", "*/SKILL.md", "**/SKILL.md"];
+    let (mut has_files, mut globs, mut dd, mut dirs) = (false, 0usize, false, 0usize);
+    let mut it = args.iter().map(String::as_str);
+    while let Some(a) = it.next() {
+        if !dd && a == "--" {
+            dd = true;
+            continue;
+        }
+        if !dd && a.starts_with('-') {
+            match a {
+                "--files" => has_files = true,
+                "--color=never" => {}
+                "-g" | "--glob" => {
+                    let Some(val) = it.next() else { return false };
+                    if !ALLOWED_GLOBS.contains(&val) {
+                        return false;
+                    }
+                    globs += 1;
+                }
+                "--max-depth" => {
+                    if !matches!(it.next(), Some("1" | "2")) {
+                        return false;
+                    }
+                }
+                "--sort" | "--sortr" => {
+                    if it.next().is_none() {
+                        return false;
+                    }
+                }
+                _ if a.starts_with("-g") && a.len() > 2 => {
+                    if !ALLOWED_GLOBS.contains(&&a[2..]) {
+                        return false;
+                    }
+                    globs += 1;
+                }
+                _ if a.starts_with("--glob=") => {
+                    if !ALLOWED_GLOBS.contains(&&a["--glob=".len()..]) {
+                        return false;
+                    }
+                    globs += 1;
+                }
+                _ if a.starts_with("--max-depth=") => {
+                    if !matches!(&a["--max-depth=".len()..], "1" | "2") {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        } else {
+            if !skill_discovery_operand(a) {
+                return false;
+            }
+            dirs += 1;
+        }
+    }
+    has_files && globs >= 1 && dirs >= 1
+}
+
 // Called only after physical validation. An absolute sink inside a writable linked root
 // has the same risk as a relative workspace sink. Keep every other escalation.
 pub(crate) fn bound_command_risk(cmd: &str, links: &[hex_agent::live::LinkedNativeRoot]) -> Risk {
@@ -537,7 +730,7 @@ fn check_shell_rel(
     }
 }
 
-fn is_dangerous_bucket_env(assign: &str) -> bool {
+pub(in crate::transport::wire::turns::live) fn is_dangerous_bucket_env(assign: &str) -> bool {
     let n = assign
         .split_once('=')
         .map_or(assign, |(k, _)| k)
@@ -572,10 +765,79 @@ fn is_dangerous_bucket_env(assign: &str) -> bool {
     .any(|p| n.starts_with(p))
 }
 
+fn safe_printf_args(args: &[String], is_env: fn(&str) -> bool) -> bool {
+    let (fmt, rest) = match args {
+        [d, f, r @ ..] if d == "--" => (f, r),
+        [f, r @ ..] => (f, r),
+        [] => return false,
+    };
+    let opt = fmt
+        .strip_prefix("--")
+        .or_else(|| fmt.strip_prefix('-'))
+        .is_some_and(|s| s.starts_with(|c: char| c.is_ascii_alphabetic()));
+    if opt || is_env(fmt) {
+        return false;
+    }
+    if fmt.contains("%d") && rest.iter().any(|v| v.parse::<i64>().is_err()) {
+        return false;
+    }
+    let plain = fmt
+        .replace(r"\n", "")
+        .replace("%%", "")
+        .replace("%s", "")
+        .replace("%d", "");
+    !plain.contains(['%', '\\'])
+}
+
 fn attached_read_option(bin: &str, arg: &str) -> bool {
+    const RG_LONG_VALS: &[&str] = &[
+        "--max-count",
+        "--glob",
+        "--type",
+        "--type-not",
+        "--max-depth",
+        "--colors",
+        "--context",
+        "--after-context",
+        "--before-context",
+        "--sort",
+        "--sortr",
+        "--devices",
+        "--directories",
+        "--label",
+        "--exclude",
+        "--include",
+        "--exclude-dir",
+    ];
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     if matches!(bin, "head" | "tail") && arg.strip_prefix('-').is_some_and(digits) {
         return true;
+    }
+    if arg.starts_with("--") {
+        return match bin {
+            "sed" => matches!(arg, "--quiet" | "--silent"),
+            "ls" => matches!(arg, "--color=never" | "--all"),
+            "cat" => arg == "--number",
+            "wc" => matches!(arg, "--lines" | "--bytes" | "--words" | "--chars"),
+            "head" | "tail" => arg
+                .strip_prefix("--lines=")
+                .or_else(|| arg.strip_prefix("--bytes="))
+                .is_some_and(|v| digits(v.strip_prefix(['+', '-']).unwrap_or(v))),
+            "rg" | "grep" => {
+                matches!(
+                    arg,
+                    "--hidden"
+                        | "--no-ignore"
+                        | "--line-number"
+                        | "--fixed-strings"
+                        | "--no-heading"
+                        | "--color=never"
+                ) || arg
+                    .split_once('=')
+                    .is_some_and(|(k, v)| !v.is_empty() && RG_LONG_VALS.contains(&k))
+            }
+            _ => false,
+        };
     }
     let Some((flag, value)) = arg.split_at_checked(2) else {
         return false;
@@ -585,17 +847,15 @@ fn attached_read_option(bin: &str, arg: &str) -> bool {
     }
     match (bin, flag) {
         ("head" | "tail", "-n" | "-c") => digits(value.strip_prefix(['+', '-']).unwrap_or(value)),
-        ("head" | "tail", _) => arg
-            .strip_prefix("--lines=")
-            .or_else(|| arg.strip_prefix("--bytes="))
-            .is_some_and(|v| digits(v.strip_prefix(['+', '-']).unwrap_or(v))),
         ("uniq", "-f" | "-s" | "-w") | ("shasum", "-a") | ("diff", "-U") => digits(value),
         ("sort", "-k") => value.split([',', '.']).all(digits),
         ("cut", "-f" | "-c" | "-b") => value
             .bytes()
             .all(|b| b.is_ascii_digit() || b",-".contains(&b)),
         ("cut", "-d") | ("sort", "-t") => value.chars().count() == 1,
-        ("nl", "-b") | ("rg" | "grep", "-e") => true,
+        ("nl", "-w" | "-v" | "-i") => digits(value),
+        ("nl", "-b" | "-s" | "-n") | ("rg" | "grep", "-e") => true,
+        ("od", "-A" | "-j" | "-N" | "-t" | "-w") => true,
         _ => false,
     }
 }

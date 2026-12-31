@@ -319,6 +319,45 @@ pub(crate) fn selected(
     )?)
 }
 
+pub(crate) fn activate_selected_root(
+    db: &Connection,
+    scope: &WorkspaceScopeId,
+    expected_gen: &str,
+    directory: &str,
+    canonical_path: &std::path::Path,
+) -> Result<()> {
+    if !selected(db, scope, expected_gen, directory)? {
+        return Err(Error::Denied);
+    }
+    let canonical = canonical_path.to_str().ok_or(Error::Invalid)?;
+    let now_ms: i64 = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| Error::Invalid)?
+        .as_millis()
+        .try_into()
+        .map_err(|_| Error::Invalid)?;
+    let updated = db.execute(
+        "INSERT INTO workspace_path_roots(generation, directory, canonical_path, selected_at_ms)
+         VALUES(
+             ?1,
+             ?2,
+             ?3,
+             MAX(?4, COALESCE((SELECT MAX(selected_at_ms) + 1 FROM workspace_path_roots WHERE generation = ?1), ?4))
+         )
+         ON CONFLICT(generation, directory) DO UPDATE SET
+             canonical_path = excluded.canonical_path,
+             selected_at_ms = MAX(
+                 ?4,
+                 COALESCE((SELECT MAX(selected_at_ms) + 1 FROM workspace_path_roots WHERE generation = ?1), ?4)
+             )",
+        rusqlite::params![expected_gen, directory, canonical, now_ms],
+    )?;
+    if updated != 1 {
+        return Err(Error::Denied);
+    }
+    Ok(())
+}
+
 pub(crate) struct PersistedRoot {
     pub(crate) generation: String,
     pub(crate) directory: String,

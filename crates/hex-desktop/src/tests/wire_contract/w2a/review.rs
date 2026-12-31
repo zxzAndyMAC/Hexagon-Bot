@@ -239,6 +239,7 @@ fn shared_tree(name: &str) -> WorktreeSummary {
     WorktreeSummary {
         is_main: None,
         is_current: None,
+        is_bound: None,
         worktree_id: "tree".into(),
         workspace_scope_id: "scope".into(),
         kind: CheckoutKind::SharedCheckout,

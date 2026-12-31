@@ -187,6 +187,7 @@ pub(super) struct Approved {
     authority: NativeAuthority,
     expires: Instant,
     operation: Operation,
+    skill_discovery: bool,
     result_key: Option<String>,
     settled_receipt: Option<(Option<String>, ToolReceiptSummary)>,
 }
@@ -669,12 +670,18 @@ impl NativeRun {
         self.current()?;
         let mut pending = self.pending.lock().map_err(|_| Error::Stopped)?;
         require(pending.is_none() && Instant::now() < expires)?;
+        let skill_discovery = matches!(
+            &op,
+            Operation::Read(paths)
+                if !paths.is_empty() && paths.iter().all(|p| tools::skill_discovery_operand(p))
+        );
         *pending = Some(Approved {
             hook,
             call: call.clone(),
             authority,
             expires,
             operation: op,
+            skill_discovery,
             result_key: extract_direct_effect_key(request),
             settled_receipt,
         });
@@ -726,7 +733,11 @@ impl NativeRun {
         let root = self.root.as_ref().ok_or(Error::Denied)?;
         if let Operation::Read(paths) = &app.operation {
             for p in paths {
-                bound_path(p, root, &self.binding.linked_roots, false, true, false)?;
+                if app.skill_discovery && tools::skill_discovery_operand(p) {
+                    bound_skill_discovery_dir(p, root, &self.binding.linked_roots)?;
+                } else {
+                    bound_path(p, root, &self.binding.linked_roots, false, true, false)?;
+                }
             }
         } else {
             // Serialize admission through receipt enqueue with human-window publication.
@@ -971,25 +982,44 @@ impl action_intent::ParseCtx<'_> {
         let git = NativeBinding::status_probe(&hdr);
         let mut hinted = false;
         let mut skill = docs.is_empty() && tools::workspace_skill_reader(&hdr);
+        let mut skill_discovery =
+            docs.is_empty() && !skill && tools::workspace_skill_discovery(&hdr);
         let links = self.linked_roots;
         let root = self.root;
         if git || codex.is_some() {
             let (mut base, mut owner, _) = check_cwd_path(cwd.unwrap_or("."), root, links, false)?;
             let initial = base.clone();
-            let segments = shell_lex::lex_static_bucket_tokens(&hdr).unwrap_or_default();
-            let redirection = redirected(&hdr, &segments);
-            let mut readonly =
-                docs.is_empty() && !segments.is_empty() && (!redirection || stderr_only(&hdr));
+            let (segments, expanded_for, for_stderr_redir) = if docs.is_empty() {
+                match shell_lex::lex_static_bucket_tokens(&hdr) {
+                    Some(segs) => (segs, false, false),
+                    None => match expand_static_readonly_for_loop(&hdr) {
+                        Some((segs, has_stderr)) => (segs, true, has_stderr),
+                        None => (Vec::new(), false, false),
+                    },
+                }
+            } else {
+                (Vec::new(), false, false)
+            };
+            let redirection = if expanded_for {
+                for_stderr_redir
+            } else {
+                redirected(&hdr, &segments)
+            };
+            let mut readonly = docs.is_empty()
+                && !segments.is_empty()
+                && (!redirection || expanded_for || stderr_only(&hdr));
             let mut targets = std::collections::BTreeSet::new();
             let mut operands = Vec::new();
             let mut offset = 0;
-            if docs.is_empty()
+            if !expanded_for
+                && docs.is_empty()
                 && let Some(tail) = leading_cd(&hdr, &segments)?
             {
                 let dir = base.join(&segments[0].args[0]);
                 (base, owner, _) =
                     check_cwd_path(dir.to_str().ok_or(Error::Denied)?, root, links, false)?;
                 skill = base == owner && tools::workspace_skill_reader(tail);
+                skill_discovery = base == owner && !skill && tools::workspace_skill_discovery(tail);
                 readonly &= !tail.is_empty();
                 offset = 1;
                 operands.push(vec![base.clone()]);
@@ -1017,7 +1047,15 @@ impl action_intent::ParseCtx<'_> {
                         {
                             continue;
                         }
-                        require(!skill || !shell_risk::has_sensitive_shell(arg))?;
+                        if skill_discovery
+                            && tools::skill_discovery_operand(arg)
+                            && inspection.as_ref().is_some_and(|paths| paths.contains(arg))
+                        {
+                            continue;
+                        }
+                        require(
+                            !(skill || skill_discovery) || !shell_risk::has_sensitive_shell(arg),
+                        )?;
                         require(!arg.split_whitespace().any(|part| {
                             sensitive_operand(part)
                                 || tools::is_protected_workspace_metadata_path(part)
@@ -1053,6 +1091,9 @@ impl action_intent::ParseCtx<'_> {
                         ))?;
                         valid(actions.len() == 1 || a["command"].is_string())?;
                         hinted = true;
+                        let is_path_action =
+                            matches!(a["type"].as_str(), Some("read" | "listFiles" | "search"))
+                                && a["path"].is_string();
                         let mut index = None;
                         if let Some(command) = a.get("command") {
                             let text = command.as_str().ok_or(Error::Invalid)?;
@@ -1060,15 +1101,13 @@ impl action_intent::ParseCtx<'_> {
                             if actions.len() > 1
                                 || (text != cmd && text != hdr && command != &source["command"])
                             {
-                                let repeat =
-                                    previous_read && a["type"] == "read" && a["path"].is_string();
+                                let repeat = previous_read && is_path_action;
                                 index = Some(action_segment(text, &segments, &mut start, repeat)?);
                             } else if segments.len() == 1 && !git {
                                 index = Some(0);
                             }
                         }
-                        previous_read =
-                            a["type"] == "read" && index.is_some() && a["path"].is_string();
+                        previous_read = is_path_action && index.is_some();
                         if !a["path"].is_null() {
                             let arg = a["path"].as_str().ok_or(Error::Invalid)?;
                             let cwd = if offset == 1 && index == Some(0) {
@@ -1077,18 +1116,18 @@ impl action_intent::ParseCtx<'_> {
                                 &base
                             };
                             let target = shell_operand(cwd, arg, root, links)?;
-                            if skill && index.is_none() {
+                            if (skill || skill_discovery) && index.is_none() {
                                 require(segments.len() == 1)?;
                                 index = Some(0);
                             }
                             if let Some(paths) = index.and_then(|i| operands.get(i)) {
-                                require(if !skill && paths.is_empty() {
+                                require(if !(skill || skill_discovery) && paths.is_empty() {
                                     target == *cwd
                                 } else {
                                     paths.contains(&target)
                                 })?;
                             }
-                            if !skill || offset == 0 || index != Some(0) {
+                            if !(skill || skill_discovery) || offset == 0 || index != Some(0) {
                                 targets.insert(target);
                             }
                         }
@@ -1103,30 +1142,42 @@ impl action_intent::ParseCtx<'_> {
                             || targets.iter().any(|t| t.starts_with(&l.root)))
                 }))?;
             }
-            if readonly && offset != 0 && !skill {
+            if readonly && offset != 0 && !skill && !skill_discovery {
                 targets.insert(base);
             }
             require(targets.len() <= 64)?;
             let mut paths = Vec::new();
             for target in targets {
                 let raw = target.to_str().ok_or(Error::Denied)?;
-                paths.extend(bound_path(raw, root, links, false, true, false)?);
+                if skill_discovery && tools::skill_discovery_operand(raw) {
+                    paths.push(bound_skill_discovery_dir(raw, root, links)?);
+                } else {
+                    paths.extend(bound_path(raw, root, links, false, true, false)?);
+                }
             }
             if readonly {
                 require(
                     skill
+                        || skill_discovery
                         || (!shell_risk::has_sensitive_shell(&hdr)
                             && !shell_risk::has_sensitive_shell(cmd)),
                 )?;
                 let protected = paths.iter().any(|p| {
                     tools::is_protected_workspace_metadata_path(p)
                         && !(skill && tools::skill_operand(p))
+                        && !(skill_discovery && tools::skill_discovery_operand(p))
                 });
-                require(!protected && (!skill || paths.iter().any(|p| tools::skill_operand(p))))?;
+                require(
+                    !protected
+                        && (!skill || paths.iter().any(|p| tools::skill_operand(p)))
+                        && (!skill_discovery
+                            || (!paths.is_empty()
+                                && paths.iter().all(|p| tools::skill_discovery_operand(p)))),
+                )?;
                 return Ok(Operation::Read(paths));
             }
         }
-        require(self.shell && !skill)?;
+        require(self.shell && !skill && !skill_discovery)?;
         let risky = recheck_direct_command_inner(cmd, cwd, self.root, self.linked_roots)
             .map_err(|_| Error::Public(ErrorCode::PolicyHardRefusal, "CommandPolicyDenied"))?;
         let risk = if risky {
@@ -1188,7 +1239,7 @@ pub(super) fn recheck_direct_command_inner(
     // Only a leading static cd followed by && gives the next command a known directory.
     if let Some(tail) = leading_cd(scan, &segments)? {
         let dir = base.join(&segments[0].args[0]);
-        (base, canon, sh) = check_cwd_path(dir.to_str().ok_or(Error::Denied)?, root, links, true)?;
+        (base, canon, sh) = check_cwd_path(dir.to_str().ok_or(Error::Denied)?, root, links, write)?;
         if tail.is_empty() {
             return Ok(false);
         }
@@ -1531,6 +1582,581 @@ pub(super) fn bound_path(
         return Ok(Some(raw.to_owned()));
     }
     validate_path(raw, root, dot, write, skill || !write)
+}
+
+pub(super) fn bound_skill_discovery_dir(
+    raw: &str,
+    root: &Root,
+    links: &[agent::live::LinkedNativeRoot],
+) -> Result<String> {
+    use std::{
+        fs::File,
+        os::unix::fs::{MetadataExt, OpenOptionsExt},
+    };
+    require(
+        !raw.is_empty()
+            && !raw.starts_with("././")
+            && !raw.contains("//")
+            && raw.len() <= 4096
+            && !raw.chars().any(char::is_control)
+            && !raw.starts_with('~')
+            && !raw.contains(['$', '`']),
+    )?;
+    let trimmed = raw.strip_suffix('/').unwrap_or(raw);
+    let mapped = resolve_link(trimmed, root, links)?;
+    let mapped_str = mapped.to_str().ok_or(Error::Denied)?;
+    let path = Path::new(mapped_str);
+    if let Some(link) = links.iter().find(|l| path.starts_with(&l.root)) {
+        root_healthy(root)?;
+        let rel = path
+            .strip_prefix(&link.root)
+            .map_err(|_| Error::Denied)?
+            .to_str()
+            .ok_or(Error::Denied)?;
+        require(rel == ".hexagon/skills")?;
+        let fd = File::options()
+            .read(true)
+            .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
+            .open(&link.root)?;
+        let m = fd.metadata()?;
+        require((m.dev(), m.ino()) == link.identity && link.root.canonicalize()? == link.root)?;
+        let shield = crate::p2::shield(&fd)?;
+        crate::skills::verify_workspace_skill_discovery_dir(&fd, &link.root, &shield)?;
+        return Ok(mapped_str.to_owned());
+    }
+    let (canon, sh) = root_healthy(root)?;
+    let rel = if path.is_absolute() {
+        path.strip_prefix(&canon)
+            .ok()
+            .and_then(Path::to_str)
+            .ok_or(Error::Denied)?
+    } else {
+        require(!mapped_str.starts_with("../"))?;
+        mapped_str.strip_prefix("./").unwrap_or(mapped_str)
+    };
+    require(rel == ".hexagon/skills")?;
+    root.check_skill_discovery_dir(&sh)?;
+    Ok(".hexagon/skills".to_owned())
+}
+
+#[derive(Clone)]
+enum ForPart {
+    Lit(String),
+    Var { name: String, quoted: bool },
+}
+
+enum ForTok {
+    Word { parts: Vec<ForPart>, quoted: bool },
+    Semi,
+    Newline,
+    AndAnd,
+    Pipe,
+    StderrNull,
+    StderrOut,
+}
+
+fn is_posix_for_ident(s: &str) -> bool {
+    let mut bs = s.bytes();
+    bs.next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && bs.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Strict safe-variable policy for static read-only `for <var> in ...` loops:
+/// only ordinary lowercase local identifiers (`^[a-z][a-z0-9_]*$`), excluding all
+/// POSIX/bash/zsh special or tied variables and dangerous environment names.
+fn is_safe_readonly_for_ident(s: &str) -> bool {
+    const FORBIDDEN_LOWERCASE_FOR_VARS: &[&str] = &[
+        "path",
+        "fpath",
+        "cdpath",
+        "manpath",
+        "mailpath",
+        "ifs",
+        "optind",
+        "optarg",
+        "reply",
+        "status",
+        "signals",
+        "watch",
+        "module_path",
+        "argv",
+        "prompt",
+        "pipestatus",
+        "username",
+        "histchars",
+        "wordchars",
+        "nullcmd",
+        "readnullcmd",
+        "tmpfile",
+        "match",
+        "mbegin",
+        "mend",
+        "lbuffer",
+        "rbuffer",
+        "zsh_eval_context",
+        "funcstack",
+        "funcfiletrace",
+        "functrace",
+        "funcsourcetrace",
+    ];
+    let mut bs = s.bytes();
+    !s.is_empty()
+        && s.len() <= 64
+        && bs.next().is_some_and(|b| b.is_ascii_lowercase())
+        && bs.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        && !FORBIDDEN_LOWERCASE_FOR_VARS.contains(&s)
+        && !tools::is_dangerous_bucket_env(s)
+}
+
+fn parse_for_var(src: &str, start: usize) -> Option<(String, usize)> {
+    let bytes = src.as_bytes();
+    let i = start + 1;
+    if bytes.get(i) == Some(&b'{') {
+        let rest = src.get(i + 1..)?;
+        let close = rest.find('}')?;
+        let name = &rest[..close];
+        if !is_posix_for_ident(name) {
+            return None;
+        }
+        return Some((name.to_owned(), i + 1 + close + 1));
+    }
+    let rest = src.get(i..)?;
+    let len = rest
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        .count();
+    let name = &rest[..len];
+    if !is_posix_for_ident(name) {
+        return None;
+    }
+    Some((name.to_owned(), i + len))
+}
+
+fn tokenize_for_subset(src: &str) -> Option<Vec<ForTok>> {
+    let bytes = src.as_bytes();
+    let mut i = 0;
+    let mut out = Vec::new();
+    while i < bytes.len() {
+        match bytes[i] {
+            b' ' | b'\t' => {
+                i += 1;
+                continue;
+            }
+            b'\n' => {
+                out.push(ForTok::Newline);
+                i += 1;
+                continue;
+            }
+            b';' => {
+                if bytes.get(i + 1) == Some(&b';') {
+                    return None;
+                }
+                out.push(ForTok::Semi);
+                i += 1;
+                continue;
+            }
+            b'&' => {
+                if bytes.get(i + 1) == Some(&b'&') {
+                    out.push(ForTok::AndAnd);
+                    i += 2;
+                    continue;
+                }
+                return None;
+            }
+            b'|' => {
+                if bytes.get(i + 1) == Some(&b'|') {
+                    return None;
+                }
+                out.push(ForTok::Pipe);
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        let rest = &src[i..];
+        let at_boundary = |len: usize| {
+            bytes
+                .get(i + len)
+                .is_none_or(|b| matches!(b, b' ' | b'\t' | b'\n' | b';' | b'|' | b'&'))
+        };
+        if rest.starts_with("2>/dev/null") && at_boundary(11) {
+            out.push(ForTok::StderrNull);
+            i += 11;
+            continue;
+        }
+        if rest.starts_with("2>&1") && at_boundary(4) {
+            out.push(ForTok::StderrOut);
+            i += 4;
+            continue;
+        }
+        let (mut parts, mut lit, mut any_quoted) = (Vec::new(), String::new(), false);
+        while i < bytes.len() && !matches!(bytes[i], b' ' | b'\t' | b'\n' | b';' | b'|' | b'&') {
+            match bytes[i] {
+                b'\'' => {
+                    any_quoted = true;
+                    i += 1;
+                    let close = src[i..].find('\'')?;
+                    let body = &src[i..i + close];
+                    if body.contains(['\0', '\r']) {
+                        return None;
+                    }
+                    lit.push_str(body);
+                    i += close + 1;
+                }
+                b'"' => {
+                    any_quoted = true;
+                    i += 1;
+                    let mut closed = false;
+                    while i < bytes.len() {
+                        match bytes[i] {
+                            b'"' => {
+                                i += 1;
+                                closed = true;
+                                break;
+                            }
+                            b'$' => {
+                                if !lit.is_empty() {
+                                    parts.push(ForPart::Lit(std::mem::take(&mut lit)));
+                                }
+                                let (name, next) = parse_for_var(src, i)?;
+                                parts.push(ForPart::Var { name, quoted: true });
+                                i = next;
+                            }
+                            b'`' | b'\0' | b'\r' => return None,
+                            b'\\' => {
+                                if matches!(
+                                    bytes.get(i + 1),
+                                    None | Some(b'"' | b'\\' | b'$' | b'`' | b'\n')
+                                ) {
+                                    return None;
+                                }
+                                lit.push('\\');
+                                i += 1;
+                            }
+                            _ => {
+                                let ch = src[i..].chars().next()?;
+                                lit.push(ch);
+                                i += ch.len_utf8();
+                            }
+                        }
+                    }
+                    if !closed {
+                        return None;
+                    }
+                }
+                b'$' => {
+                    if !lit.is_empty() {
+                        parts.push(ForPart::Lit(std::mem::take(&mut lit)));
+                    }
+                    let (name, next) = parse_for_var(src, i)?;
+                    parts.push(ForPart::Var {
+                        name,
+                        quoted: false,
+                    });
+                    i = next;
+                }
+                b'<' | b'>' | b'(' | b')' | b'`' | b'*' | b'?' | b'[' | b']' | b'{' | b'}'
+                | b'~' | b'^' | b'!' | b'\\' | b'#' | b'\0' | b'\r' => return None,
+                b if b < 0x20 => return None,
+                _ => {
+                    let ch = src[i..].chars().next()?;
+                    lit.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+        }
+        if !lit.is_empty() || (parts.is_empty() && any_quoted) {
+            parts.push(ForPart::Lit(lit));
+        }
+        if parts.is_empty() {
+            return None;
+        }
+        out.push(ForTok::Word {
+            parts,
+            quoted: any_quoted,
+        });
+    }
+    Some(out)
+}
+
+fn unquoted_for_lit(tok: &ForTok) -> Option<&str> {
+    match tok {
+        ForTok::Word {
+            parts,
+            quoted: false,
+        } => match parts.as_slice() {
+            [ForPart::Lit(s)] => Some(s.as_str()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Pure zero-I/O expander for static read-only `for <ident> in <w1>..<wN>; do <body>; done`
+/// loops. Operates strictly on tokenized `Vec<String>` argv (never string re-concatenation).
+fn expand_static_readonly_for_loop(
+    hdr: &str,
+) -> Option<(Vec<shell_lex::StaticBucketCommand>, bool)> {
+    let toks = tokenize_for_subset(hdr)?;
+    let mut pos = 0;
+    while matches!(toks.get(pos), Some(ForTok::Newline)) {
+        pos += 1;
+    }
+    if unquoted_for_lit(toks.get(pos)?) != Some("for") {
+        return None;
+    }
+    pos += 1;
+    let ident = unquoted_for_lit(toks.get(pos)?)?;
+    if !is_safe_readonly_for_ident(ident) {
+        return None;
+    }
+    pos += 1;
+    if unquoted_for_lit(toks.get(pos)?) != Some("in") {
+        return None;
+    }
+    pos += 1;
+    let mut items = Vec::new();
+    while let Some(tok) = toks.get(pos) {
+        match tok {
+            ForTok::Semi | ForTok::Newline => {
+                pos += 1;
+                break;
+            }
+            ForTok::Word { parts, .. } => {
+                let mut word = String::new();
+                for part in parts {
+                    match part {
+                        ForPart::Lit(s) => word.push_str(s),
+                        ForPart::Var { .. } => return None,
+                    }
+                }
+                if word.is_empty()
+                    || word.contains(['*', '?', '[', '$', '`', '(', ')', '<', '>'])
+                    || word.chars().any(char::is_control)
+                {
+                    return None;
+                }
+                items.push(word);
+                if items.len() > 64 {
+                    return None;
+                }
+                pos += 1;
+            }
+            _ => return None,
+        }
+    }
+    if items.is_empty() {
+        return None;
+    }
+    while matches!(toks.get(pos), Some(ForTok::Newline)) {
+        pos += 1;
+    }
+    if unquoted_for_lit(toks.get(pos)?) != Some("do") {
+        return None;
+    }
+    pos += 1;
+    while matches!(toks.get(pos), Some(ForTok::Newline)) {
+        pos += 1;
+    }
+    let mut end = toks.len();
+    while end > pos && matches!(toks.get(end - 1), Some(ForTok::Newline)) {
+        end -= 1;
+    }
+    if end <= pos || unquoted_for_lit(toks.get(end - 1)?) != Some("done") {
+        return None;
+    }
+    end -= 1;
+    if end <= pos || !matches!(toks.get(end - 1), Some(ForTok::Semi | ForTok::Newline)) {
+        return None;
+    }
+    end -= 1;
+    while end > pos && matches!(toks.get(end - 1), Some(ForTok::Newline)) {
+        end -= 1;
+    }
+    let body_toks = &toks[pos..end];
+    if body_toks.is_empty() {
+        return None;
+    }
+    let items_unsafe_unquoted = items.iter().any(|w| {
+        w.chars().any(|c| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '*' | '?'
+                        | '['
+                        | ']'
+                        | '{'
+                        | '}'
+                        | '~'
+                        | '^'
+                        | '#'
+                        | '\\'
+                        | '\''
+                        | '"'
+                        | ';'
+                        | '&'
+                        | '|'
+                        | '<'
+                        | '>'
+                        | '('
+                        | ')'
+                        | '$'
+                        | '`'
+                        | '!'
+                )
+        })
+    });
+    type BodyCmd<'a> = (bool, Vec<&'a [ForPart]>, Vec<String>);
+    let mut body_cmds: Vec<BodyCmd<'_>> = Vec::new();
+    let mut cur_words: Vec<&[ForPart]> = Vec::new();
+    let mut cur_redirs: Vec<String> = Vec::new();
+    let mut after_pipe = false;
+    let mut has_stderr_redir = false;
+    for tok in body_toks {
+        match tok {
+            ForTok::Word { parts, quoted } => {
+                if !quoted
+                    && let [ForPart::Lit(s)] = parts.as_slice()
+                    && matches!(
+                        s.as_str(),
+                        "for"
+                            | "while"
+                            | "until"
+                            | "if"
+                            | "then"
+                            | "elif"
+                            | "else"
+                            | "fi"
+                            | "case"
+                            | "esac"
+                            | "do"
+                            | "done"
+                            | "in"
+                            | "function"
+                            | "{"
+                            | "}"
+                    )
+                {
+                    return None;
+                }
+                let is_cmd_pos = cur_words.is_empty();
+                for part in parts {
+                    if let ForPart::Var { name, quoted: vq } = part
+                        && (is_cmd_pos || name != ident || (!*vq && items_unsafe_unquoted))
+                    {
+                        return None;
+                    }
+                }
+                cur_words.push(parts.as_slice());
+            }
+            ForTok::StderrNull => {
+                if cur_words.is_empty() {
+                    return None;
+                }
+                cur_redirs.push("/dev/null".to_owned());
+                has_stderr_redir = true;
+            }
+            ForTok::StderrOut => {
+                if cur_words.is_empty() {
+                    return None;
+                }
+                has_stderr_redir = true;
+            }
+            ForTok::Semi | ForTok::Newline => {
+                if cur_words.is_empty() {
+                    if matches!(tok, ForTok::Semi) {
+                        return None;
+                    }
+                    continue;
+                }
+                body_cmds.push((
+                    after_pipe,
+                    std::mem::take(&mut cur_words),
+                    std::mem::take(&mut cur_redirs),
+                ));
+                after_pipe = false;
+            }
+            ForTok::AndAnd | ForTok::Pipe => {
+                if cur_words.is_empty() {
+                    return None;
+                }
+                body_cmds.push((
+                    after_pipe,
+                    std::mem::take(&mut cur_words),
+                    std::mem::take(&mut cur_redirs),
+                ));
+                after_pipe = matches!(tok, ForTok::Pipe);
+            }
+        }
+    }
+    if cur_words.is_empty() {
+        return None;
+    }
+    body_cmds.push((after_pipe, cur_words, cur_redirs));
+    if items.len().checked_mul(body_cmds.len())? > 256 {
+        return None;
+    }
+    let mut expanded = Vec::with_capacity(items.len() * body_cmds.len());
+    for item in &items {
+        for (pipe, words, redirs) in &body_cmds {
+            if words
+                .first()?
+                .iter()
+                .any(|part| matches!(part, ForPart::Var { .. }))
+            {
+                return None;
+            }
+            let mut argv = Vec::with_capacity(words.len());
+            for word_parts in words {
+                let mut rendered = String::new();
+                for part in *word_parts {
+                    match part {
+                        ForPart::Lit(s) => rendered.push_str(s),
+                        ForPart::Var { .. } => rendered.push_str(item),
+                    }
+                }
+                argv.push(rendered);
+            }
+            let (cmd, args) = argv.split_first()?;
+            let bin = cmd.rsplit('/').next().unwrap_or(cmd);
+            if cmd.is_empty()
+                || cmd == "cd"
+                || cmd.contains('=')
+                || matches!(
+                    bin,
+                    "env"
+                        | "command"
+                        | "builtin"
+                        | "exec"
+                        | "nohup"
+                        | "nice"
+                        | "time"
+                        | "timeout"
+                        | "xargs"
+                        | "sh"
+                        | "bash"
+                        | "zsh"
+                        | "dash"
+                        | "ksh"
+                        | "fish"
+                        | "ash"
+                )
+            {
+                return None;
+            }
+            expanded.push(shell_lex::StaticBucketCommand {
+                after_pipe: *pipe,
+                has_input_redir: false,
+                has_output_redir: false,
+                env_assigns: Vec::new(),
+                command: cmd.clone(),
+                args: args.to_vec(),
+                redirects: redirs.clone(),
+            });
+        }
+    }
+    Some((expanded, has_stderr_redir))
 }
 
 #[cfg(test)]

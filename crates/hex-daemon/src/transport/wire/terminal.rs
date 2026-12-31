@@ -17,7 +17,20 @@ use uuid::Uuid;
 #[derive(Default, Clone)]
 pub(super) struct Pool {
     jobs: Arc<Mutex<HashMap<PtySessionId, Arc<Job>>>>,
+    cli_exits: Arc<Mutex<HashMap<PtySessionId, Cleanup>>>,
     session_guards: Arc<Mutex<HashMap<SessionId, crate::pty::proc_host::ManagedProcSessionGuard>>>,
+}
+pub(super) struct PtySubGuard(Arc<Job>);
+impl PtySubGuard {
+    fn new(job: Arc<Job>) -> Self {
+        job.subscribers.fetch_add(1, Ordering::AcqRel);
+        Self(job)
+    }
+}
+impl Drop for PtySubGuard {
+    fn drop(&mut self) {
+        self.0.subscribers.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 struct Job {
     pgid: i32,
@@ -26,11 +39,18 @@ struct Job {
     express: AtomicUsize,
     sending: Mutex<()>,
     stop: Arc<AtomicBool>,
+    cli_held: AtomicBool,
+    subscribers: AtomicUsize,
     log: Arc<Mutex<Log>>,
     tail: Option<Arc<Mutex<crate::pty::cli_lease::BoundedTailRing>>>,
     thread: Mutex<Option<thread::JoinHandle<Result<()>>>>,
 }
 impl Job {
+    fn pinned(&self) -> bool {
+        self.cli_held.load(Ordering::Acquire)
+            || self.subscribers.load(Ordering::Acquire) > 0
+            || !self.log.lock().is_ok_and(|l| l.exit.is_some())
+    }
     fn stop(&self) -> Result<Cleanup> {
         self.stop.store(true, Ordering::Release);
         let mut worker = self.thread.lock().map_err(|_| Error::Stopped)?;
@@ -75,15 +95,57 @@ impl Pool {
         Ok(active)
     }
 
+    fn evict_for_slot(jobs: &mut HashMap<PtySessionId, Arc<Job>>) {
+        if jobs.len() >= 16 {
+            jobs.retain(|_, j| j.pinned());
+        }
+        // Under full 16-slot churn, exited non-CLI jobs can leave the pool map
+        // because active subscribers hold their own `PtySubGuard(Arc<Job>)` to
+        // drain `PtyStreamEvent::Exited` cleanly without spurious `ResyncRequired`.
+        if jobs.len() >= 16 {
+            jobs.retain(|_, j| {
+                j.cli_held.load(Ordering::Acquire) || !j.log.lock().is_ok_and(|l| l.exit.is_some())
+            });
+        }
+    }
+
+    fn record_cli_exit(&self, id: PtySessionId, status: Cleanup) {
+        if let Ok(mut exits) = self.cli_exits.lock() {
+            if exits.len() >= 256 && !exits.contains_key(&id) {
+                exits.retain(|_, v| *v != Cleanup::Confirmed);
+                if exits.len() >= 256 {
+                    exits.clear();
+                }
+            }
+            exits.insert(id, status);
+        }
+    }
+
+    pub(super) fn cli_exit_confirmed(&self, id: &PtySessionId) -> bool {
+        self.cli_exits
+            .lock()
+            .is_ok_and(|exits| exits.get(id) == Some(&Cleanup::Confirmed))
+    }
+
     pub(super) fn reap_exited(&self) {
         if let Ok(mut jobs) = self.jobs.try_lock() {
-            jobs.retain(|_, j| j.tail.is_some() || !j.log.lock().is_ok_and(|l| l.exit.is_some()));
+            jobs.retain(|_, j| j.pinned());
             jobs.shrink_to_fit();
         }
     }
     pub(super) fn release_cli(&self, id: &PtySessionId) {
-        if let Ok(mut jobs) = self.jobs.lock() {
-            jobs.remove(id);
+        if let Ok(jobs) = self.jobs.lock()
+            && let Some(job) = jobs.get(id)
+        {
+            if let Some(tail) = &job.tail
+                && let Ok(mut ring) = tail.lock()
+            {
+                ring.clear();
+            }
+            job.cli_held.store(false, Ordering::Release);
+        }
+        if let Ok(mut exits) = self.cli_exits.lock() {
+            exits.remove(id);
         }
     }
     pub(super) fn ensure_session_guard(&self, sid: SessionId) {
@@ -147,12 +209,19 @@ impl Pool {
             .map(|(id, _)| id.clone())
             .collect::<Vec<_>>();
         let retired = ids
-            .iter()
-            .filter_map(|id| jobs.remove(id))
+            .into_iter()
+            .filter_map(|id| jobs.remove(&id).map(|job| (id, job)))
             .collect::<Vec<_>>();
+        // Record `Unknown` BEFORE dropping the `jobs` lock so any concurrent
+        // `ReconcileCliPtyExit` interleaving fails closed until `stop()` + `check()` confirm.
+        for (id, j) in &retired {
+            if j.cli_held.load(Ordering::Acquire) {
+                self.record_cli_exit(id.clone(), Cleanup::Unknown);
+            }
+        }
         drop(jobs);
         let mut result = Ok(());
-        for j in retired {
+        for (id, j) in retired {
             if let Some(sid) = &j.owner.session {
                 let guard = self
                     .session_guards
@@ -164,7 +233,11 @@ impl Pool {
                 }
                 w3_work::files::shared_chunked_uploads().cleanup_session(sid);
             }
-            if !matches!(j.stop(), Ok(Cleanup::Confirmed)) || !check() {
+            let confirmed = matches!(j.stop(), Ok(Cleanup::Confirmed)) && check();
+            if j.cli_held.load(Ordering::Acquire) && confirmed {
+                self.record_cli_exit(id, Cleanup::Confirmed);
+            }
+            if !confirmed {
                 result = Err(Error::OutcomeUnknown);
             }
         }
@@ -607,17 +680,34 @@ impl Kernel {
         }
         Ok(job)
     }
+    pub(super) fn attach_pty_subscriber(
+        &self,
+        s: &Session,
+        id: &PtySessionId,
+    ) -> Option<PtySubGuard> {
+        self.job(s, id).ok().map(PtySubGuard::new)
+    }
+
     pub(super) fn pty_page(
         &self,
         s: &Session,
         id: &PtySessionId,
         cursor: SafeU64,
+        attached: Option<&PtySubGuard>,
     ) -> Result<streams::Page> {
-        let job = match self.job(s, id) {
-            Err(Error::Rpc(ErrorCode::NotFound)) if cursor != SafeU64::ZERO => {
-                return Ok((SafeU64::ZERO, None));
+        let job = if let Some(guard) = attached {
+            let job = guard.0.clone();
+            if self.owner(s, job.owner.session.clone(), job.owner.scope.clone())? != job.owner {
+                return Err(Error::Denied);
             }
-            v => v?,
+            job
+        } else {
+            match self.job(s, id) {
+                Err(Error::Rpc(ErrorCode::NotFound)) if cursor != SafeU64::ZERO => {
+                    return Ok((SafeU64::ZERO, None));
+                }
+                v => v?,
+            }
         };
         let l = job.log.lock().map_err(|_| Error::Stopped)?;
         let next = l
@@ -631,6 +721,43 @@ impl Kernel {
                 )
             });
         Ok((safe(l.head)?, next))
+    }
+
+    /// Clean daemon shutdown: reap live PTYs and durably mark CLI leases whose process
+    /// groups were explicitly confirmed exited (`Cleanup::Confirmed`) as `reconciling_on_exit`.
+    pub(in crate::transport) fn shutdown_cli_ptys(&self) {
+        let drained: Vec<(PtySessionId, Arc<Job>)> = self
+            .resources
+            .terminals
+            .jobs
+            .lock()
+            .map(|mut jobs| jobs.drain().collect())
+            .unwrap_or_default();
+        let mut confirmed_ids = Vec::new();
+        for (id, job) in drained {
+            let is_cli = job.cli_held.load(Ordering::Acquire);
+            if matches!(job.stop(), Ok(Cleanup::Confirmed)) && (self.cleanup_check)() && is_cli {
+                confirmed_ids.push(id);
+            }
+        }
+        if let Ok(exits) = self.resources.terminals.cli_exits.lock() {
+            for (id, status) in exits.iter() {
+                if *status == Cleanup::Confirmed {
+                    confirmed_ids.push(id.clone());
+                }
+            }
+        }
+        if !confirmed_ids.is_empty() {
+            let _ = self.store.db.write(move |db| {
+                for id in confirmed_ids {
+                    let _ = db.execute(
+                        "UPDATE cli_interop_leases SET state='reconciling_on_exit' WHERE pty_session_id=?1 AND state='cli_pty_owner'",
+                        [id.as_str()],
+                    );
+                }
+                Ok(())
+            });
+        }
     }
     pub(super) fn terminal(&self, s: &Session, c: C) -> Result<A> {
         // Serialize just dispatch against the unbind commit. No SQLite
@@ -700,11 +827,7 @@ impl Kernel {
                     .jobs
                     .lock()
                     .map_err(|_| Error::Stopped)?;
-                if jobs.len() >= 16 {
-                    jobs.retain(|_, j| {
-                        j.tail.is_some() || !j.log.lock().is_ok_and(|l| l.exit.is_some())
-                    });
-                }
+                Pool::evict_for_slot(&mut jobs);
                 if jobs.len() >= 16 {
                     return Err(Error::Rpc(ErrorCode::QuotaExhausted));
                 }
@@ -722,6 +845,8 @@ impl Kernel {
                         express: AtomicUsize::new(0),
                         sending: Mutex::new(()),
                         stop,
+                        cli_held: AtomicBool::new(false),
+                        subscribers: AtomicUsize::new(0),
                         log,
                         tail: None,
                         thread: Mutex::new(Some(worker)),
@@ -947,9 +1072,7 @@ impl Kernel {
             .jobs
             .lock()
             .map_err(|_| Error::Stopped)?;
-        if jobs.len() >= 16 {
-            jobs.retain(|_, j| j.tail.is_some() || !j.log.lock().is_ok_and(|l| l.exit.is_some()));
-        }
+        Pool::evict_for_slot(&mut jobs);
         if jobs.len() >= 16 {
             return Err(Error::Rpc(ErrorCode::QuotaExhausted));
         }
@@ -972,6 +1095,8 @@ impl Kernel {
                 express: AtomicUsize::new(0),
                 sending: Mutex::new(()),
                 stop,
+                cli_held: AtomicBool::new(true),
+                subscribers: AtomicUsize::new(0),
                 log,
                 tail: Some(tail),
                 thread: Mutex::new(Some(worker)),
@@ -1302,6 +1427,286 @@ mod tests {
                 assert_eq!(ready, "[redacted]\n");
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn inv_v413_sec8_cli_exit_provenance_fail_closed_under_revoke_interleaving() {
+        let pool = Pool::default();
+        let id = PtySessionId::new("pty-race-01");
+        assert!(!pool.cli_exit_confirmed(&id));
+        // Simulates Pool::revoke recording Unknown BEFORE dropping the jobs lock.
+        pool.record_cli_exit(id.clone(), Cleanup::Unknown);
+        assert!(
+            !pool.cli_exit_confirmed(&id),
+            "in-flight or failed revoke must stay fail-closed"
+        );
+        pool.record_cli_exit(id.clone(), Cleanup::Partial);
+        assert!(
+            !pool.cli_exit_confirmed(&id),
+            "partial process-group cleanup must stay fail-closed"
+        );
+        pool.record_cli_exit(id.clone(), Cleanup::Confirmed);
+        assert!(pool.cli_exit_confirmed(&id));
+        pool.release_cli(&id);
+        assert!(!pool.cli_exit_confirmed(&id));
+    }
+
+    #[test]
+    fn inv_v413_sec8_whitebox_pinned_exited_job_survives_reap_and_16_slot_eviction() -> Result<()> {
+        use std::sync::Weak;
+
+        let dir = tempfile::tempdir()?;
+        let data_root = dir.path().join("data");
+        std::fs::create_dir_all(&data_root)?;
+        let main = Store::open(&data_root)?;
+        let epoch = safe(1)?;
+        let enabled = false;
+        let telemetry = crate::telemetry_store::Telemetry::open(&data_root)?;
+        let assets = Arc::new(crate::assets::AssetStore::open(&data_root)?);
+        let logs = crate::transport::logs::Logs::new(&data_root, enabled, main.clone())?;
+        let changes = super::Changes::default();
+        struct NoopStore;
+        impl crate::platform::SecretStore for NoopStore {
+            fn put(&self, _: Uuid, _: &[u8]) -> Result<()> {
+                Ok(())
+            }
+            fn read(&self, _: Uuid) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+                Err(Error::Denied)
+            }
+            fn remove(&self, _: Uuid) -> Result<()> {
+                Ok(())
+            }
+        }
+        let vault = Arc::new(crate::platform::Vault::new(
+            Box::new(NoopStore) as crate::platform::LocalStore
+        ));
+        let key = [0x42u8; 32];
+        let providers = super::Providers::stored(key, &main, vault.clone(), Default::default())?;
+        let runtime_state = super::w3_runtime::State::load(&main)?;
+        let host =
+            crate::transport::HostServices::default().with_home_dir(dir.path().to_path_buf());
+        let quota_collector = crate::telemetry_store::collectors::ReadOnlyQuotaCollector::new(
+            host.quota_source_factory.clone(),
+        );
+        let kernel = Kernel {
+            turn_host: Default::default(),
+            assets,
+            hiring: Arc::new(crate::hiring::HiringRuntime::default()),
+            voice: Arc::new(crate::voice::VoiceRuntime::new()),
+            receipts: Default::default(),
+            drafts: Default::default(),
+            resources: super::Resources::default(),
+            app_update: Default::default(),
+            quota_collector,
+            host,
+            epoch,
+            backends: Default::default(),
+            cua: Default::default(),
+            logs: logs.clone(),
+            turns: super::Engine::new(
+                main.clone(),
+                changes.clone(),
+                logs,
+                telemetry.clone(),
+                providers.clone(),
+                runtime_state.clone(),
+                None,
+            )?,
+            runtime_state,
+            online: None,
+            providers,
+            changes,
+            cleanup_check: || true,
+            vault,
+            accounts: Default::default(),
+            plans: Default::default(),
+            composer: None,
+            installer: None,
+            owners: crate::transport::runtime::Owners::default(),
+            native: Default::default(),
+            gate: crate::auth::AuthGate::new(key),
+            store: main,
+            telemetry,
+        };
+
+        let challenge = kernel.gate.challenge()?;
+        let sig = ring::hmac::sign(
+            &ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &key),
+            challenge.bytes(),
+        );
+        let mut proof = [0u8; 32];
+        proof.copy_from_slice(sig.as_ref());
+        let session = kernel.gate.accept(challenge, &proof)?;
+        let owner = kernel.owner(&session, None, None)?;
+
+        let mut dummy_term = Terminal::managed_exec(
+            std::path::Path::new("/usr/bin/true"),
+            &[],
+            dir.path(),
+            None,
+            PtyDimensions { cols: 80, rows: 24 },
+            &[],
+            "whitebox-dummy".into(),
+        )?;
+
+        let target_pty_id = PtySessionId::new(Uuid::now_v7().to_string());
+        let mut target_log = Log::default();
+        target_log.push(E::OutputChunk {
+            pty_session_id: target_pty_id.clone(),
+            seq: safe(1)?,
+            data: "pinned-slow-sub-payload\n".into(),
+            backpressure: None,
+            timestamp_ms: now()?,
+        })?;
+        target_log.push(E::Exited {
+            pty_session_id: target_pty_id.clone(),
+            seq: safe(2)?,
+            exit_code: Some(0),
+            cleanup: Cleanup::Confirmed,
+            timestamp_ms: now()?,
+        })?;
+        assert!(target_log.exit.is_some());
+
+        let target_job = Arc::new(Job {
+            pgid: 0,
+            owner: owner.clone(),
+            input: dummy_term.input()?,
+            express: AtomicUsize::new(0),
+            sending: Mutex::new(()),
+            stop: Arc::new(AtomicBool::new(true)),
+            cli_held: AtomicBool::new(false),
+            subscribers: AtomicUsize::new(0),
+            log: Arc::new(Mutex::new(target_log)),
+            tail: None,
+            thread: Mutex::new(None),
+        });
+        let job_weak: Weak<Job> = Arc::downgrade(&target_job);
+        kernel
+            .resources
+            .terminals
+            .jobs
+            .lock()
+            .map_err(|_| Error::Stopped)?
+            .insert(target_pty_id.clone(), target_job);
+
+        // 1. Pin exited target Job via active PtySubGuard.
+        let guard = kernel
+            .attach_pty_subscriber(&session, &target_pty_id)
+            .ok_or(Error::Stopped)?;
+        assert_eq!(guard.0.subscribers.load(Ordering::Acquire), 1);
+        assert!(guard.0.pinned());
+
+        // 2. Idle reap_exited() MUST retain the exited target Job while pinned.
+        kernel.resources.terminals.reap_exited();
+        assert!(
+            kernel
+                .resources
+                .terminals
+                .jobs
+                .lock()
+                .map_err(|_| Error::Stopped)?
+                .contains_key(&target_pty_id),
+            "idle reap_exited() must retain exited target job while pinned by PtySubGuard"
+        );
+
+        // 3. Fill all 16 live pool slots so Pool::evict_for_slot runs and deterministically
+        //    evicts target_pty_id from Pool.jobs while PtySubGuard still retains Arc<Job>.
+        let make_live_job = || -> Result<Arc<Job>> {
+            Ok(Arc::new(Job {
+                pgid: 0,
+                owner: owner.clone(),
+                input: dummy_term.input()?,
+                express: AtomicUsize::new(0),
+                sending: Mutex::new(()),
+                stop: Arc::new(AtomicBool::new(false)),
+                cli_held: AtomicBool::new(false),
+                subscribers: AtomicUsize::new(0),
+                log: Arc::new(Mutex::new(Log::default())),
+                tail: None,
+                thread: Mutex::new(None),
+            }))
+        };
+        {
+            let mut jobs = kernel
+                .resources
+                .terminals
+                .jobs
+                .lock()
+                .map_err(|_| Error::Stopped)?;
+            for _ in 0..15 {
+                let live_id = PtySessionId::new(Uuid::now_v7().to_string());
+                jobs.insert(live_id, make_live_job()?);
+            }
+            assert_eq!(jobs.len(), 16);
+            Pool::evict_for_slot(&mut jobs);
+            assert!(
+                !jobs.contains_key(&target_pty_id),
+                "16-slot evict_for_slot must deterministically evict exited target_pty_id from Pool.jobs"
+            );
+            assert_eq!(jobs.len(), 15);
+            let sixteenth_id = PtySessionId::new(Uuid::now_v7().to_string());
+            jobs.insert(sixteenth_id, make_live_job()?);
+            assert_eq!(jobs.len(), 16);
+        }
+
+        // Fresh subscriber without PtySubGuard sees (head=0, None) -> ResyncRequired(0).
+        let (fresh_head, fresh_next) = kernel.pty_page(&session, &target_pty_id, safe(1)?, None)?;
+        assert_eq!(fresh_head, SafeU64::ZERO);
+        assert!(fresh_next.is_none());
+
+        // 4. Slow subscriber reads pty_page via held PtySubGuard from its original cursor (0)
+        //    and receives OutputChunk followed by EXACTLY ONE Exited (never ResyncRequired).
+        let mut cursor = SafeU64::ZERO;
+        let mut exits = 0usize;
+        let mut saw_payload = false;
+        loop {
+            let (head, next) = kernel.pty_page(&session, &target_pty_id, cursor, Some(&guard))?;
+            match next {
+                Some((seq, StreamPayload::PtyOutput { event })) => {
+                    assert_eq!(seq.get(), cursor.get() + 1);
+                    cursor = seq;
+                    match event {
+                        E::OutputChunk { data, .. } => {
+                            assert_eq!(data, "pinned-slow-sub-payload\n");
+                            saw_payload = true;
+                        }
+                        E::Exited {
+                            exit_code, cleanup, ..
+                        } => {
+                            assert_eq!(exit_code, Some(0));
+                            assert_eq!(cleanup, Cleanup::Confirmed);
+                            exits += 1;
+                        }
+                        E::Osc7501 { .. } => {}
+                    }
+                }
+                Some(_) => return Err(Error::Invalid),
+                None => {
+                    // head == cursor guarantees streams::pump NEVER emits ResyncRequired.
+                    assert_eq!(head, cursor);
+                    break;
+                }
+            }
+        }
+        assert!(saw_payload);
+        assert_eq!(exits, 1);
+
+        // 5. Dropping PtySubGuard releases the final Arc<Job> (zero handle/Arc leak).
+        drop(guard);
+        assert!(
+            job_weak.upgrade().is_none(),
+            "dropping PtySubGuard after pool eviction must release the final Arc<Job>"
+        );
+
+        kernel
+            .resources
+            .terminals
+            .jobs
+            .lock()
+            .map_err(|_| Error::Stopped)?
+            .clear();
+        let _ = dummy_term.stop();
         Ok(())
     }
     proptest! {

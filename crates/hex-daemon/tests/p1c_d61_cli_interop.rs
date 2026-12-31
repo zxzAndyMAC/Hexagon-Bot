@@ -677,13 +677,214 @@ exit 0
         "modifying CLAUDE.md during Claude CLI escape hatch must recommend a new ContextEpoch"
     );
 
-    let R::CliInteropLeaseDetail { lease: final_l, .. } =
-        daemon.query(Q::GetCliInteropLease { session_id: sid })?
+    let R::CliInteropLeaseDetail { lease: final_l, .. } = daemon.query(Q::GetCliInteropLease {
+        session_id: sid.clone(),
+    })?
     else {
         return Err("expected CliInteropLeaseDetail".into());
     };
     let final_l = final_l.ok_or("missing persisted lease")?;
     assert_eq!(final_l.state, CliInteropLeaseState::StructuredActive);
     assert!(final_l.reconciled_at_ms.is_some());
+
+    // INV-V412-SEC8-08: Orphan cli_pty_owner lease after daemon restart (where in-memory
+    // Pool::jobs is empty) must gracefully converge to StructuredActive instead of deadlocking
+    // with NotFound.
+    let A::CliPtySwitched { lease: orphan } = daemon.command(C::SwitchToCliPty {
+        session_id: sid.clone(),
+        bot_id: bot_id.clone(),
+        manifest_id: Some("tier0-sleep".into()),
+        cols: None,
+        rows: None,
+    })?
+    else {
+        return Err("expected CliPtySwitched (orphan)".into());
+    };
+    // Restart daemon while lease is still in cli_pty_owner state so in-memory PTY pool is empty.
+    drop(daemon);
+    let daemon = Daemon::start(&home)?;
+    let A::CliPtyExitReconciled {
+        lease: recovered, ..
+    } = daemon.command(C::ReconcileCliPtyExit {
+        session_id: sid.clone(),
+        lease_id: orphan.lease_id,
+        exit_code: None,
+    })?
+    else {
+        return Err("expected orphan CliPtyExitReconciled".into());
+    };
+    assert_eq!(recovered.state, CliInteropLeaseState::StructuredActive);
     Ok(())
+}
+
+#[test]
+fn inv_v413_sec8_cli_lease_fail_closed_without_proven_exit() -> Test {
+    let tmp = tempfile::tempdir_in("/private/tmp")?;
+    let home = make_home(&tmp)?;
+    let repo = private_dir(&tmp.path().canonicalize()?, "repo")?;
+    run_git(&repo, &["init", "-q"])?;
+    fs::write(repo.join("tracked.txt"), "v1\n")?;
+    run_git(&repo, &["add", "tracked.txt"])?;
+    run_git(&repo, &["commit", "-q", "-m", "init"])?;
+
+    let sleeper_bin = home.join(".local/bin/tier0-sleep-fc");
+    let sleeper_sha = write_exec(&sleeper_bin, "#!/bin/sh\nsleep 30\n")?;
+
+    // 1. Setup workspace, bot, session, and Tier 0 manifest on normal daemon.
+    let daemon = Daemon::start(&home)?;
+    let A::WorkspaceBound { scope } = daemon.command(C::BindWorkspacePath {
+        raw_path: repo.to_string_lossy().into_owned(),
+    })?
+    else {
+        return Err("expected WorkspaceBound".into());
+    };
+    let _ = daemon.command(C::UpsertCliAdapterManifest {
+        manifest: sample_manifest("tier0-sleep-fc", &sleeper_bin, sleeper_sha),
+        host_approval_receipt_id: None,
+    })?;
+    let R::BotList { bots } = daemon.query(Q::ListBots)? else {
+        return Err("expected BotList".into());
+    };
+    let bot_id = bots.into_iter().next().ok_or("bot")?.bot_id;
+    let A::SessionCreated { session } = daemon.command(C::CreateSession {
+        target: SessionTarget::DirectBot {
+            bot_id: bot_id.clone(),
+        },
+        workspace: scope,
+        title: Some("D61 Fail-Closed".into()),
+        is_instant: false,
+    })?
+    else {
+        return Err("expected SessionCreated".into());
+    };
+    let sid = session.session_id;
+    let A::CliPtySwitched { lease } = daemon.command(C::SwitchToCliPty {
+        session_id: sid.clone(),
+        bot_id: bot_id.clone(),
+        manifest_id: Some("tier0-sleep-fc".into()),
+        cols: Some(80),
+        rows: Some(24),
+    })?
+    else {
+        return Err("expected CliPtySwitched".into());
+    };
+    let db_path = daemon.db_path();
+    // Clean shutdown transitions lease to reconciling_on_exit; then simulate an unclean
+    // crash by reverting the row back to cli_pty_owner (missing Job + NO exit proof!).
+    drop(daemon);
+    {
+        let db = Connection::open(&db_path)?;
+        let updated = db.execute(
+            "UPDATE cli_interop_leases SET state='cli_pty_owner' WHERE lease_id=?1",
+            [lease.lease_id.as_str()],
+        )?;
+        assert_eq!(updated, 1);
+    }
+
+    // 2. Unclean restart with missing Job & NO exit proof MUST fail closed (refuse release!).
+    let daemon = Daemon::start(&home)?;
+    let frame = daemon.command_raw(C::ReconcileCliPtyExit {
+        session_id: sid.clone(),
+        lease_id: lease.lease_id.clone(),
+        exit_code: None,
+    })?;
+    assert!(
+        matches!(frame, ServerFrame::Error { .. }),
+        "unproven unclean restart must fail closed, got: {frame:?}"
+    );
+    let R::CliInteropLeaseDetail {
+        lease: still_locked,
+        ..
+    } = daemon.query(Q::GetCliInteropLease {
+        session_id: sid.clone(),
+    })?
+    else {
+        return Err("expected CliInteropLeaseDetail".into());
+    };
+    assert_eq!(
+        still_locked.ok_or("missing lease")?.state,
+        CliInteropLeaseState::CliPtyOwner,
+        "exclusive write lease must remain held when exit is unproven"
+    );
+    drop(daemon);
+
+    // 3. Running daemon with failing cleanup/stop verification (`cleanup_check = || false`)
+    // MUST refuse to release lease (fail-closed) both during ReconcileCliPtyExit and after restart.
+    {
+        let db = Connection::open(&db_path)?;
+        db.execute(
+            "UPDATE cli_interop_leases SET state='structured_active' WHERE lease_id=?1",
+            [lease.lease_id.as_str()],
+        )?;
+    }
+    let run = home.join(".hexagon/v2/run");
+    let sock = run.join("daemon.sock");
+    let run_dir = run.clone();
+    let handle = thread::spawn(move || {
+        hex_daemon::transport::serve_with_cleanup_check(&run_dir, KEY, || false)
+    });
+    let connect = || -> Test<Client> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match Client::connect(&sock, &AppKey::new(KEY)) {
+                Ok(c) => return Ok(c),
+                Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+                Err(e) => return Err(e.into()),
+            }
+        }
+    };
+    let res = (|| -> Test {
+        let frame = connect()?.ping(ClientFrame::Command {
+            request_id: Uuid::now_v7().to_string().into(),
+            command: C::SwitchToCliPty {
+                session_id: sid.clone(),
+                bot_id: bot_id.clone(),
+                manifest_id: Some("tier0-sleep-fc".into()),
+                cols: Some(80),
+                rows: Some(24),
+            },
+        })?;
+        let ServerFrame::CommandAck {
+            result: A::CliPtySwitched { lease: l_bad },
+            ..
+        } = frame
+        else {
+            return Err(format!("expected CliPtySwitched, got {frame:?}").into());
+        };
+        let rec = connect()?.ping(ClientFrame::Command {
+            request_id: Uuid::now_v7().to_string().into(),
+            command: C::ReconcileCliPtyExit {
+                session_id: sid.clone(),
+                lease_id: l_bad.lease_id,
+                exit_code: None,
+            },
+        })?;
+        assert!(
+            matches!(rec, ServerFrame::Error { .. }),
+            "failed stop/cleanup verification must refuse to release lease: {rec:?}"
+        );
+        let q = connect()?.ping(ClientFrame::Query {
+            request_id: Uuid::now_v7().to_string().into(),
+            query: Q::GetCliInteropLease {
+                session_id: sid.clone(),
+            },
+        })?;
+        let ServerFrame::QueryResult {
+            result: R::CliInteropLeaseDetail { lease: after, .. },
+            ..
+        } = q
+        else {
+            return Err(format!("expected detail: {q:?}").into());
+        };
+        assert_eq!(
+            after.ok_or("missing lease")?.state,
+            CliInteropLeaseState::CliPtyOwner
+        );
+        Ok(())
+    })();
+    if let Ok(mut c) = connect() {
+        let _ = c.request(&Request::Shutdown);
+    }
+    let _ = handle.join();
+    res
 }

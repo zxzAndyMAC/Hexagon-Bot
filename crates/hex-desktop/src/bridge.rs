@@ -146,6 +146,11 @@ pub(crate) fn reply_budget(frame: &ClientFrame) -> Duration {
                 CommandRequest::StartHiringSession { .. } | CommandRequest::SwapHiringCandidate { .. },
             ..
         } => Duration::from_secs(55),
+        ClientFrame::Query {
+            query:
+                QueryRequest::LoadSession { .. } | QueryRequest::ReadTimelineEntryTextChunk { .. },
+            ..
+        } => Duration::from_secs(10),
         ClientFrame::Command {
             command:
                 CommandRequest::NavigateBrowser { .. }

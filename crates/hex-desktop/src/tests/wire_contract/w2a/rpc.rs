@@ -426,6 +426,7 @@ async fn scm_account_scope_checkout_and_reclaim() -> Test {
     let w = WorktreeSummary {
         is_main: None,
         is_current: None,
+        is_bound: None,
         worktree_id: "tree".into(),
         workspace_scope_id: "scope".into(),
         kind: CheckoutKind::ManagedWorktree,
@@ -1100,6 +1101,7 @@ async fn shared_checkout_labels_and_safe_scm_diagnostics_survive_tauri() -> Test
     let tree = WorktreeSummary {
         is_main: None,
         is_current: None,
+        is_bound: None,
         worktree_id: "primary".into(),
         workspace_scope_id: "scope".into(),
         kind: CheckoutKind::SharedCheckout,

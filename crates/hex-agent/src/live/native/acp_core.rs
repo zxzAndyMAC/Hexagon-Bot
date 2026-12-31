@@ -28,7 +28,9 @@ impl<H: NativeHost> Run<'_, H> {
             if committed {
                 self.host().on_direct_effect_settled(key);
             }
-            self.host().on_tool_result(key, failed || error.is_some())
+            self.host()
+                .on_tool_result(key, failed || error.is_some())
+                .inspect_err(|e| self.mark_denied(*e, AcpDiagnostic::DeniedToolResult))
         })?;
         if pending {
             self.in_flight_direct_effects.remove(cid);

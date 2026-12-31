@@ -1255,10 +1255,10 @@ async fn sec8_tail_lru_and_completion() -> Test {
     assert!(size_of::<std::sync::Mutex<crate::rpc::History>>() <= 2048);
     let m = mock()?;
     let body = "task-manager";
-    let ids: Vec<SessionId> = (0..6)
+    let ids: Vec<SessionId> = (0..9)
         .map(|_| uuid::Uuid::now_v7().to_string().into())
         .collect();
-    for i in [0, 1, 2, 3, 4, 0, 5] {
+    for i in [0, 1, 2, 3, 4, 5, 6, 7, 0, 8] {
         let (q, r) = load_history(&ids[i], body, 2);
         exchange(&m, q, r).await?;
     }
@@ -1330,4 +1330,418 @@ async fn sec8_short_replay_cannot_shorten_verified_prefix() -> Test {
     let (q, r) = history_chunk(&sid, body, 7, body.len());
     assert!(history_reply(&m, q, r, false).await?.is_err());
     Ok(())
+}
+
+#[tokio::test]
+async fn inv_v412_sec4_09_eight_slot_history_hydrates_six_plus_cross_chunk_messages() -> Test {
+    assert!(size_of::<std::sync::Mutex<crate::rpc::History>>() <= 2048);
+    let m_a = mock()?;
+    let m_b = mock()?;
+    let sid_a: SessionId = uuid::Uuid::now_v7().to_string().into();
+    let sid_b: SessionId = uuid::Uuid::now_v7().to_string().into();
+    // 7 distinct long-body messages each strictly > 32 KiB (> 32_768 B) for peer A,
+    // each split across a cross-chunk seam (`ta` + `sk-manager-v2`) that ONLY passes
+    // when the prior chunk's tail stays cached in the 8-slot History ring.
+    let preview_len = 256usize;
+    let chunk_size = 16_384usize;
+    let make_long_body = |tag: &str| -> String {
+        let mut prefix = format!("{tag}: ");
+        while prefix.len() + 2 < preview_len {
+            prefix.push('a');
+        }
+        prefix.truncate(preview_len - 2);
+        prefix.push_str("ta");
+        assert_eq!(prefix.len(), preview_len);
+        let tail_line = format!("sk-manager-v2 {tag} report-payload-line-alpha-beta-gamma.\n");
+        let filler =
+            format!("{tag} body-line-0123456789-abcdefghijklmnopqrstuvwxyz.\n").repeat(700);
+        let body = format!("{prefix}{tail_line}{filler}");
+        assert!(
+            body.len() > 32_768,
+            "{tag} must be strictly > 32 KiB, got {}",
+            body.len()
+        );
+        body
+    };
+    let bodies_a: Vec<String> = (1..=7u64)
+        .map(|seq| make_long_body(&format!("peerA-msg-{seq:02}")))
+        .collect();
+    let body_b = make_long_body("peerB-isolated-01");
+
+    let build_entries = |sid: &SessionId, bodies: &[String]| -> Vec<TimelineEntry> {
+        bodies
+            .iter()
+            .enumerate()
+            .map(|(idx, body)| {
+                let seq = (idx as u64) + 1;
+                TimelineEntry {
+                    seq: SafeU64::new(seq).unwrap_or(SafeU64::ZERO),
+                    session_id: sid.clone(),
+                    timestamp_ms: SafeU64::new(1_765_700_000_000 + seq).unwrap_or(SafeU64::ZERO),
+                    kind: TimelineEntryKind::AssistantMessage {
+                        bot_id: BotId::new("01960c1a-7b01-7a11-8f30-1a2b3c4d5e03"),
+                        turn_id: TurnId::new("01960c1a-7b30-7a11-8f30-1a2b3c4d5e02"),
+                        attempt_epoch: SafeU64::from_u32(1),
+                        backend_id: BackendId::new("01960c1a-7b02-7a11-8f30-1a2b3c4d5e04"),
+                        model_id: "demo".into(),
+                        text: body[..preview_len].to_owned(),
+                        full_text_bytes: Some(SafeU64::from_u32(body.len() as u32)),
+                        full_text_sha256: Some(Sha256Hex::new(sha256_hex_str(body))),
+                        reasoning_summary: None,
+                        tool_receipts: vec![],
+                        routing_rationale: None,
+                    },
+                }
+            })
+            .collect()
+    };
+
+    let (load_q_a, mut load_r_a) = load_history(&sid_a, &bodies_a[0], preview_len);
+    if let QueryResponse::SessionLoaded { snapshot } = &mut load_r_a {
+        snapshot.entries = build_entries(&sid_a, &bodies_a);
+        snapshot.head_seq = SafeU64::from_u32(bodies_a.len() as u32);
+    }
+    let QueryResponse::SessionLoaded {
+        snapshot: snapshot_a,
+    } = exchange(&m_a, load_q_a, load_r_a).await?
+    else {
+        return Err("expected SessionLoaded for peer A".into());
+    };
+    assert_eq!(snapshot_a.entries.len(), bodies_a.len());
+    // Extract initial prefixes & hashes strictly from the actual LoadSession snapshot response.
+    let mut assembled: Vec<String> = Vec::with_capacity(bodies_a.len());
+    let mut snapshot_hashes: Vec<Sha256Hex> = Vec::with_capacity(bodies_a.len());
+    let mut offsets: Vec<Option<usize>> = Vec::with_capacity(bodies_a.len());
+    for (idx, entry) in snapshot_a.entries.iter().enumerate() {
+        let expected_seq = (idx as u64) + 1;
+        assert_eq!(entry.seq.get(), expected_seq);
+        assert_eq!(entry.session_id, sid_a);
+        let TimelineEntryKind::AssistantMessage {
+            text,
+            full_text_bytes: Some(total),
+            full_text_sha256: Some(hash),
+            ..
+        } = &entry.kind
+        else {
+            return Err(format!("expected AssistantMessage prefix for seq {expected_seq}").into());
+        };
+        assert_eq!(total.get() as usize, bodies_a[idx].len());
+        assert_eq!(hash.as_str(), sha256_hex_str(&bodies_a[idx]));
+        offsets.push(Some(text.len()));
+        assembled.push(text.clone());
+        snapshot_hashes.push(hash.clone());
+    }
+
+    let (load_q_b, mut load_r_b) = load_history(&sid_b, &body_b, preview_len);
+    if let QueryResponse::SessionLoaded { snapshot } = &mut load_r_b {
+        snapshot.entries = build_entries(&sid_b, std::slice::from_ref(&body_b));
+        snapshot.head_seq = SafeU64::from_u32(1);
+    }
+    let QueryResponse::SessionLoaded {
+        snapshot: snapshot_b,
+    } = exchange(&m_b, load_q_b, load_r_b).await?
+    else {
+        return Err("expected SessionLoaded for peer B".into());
+    };
+    assert_eq!(snapshot_b.entries.len(), 1);
+    let TimelineEntryKind::AssistantMessage {
+        text: prefix_b,
+        full_text_bytes: Some(total_b),
+        full_text_sha256: Some(hash_b),
+        ..
+    } = &snapshot_b.entries[0].kind
+    else {
+        return Err("expected AssistantMessage prefix for peer B".into());
+    };
+    assert_eq!(total_b.get() as usize, body_b.len());
+    assert_eq!(hash_b.as_str(), sha256_hex_str(&body_b));
+
+    // Per-peer isolation: peer B has NOT loaded peer A's `ta` prefix, so hydrating peer A's
+    // `sk-manager-v2` continuation chunk on peer B MUST fail closed!
+    let cross_end =
+        bodies_a[0].floor_char_boundary((preview_len + chunk_size).min(bodies_a[0].len()));
+    let cross_q = QueryRequest::ReadTimelineEntryTextChunk {
+        session_id: sid_a.clone(),
+        seq: SafeU64::from_u32(1),
+        offset: SafeU64::from_u32(preview_len as u32),
+        max_bytes: SafeU64::from_u32(chunk_size as u32),
+    };
+    let cross_r = QueryResponse::TimelineEntryTextChunk {
+        session_id: sid_a.clone(),
+        seq: SafeU64::from_u32(1),
+        content_sha256: Sha256Hex::new(sha256_hex_str(&bodies_a[0])),
+        total_bytes: SafeU64::from_u32(bodies_a[0].len() as u32),
+        offset: SafeU64::from_u32(preview_len as u32),
+        text_chunk: bodies_a[0][preview_len..cross_end].to_owned(),
+        next_offset: Some(SafeU64::from_u32(cross_end as u32)),
+        done: false,
+    };
+    assert!(
+        history_reply(&m_b, cross_q, cross_r, false).await?.is_err(),
+        "peer B must not reuse peer A's History cache state"
+    );
+
+    // Interleave multi-chunk deferred reads across all 7 (>32 KiB) messages simultaneously
+    // on peer A, reassembling strictly from actual bridge return values and verifying SHA-256.
+    while offsets.iter().any(Option::is_some) {
+        for (idx, body) in bodies_a.iter().enumerate() {
+            let Some(off) = offsets[idx] else {
+                continue;
+            };
+            let seq = (idx as u64) + 1;
+            let end = body.floor_char_boundary((off + chunk_size).min(body.len()));
+            let done_expected = end == body.len();
+            let q = QueryRequest::ReadTimelineEntryTextChunk {
+                session_id: sid_a.clone(),
+                seq: SafeU64::new(seq).unwrap_or(SafeU64::ZERO),
+                offset: SafeU64::from_u32(off as u32),
+                max_bytes: SafeU64::from_u32(chunk_size as u32),
+            };
+            let r = QueryResponse::TimelineEntryTextChunk {
+                session_id: sid_a.clone(),
+                seq: SafeU64::new(seq).unwrap_or(SafeU64::ZERO),
+                content_sha256: Sha256Hex::new(sha256_hex_str(body)),
+                total_bytes: SafeU64::from_u32(body.len() as u32),
+                offset: SafeU64::from_u32(off as u32),
+                text_chunk: body[off..end].to_owned(),
+                next_offset: (!done_expected).then_some(SafeU64::from_u32(end as u32)),
+                done: done_expected,
+            };
+            let reply = history_reply(&m_a, q, r, false).await?;
+            let Ok(QueryResponse::TimelineEntryTextChunk {
+                session_id: ret_sid,
+                seq: ret_seq,
+                offset: ret_offset,
+                total_bytes: ret_total,
+                content_sha256: ret_sha256,
+                text_chunk: ret_chunk,
+                next_offset: ret_next_offset,
+                done: ret_done,
+            }) = reply
+            else {
+                return Err(format!(
+                    "peer A seq {seq} offset {off}..{end} must stay cached in 8-slot History: {reply:?}"
+                )
+                .into());
+            };
+            assert_eq!(ret_sid, sid_a);
+            assert_eq!(ret_seq.get(), seq);
+            assert_eq!(ret_offset.get() as usize, assembled[idx].len());
+            assert_eq!(ret_total.get() as usize, body.len());
+            assert_eq!(ret_sha256, snapshot_hashes[idx]);
+            assembled[idx].push_str(&ret_chunk);
+            if ret_done {
+                assert_eq!(ret_next_offset, None);
+                offsets[idx] = None;
+            } else {
+                let next = ret_next_offset
+                    .ok_or_else(|| format!("missing next_offset for peer A seq {seq}"))?;
+                assert_eq!(assembled[idx].len() as u64, next.get());
+                offsets[idx] = Some(next.get() as usize);
+            }
+        }
+    }
+    for (idx, ((got, want), snap_hash)) in assembled
+        .iter()
+        .zip(&bodies_a)
+        .zip(&snapshot_hashes)
+        .enumerate()
+    {
+        assert_eq!(got, want, "reassembled message {} mismatch", idx + 1);
+        let actual_hash = sha256_hex_str(got);
+        assert_eq!(
+            actual_hash,
+            sha256_hex_str(want),
+            "reassembled message {} SHA-256 mismatch against expected",
+            idx + 1
+        );
+        assert_eq!(
+            actual_hash,
+            snap_hash.as_str(),
+            "reassembled message {} SHA-256 mismatch against snapshot full_text_sha256",
+            idx + 1
+        );
+    }
+
+    // Peer B's own >32 KiB cross-chunk message still hydrates cleanly strictly from bridge returns.
+    let mut off_b = Some(prefix_b.len());
+    let mut got_b = prefix_b.clone();
+    while let Some(off) = off_b {
+        let end = body_b.floor_char_boundary((off + chunk_size).min(body_b.len()));
+        let done_expected = end == body_b.len();
+        let q = QueryRequest::ReadTimelineEntryTextChunk {
+            session_id: sid_b.clone(),
+            seq: SafeU64::from_u32(1),
+            offset: SafeU64::from_u32(off as u32),
+            max_bytes: SafeU64::from_u32(chunk_size as u32),
+        };
+        let r = QueryResponse::TimelineEntryTextChunk {
+            session_id: sid_b.clone(),
+            seq: SafeU64::from_u32(1),
+            content_sha256: Sha256Hex::new(sha256_hex_str(&body_b)),
+            total_bytes: SafeU64::from_u32(body_b.len() as u32),
+            offset: SafeU64::from_u32(off as u32),
+            text_chunk: body_b[off..end].to_owned(),
+            next_offset: (!done_expected).then_some(SafeU64::from_u32(end as u32)),
+            done: done_expected,
+        };
+        let reply = history_reply(&m_b, q, r, false).await?;
+        let Ok(QueryResponse::TimelineEntryTextChunk {
+            session_id: ret_sid,
+            seq: ret_seq,
+            offset: ret_offset,
+            total_bytes: ret_total,
+            content_sha256: ret_sha256,
+            text_chunk: ret_chunk,
+            next_offset: ret_next_offset,
+            done: ret_done,
+        }) = reply
+        else {
+            return Err(format!("peer B chunk {off}..{end} failed: {reply:?}").into());
+        };
+        assert_eq!(ret_sid, sid_b);
+        assert_eq!(ret_seq.get(), 1);
+        assert_eq!(ret_offset.get() as usize, got_b.len());
+        assert_eq!(ret_total.get() as usize, body_b.len());
+        assert_eq!(ret_sha256, *hash_b);
+        got_b.push_str(&ret_chunk);
+        if ret_done {
+            assert_eq!(ret_next_offset, None);
+            off_b = None;
+        } else {
+            let next = ret_next_offset.ok_or("missing next_offset for peer B")?;
+            assert_eq!(got_b.len() as u64, next.get());
+            off_b = Some(next.get() as usize);
+        }
+    }
+    assert_eq!(got_b, body_b);
+    assert_eq!(sha256_hex_str(&got_b), sha256_hex_str(&body_b));
+    assert_eq!(sha256_hex_str(&got_b), hash_b.as_str());
+    Ok(())
+}
+
+fn sha256_hex_str(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(text.as_bytes());
+    let out = h.finalize();
+    let mut s = String::with_capacity(64);
+    for b in out {
+        use std::fmt::Write;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
+#[test]
+fn inv_v412_sec4_10_load_and_chunk_have_10s_read_budget() {
+    let sid = SessionId::new("01960c1a-7b2e-7a11-8f30-1a2b3c4d5e01");
+    let load = ClientFrame::Query {
+        request_id: "r1".into(),
+        query: QueryRequest::LoadSession {
+            session_id: sid.clone(),
+            since_seq: None,
+            limit: None,
+        },
+    };
+    let chunk = ClientFrame::Query {
+        request_id: "r2".into(),
+        query: QueryRequest::ReadTimelineEntryTextChunk {
+            session_id: sid,
+            seq: SafeU64::from_u32(1),
+            offset: SafeU64::ZERO,
+            max_bytes: SafeU64::from_u32(24_576),
+        },
+    };
+    assert_eq!(crate::bridge::reply_budget(&load), Duration::from_secs(10));
+    assert_eq!(crate::bridge::reply_budget(&chunk), Duration::from_secs(10));
+    assert!(!crate::bridge::execution(&load));
+    assert!(!crate::bridge::execution(&chunk));
+}
+
+#[test]
+fn inv_v412_sec7_05_desktop_create_skill_aligns_name_and_description_rules() {
+    let check = |name: &str, desc: &str| {
+        let cmd = CommandRequest::CreateSkill {
+            name: name.into(),
+            trigger_description: desc.into(),
+            scope: SkillScope::Global,
+            body_markdown: "Follow instructions".into(),
+            slash_command: None,
+            lifecycle_hook: None,
+            host_approval_receipt_id: None,
+        };
+        crate::rpc::valid(&cmd)
+    };
+    assert!(check("bright412", "光束问候练习"));
+    assert!(check("my_skill-01", "Valid description"));
+    assert!(!check("UpperBad", "desc"));
+    assert!(!check("has space", "desc"));
+    assert!(!check("中文名", "desc"));
+    assert!(!check("bad:name", "desc"));
+    assert!(!check(&"a".repeat(129), "desc"));
+    assert!(!check("ok_name", &"x".repeat(513)));
+}
+
+#[test]
+fn inv_v412_sec11_06_select_active_worktree_validation_and_pairing() {
+    let scope = WorkspaceScopeId::new("git-0123456789abcdef0123456789abcdef");
+    let wt_id = WorktreeId::new("wt-main-01");
+    let cmd = CommandRequest::SelectActiveWorktree {
+        workspace_scope_id: scope.clone(),
+        worktree_id: wt_id.clone(),
+    };
+    assert!(crate::bridge::renderer_command(&cmd).is_ok());
+    assert!(
+        crate::bridge::renderer_command(&CommandRequest::SelectActiveWorktree {
+            workspace_scope_id: WorkspaceScopeId::new(""),
+            worktree_id: wt_id.clone(),
+        })
+        .is_err()
+    );
+    let summary = WorktreeSummary {
+        is_main: Some(true),
+        is_current: Some(true),
+        is_bound: Some(true),
+        worktree_id: wt_id.clone(),
+        workspace_scope_id: scope.clone(),
+        kind: CheckoutKind::SharedCheckout,
+        branch_name: "main".into(),
+        head_oid: Some("0123456789abcdef0123456789abcdef01234567".into()),
+        display_label: "main".into(),
+        lifecycle: WorktreeLifecycle::Active,
+        active_turn_count: 0,
+        destructive_git_blocked: false,
+        active_leases: vec![],
+        account_scope: None,
+    };
+    assert!(crate::pair::command(
+        &cmd,
+        &CommandResponse::ActiveWorktreeSelected {
+            workspace_scope_id: scope.clone(),
+            worktree: summary.clone(),
+        }
+    ));
+    let not_current = WorktreeSummary {
+        is_current: Some(false),
+        ..summary.clone()
+    };
+    assert!(!crate::pair::command(
+        &cmd,
+        &CommandResponse::ActiveWorktreeSelected {
+            workspace_scope_id: scope.clone(),
+            worktree: not_current,
+        }
+    ));
+    let leaked_path = WorktreeSummary {
+        display_label: "/Users/secret/repo".into(),
+        ..summary
+    };
+    assert!(!crate::pair::command(
+        &cmd,
+        &CommandResponse::ActiveWorktreeSelected {
+            workspace_scope_id: scope,
+            worktree: leaked_path,
+        }
+    ));
 }

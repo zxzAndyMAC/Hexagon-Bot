@@ -1339,6 +1339,10 @@ pub enum CommandRequest {
         worktree_id: WorktreeId,
         branch_name: String,
     },
+    SelectActiveWorktree {
+        workspace_scope_id: WorkspaceScopeId,
+        worktree_id: WorktreeId,
+    },
     /// Two-stage managed worktree reclaim transition.
     ///
     /// Contract invariant: `hex-daemon::scm` MUST refuse `CheckoutKind::SharedCheckout` and
@@ -2535,6 +2539,10 @@ pub enum CommandResponse {
         worktree: WorktreeSummary,
     },
     WorktreeSwitched {
+        worktree: WorktreeSummary,
+    },
+    ActiveWorktreeSelected {
+        workspace_scope_id: WorkspaceScopeId,
         worktree: WorktreeSummary,
     },
     WorktreeReclaimed {

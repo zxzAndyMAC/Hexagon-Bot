@@ -64,6 +64,7 @@ struct Sub {
     refresh: Option<Instant>,
     last: Vec<StreamPayload>,
     observed: std::collections::HashMap<CuaRunId, cua::Terminal>,
+    pty_guard: Option<terminal::PtySubGuard>,
 }
 #[derive(Default)]
 pub(in crate::transport) struct Streams(VecDeque<Sub>);
@@ -101,6 +102,10 @@ impl Streams {
         } else {
             (0, false)
         };
+        let pty_guard = match &topic {
+            StreamTopic::PtyOutput { pty_session_id } => k.attach_pty_subscriber(s, pty_session_id),
+            _ => None,
+        };
         self.0.push_back(Sub {
             first: true,
             round: None,
@@ -114,6 +119,7 @@ impl Streams {
             refresh: None,
             last: vec![],
             observed: Default::default(),
+            pty_guard,
         });
         Ok(())
     }
@@ -208,12 +214,13 @@ impl Streams {
                 Ok(log)
             })
         } else if let StreamTopic::PtyOutput { pty_session_id } = &topic {
-            k.pty_page(s, pty_session_id, cursor).map(|page| LogPage {
-                page,
-                head_cum: 0,
-                cursor_cum: None,
-                next_cum: None,
-            })
+            k.pty_page(s, pty_session_id, cursor, sub.pty_guard.as_ref())
+                .map(|page| LogPage {
+                    page,
+                    head_cum: 0,
+                    cursor_cum: None,
+                    next_cum: None,
+                })
         } else {
             match topic.delivery_mode() {
                 StreamDeliveryMode::AppendOnlyLog => {
@@ -268,6 +275,12 @@ impl Streams {
         match data {
             Err(e) => return super::super::send(io, &failure(None, Some(sub.id), code(e))),
             Ok((head, Some((seq, payload)))) => {
+                let exited_pty = matches!(
+                    payload,
+                    StreamPayload::PtyOutput {
+                        event: PtyStreamEvent::Exited { .. }
+                    }
+                );
                 super::super::send(
                     io,
                     &ServerFrame::StreamEvent {
@@ -277,6 +290,9 @@ impl Streams {
                         payload,
                     },
                 )?;
+                if exited_pty {
+                    return Ok(());
+                }
                 if sub.topic == StreamTopic::CuaGlobalStatus {
                     sub.round = k.cua.challenge(&sub.id, seq)?;
                 }
@@ -393,7 +409,7 @@ use std::{
 };
 #[derive(Default)]
 struct ActiveRunsCache {
-    tools: std::collections::HashMap<TurnId, turns::RunTools>,
+    tools: std::collections::HashMap<(TurnId, SafeU64), turns::RunTools>,
     runs: Vec<ActiveRunEntry>,
     at: SafeU64,
 }
@@ -711,6 +727,7 @@ fn inv_df1_09_metered_idle_is_bounded_and_notify_is_immediate() -> Result<()> {
         refresh: Some(Instant::now() + METER_REFRESH),
         last: vec![],
         observed: Default::default(),
+        pty_guard: None,
     });
     let start = Instant::now();
     listener.wait(&socket, &mut subs, None)?;

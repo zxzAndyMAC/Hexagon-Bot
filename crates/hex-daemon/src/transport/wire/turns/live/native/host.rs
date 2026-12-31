@@ -420,9 +420,8 @@ fn map_host_error(err: Error) -> agent::AgentError {
         Error::Rpc(ErrorCode::Conflict) => E::Conflict,
         Error::Timeout => E::Timeout,
         Error::OutcomeUnknown => E::UnknownWrite,
-        Error::Denied | Error::Rpc(ErrorCode::AuthExpired | ErrorCode::PolicyHardRefusal) => {
-            E::Denied
-        }
+        Error::Rpc(ErrorCode::AuthExpired) => E::Unavailable,
+        Error::Denied | Error::Rpc(ErrorCode::PolicyHardRefusal) => E::Denied,
         _ => E::Unavailable,
     }
 }
@@ -718,7 +717,8 @@ impl NativeHost for NativeRun {
             .map_err(|_| Denied)?
             .get_mut(key)
             .and_then(Option::take);
-        self.post_hook(hook.as_ref(), failed).map_err(|_| Denied)
+        self.post_hook(hook.as_ref(), failed)
+            .map_err(map_host_error)
     }
 
     fn on_acp_rejection(&self, reason: &agent::live::AcpRejectionReason) -> agent::Result<()> {
@@ -1237,5 +1237,22 @@ mod tests {
         );
         assert_eq!(queue.len(), 1);
         assert_eq!(queue[0].0.as_deref(), Some("tc-fail"));
+    }
+
+    #[test]
+    fn inv_v412_sec2_07_auth_expired_never_collapses_to_denied() {
+        assert_eq!(
+            map_host_error(Error::Rpc(ErrorCode::AuthExpired)),
+            agent::AgentError::Unavailable
+        );
+        assert_eq!(
+            map_host_error(Error::Rpc(ErrorCode::PolicyHardRefusal)),
+            agent::AgentError::Denied
+        );
+        assert_eq!(map_host_error(Error::Denied), agent::AgentError::Denied);
+        assert_eq!(
+            map_host_error(Error::Stopped),
+            agent::AgentError::Unavailable
+        );
     }
 }

@@ -25,7 +25,7 @@ const MAX_FRAME: usize = 64 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
 const VERSION: &str = match option_env!("HEX_APP_VERSION") {
     Some(version) => version,
-    None => "4.12.0",
+    None => "4.13.0",
 };
 
 fn main() -> ExitCode {

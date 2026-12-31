@@ -9,6 +9,7 @@ pub(super) const DELTA_COALESCE_BYTES: usize = 4_096;
 pub(super) struct PendingFlush {
     pub reasoning: Option<(String, SafeU64, Option<f64>)>,
     pub text: Option<String>,
+    pub ttft_ms: Option<SafeU64>,
     pub rate: Option<f64>,
     rate_source: MeasurementSource,
 }
@@ -18,6 +19,7 @@ impl PendingFlush {
         Self {
             reasoning: None,
             text: None,
+            ttft_ms: None,
             rate: None,
             rate_source,
         }
@@ -33,6 +35,8 @@ struct BufferState {
     text: String,
     text_since: Option<Instant>,
     text_primed: bool,
+    ttft_sent: bool,
+    pending_ttft_ms: Option<SafeU64>,
     reasoning: String,
     reasoning_since: Option<Instant>,
     reasoning_primed: bool,
@@ -43,6 +47,19 @@ struct BufferState {
     closed: bool,
 }
 
+impl BufferState {
+    fn take_text_ttft(&mut self, text: Option<&str>, ttft_ms: Option<SafeU64>) -> Option<SafeU64> {
+        if !text.is_some_and(|s| !s.is_empty()) || self.ttft_sent {
+            return None;
+        }
+        let value = self.pending_ttft_ms.take().or(ttft_ms);
+        if value.is_some() {
+            self.ttft_sent = true;
+        }
+        value
+    }
+}
+
 impl Default for BufferState {
     fn default() -> Self {
         Self {
@@ -50,6 +67,8 @@ impl Default for BufferState {
             text: String::new(),
             text_since: None,
             text_primed: true,
+            ttft_sent: false,
+            pending_ttft_ms: None,
             reasoning: String::new(),
             reasoning_since: None,
             reasoning_primed: true,
@@ -127,7 +146,7 @@ impl DeltaCoalescer {
         token: &TurnCancel,
         lane: &Lane,
         chunk: &str,
-        (rate, rate_source): (Option<f64>, MeasurementSource),
+        (ttft_ms, rate, rate_source): (Option<SafeU64>, Option<f64>, MeasurementSource),
         force: bool,
     ) -> Result<PendingFlush> {
         let mut flush = PendingFlush::empty(rate_source);
@@ -147,9 +166,13 @@ impl DeltaCoalescer {
                 st.reasoning_primed = true;
             }
             if !chunk.is_empty() {
+                if !st.ttft_sent && st.pending_ttft_ms.is_none() {
+                    st.pending_ttft_ms = ttft_ms;
+                }
                 if st.text_primed || force {
                     st.text.push_str(chunk);
                     flush.text = Some(std::mem::take(&mut st.text));
+                    flush.ttft_ms = st.take_text_ttft(flush.text.as_deref(), ttft_ms);
                     st.text_since = None;
                     st.text_primed = force;
                     flush.rate = rate;
@@ -164,6 +187,7 @@ impl DeltaCoalescer {
                             .is_some_and(|t| t.elapsed() >= DELTA_COALESCE_WINDOW);
                     if due {
                         flush.text = Some(std::mem::take(&mut st.text));
+                        flush.ttft_ms = st.take_text_ttft(flush.text.as_deref(), ttft_ms);
                         st.text_since = None;
                         flush.rate = rate;
                     } else {
@@ -197,6 +221,7 @@ impl DeltaCoalescer {
             st.rate_source = rate_source;
             if !st.text.is_empty() {
                 flush.text = Some(std::mem::take(&mut st.text));
+                flush.ttft_ms = st.take_text_ttft(flush.text.as_deref(), None);
                 st.text_since = None;
                 st.text_primed = true;
             }
@@ -237,6 +262,7 @@ impl DeltaCoalescer {
 
     pub(super) fn drain_all(
         &mut self,
+        ttft_ms: Option<SafeU64>,
         rate: Option<f64>,
         source: MeasurementSource,
     ) -> Result<PendingFlush> {
@@ -249,6 +275,7 @@ impl DeltaCoalescer {
             )
         });
         let text = (!st.text.is_empty()).then(|| std::mem::take(&mut st.text));
+        let ttft_ms = st.take_text_ttft(text.as_deref(), ttft_ms);
         st.text_since = None;
         st.reasoning_since = None;
         st.text_primed = true;
@@ -256,6 +283,7 @@ impl DeltaCoalescer {
         Ok(PendingFlush {
             reasoning,
             text,
+            ttft_ms,
             rate: rate.or(st.latest_rate),
             rate_source: if rate.is_some() {
                 source
@@ -263,6 +291,11 @@ impl DeltaCoalescer {
                 st.rate_source
             },
         })
+    }
+
+    pub(super) fn claim_text_ttft(&mut self, ttft_ms: Option<SafeU64>) -> Result<Option<SafeU64>> {
+        let mut st = self.inner.0.lock().map_err(|_| Error::Stopped)?;
+        Ok(st.take_text_ttft(Some("x"), ttft_ms))
     }
 
     fn ensure_flusher(&mut self, rt: &Runtime, token: &TurnCancel) {
@@ -353,12 +386,14 @@ fn flusher_loop(
                     st.text_since = None;
                     std::mem::take(&mut st.text)
                 });
+                let ttft_ms = st.take_text_ttft(text.as_deref(), None);
                 st.lane.clone().map(|lane| {
                     (
                         lane,
                         PendingFlush {
                             reasoning,
                             text,
+                            ttft_ms,
                             rate: st.latest_rate,
                             rate_source: st.rate_source,
                         },
@@ -412,6 +447,7 @@ pub(super) fn emit_pending_flush(db: &Connection, a: &Active, flush: PendingFlus
         })?;
     }
     if let Some(delta) = flush.text {
+        let mut first_ttft = (!delta.is_empty()).then_some(flush.ttft_ms).flatten();
         a.emit_delta(db, delta, |seq, delta| StreamDeltaEvent::TextDelta {
             session_id: a.session_id.clone(),
             turn_id: a.turn_id.clone(),
@@ -419,6 +455,7 @@ pub(super) fn emit_pending_flush(db: &Connection, a: &Active, flush: PendingFlus
             attempt_epoch: t.attempt_epoch,
             seq,
             delta,
+            ttft_ms: first_ttft.take(),
         })?;
     }
     if let Some(live_tok_per_sec) = flush.rate {
@@ -531,5 +568,28 @@ mod publication_tests {
         ));
         assert_eq!(count(&store)?, 1);
         Ok(())
+    }
+
+    #[test]
+    fn inv_v412_sec3_04_09_ttft_latches_only_on_first_non_empty_text() {
+        let mut st = BufferState::default();
+        // Empty text and reasoning never latch ttft_ms.
+        assert_eq!(st.take_text_ttft(None, Some(SafeU64::from_u32(9651))), None);
+        assert_eq!(
+            st.take_text_ttft(Some(""), Some(SafeU64::from_u32(9651))),
+            None
+        );
+        assert!(!st.ttft_sent);
+        // First non-empty text delta latches authoritative monotonic ttft_ms.
+        assert_eq!(
+            st.take_text_ttft(Some("hello"), Some(SafeU64::from_u32(9651))),
+            Some(SafeU64::from_u32(9651))
+        );
+        assert!(st.ttft_sent);
+        // Subsequent text deltas always emit None.
+        assert_eq!(
+            st.take_text_ttft(Some(" world"), Some(SafeU64::from_u32(9651))),
+            None
+        );
     }
 }

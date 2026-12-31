@@ -660,6 +660,13 @@ fn wire_command(command: &CommandRequest) -> Result<()> {
         | C::ResizePtySession { .. }
         | C::TerminatePtySession { .. }
         | C::ResolveRecoveryCheckpoint { .. } => Ok(()),
+        C::SelectActiveWorktree {
+            workspace_scope_id,
+            worktree_id,
+        } => (valid_bounded_id(workspace_scope_id.as_str())
+            && valid_bounded_id(worktree_id.as_str()))
+            .then_some(())
+            .ok_or_else(invalid),
         C::WritePtyInput {
             pty_session_id,
             data,

@@ -20,7 +20,7 @@ use std::{
 };
 const VERSION: &str = match option_env!("HEX_APP_VERSION") {
     Some(version) => version,
-    None => "4.12.0",
+    None => "4.13.0",
 };
 const TRIAL_TIMEOUT_MS: u64 = 30_000;
 const FILES: [&str; 3] = ["main.sqlite", "main.sqlite-wal", "main.sqlite-shm"];

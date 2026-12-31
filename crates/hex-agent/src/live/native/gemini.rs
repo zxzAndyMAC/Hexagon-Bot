@@ -232,6 +232,16 @@ impl<H: NativeHost> Run<'_, H> {
         resume: Option<&str>,
         acp_model: Option<&str>,
     ) -> Result<PersistentAcp> {
+        self.acp_open_inner(resume, acp_model)
+            .await
+            .inspect_err(|e| self.mark_denied(*e, AcpDiagnostic::DeniedOpen))
+    }
+
+    async fn acp_open_inner(
+        &mut self,
+        resume: Option<&str>,
+        acp_model: Option<&str>,
+    ) -> Result<PersistentAcp> {
         let (session, init) = self.host().open_acp(AcpBackend {
             initialize_id: 1,
             load_session: resume.map(str::to_owned),

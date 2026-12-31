@@ -4,7 +4,19 @@ use serde_json::json;
 
 impl<H: NativeHost> Run<'_, H> {
     pub(in crate::live::native) fn mark_output_denied(&mut self) {
-        self.diagnostic = Some(AcpDiagnostic::DeniedOutput);
+        if self.diagnostic.is_none() {
+            self.diagnostic = Some(AcpDiagnostic::DeniedOutput);
+        }
+    }
+
+    pub(in crate::live::native) fn mark_output_redaction_blocked(&mut self) {
+        self.diagnostic = Some(AcpDiagnostic::HostStreamRedaction);
+    }
+
+    pub(in crate::live::native) fn mark_denied(&mut self, err: AgentError, cause: AcpDiagnostic) {
+        if err == Denied && self.diagnostic.is_none() {
+            self.diagnostic = Some(cause);
+        }
     }
 
     pub(in crate::live::native) fn acp_terminal_failure(&mut self, stop: Stop) -> AgentError {
@@ -67,11 +79,21 @@ impl<H: NativeHost> Run<'_, H> {
                     host.revoke_output();
                     self.tool_observed = true;
                 }
+            } else if self.stream.is_poisoned()
+                || matches!(
+                    self.diagnostic,
+                    Some(AcpDiagnostic::DeniedOutput | AcpDiagnostic::HostStreamRedaction)
+                )
+            {
+                host.revoke_output();
+                self.tool_observed = true;
             }
             let cause = self
                 .diagnostic
                 .or((*err == Denied).then_some(AcpDiagnostic::DeniedBinding));
-            if acp && let Some(cause) = cause {
+            if (acp || cause == Some(AcpDiagnostic::HostStreamRedaction))
+                && let Some(cause) = cause
+            {
                 host.on_acp_diagnostic(self.turn.max(1), cause);
             }
             host.on_driver_error(*err);
@@ -151,7 +173,7 @@ impl NativeBinding {
                 })
                 .collect();
             params["developerInstructions"] = json!(format!(
-                "{}\nRead linked_roots directly. Never write read_only roots. Use native apply_patch for edits. Never modify .hexagon/** metadata except through explicit host approval for a workspace skill. linked_roots={}",
+                "{}\nRead linked_roots directly via their absolute root paths using simple read commands (cat, sed -n, head, rg, ls); do not use python3 -c, node -e, or globs to read files. Never write read_only roots. Use native apply_patch for edits. Never modify .hexagon/** metadata except through explicit host approval for a workspace skill. linked_roots={}",
                 sys.unwrap_or_default(),
                 json!(links)
             ));

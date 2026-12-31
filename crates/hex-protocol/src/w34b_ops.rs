@@ -195,4 +195,6 @@ pub struct ActiveRunEntry {
     pub phase: ActiveRunPhase,
     pub started_at_ms: SafeU64,
     pub updated_at_ms: SafeU64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttft_ms: Option<SafeU64>,
 }

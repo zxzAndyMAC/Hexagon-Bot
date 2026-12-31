@@ -159,6 +159,9 @@ fn extract_find(args: &[String], paths: &mut Vec<String>) -> Option<()> {
         paths.push(path.clone());
     }
     (!paths.is_empty()).then_some(())?;
+    if paths.iter().any(|p| super::skill_discovery_operand(p)) {
+        return super::is_safe_skill_discovery_find(args).then_some(());
+    }
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "-not" | "!" | "-and" | "-or" | "-o" | "-a" | "-print" | "-print0" | "-prune"
@@ -180,7 +183,7 @@ fn safe_sed(s: &str) -> bool {
         }
         n += 1;
         for _ in 0..2 {
-            r = r.trim_start_matches(|c: char| c.is_ascii_digit() || "$, !".contains(c));
+            r = r.trim_start_matches(|c: char| c.is_ascii_digit() || "$,+ !".contains(c));
             if let Some(rest) = r.strip_prefix('/') {
                 let Some((_, tail)) = rest.split_once('/').filter(|x| !x.0.contains('\\')) else {
                     return false;
@@ -246,19 +249,7 @@ pub(crate) fn inspection_paths(seg: &shell_lex::StaticBucketCommand) -> Option<V
         "basename" | "dirname" => {
             paths.extend(args.iter().filter(|a| !a.starts_with('-')).cloned())
         }
-        "printf" => {
-            let fmt = args.first()?;
-            (!fmt.starts_with('-') && !fmt.contains('=')).then_some(())?;
-            if fmt.contains("%d") && args[1..].iter().any(|v| v.parse::<i64>().is_err()) {
-                return None;
-            }
-            let plain = fmt
-                .replace(r"\n", "")
-                .replace("%%", "")
-                .replace("%s", "")
-                .replace("%d", "");
-            (!plain.contains(['%', '\\'])).then_some(())?;
-        }
+        "printf" => super::safe_printf_args(args, is_env).then_some(())?,
         _ => extract_tool(bin, args, &mut paths)?,
     }
     Some(paths)
@@ -285,6 +276,7 @@ fn extract_tool(bin: &str, args: &[String], paths: &mut Vec<String>) -> Option<(
         "cmp" => ("ls", "-n -i"),
         "shasum" => ("btU", "-a"),
         "sha256sum" => ("bt", ""),
+        "od" => ("aBbcDdeFfHhiIlOoSsvXx", "-A -j -N -t -w"),
         _ => return None,
     };
     let search = matches!(bin, "rg" | "grep");
@@ -306,13 +298,8 @@ fn extract_tool(bin: &str, args: &[String], paths: &mut Vec<String>) -> Option<(
             } else if has_word(vals, a) {
                 it.next()?;
             } else if super::attached_read_option(bin, a) {
-                pat = true;
-            } else if !(search
-                && has_word(
-                    "--hidden --no-ignore --line-number --fixed-strings --no-heading",
-                    a,
-                ))
-            {
+                pat |= search && a.starts_with("-e");
+            } else {
                 a[1..].chars().all(|c| flags.contains(c)).then_some(())?;
             }
         } else if !pat {

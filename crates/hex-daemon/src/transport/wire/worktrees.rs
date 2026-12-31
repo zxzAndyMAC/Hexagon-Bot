@@ -85,6 +85,7 @@ impl Tree {
         Ok(WorktreeSummary {
             is_main: Some(self.checkout.is_main_worktree()?),
             is_current: Some(self.checkout.path() == current),
+            is_bound: Some(git.selected(&self.checkout)?),
             worktree_id: spec.worktree_id().to_string().into(),
             workspace_scope_id: self.scope()?.clone(),
             kind,
@@ -171,6 +172,7 @@ impl Kernel {
                 Ok(WorktreeSummary {
                     is_main: Some(false),
                     is_current: Some(false),
+                    is_bound: Some(false),
                     worktree_id: id.into(),
                     workspace_scope_id: owner.scope.clone().ok_or(Error::Denied)?,
                     kind: CheckoutKind::ManagedWorktree,
@@ -308,6 +310,115 @@ impl Kernel {
                 }
                 Ok(A::WorktreeSwitched {
                     worktree: tree.summary(&git, &self.directory(tree.scope()?)?)?,
+                })
+            }
+            C::SelectActiveWorktree {
+                workspace_scope_id,
+                worktree_id,
+            } => {
+                // Resolve checkout handles BEFORE acquiring exclusive admission
+                // write lock (`remember_tree` -> `git.bound` takes `admission.try_read`).
+                let owner = self.owner(s, None, Some(workspace_scope_id.clone()))?;
+                let expected_gen = owner.generation.clone().ok_or(Error::Denied)?;
+                let cached = self
+                    .resources
+                    .trees
+                    .entries
+                    .lock()
+                    .map_err(|_| Error::Stopped)?
+                    .get(&worktree_id)
+                    .cloned();
+                let tree = if let Some(found) = cached {
+                    if found.owner != owner || found.scope()? != &workspace_scope_id {
+                        return Err(Error::Denied);
+                    }
+                    found
+                } else {
+                    let scope_key = workspace_scope_id.clone();
+                    let persisted = self
+                        .store
+                        .db
+                        .call(move |db| workspace::persisted_roots(db, &scope_key))?;
+                    let mut matched = None;
+                    for row in persisted {
+                        if row.generation != expected_gen {
+                            continue;
+                        }
+                        let Ok(verified) =
+                            resources::verify_rehydrated_root(&workspace_scope_id, &row)
+                        else {
+                            continue;
+                        };
+                        let Ok(candidate) = self.remember_tree(&git, &owner, &verified, None)
+                        else {
+                            continue;
+                        };
+                        if candidate.checkout.spec().worktree_id().to_string()
+                            == worktree_id.as_str()
+                        {
+                            matched = Some(candidate);
+                            break;
+                        }
+                    }
+                    matched.ok_or(Error::Denied)?
+                };
+                let current_path = self.directory(&workspace_scope_id)?;
+                let current_tree = self.remember_tree(&git, &owner, &current_path, None)?;
+                let _guard = self
+                    .store
+                    .scm
+                    .admission
+                    .try_write()
+                    .map_err(|_| Error::Stale)?;
+                if self.owner(s, None, Some(workspace_scope_id.clone()))? != owner {
+                    return Err(Error::Denied);
+                }
+                if self.directory(&workspace_scope_id)? != current_path {
+                    return Err(Error::Stale);
+                }
+                git.verify(&tree.checkout)?;
+                if !git.selected(&tree.checkout)? {
+                    return Err(Error::Denied);
+                }
+                {
+                    let phase = tree.quiescing.try_lock().map_err(|_| Error::Stale)?;
+                    require(phase.is_none())?;
+                }
+                if git.busy(&current_tree.checkout)?
+                    || git.busy(&tree.checkout)?
+                    || git.inspect(&current_tree.checkout)?.2 > 0
+                    || git.inspect(&tree.checkout)?.2 > 0
+                {
+                    return Err(Error::Stale);
+                }
+                // Construct and validate the full returnable WorktreeSummary BEFORE
+                // any SQLite activation, in-memory root update, or cache eviction.
+                let worktree = tree.summary(&git, tree.checkout.path())?;
+                require(
+                    worktree.is_current == Some(true)
+                        && worktree.is_bound == Some(true)
+                        && worktree.active_turn_count == 0
+                        && worktree.lifecycle == Life::Active,
+                )?;
+                let dir_fp = workspace::fingerprint(tree.checkout.path())?;
+                let canon = tree.checkout.path().to_path_buf();
+                let scope_key = workspace_scope_id.clone();
+                let gen_key = expected_gen.clone();
+                self.store.db.write(move |db| {
+                    turns::admission::open(db, &gen_key)?;
+                    workspace::activate_selected_root(db, &scope_key, &gen_key, &dir_fp, &canon)
+                })?;
+                self.resources.remember(
+                    &workspace_scope_id,
+                    tree.checkout.path().to_path_buf(),
+                    expected_gen,
+                )?;
+                crate::search::evict_workspace(&workspace_scope_id);
+                turns::live::tools::diagnostics::evict_workspace_diagnostics(&workspace_scope_id);
+                self.changes.notify();
+                Ok(A::ActiveWorktreeSelected {
+                    workspace_scope_id,
+                    worktree,
                 })
             }
             C::ReclaimManagedWorktree { worktree_id, stage } => {

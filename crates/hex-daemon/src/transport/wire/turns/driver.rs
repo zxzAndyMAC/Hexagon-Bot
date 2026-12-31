@@ -78,6 +78,7 @@ impl Lane {
             self.meter
                 .record_visible_output(text.split_whitespace().count() as u64, clock);
             self.meter.stop(clock);
+            let ttft_ms = self.meter.ttft_ms().map(safe).transpose()?;
             active.emit(db, |seq| StreamDeltaEvent::TextDelta {
                 session_id: active.session_id.clone(),
                 turn_id: t.turn_id.clone(),
@@ -85,6 +86,7 @@ impl Lane {
                 attempt_epoch: t.attempt_epoch,
                 seq,
                 delta: text.clone(),
+                ttft_ms,
             })?;
             let live_tok_per_sec = self.meter.live_tok_per_sec(clock).ok_or(Error::Invalid)?;
             usage::publish(

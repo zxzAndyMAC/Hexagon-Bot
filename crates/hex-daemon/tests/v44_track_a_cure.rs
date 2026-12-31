@@ -759,3 +759,272 @@ exec /usr/bin/python3 -IBu "$HOME/mock.py" "$@" 2>>"$HOME/fixture-error"
     server.join().map_err(|_| "host")??;
     result.unwrap_or_else(|e| std::panic::resume_unwind(e))
 }
+
+#[test]
+fn inv_v412_sec1_08_five_bot_mock_codex_readonly_for_loop_and_group_create_task() -> Test {
+    use std::os::unix::fs::DirBuilderExt;
+    const SEC1_08_DRIVER: &str = r#"import json,sys,subprocess,pathlib,os
+home=pathlib.Path.home()
+def emit(**d): print(json.dumps(dict(jsonrpc='2.0',**d)), flush=True)
+ade=None
+for row in sys.stdin:
+    v=json.loads(row); m=v.get('method'); p=v.get('params',{}); out={}
+    if 'id' not in v: continue
+    if m=='initialize': out=dict(protocolVersion=1,agentCapabilities=dict(loadSession=True))
+    elif m in ('thread/start','thread/resume'):
+        ade=p['config']['mcp_servers']['ade']['command']
+        out=dict(thread=dict(id='lead'),approvalPolicy='untrusted',approvalsReviewer='user',sandbox=dict(type='workspaceWrite',networkAccess=False,writableRoots=[],excludeTmpdirEnvVar=True,excludeSlashTmp=True))
+        emit(id=v['id'],result=out)
+        emit(method='mcpServer/startupStatus/updated',params=dict(name='ade',threadId='lead',status='ready'))
+        continue
+    elif m=='turn/start':
+        emit(id=v['id'],result=dict(turn=dict(id='active')))
+        ctx=dict(threadId='lead',turnId='active')
+        if not (home/'lead_done').exists():
+            (home/'lead_done').touch()
+            # 1. Execute static read-only for/printf/cat/sed exploration via Codex commandExecution approval
+            cmd='for f in 需求.md spec.md; do printf "=== %s ===\\n" "$f"; cat "$f"; sed -n "1,5p" "$f"; done'
+            item=dict(id='ro-explore-1',type='commandExecution',command=cmd,cwd=os.getcwd(),commandActions=[dict(type='unknown',command=cmd)])
+            emit(method='item/started',params=dict(ctx,item=item))
+            emit(id=201,method='item/commandExecution/requestApproval',params=dict(ctx,itemId='ro-explore-1',command=cmd,cwd=os.getcwd(),commandActions=[dict(type='unknown',command=cmd)]))
+            reply=json.loads(next(sys.stdin))
+            assert reply['id']==201 and reply['result']==dict(decision='accept'), reply
+            out_text=subprocess.check_output(['/bin/sh','-c',cmd],text=True)
+            assert '光学需求' in out_text and 'Spec Body' in out_text, out_text
+            item['status']='completed'; item['exitCode']=0
+            emit(method='item/completed',params=dict(ctx,item=item))
+            # 2. Invoke group_create_task via ADE MCP stdio bridge so GroupTasks board grows (>0)
+            owner=(home/'owner_bot').read_text().strip()
+            def line(**d): return json.dumps(dict(jsonrpc='2.0',**d))+'\n'
+            args=dict(title='Implement Optics Module',delegate=False,owner_bot_id=owner,instruction='Follow 需求.md and spec.md')
+            payload=line(method='notifications/initialized')+line(id=301,method='tools/call',params=dict(name='group_create_task',arguments=args))
+            raw=subprocess.check_output([ade],input=payload,text=True,timeout=10)
+            resp=json.loads(raw)
+            assert resp['id']==301 and 'error' not in resp and not resp['result'].get('isError'), resp
+            created=json.loads(resp['result']['content'][0]['text'])
+            assert created.get('task_id'), created
+            (home/'created_task_id').write_text(created['task_id'])
+        emit(method='item/agentMessage/delta',params=dict(ctx,delta='Explored workspace and created group task.'))
+        emit(method='turn/completed',params=dict(threadId='lead',turn=dict(id='active',status='completed')))
+        continue
+    emit(id=v['id'],result=out)
+"#;
+    let temp = tempfile::tempdir_in("/private/tmp")?;
+    let home = temp.path().canonicalize()?;
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o700))?;
+    for dir in [".local/bin", ".hexagon/v2/run", ".codex", "repo"] {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(home.join(dir))?;
+    }
+    let repo = home.join("repo");
+    fs::write(repo.join("需求.md"), "# 光学需求\n第一行\n")?;
+    fs::write(repo.join("spec.md"), "# Spec Body\nSecond line\n")?;
+    fs::write(
+        home.join(".codex/models_cache.json"),
+        r#"{"models":[{"slug":"gpt-5.4","priority":1}]}"#,
+    )?;
+    fs::write(home.join("mock_sec1_08.py"), SEC1_08_DRIVER)?;
+    let bin = home.join(".local/bin/codex");
+    fs::write(
+        &bin,
+        r#"#!/bin/sh
+case "$1" in
+--version) echo "codex-cli 0.180.0"; exit 0;;
+--help) printf 'exec\napp-server\n'; exit 0;;
+login) echo "Logged in using ChatGPT"; exit 0;;
+esac
+exec /usr/bin/python3 -IBu "$HOME/mock_sec1_08.py" "$@" 2>>"$HOME/fixture-error"
+"#,
+    )?;
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700))?;
+
+    let run = home.join(".hexagon/v2/run");
+    let dir = run.clone();
+    let services = hex_daemon::transport::HostServices::default().with_home_dir(home.clone());
+    let server = thread::spawn(move || hex_daemon::transport::serve_host(&dir, [47; 32], services));
+    let start = Instant::now();
+    let mut c = loop {
+        if let Ok(c) = Client::connect(&run.join("daemon.sock"), &AppKey::new([47; 32])) {
+            break c;
+        }
+        assert!(start.elapsed() < Duration::from_secs(15));
+        thread::sleep(Duration::from_millis(25));
+    };
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Test {
+        macro_rules! call {
+            ($op:ident $args:tt => $reply:ident.$field:ident) => {{
+                match c.ping(ClientFrame::Command {
+                    request_id: id().into(),
+                    command: C::$op $args,
+                })? {
+                    ServerFrame::CommandAck {
+                        result: A::$reply { $field, .. },
+                        ..
+                    } => $field,
+                    frame => return Err(format!("{frame:?}").into()),
+                }
+            }};
+        }
+        macro_rules! get {
+            ($query:expr => $reply:ident.$field:ident) => {{
+                match c.ping(ClientFrame::Query {
+                    request_id: id().into(),
+                    query: $query,
+                })? {
+                    ServerFrame::QueryResult {
+                        result: R::$reply { $field, .. },
+                        ..
+                    } => $field,
+                    frame => return Err(format!("{frame:?}").into()),
+                }
+            }};
+        }
+        let codex_slot = loop {
+            let backends = call!(ProbeAllBackends { include_login_shell_path: false } => BackendsProbed.backends);
+            if let Some(b) = backends
+                .iter()
+                .find(|b| b.display_name == "codex" && b.capabilities.streaming)
+            {
+                break FallbackSlot {
+                    backend_id: b.backend_id.clone(),
+                    model_id: "gpt-5.4".into(),
+                    effort: None,
+                    permission_profile: None,
+                    health: FallbackSlotHealth::Ready,
+                };
+            }
+            assert!(start.elapsed() < Duration::from_secs(25), "{backends:?}");
+            thread::sleep(Duration::from_millis(50));
+        };
+        let scope = call!(BindWorkspacePath { raw_path: repo.display().to_string() } => WorkspaceBound.scope);
+        let mut bots = Vec::new();
+        for name in ["Lead", "Architect", "Engineer", "QA", "Docs"] {
+            let chain = call!(UpsertFallbackChain {
+                chain_id: None,
+                name: name.into(),
+                shared: true,
+                slots: vec![codex_slot.clone()],
+            } => FallbackChainSaved.chain);
+            let bot = call!(UpsertBot {
+                bot_id: None,
+                display_name: name.into(),
+                color_token: "indigo".into(),
+                soul_markdown: format!("Role {name}"),
+                fallback_chain_id: chain.chain_id,
+                tool_permissions: ToolPermissionProfile::StandardWorkspace,
+                default_workspace_id: None,
+                capability_overrides: None,
+                look_around: None,
+            } => BotSaved.bot);
+            bots.push(bot.bot_id);
+        }
+        assert_eq!(bots.len(), 5);
+        let lead = bots[0].clone();
+        fs::write(home.join("owner_bot"), bots[1].as_str())?;
+        let group = call!(UpsertGroup {
+            group_id: None,
+            display_name: "FiveBotCodex".into(),
+            color_token: "indigo".into(),
+            member_bot_ids: bots,
+            policy: GroupPolicy {
+                routing_mode: GroupRoutingMode::LeadBot {
+                    lead_bot_id: lead,
+                },
+                max_bot_hops: 2,
+            },
+        } => GroupSaved.group);
+        let session = call!(CreateSession {
+            target: SessionTarget::GroupChat {
+                group_id: group.group_id.clone(),
+            },
+            workspace: scope,
+            title: Some("Sec1-08 Group".into()),
+            is_instant: false,
+        } => SessionCreated.session);
+        let sid = session.session_id;
+        let _ = call!(SetSessionPermissionMode {
+            session_id: sid.clone(),
+            mode: SessionPermissionMode::ControlledApproval,
+            host_approval_receipt_id: None,
+        } => SessionPermissionModeUpdated.mode);
+        let before_tasks = get!(Q::ListGroupTasks {
+            session_id: Some(sid.clone()),
+            group_id: None,
+            include_closed: true,
+            limit: None,
+            offset: None,
+        } => GroupTaskList.tasks);
+        assert_eq!(before_tasks.len(), 0);
+
+        let _ = call!(SendMessage {
+            retire_queued_item_id: None,
+            session_id: sid.clone(),
+            text: "Read 需求.md and spec.md then create a task".into(),
+            attachments: vec![],
+            mentions: vec![],
+            override_backend_id: None,
+            override_model_id: None,
+            reply_to: None,
+            attachment_tokens: vec![],
+            reply_target: None,
+            diff_annotations: vec![],
+        } => MessageAccepted.dispatched_turn_ids);
+
+        let wait_start = Instant::now();
+        loop {
+            let pending = get!(Q::ListNeedsYou {
+                workspace_scope_id: None,
+                include_resolved: false,
+            } => NeedsYouList.entries);
+            assert!(
+                pending.is_empty(),
+                "static read-only for/printf/cat/sed exploration must not raise NeedsYou: {pending:?}"
+            );
+            let snapshot = get!(Q::LoadSession {
+                session_id: sid.clone(),
+                since_seq: None,
+                limit: None,
+            } => SessionLoaded.snapshot);
+            if !snapshot.summary.is_running
+                && snapshot
+                    .entries
+                    .iter()
+                    .any(|e| matches!(e.kind, TimelineEntryKind::AssistantMessage { .. }))
+            {
+                break;
+            }
+            assert!(
+                wait_start.elapsed() < Duration::from_secs(20),
+                "timed out waiting for 5-bot mock Codex turn: {:?}",
+                snapshot.entries
+            );
+            thread::sleep(Duration::from_millis(25));
+        }
+
+        let after_tasks = get!(Q::ListGroupTasks {
+            session_id: Some(sid),
+            group_id: None,
+            include_closed: true,
+            limit: None,
+            offset: None,
+        } => GroupTaskList.tasks);
+        assert!(
+            !after_tasks.is_empty(),
+            "GroupTasks board must grow (>0) after static read-only exploration + group_create_task"
+        );
+        let created_id = fs::read_to_string(home.join("created_task_id"))?;
+        assert!(
+            after_tasks
+                .iter()
+                .any(|t| t.task_id.as_str() == created_id.trim()
+                    && t.title == "Implement Optics Module"),
+            "expected created task {created_id} in {after_tasks:?}"
+        );
+        Ok(())
+    }));
+    let _ = c.request(&Request::Shutdown);
+    server.join().map_err(|_| "host")??;
+    res.unwrap_or_else(|e| std::panic::resume_unwind(e))
+}

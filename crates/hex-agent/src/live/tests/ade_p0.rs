@@ -340,8 +340,8 @@ while :; do
     emit '{"method":"item/started","params":{"threadId":"bound1","turnId":"t","item":{"id":"file","type":"fileChange","changes":[{"path":"approved","diff":"+ok"}]}}}'
     emit '{"method":"item/fileChange/requestApproval","id":"req'"$i"'","params":{"threadId":"bound1","turnId":"t","itemId":"file"}}'
     effect
-    emit '{"method":"item/agentMessage/delta","params":{"threadId":"bound1","turnId":"t","delta":"sourceOK fixture-"}}'
-    emit '{"method":"item/agentMessage/delta","params":{"threadId":"bound1","turnId":"t","delta":"\u001b[31mmarker done"}}'
+    emit '{"method":"item/agentMessage/delta","params":{"threadId":"bound1","turnId":"t","delta":"sourceOK 0123456789abcdef0123"}}'
+    emit '{"method":"item/agentMessage/delta","params":{"threadId":"bound1","turnId":"t","delta":"\u001b[31m456789abcdef01234567 done"}}'
     emit '{"method":"turn/completed","params":{"threadId":"bound1","turn":{"id":"t","status":"completed"}}}'
     i=$((i+1))
 done
@@ -353,8 +353,8 @@ while :; do
     emit '{"type":"system","subtype":"init","session_id":"bound1"}'
     emit '{"type":"control_request","request_id":"req'"$i"'","request":{"subtype":"can_use_tool","tool_name":"Edit","input":{"file_path":"approved"}}}'
     effect
-    emit '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"sourceOK fixture-"}}}'
-    emit '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"\u001b[0mmarker done"}}}'
+    emit '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"sourceOK 0123456789abcdef0123"}}}'
+    emit '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"\u001b[0m456789abcdef01234567 done"}}}'
     emit '{"type":"result","subtype":"success","is_error":false,"session_id":"bound1","result":"unused"}'
     i=$((i+1))
 done
@@ -370,8 +370,8 @@ while :; do
     recv session/prompt
     emit '{"jsonrpc":"2.0","id":"req'"$i"'","method":"session/request_permission","params":{"sessionId":"bound1","toolCall":{"kind":"edit","toolCallId":"update'"$i"'","rawInput":{"file":"approved"}},"options":[{"kind":"allow_always","optionId":"never"},{"kind":"allow_once","optionId":"once"}]}}'
     effect
-    emit '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"bound1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"sourceOK fixture-"}}}}'
-    emit '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"bound1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"\u001b[0mmarker done"}}}}'
+    emit '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"bound1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"sourceOK 0123456789abcdef0123"}}}}'
+    emit '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"bound1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"\u001b[0m456789abcdef01234567 done"}}}}'
     emit '{"jsonrpc":"2.0","id":'"$((i+2))"',"result":{"stopReason":"end_turn"}}'
     i=$((i+1))
 done
@@ -990,8 +990,8 @@ async fn read_only_blocks_shell_external_and_write_before_broker_and_limits_outp
         assert_eq!(host.reviews.load(Ordering::Acquire), 0);
         unchanged(&host)?;
     }
-    let body =
-        script(ClaudeStream, MODES[0], false).replace("sourceOK fixture-", &"x".repeat(262_145));
+    let body = script(ClaudeStream, MODES[0], false)
+        .replace("sourceOK 0123456789abcdef0123", &"x".repeat(262_145));
     let (installation, host) = fixture(ClaudeStream, MODES[0], Response::Deny, &body)?;
     assert_eq!(
         exchange(installation, &host, None, 1).await.err(),
@@ -1035,32 +1035,37 @@ fn receipt_consumption_serializes_across_32_contenders() -> Check {
 #[tokio::test]
 async fn every_canary_split_between_stream_frames_is_filtered_before_delivery() -> Check {
     let marker = "fixture-marker";
-    let mut frames = String::new();
     for i in 0..=marker.len() {
         let (a, b) = marker.split_at(i);
+        let mut frames = String::new();
         for part in [format!("before {a}"), format!("\x1b[31m{b}\x1b[0m after ")] {
             let data = json!({"type":"stream_event","event":{
                 "type":"content_block_delta","delta":{"type":"text_delta","text":part}
             }});
             frames.push_str(&format!("emit '{data}'\n"));
         }
-    }
-    let program = format!(
-        r#"{START}
+        let program = format!(
+            r#"{START}
 recv user
 emit '{{"type":"system","subtype":"init","session_id":"bound1"}}'
 {frames}
 emit '{{"type":"result","session_id":"bound1","subtype":"success","is_error":false}}'
 recv unused
 "#
-    );
-    let (installation, host) = fixture(ClaudeStream, MODES[0], Response::Deny, &program)?;
-    let replies = exchange(installation, &host, None, 1).await?;
-    assert_eq!(
-        replies[0].text,
-        "before [REDACTED] after ".repeat(marker.len() + 1)
-    );
-    unchanged(&host)?;
+        );
+        let (installation, host) = fixture(ClaudeStream, MODES[0], Response::Deny, &program)?;
+        let res = exchange(installation, &host, None, 1).await;
+        assert!(
+            res.is_err(),
+            "canary split at {i} must fail closed and never complete normally"
+        );
+        assert_eq!(
+            *host.driver_error.lock().map_err(|_| Denied)?,
+            Some(AgentError::Denied),
+            "canary split at {i} must surface Denied"
+        );
+        unchanged(&host)?;
+    }
     Ok(())
 }
 
