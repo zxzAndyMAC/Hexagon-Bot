@@ -208,8 +208,12 @@ export function createHiringSlice<T extends W3Slice & W3SliceHost>(
 
     openHiringWithContext: (ctx = null) => {
       const hasRoleIntent = Boolean(ctx?.roleIntent?.trim())
+      const sourceSuggestionKey = ctx?.sourceSessionId
+        ? `${ctx.sourceSessionId}:${ctx.sourceSeq ?? 0}`
+        : null
       set({
         hiringEntryContext: ctx,
+        hiringSourceSuggestionKey: sourceSuggestionKey,
         hiringLastOfferedBot: null,
         hiringError: null,
         ...(hasRoleIntent ? { hiringDraftBannerDismissed: false } : {}),
@@ -235,6 +239,7 @@ export function createHiringSlice<T extends W3Slice & W3SliceHost>(
       set({
         ...makeInitialHiringSliceData(),
         hiringSession: get().hiringSession,
+        hiringSourceSuggestionKey: get().hiringSourceSuggestionKey,
         speechConfig: get().speechConfig,
         speechRouteTestResult: get().speechRouteTestResult,
         speechDeletingProvider: get().speechDeletingProvider,
@@ -294,6 +299,7 @@ export function createHiringSlice<T extends W3Slice & W3SliceHost>(
           detachTtsListener()
           set({
             ...makeInitialHiringSliceData(),
+            hiringSourceSuggestionKey: get().hiringSourceSuggestionKey,
             speechConfig: get().speechConfig,
             speechRouteTestResult: get().speechRouteTestResult,
             speechDeletingProvider: get().speechDeletingProvider,
@@ -492,15 +498,25 @@ export function createHiringSlice<T extends W3Slice & W3SliceHost>(
           await detachHiringSub()
           detachTtsListener()
           await abortActiveDictationControl()
-          set({
-            bots: [...get().bots.filter((b) => b.bot_id !== res.bot.bot_id), res.bot],
-            groups: res.group ? get().groups.map((g) => (g.group_id === res.group?.group_id ? res.group : g)) : get().groups,
+          const sourceKey = get().hiringSourceSuggestionKey
+          set((s) => ({
+            bots: [...s.bots.filter((b) => b.bot_id !== res.bot.bot_id), res.bot],
+            groups: res.group ? s.groups.map((g) => (g.group_id === res.group?.group_id ? res.group : g)) : s.groups,
             hiringSession: null,
             hiringLastOfferedBot: res.bot,
+            hiringSourceSuggestionKey: null,
+            ...(sourceKey
+              ? {
+                  dismissedHiringSuggestionsBySession: {
+                    ...s.dismissedHiringSuggestionsBySession,
+                    [sourceKey]: true,
+                  },
+                }
+              : {}),
             hiringSubmitting: false,
             hiringPeerReviewOpen: false,
             hiringTtsState: { ...INITIAL_HIRING_TTS_STATE },
-          } as Partial<T>)
+          }) as Partial<T>)
           if (get().client === client && epoch === hiringEpoch) {
             const chainsRes = await client.query({ op: 'list_fallback_chains' }).catch(() => null)
             if (

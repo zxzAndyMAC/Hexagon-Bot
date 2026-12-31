@@ -533,7 +533,10 @@ describe('INV-V49-SEC3-07: AppShell & NeedsYouView live vs restart recovery copy
       await act(async () => {
         await i18n.changeLanguage(lang)
       })
-      const sid = useAppStore.getState().activeSessionId!
+      const st = useAppStore.getState()
+      const sid =
+        st.sessions.find((s) => s.workspace.kind !== 'unbound')?.session_id ??
+        st.activeSessionId!
 
       // 1. Live non-restart entry -> bannerTitleLive + bannerUnknownWriteLive + ZERO restart words
       await act(async () => {
@@ -605,7 +608,10 @@ describe('INV-V49-SEC3-07: AppShell & NeedsYouView live vs restart recovery copy
       await i18n.changeLanguage('zh-CN')
     })
     vi.spyOn(useAppStore.getState(), 'refreshNeedsYou').mockResolvedValue(undefined)
-    const sid = useAppStore.getState().activeSessionId!
+    const st = useAppStore.getState()
+    const sid =
+      st.sessions.find((s) => s.workspace.kind !== 'unbound')?.session_id ??
+      st.activeSessionId!
 
     const liveCp = makeCheckpoint('cmd-ny-live', sid, 'Live external write requires reconciliation')
     const restartCp = makeCheckpoint('cmd-ny-restart', sid, 'External write requires reconciliation')

@@ -427,7 +427,7 @@ export function RouteTargetCascader({
         className={[
           variant === 'capsule'
             ? [
-                'hx-focus inline-flex h-[26px] max-w-[244px] cursor-pointer items-center gap-1.5 rounded-full px-2 text-[11.5px] transition-colors disabled:cursor-default disabled:opacity-50',
+                'hx-focus inline-flex h-[26px] min-w-0 max-w-[244px] shrink cursor-pointer items-center gap-1.5 rounded-full px-2 text-[11.5px] transition-colors disabled:cursor-default disabled:opacity-50',
                 open ? 'bg-hover-2 text-ink ring-1 ring-line-strong' : 'bg-canvas/75 text-ink-2 hover:bg-hover-2 hover:text-ink',
               ].join(' ')
             : [

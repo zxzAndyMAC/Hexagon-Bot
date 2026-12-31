@@ -195,6 +195,7 @@ beforeEach(async () => {
       editingProjectId: null,
     })
   })
+  vi.spyOn(useAppStore.getState(), 'refreshProjects').mockResolvedValue(undefined)
 })
 
 afterEach(async () => {

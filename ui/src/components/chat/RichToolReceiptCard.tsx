@@ -142,6 +142,7 @@ export function RichToolReceiptCard({
     failed: isFailed,
     approved: isApprovedResolution,
     omitExitCodePrefix: hasNonZeroFailedExitCode,
+    workspaceBound,
   })
 
   const displayToolName = localizeToolActionName(receipt.tool_name)
@@ -271,7 +272,17 @@ export function RichToolReceiptCard({
             />
           ) : (
             <>
-              {receipt.affected_target &&
+              {receipt.tool_name === 'native_permission_denied' ? (
+                receipt.affected_target?.trim() ? (
+                  <code
+                    data-tool-rejection-preview
+                    className="mb-1.5 block break-all rounded-[var(--r-xs)] bg-page px-2 py-1 font-mono text-[11.5px] text-ink"
+                  >
+                    {receipt.affected_target.trim()}
+                  </code>
+                ) : null
+              ) : (
+                receipt.affected_target &&
                 (isCommandReceipt ? (
                   <code
                     data-tool-command-target
@@ -294,7 +305,8 @@ export function RichToolReceiptCard({
                       <span>{cleanedAffectedTarget}</span>
                     )}
                   </div>
-                ))}
+                ))
+              )}
               {systemRejection ? (
                 <div
                   data-tool-system-rejection
@@ -317,6 +329,7 @@ export function RichToolReceiptCard({
                 </div>
               )}
               {receipt.tool_name !== 'native_permission_denied' &&
+                receipt.tool_name !== 'native' &&
                 (receipt.tool_name !== displayToolName ||
                   (receipt.affected_target && cleanAffectedTargetSummary(receipt.affected_target) !== receipt.affected_target.trim())) && (
                 <details
@@ -342,7 +355,13 @@ export function RichToolReceiptCard({
               className="mt-2 flex items-start gap-2 rounded-[var(--r-sm)] border-l-2 border-l-[var(--orange)] bg-inset px-2.5 py-2 text-[12px] text-ink-2 ring-1 ring-line-soft"
             >
               <Icon name="warn" size={14} className="mt-0.5 shrink-0 text-orange-ink" />
-              <span>{t('chat.toolOutcomeUnknownHint')}</span>
+              <span>
+                {t(
+                  workspaceBound === false
+                    ? 'chat.toolOutcomeUnknownHintUnbound'
+                    : 'chat.toolOutcomeUnknownHint',
+                )}
+              </span>
             </div>
           )}
         </div>

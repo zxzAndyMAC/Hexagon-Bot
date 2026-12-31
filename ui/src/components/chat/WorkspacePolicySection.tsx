@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next'
 import { FileText, ShieldAlert, ShieldCheck } from 'lucide-react'
 import type { InstructionFileStatus, WorkspaceContextPolicySnapshot } from '@hexagon/protocol-ts'
 import { formatBytes } from '@/lib/formatBytes'
+import { formatBareProtocolEnumMessage, isBareProtocolEnumMessage } from '@/lib/formatProtocolError'
 import { Badge } from '@/components/ui/badge'
 import { Dot } from '@/components/ui/dot'
 
@@ -53,12 +54,15 @@ export function WorkspacePolicySection({
   }
 
   if (error && !policy) {
+    const displayError = isBareProtocolEnumMessage(error)
+      ? formatBareProtocolEnumMessage(error)
+      : error
     return (
       <div
         data-slot="workspace-policy-section"
         className="mt-3 border-t border-line-soft pt-2.5 text-[11.5px] text-red-ink"
       >
-        {error}
+        {displayError}
       </div>
     )
   }

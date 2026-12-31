@@ -331,7 +331,10 @@
     "systemNoticeGroupHandoffUnavailable": "群聊轉交目前不可用。",
     "systemNoticeSpendLimitStopped": "消費上限或未知定價已中止本次請求。",
     "systemNoticeMemoryRollbackConflict": "輪次 {{turnId}} 存在記憶回滾衝突：已保留 [{{details}}]",
-    "systemNoticeAskWizardAnswered": "已提交問卷回答，繼續目前任務。"
+    "systemNoticeAskWizardAnswered": "已提交問卷回答，繼續目前任務。",
+    "toolOutcomeUnknownHintUnbound": "原生引擎行程群組清理未確認，已阻斷自動重放，請確認無殘留行程後再決定。",
+    "systemNoticeAssignmentChanged": "任務分配已變更，請在繼續前檢查群組任務。",
+    "headerMoreActions": "更多操作"
   },
   "bots": {
     "composePlaceholder": "用一句話描述想要的 Bot 或協作群組…",
@@ -1046,10 +1049,11 @@
     "deleteConflictBound": "技能「{{name}}」仍被 Bot 啟用綁定，請先解除綁定後再刪除。",
     "deleteNotFound": "無法刪除「{{name}}」（不存在或為磁碟自動探索的技能）。",
     "confirmDeleteBtn": "確認刪除",
-    "createFormatHint": "名稱僅支援小寫字母、數字、底線或連字號（1–128 字元）；觸發說明不超過 512 位元組；內容不可為空。",
+    "createFormatHint": "名稱僅支援小寫字母、數字、底線或連字號（1–128 字元）；觸發說明不超過 512 位元組；正文不能為空。新建技能儲存在 Hexagon 本機資料中，不會修改專案目錄檔案。",
     "validationNameInvalid": "技能名稱須為 1–128 個小寫字母、數字、底線或連字號。",
     "validationTriggerInvalid": "觸發條件說明不可超過 512 位元組，且不可包含控制字元。",
-    "validationBodyInvalid": "技能說明內容不可為空，且不可包含空字元。"
+    "validationBodyInvalid": "技能說明內容不可為空，且不可包含空字元。",
+    "reconfirmChangedBadge": "已變動 · 需重新確認"
   },
   "pty": {
     "title": "受管終端",
@@ -1088,7 +1092,9 @@
     "abandon": "放棄並清理",
     "bannerTitleLive": "執行中有中斷操作需要您確認",
     "bannerUnknownWriteLive": "目前執行中有一項外部寫入操作中斷，系統無法自動確認是否已生效。",
-    "bannerPendingApprovalLive": "目前執行中有一項等待您核准的操作已暫停，請選擇是否繼續。"
+    "bannerPendingApprovalLive": "目前執行中有一項等待您核准的操作已暫停，請選擇是否繼續。",
+    "bannerUnknownProcessUnbound": "目前執行中原生引擎行程群組清理未確認，工作階段已隔離。請確認無殘留行程後再解鎖。",
+    "bannerUnknownProcessRestartUnbound": "重啟過程中原生引擎工作階段中斷，系統無法自動確認行程群組已完全清理。"
   },
   "updates": {
     "title": "版本與更新",
@@ -1168,7 +1174,7 @@
     "userCancelled": "操作已取消。",
     "staleAttempt": "此次要求已過期，已被更新的工作階段狀態或嘗試取代。",
     "unboundWorkspaceMemory": "請先綁定工作目錄，再編輯工作區記憶。",
-    "secretRedactionBlocked": "敏感資料遮罩失敗，已封鎖匯出以保護金鑰安全。",
+    "secretRedactionBlocked": "偵測到疑似敏感金鑰資訊，已阻止此操作以保護金鑰安全。",
     "maxBotHops": "群組對話已達 Bot 接力次數上限。",
     "cuaUnsupported": "目前環境不支援背景自動化操控。",
     "cuaPermissionMissing": "缺少 macOS 輔助使用或螢幕錄製權限。",
@@ -1228,7 +1234,7 @@
     "policyDeniedUnboundWorkspace": "目前對話尚未綁定工作區。請先綁定目標工作區目錄後再重試。",
     "policyDeniedWorkspaceBoundaryReadOnly": "目前對話處於唯讀模式，已攔截寫入或命令執行。請將權限檔位切換為「受控審批」或「工作區自動」後重試。",
     "policyDeniedWorkspaceBoundaryControlled": "此操作涉及目前工作區之外的路徑、受保護的工作區中繼資料，或觸發了安全策略限制。請確認目標位於已授權工作區內，並改用常規檔案讀寫或安全命令重試。",
-    "policyDeniedWorkspaceBoundaryAuto": "即使目前已經啟用自動權限，此操作仍因存取工作區外路徑、受保護中繼資料、嘗試提權或使用受限命令而被安全策略攔截。請確認目標位於已綁定工作區內，並改用內建檔案工具或安全命令重試。",
+    "policyDeniedWorkspaceBoundaryAuto": "即使目前已啟用自動權限，該操作仍因存取工作區外路徑、受保護中繼資料、嘗試提權或使用受限命令而被安全策略攔截。請確認目標位於已繫結工作區內，並改用安全唯讀命令或檔案編輯工具重試。",
     "policyDeniedReadOnlyLinkedWorkspace": "目標位於唯讀關聯工作區，目前禁止直接寫入或修改。請在專案工作區設定中調整該關聯工作區的寫入權限，或改在主工作區中操作後重試。",
     "policyDeniedUnverifiedNativeAction": "此原生工具操作未能通過目前工作區執行邊界驗證，已被攔截。請確認工作區與引擎對話狀態正常，必要時改用明確的工作區內指令重新發起。",
     "policyDeniedUncorrelatedToolResult": "收到了與目前待執行呼叫無法對應的工具結果，系統已依安全策略攔截。請重新傳送本次請求，讓助手在目前回合內重新發起呼叫。",
@@ -1237,7 +1243,13 @@
     "policyDeniedInvalidScopeEscalationOrReadOnly": "此操作超出了允許的工作區範圍、嘗試提權，或目前處於唯讀模式而被攔截。請將權限檔位切換為「受控審批」或「工作區自動」，並改用工作區內的常規操作重試。",
     "policyDeniedOnlyWorkspaceReads": "目前策略僅允許對已綁定工作區執行唯讀存取，已攔截寫入或命令執行。如需修改檔案或執行命令，請調整目前對話的權限檔位後重試。",
     "policyDeniedHookDenied": "工作區安全掛鉤規則拒絕了本次操作。請檢查專案掛鉤設定與規則條件，確認符合預期後調整操作或更新規則再重試。",
-    "policyDeniedApprovalExpired": "此操作的審批請求已逾時失效，未執行任何變更。請重新傳送請求，並在審批卡片出現後及時確認。"
+    "policyDeniedApprovalExpired": "此操作的審批請求已逾時失效，未執行任何變更。請重新傳送請求，並在審批卡片出現後及時確認。",
+    "codexWorkspaceApprovalsUnverified": "無法校驗 Codex 工作區審批機制，請切換為唯讀模式或改用受支援的引擎。",
+    "unknownSideEffectUnbound": "原生引擎行程群組清理未確認，工作階段已隔離。請確認無殘留行程後再解鎖繼續。",
+    "skillDigestChangedTitle": "已掛載技能「{{name}}」的磁碟檔案已變動",
+    "skillDigestChangedHint": "為防止未確認的提示詞或鉤子變更，已暫停注入。請前往 Bot 能力頁核對後重新確認掛載，或解除掛載後重試。",
+    "skillWorktreeDivergenceTitle": "已掛載技能「{{name}}」在不同工作樹中內容不一致",
+    "skillWorktreeDivergenceHint": "請前往 Bot 能力頁核對目前活躍工作樹版本並重新確認掛載，或解除掛載後重試。"
   },
   "attachments": {
     "clickPreviewIde": "點擊在右側 IDE 預覽",
@@ -1375,7 +1387,13 @@
     "annotationLimitError": "單則訊息最多附帶 {{max}} 條 Diff 批註",
     "annotationInvalidPathError": "批註檔案路徑不合法",
     "annotationInvalidLineError": "批註行號範圍不合法",
-    "annotationInvalidCharsError": "批註包含不支援的控制字元"
+    "annotationInvalidCharsError": "批註包含不支援的控制字元",
+    "viewChangesAction": "檢視變更",
+    "revertTurnAction": "整輪回退",
+    "revertTurnConfirmTitle": "確認整輪回退本輪變更？",
+    "revertTurnConfirmDesc": "這會將本輪修改過的工作區檔案恢復到回合開始前的檢查點狀態。",
+    "revertTurnConfirmAction": "確認回退",
+    "revertHunkAria": "撤銷 {{path}} 的第 {{index}} 處變更塊"
   },
   "group": {
     "memberCount_zero": "{{count}} 位成員",
@@ -1605,7 +1623,9 @@
     "aiStreamingBusyActionHint": "AI 正在串流輸出，暫不可新建、重新命名或刪除",
     "aiStreamingBusySaveHint": "AI 正在目前工作區串流輸出，暫不可儲存；編輯器中的未儲存修改已保留。",
     "aiSiblingBusyWhileApprovalBanner": "目前會話正在等待你的核准，但同一工作區另有其他會話或專員正在執行；待其暫停或完成後自動恢復新建、重新命名、刪除與儲存。",
-    "aiSiblingBusyWhileApprovalBannerNamed": "目前會話正在等待你的核准，但同一工作區另有會話（{{sessions}}）正在執行；待其暫停或完成後自動恢復新建、重新命名、刪除與儲存。"
+    "aiSiblingBusyWhileApprovalBannerNamed": "目前會話正在等待你的核准，但同一工作區另有會話（{{sessions}}）正在執行；待其暫停或完成後自動恢復新建、重新命名、刪除與儲存。",
+    "saveSecretRedactionBlocked": "偵測到疑似敏感金鑰資訊，已阻止儲存，本機檔案未被修改。",
+    "diffCheckpointHunksTitle": "回合檢查點變更塊（{{count}}）"
   },
   "keepAwake": {
     "title": "防休眠守護",
@@ -1653,7 +1673,9 @@
     "haltOptionReviewLimits": "檢查上限後再重試",
     "liveExternalWriteReconciliationSummary": "執行中外部寫入已中斷，待人工核對與解鎖",
     "separateApprovalRequiredSummary": "需要單獨人工審批確認",
-    "localProjectionSummary": "本地狀態檢查點"
+    "localProjectionSummary": "本地狀態檢查點",
+    "liveProcessCleanupReconciliationSummaryUnbound": "原生工作階段行程清理待核查，請確認無殘留行程後解鎖",
+    "unknownProcessCleanupWarnUnbound": "原生行程清理狀態未知，請在恢復前仔細核對。"
   },
   "permission": {
     "title": "工作階段權限模式",
@@ -2137,7 +2159,11 @@
     "guardianNoteUnavailableOrTimedOut": "安全審查服務不可用或已逾時。",
     "guardianNoteTimeout": "安全審查逾時，已回退為人工審批。",
     "guardianNoteMalformedReply": "安全審查回傳結果無效，已回退為人工審批。",
-    "guardianNoteApprovalReview": "等待審批審查。"
+    "guardianNoteApprovalReview": "等待審批審查。",
+    "summaryUnverifiedEffect": "執行影響未確認，需進行唯讀狀態核查",
+    "summaryWorkspaceChanges": "工作區變更：{{target}}",
+    "summaryProcessCleanupUnconfirmedUnbound": "原生引擎行程群組清理未確認，工作階段已隔離待核查",
+    "summaryReconciliationRequiredUnbound": "需核查原生行程狀態後再繼續"
   },
   "shell": {
     "nativePromptWaiting": "正在等待系統確認…",
@@ -2633,7 +2659,10 @@
     "conflictContinueBtn": "繼續原面試",
     "conflictReplaceBtn": "放棄舊草稿，開始新面試",
     "conflictCancelBtn": "取消",
-    "prestudyCompletedSummary": "已唯讀預研 {{files}} 個檔案（約 {{tokens}} tokens）"
+    "prestudyCompletedSummary": "已唯讀預研 {{files}} 個檔案（約 {{tokens}} tokens）",
+    "nativeCliOnlyNoticeTitle": "即時面試需要設定 HTTP 模型服務商",
+    "nativeCliOnlyNoticeDesc": "目前僅偵測到本機原生命令列引擎就緒；招募面試需使用 HTTP 模型服務商，未設定前將以離線草稿模式進行。",
+    "configureHttpProviderBtn": "設定服務商"
   },
   "speech": {
     "diag": {

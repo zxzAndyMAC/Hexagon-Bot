@@ -259,6 +259,15 @@ export function createWorkbenchSlice<T extends W3Slice & W3SliceHost>(
           set((s) => ({ ideSavingPath: null, workspaceFilesErrorByKey: { ...s.workspaceFilesErrorByKey, [`${scopeId}:`]: pe } }) as Partial<T>)
           return 'failed'
         }
+        if (pe.code === 'secret_redaction_blocked') {
+          const msg = i18n.t('ide.saveSecretRedactionBlocked')
+          setExt((s) => ({
+            ideSavingPath: null,
+            ideFileErrorByPath: { ...s.ideFileErrorByPath, [relPath]: msg },
+          }))
+          get().pushToast({ tone: 'err', text: msg, code: 'secret_redaction_blocked' })
+          return 'failed'
+        }
         if (pe.code === 'conflict') {
           setExt((s) => ({
             ideSavingPath: null,
@@ -538,6 +547,8 @@ export function createWorkbenchSlice<T extends W3Slice & W3SliceHost>(
       try {
         const res = await client.command({ op: 'revert_turn_checkpoint', session_id: sessionId, turn_id: turnId })
         if (get().client !== client || res.op !== 'turn_checkpoint_reverted') return false
+        await getExt().loadTurnDiff(sessionId, turnId, { silent: true })
+        if (get().client !== client) return false
         get().pushToast({ tone: 'ok', text: i18n.t('diff.revertedToast', { count: res.reverted_files.length }) })
         return true
       } catch (err) { if (get().client === client) notifyErr(err); return false }

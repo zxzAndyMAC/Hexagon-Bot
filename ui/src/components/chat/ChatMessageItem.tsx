@@ -1,6 +1,6 @@
 // P0-6 + V43-TRACK-C ChatMessageItem & LiveTurnMessageItem:
 // React.memo + zero whole-map Zustand subscriptions on regular message rows + isolated SystemNoticeItem.
-import { memo, useCallback, useMemo, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import type {
   Bot,
@@ -240,7 +240,20 @@ function SystemNoticeMessageItem({
   const requestWorkspacePopoverOpen = useAppStore((s) => s.requestWorkspacePopoverOpen)
   const requestInspectUnknownSideEffect = useAppStore((s) => s.requestInspectUnknownSideEffect)
   const retryLastTurn = useAppStore((s) => s.retryLastTurn)
+  const turnDiff = useAppStore((s) => (sessionId ? (s.turnDiffBySession[sessionId] ?? null) : null))
+  const loadTurnDiff = useAppStore((s) => s.loadTurnDiff)
+  const revertTurnCheckpoint = useAppStore((s) => s.revertTurnCheckpoint)
+  const openWorkbenchTab = useAppStore((s) => s.openWorkbenchTab)
   const isRetrying = useAppStore((s) => Boolean(sessionId && s.sessionDeepOpPending === `retry:${sessionId}`))
+  const [revertingTurn, setRevertingTurn] = useState(false)
+
+  const noticeModifiedWorkspace =
+    isStructuredSystemNoticeError(k.code, k.message) && hasModifiedWorkspaceFailure(k.message)
+
+  useEffect(() => {
+    if (!noticeModifiedWorkspace || !sessionId || turnDiff !== null) return
+    void loadTurnDiff(sessionId, null, { silent: true })
+  }, [noticeModifiedWorkspace, sessionId, turnDiff, loadTurnDiff])
 
   if (isStructuredSystemNoticeError(k.code, k.message)) {
     const isResolvedUnknownSideEffect =
@@ -314,11 +327,23 @@ function SystemNoticeMessageItem({
       else if (kind === 'switch_backend' && !effectiveIsGroupChat)
         document.querySelector<HTMLButtonElement>('[data-backend-capsule]')?.click()
       else if (kind === 'inspect_unknown_side_effect' && sessionId) requestInspectUnknownSideEffect(sessionId, turnId)
+      else if (kind === 'open_turn_diff' && sessionId) {
+        void loadTurnDiff(sessionId, turnId ?? turnDiff?.turn_id ?? null, { silent: true })
+        openWorkbenchTab('diff')
+      }
       else if (kind === 'retry_last_turn' && canRetryNoticeTurn && sessionId) void retryLastTurn(sessionId)
       else if (kind === 'continue_truncated_turn' && onContinueTruncatedTurn && !liveTurnActive && !sessionArchived)
         onContinueTruncatedTurn()
     }
     const isResolvedUnknown = k.code === 'unknown_side_effect_in_flight' && !hasUnresolvedRecovery && !liveTurnActive
+    const canRevertModifiedTurn = Boolean(
+      noticeModifiedWorkspace &&
+        sessionId &&
+        turnDiff?.checkpoint_available &&
+        turnDiff.turn_id &&
+        !liveTurnActive &&
+        !sessionArchived,
+    )
     return (
       <div data-entry-seq={entry.seq} data-turn-spacing={spacingKind} className={`w-full ${spacingClass} ${highlightRing}`}>
         <StructuredErrorCard
@@ -326,11 +351,25 @@ function SystemNoticeMessageItem({
           botLabel={botLabel}
           resolved={isResolvedUnknown}
           canRetryTurn={canRetryNoticeTurn}
+          canRevertTurnCheckpoint={canRevertModifiedTurn}
+          revertingTurnCheckpoint={revertingTurn}
           hideSwitchBackend={effectiveIsGroupChat}
           retrying={isRetrying}
           continuing={continuingTruncated}
           onAction={handleNoticeAction}
           onRetryTurn={canRetryNoticeTurn && sessionId ? () => void retryLastTurn(sessionId) : undefined}
+          onRevertTurnCheckpoint={
+            canRevertModifiedTurn && sessionId && turnDiff?.turn_id
+              ? async () => {
+                  setRevertingTurn(true)
+                  try {
+                    return await revertTurnCheckpoint(sessionId, turnDiff.turn_id!)
+                  } finally {
+                    setRevertingTurn(false)
+                  }
+                }
+              : undefined
+          }
           onContinueTruncatedTurn={
             onContinueTruncatedTurn && !liveTurnActive && !sessionArchived ? onContinueTruncatedTurn : undefined
           }
@@ -807,6 +846,7 @@ export const ChatMessageItem = memo(function ChatMessageItem({
     <article
       data-entry-seq={entry.seq}
       data-entry-kind="assistant_message"
+      data-turn-id={k.turn_id}
       data-search-highlighted={isHighlighted ? 'true' : undefined}
       data-turn-spacing={spacingKind}
       data-group-chat={isGroupChat ? 'true' : 'false'}

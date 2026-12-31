@@ -135,6 +135,17 @@ export function AppShell({ children, macOverride }: { children: ReactNode; macOv
     if (nyEntry?.workspace_scope_id) return resolveScope(nyEntry.workspace_scope_id)
     return null
   }
+  const isCheckpointWorkspaceBound = (sessionId: string): boolean => {
+    const snapWs = snapshots[sessionId]?.summary.workspace
+    if (snapWs) return snapWs.kind !== 'unbound'
+    const sessWs = sessions.find((s) => s.session_id === sessionId)?.workspace
+    if (sessWs) return sessWs.kind !== 'unbound'
+    const nyEntry = needsYouEntries.find(
+      (ny) => ny.detail.kind === 'recovery_checkpoint' && ny.detail.entry.session_id === sessionId,
+    )
+    if (nyEntry) return nyEntry.workspace_scope_id != null
+    return false
+  }
   const effectiveSidebarW = sidebarCollapsed ? SIDEBAR_COLLAPSED_WIDTH : sidebarWidth
   const sidecarMax =
     typeof window !== 'undefined' ? Math.max(SIDECAR_MIN_WIDTH + 80, Math.round(window.innerWidth * 0.62)) : 780
@@ -401,7 +412,7 @@ export function AppShell({ children, macOverride }: { children: ReactNode; macOv
       {!(sidecarOpen && sidecarFullWidth) && (
         <main
           data-slot="main-workspace"
-          className="relative flex h-full min-w-[260px] flex-1 flex-col overflow-hidden bg-[var(--app-main)]"
+          className="relative flex h-full min-w-[320px] flex-1 flex-col overflow-hidden bg-[var(--app-main)]"
           style={{ ['--col-w' as string]: sidecarOpen ? '560px' : '720px' }}
         >
           {/* Non-floating 44px bar for non-chat views (Chat view owns its unified 44px ChatHeader) */}
@@ -487,7 +498,10 @@ export function AppShell({ children, macOverride }: { children: ReactNode; macOv
                     const key = `${entry.command_id}:${entry.action_id}`
                     const busy = resolvingCheckpointKey === key
                     const isLiveEntry = isLiveRecoverySummary(entry.summary)
-                    const localizedSummary = localizeRecoverySummary(entry.summary, t)
+                    const workspaceBound = isCheckpointWorkspaceBound(entry.session_id)
+                    const localizedSummary = localizeRecoverySummary(entry.summary, t, {
+                      workspaceBound,
+                    })
                     const workspaceLabel = resolveCheckpointWorkspaceName(entry.session_id)
                     const reasonText =
                       entry.disposition.kind === 'pending_human_approval_review' || entry.has_pending_human_approval
@@ -496,9 +510,13 @@ export function AppShell({ children, macOverride }: { children: ReactNode; macOv
                           : t('recovery.bannerPendingApproval')
                         : entry.disposition.kind === 'halted_max_attempts'
                           ? t('recovery.bannerHalted')
-                          : isLiveEntry
-                            ? t('recovery.bannerUnknownWriteLive')
-                            : t('recovery.bannerUnknownWrite')
+                          : !workspaceBound
+                            ? isLiveEntry
+                              ? t('recovery.bannerUnknownProcessUnbound')
+                              : t('recovery.bannerUnknownProcessRestartUnbound')
+                            : isLiveEntry
+                              ? t('recovery.bannerUnknownWriteLive')
+                              : t('recovery.bannerUnknownWrite')
                     return (
                       <div key={key} data-recovery-checkpoint={entry.command_id} className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-sm)] bg-surface px-3 py-2 shadow-[var(--shadow-card)]">
                         <div className="min-w-0 flex-1">

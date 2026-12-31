@@ -364,6 +364,7 @@ describe('W34A Pillar 3: Ecosystem Import & Composer Slash Command Popover', () 
         ],
       })
     })
+    vi.spyOn(useAppStore.getState(), 'refreshProjects').mockResolvedValue(undefined)
     await renderNode(<ProjectsView />)
     await flush()
 

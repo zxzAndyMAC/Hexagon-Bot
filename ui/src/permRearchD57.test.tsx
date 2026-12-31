@@ -399,16 +399,16 @@ describe('INV-V46-SEC3-05..06: Post-write blind-retry hard-lock & budget.png dae
     expect(staleModifiedModel.reason).toBe(
       i18n.t('errors.turnFailedModifiedWorkspaceDesc', { paths: 'src/a.ts, src/b.ts, src/c.ts' }),
     )
-    expect(staleModifiedModel.primaryAction).toBeNull()
+    expect(staleModifiedModel.primaryAction?.kind).toBe('open_turn_diff')
     expect(staleModifiedModel.secondaryAction).toBeNull()
 
-    // 2. Combined backend_unavailable + modified-workspace failure also resolves to safe guidance with null actions
+    // 2. Combined backend_unavailable + modified-workspace failure also resolves to safe guidance (0 retry actions)
     const unavailableModifiedModel = parseStructuredChatError({
       code: 'backend_unavailable',
       message: modifiedMsg,
       details: 'backend_transient:agy:gemini-4-neon',
     })
-    expect(unavailableModifiedModel.primaryAction).toBeNull()
+    expect(unavailableModifiedModel.primaryAction?.kind).toBe('open_turn_diff')
     expect(unavailableModifiedModel.secondaryAction).toBeNull()
     expect(unavailableModifiedModel.title).toBe(i18n.t('errors.turnFailedModifiedWorkspaceTitle', { count: 3 }))
 

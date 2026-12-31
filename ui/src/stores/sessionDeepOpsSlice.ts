@@ -12,6 +12,7 @@ import {
 } from '@hexagon/protocol-ts'
 import i18n from '@/i18n'
 import { revokeAttachmentObjectUrls } from '@/lib/attachments'
+import { clearVerifiedFullTextCacheForSession } from './sessionSnapshotLoader'
 import { formatProtocolErrorMessage } from '@/lib/formatProtocolError'
 import { normalizeProtocolError } from '@/transport'
 import { writeW3Storage } from './storage'
@@ -206,6 +207,7 @@ export function createSessionDeepOpsSlice<T extends W3Slice & W3SliceHost>(
           let wasActive = false
           get().clearSessionDraftPersistence(sessionId)
           get().clearCompletedWhileSteering(sessionId)
+          clearVerifiedFullTextCacheForSession(sessionId)
           set((s) => {
             const remaining = s.sessions.filter((x) => x.session_id !== sessionId)
             wasActive = s.activeSessionId === sessionId

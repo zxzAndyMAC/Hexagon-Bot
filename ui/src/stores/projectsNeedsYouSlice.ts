@@ -16,6 +16,16 @@ export function createProjectsNeedsYouSlice<T extends W3Slice & W3SliceHost>(
   set: (partial: Partial<T> | ((state: T) => Partial<T>)) => void,
   get: () => T,
 ): ProjectsNeedsYouSlice {
+  const demoUnboundScopesByClient = new WeakMap<HexClient, Set<string>>()
+  const getDemoUnboundSet = (client: HexClient): Set<string> => {
+    let setForClient = demoUnboundScopesByClient.get(client)
+    if (!setForClient) {
+      setForClient = new Set<string>()
+      demoUnboundScopesByClient.set(client, setForClient)
+    }
+    return setForClient
+  }
+
   const notifyErr = (err: unknown) => {
     const pe = normalizeProtocolError(err)
     if (pe.code === 'user_cancelled') return pe
@@ -32,17 +42,29 @@ export function createProjectsNeedsYouSlice<T extends W3Slice & W3SliceHost>(
     resolvingToolApprovalId: null,
 
     refreshProjects: async () => {
+      const client = get().client
       try {
-        const res = await get().client.query({ op: 'list_projects', include_archived: false })
-        if (res.op === 'project_list') set({ projects: res.projects } as Partial<T>)
+        const res = await client.query({ op: 'list_projects', include_archived: false })
+        if (get().client !== client) return
+        if (res.op === 'project_list') {
+          const demoUnbound = client.mode === 'demo' ? demoUnboundScopesByClient.get(client) : undefined
+          const filtered =
+            demoUnbound && demoUnbound.size > 0
+              ? res.projects.filter(
+                  (p) => p.workspace.kind === 'unbound' || !demoUnbound.has(p.workspace.scope_id),
+                )
+              : res.projects
+          set({ projects: filtered } as Partial<T>)
+        }
       } catch (err) {
-        notifyErr(err)
+        if (get().client === client) notifyErr(err)
       }
     },
 
     addProject: async (workspace, opts = {}) => {
+      const client = get().client
       try {
-        const res = await get().client.command({
+        const res = await client.command({
           op: 'add_project',
           workspace,
           display_name: opts.display_name ?? null,
@@ -51,6 +73,9 @@ export function createProjectsNeedsYouSlice<T extends W3Slice & W3SliceHost>(
           pinned: Boolean(opts.pinned),
         })
         if (res.op === 'project_added') {
+          if (client.mode === 'demo' && workspace.kind !== 'unbound') {
+            demoUnboundScopesByClient.get(client)?.delete(workspace.scope_id)
+          }
           set((s) => ({
             projects: [res.project, ...s.projects.filter((p) => p.project_id !== res.project.project_id)],
           }) as Partial<T>)
@@ -84,7 +109,16 @@ export function createProjectsNeedsYouSlice<T extends W3Slice & W3SliceHost>(
         }
         return null
       } catch (err) {
-        notifyErr(err)
+        const pe = notifyErr(err)
+        if (pe.code === 'not_found') {
+          set((s) => ({
+            projects: s.projects.filter((p) => p.project_id !== projectId),
+            ...(s.editingProjectId === projectId ? { editingProjectId: null } : {}),
+          }) as Partial<T>)
+          void get().refreshProjects()
+        } else if (pe.code === 'conflict') {
+          void get().refreshProjects()
+        }
         return null
       }
     },
@@ -94,15 +128,74 @@ export function createProjectsNeedsYouSlice<T extends W3Slice & W3SliceHost>(
         // #232: RemoveProject removes only the bookmark and NEVER auto-triggers UnbindWorkspace.
         const res = await get().client.command({ op: 'remove_project', project_id: projectId, expected_rev: expectedRev })
         if (res.op === 'project_removed') {
-          set((s) => ({ projects: s.projects.filter((p) => p.project_id !== projectId) }) as Partial<T>)
+          set((s) => ({
+            projects: s.projects.filter((p) => p.project_id !== projectId),
+            ...(s.editingProjectId === projectId ? { editingProjectId: null } : {}),
+          }) as Partial<T>)
           get().pushToast({ tone: 'ok', text: i18n.t('projects.removedToast') })
           return true
         }
         return false
       } catch (err) {
-        notifyErr(err)
+        const pe = notifyErr(err)
+        if (pe.code === 'not_found') {
+          set((s) => ({
+            projects: s.projects.filter((p) => p.project_id !== projectId),
+            ...(s.editingProjectId === projectId ? { editingProjectId: null } : {}),
+          }) as Partial<T>)
+          void get().refreshProjects()
+        } else if (pe.code === 'conflict') {
+          void get().refreshProjects()
+        }
         return false
       }
+    },
+
+    onWorkspaceUnbound: (workspaceScopeId) => {
+      const client = get().client
+      if (client.mode === 'demo') {
+        getDemoUnboundSet(client).add(workspaceScopeId)
+      }
+      set((s) => {
+        const removedProjectIds = new Set(
+          s.projects
+            .filter((p) => p.workspace.kind !== 'unbound' && p.workspace.scope_id === workspaceScopeId)
+            .map((p) => p.project_id),
+        )
+        const nextProjects =
+          removedProjectIds.size > 0
+            ? s.projects.filter((p) => !removedProjectIds.has(p.project_id))
+            : s.projects
+        const botsChanged = s.bots.some((b) => b.default_workspace_id === workspaceScopeId)
+        const nextBots = botsChanged
+          ? s.bots.map((b) =>
+              b.default_workspace_id === workspaceScopeId ? { ...b, default_workspace_id: null } : b,
+            )
+          : s.bots
+        const nextSuggestions = s.lookAroundSuggestions.filter(
+          (item) => item.workspace_scope_id !== workspaceScopeId,
+        )
+        const patch: Record<string, unknown> = {
+          projects: nextProjects,
+          bots: nextBots,
+          lookAroundSuggestions: nextSuggestions,
+        }
+        if (s.sidebarProjectFilterScopeId === workspaceScopeId) {
+          patch.sidebarProjectFilterScopeId = null
+        }
+        if (s.editingProjectId && removedProjectIds.has(s.editingProjectId)) {
+          patch.editingProjectId = null
+        }
+        const ext = s as T & { worktreesByScope?: Record<string, unknown> }
+        if (ext.worktreesByScope && workspaceScopeId in ext.worktreesByScope) {
+          const nextWorktrees = { ...ext.worktreesByScope }
+          delete nextWorktrees[workspaceScopeId]
+          patch.worktreesByScope = nextWorktrees
+        }
+        return patch as Partial<T>
+      })
+      void get().refreshProjects()
+      void get().refreshNeedsYou(null)
     },
 
     refreshNeedsYou: async (workspaceScopeId = null) => {

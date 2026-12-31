@@ -140,6 +140,7 @@ export function DiffHunkBlock({
             size="xs"
             variant="ghost"
             data-revert-hunk-btn={hunkKey}
+            aria-label={t('diff.revertHunkAria', { path: relPath, index: hunkIndex + 1 })}
             disabled={!canRevertHunk}
             loading={isThisReverting}
             title={revertTitle}

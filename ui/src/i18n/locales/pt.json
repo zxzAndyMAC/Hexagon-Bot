@@ -331,7 +331,10 @@
     "systemNoticeGroupHandoffUnavailable": "A transição em grupo não está disponível.",
     "systemNoticeSpendLimitStopped": "O limite de gastos ou um preço desconhecido interrompeu esta solicitação.",
     "systemNoticeMemoryRollbackConflict": "Conflitos ao reverter memória no turno {{turnId}}: preservado [{{details}}]",
-    "systemNoticeAskWizardAnswered": "Perguntas respondidas. Continuando a tarefa."
+    "systemNoticeAskWizardAnswered": "Perguntas respondidas. Continuando a tarefa.",
+    "toolOutcomeUnknownHintUnbound": "Não foi possível confirmar a limpeza do grupo de processos nativos. A repetição automática foi bloqueada; verifique se não há processos residuais antes de continuar.",
+    "systemNoticeAssignmentChanged": "A atribuição mudou. Revise as tarefas do grupo antes de continuar.",
+    "headerMoreActions": "Mais ações"
   },
   "bots": {
     "composePlaceholder": "Descreva em uma frase o Bot ou grupo que deseja criar…",
@@ -1046,10 +1049,11 @@
     "deleteConflictBound": "Não é possível excluir \"{{name}}\" enquanto estiver vinculada a um bot. Desvincule primeiro.",
     "deleteNotFound": "Não é possível excluir \"{{name}}\" aqui (não encontrada ou descoberta em disco).",
     "confirmDeleteBtn": "Confirmar exclusão",
-    "createFormatHint": "Use letras minúsculas, dígitos, '_' ou '-' (1–128 caracteres). Descrição máx. 512 bytes; as instruções não podem ficar vazias.",
+    "createFormatHint": "Use letras minúsculas, dígitos, '_' ou '-' (1–128 caracteres). Descrição de gatilho máx. 512 bytes; as instruções não podem ficar vazias. As habilidades criadas são salvas nos dados locais do Hexagon e não modificam os arquivos do projeto.",
     "validationNameInvalid": "O nome da habilidade deve ter de 1 a 128 caracteres usando apenas minúsculas, dígitos, '_' ou '-'.",
     "validationTriggerInvalid": "A descrição do gatilho deve ter no máximo 512 bytes e não conter caracteres de controle.",
-    "validationBodyInvalid": "As instruções da habilidade não podem ficar vazias nem conter caracteres NUL."
+    "validationBodyInvalid": "As instruções da habilidade não podem ficar vazias nem conter caracteres NUL.",
+    "reconfirmChangedBadge": "Alterada · Reconfirmar"
   },
   "pty": {
     "title": "Terminal gerenciado",
@@ -1088,7 +1092,9 @@
     "abandon": "Abandonar",
     "bannerTitleLive": "Uma operação ativa interrompida precisa da sua confirmação",
     "bannerUnknownWriteLive": "Uma gravação externa foi interrompida durante a execução e o resultado não pôde ser verificado automaticamente.",
-    "bannerPendingApprovalLive": "Uma ação pausada durante a execução aguarda sua decisão."
+    "bannerPendingApprovalLive": "Uma ação pausada durante a execução aguarda sua decisão.",
+    "bannerUnknownProcessUnbound": "Não foi possível confirmar a limpeza do grupo de processos do motor nativo durante a execução. Verifique se não há processos residuais antes de desbloquear.",
+    "bannerUnknownProcessRestartUnbound": "Uma sessão do motor nativo foi interrompida durante o reinício e a limpeza dos processos não pôde ser confirmada automaticamente."
   },
   "updates": {
     "title": "Versão e atualizações",
@@ -1168,7 +1174,7 @@
     "userCancelled": "Operação cancelada.",
     "staleAttempt": "Esta solicitação expirou porque uma tentativa mais recente assumiu.",
     "unboundWorkspaceMemory": "Vincule primeiro um diretório de trabalho antes de editar a memória do espaço.",
-    "secretRedactionBlocked": "Falha ao ocultar dados sensíveis; a exportação foi bloqueada para proteger seus segredos.",
+    "secretRedactionBlocked": "Informações potencialmente sensíveis foram detectadas; esta operação foi bloqueada para proteger suas credenciais.",
     "maxBotHops": "A conversa em grupo atingiu o limite máximo de repasses entre Bots.",
     "cuaUnsupported": "A automação em segundo plano não é compatível com o ambiente atual.",
     "cuaPermissionMissing": "Faltam permissões de Acessibilidade ou Gravação de Tela no macOS.",
@@ -1228,7 +1234,7 @@
     "policyDeniedUnboundWorkspace": "Nenhum workspace está vinculado a esta conversa ainda. Vincule primeiro a pasta do workspace de destino e tente novamente.",
     "policyDeniedWorkspaceBoundaryReadOnly": "Esta conversa está atualmente no modo Somente leitura, que bloqueia gravações e comandos. Altere o nível de permissão para Aprovação controlada ou Automático no workspace e tente novamente.",
     "policyDeniedWorkspaceBoundaryControlled": "Esta ação aponta para um caminho fora do workspace vinculado, metadados protegidos do workspace ou um comando restrito pela política de segurança. Ajuste o destino para permanecer dentro do workspace autorizado e tente novamente com uma operação padrão.",
-    "policyDeniedWorkspaceBoundaryAuto": "Mesmo com permissões automáticas no workspace, esta ação foi bloqueada por acessar um caminho fora do workspace, metadados protegidos, elevação de privilégios ou um comando restrito. Mantenha as operações dentro do workspace vinculado e tente novamente com as ferramentas integradas ou comandos seguros.",
+    "policyDeniedWorkspaceBoundaryAuto": "Mesmo com permissões automáticas no workspace, esta ação foi bloqueada por acessar um caminho fora do workspace, metadados protegidos, elevação de privilégios ou um comando restrito. Mantenha as operações dentro do workspace vinculado e tente novamente com comandos seguros somente leitura ou ferramentas de edição de arquivos.",
     "policyDeniedReadOnlyLinkedWorkspace": "O destino pertence a um workspace vinculado somente leitura onde modificações são bloqueadas. Ajuste a permissão de gravação desse workspace vinculado nas configurações de workspace do projeto ou realize a alteração no workspace principal e tente novamente.",
     "policyDeniedUnverifiedNativeAction": "Não foi possível verificar esta ação nativa dentro do limite do workspace ativo e ela foi bloqueada. Verifique o status do workspace e da sessão do motor e tente novamente com uma solicitação explícita dentro do workspace.",
     "policyDeniedUncorrelatedToolResult": "Um resultado de ferramenta chegou sem uma solicitação ativa correspondente e foi bloqueado pela política de segurança. Reenvie sua solicitação para que o assistente faça uma nova chamada correlacionada.",
@@ -1237,7 +1243,13 @@
     "policyDeniedInvalidScopeEscalationOrReadOnly": "Esta ação excede o escopo permitido do workspace, solicita elevação de privilégios ou está bloqueada no modo somente leitura. Altere o nível de permissão para Aprovação controlada ou Automático no workspace e tente novamente com uma ação padrão no workspace.",
     "policyDeniedOnlyWorkspaceReads": "A política atual permite apenas acesso de leitura dentro do workspace vinculado e bloqueou esta gravação ou comando. Ajuste o nível de permissão da sessão se quiser permitir alterações e tente novamente.",
     "policyDeniedHookDenied": "Uma regra de gancho de segurança do workspace rejeitou esta ação. Revise as regras e condições configuradas no projeto e ajuste a solicitação ou atualize a configuração antes de tentar novamente.",
-    "policyDeniedApprovalExpired": "A solicitação de aprovação desta ação expirou antes da confirmação, portanto nenhuma alteração foi feita. Reenvie sua solicitação e confirme prontamente no cartão de aprovação."
+    "policyDeniedApprovalExpired": "A solicitação de aprovação desta ação expirou antes da confirmação, portanto nenhuma alteração foi feita. Reenvie sua solicitação e confirme prontamente no cartão de aprovação.",
+    "codexWorkspaceApprovalsUnverified": "Não foi possível verificar as aprovações do Codex no workspace. Use o modo somente leitura ou um motor compatível.",
+    "unknownSideEffectUnbound": "Não foi possível confirmar a limpeza do grupo de processos nativos; esta sessão foi isolada. Verifique se não há processos residuais antes de continuar.",
+    "skillDigestChangedTitle": "A habilidade montada “{{name}}” foi alterada no disco",
+    "skillDigestChangedHint": "A injeção foi pausada para evitar alterações não confirmadas em prompts ou hooks. Abra as Capacidades do Bot para revisar e reconfirmar, ou desvincule a habilidade antes de tentar novamente.",
+    "skillWorktreeDivergenceTitle": "A habilidade montada “{{name}}” diverge entre worktrees",
+    "skillWorktreeDivergenceHint": "Abra as Capacidades do Bot para revisar a versão da worktree ativa e reconfirmar, ou desvincule a habilidade antes de tentar novamente."
   },
   "attachments": {
     "clickPreviewIde": "Clique para visualizar no IDE",
@@ -1375,7 +1387,13 @@
     "annotationLimitError": "Até {{max}} comentários de diff por mensagem",
     "annotationInvalidPathError": "Caminho relativo de arquivo inválido para anotação",
     "annotationInvalidLineError": "Intervalo de linhas inválido para anotação",
-    "annotationInvalidCharsError": "O comentário contém caracteres de controle não suportados"
+    "annotationInvalidCharsError": "O comentário contém caracteres de controle não suportados",
+    "viewChangesAction": "Ver alterações",
+    "revertTurnAction": "Reverter turno",
+    "revertTurnConfirmTitle": "Reverter todas as alterações deste turno?",
+    "revertTurnConfirmDesc": "Isso restaurará os arquivos modificados durante este turno ao ponto de controle anterior.",
+    "revertTurnConfirmAction": "Confirmar reversão",
+    "revertHunkAria": "Reverter bloco {{index}} em {{path}}"
   },
   "group": {
     "memberCount_zero": "{{count}} membros",
@@ -1605,7 +1623,9 @@
     "aiStreamingBusyActionHint": "Pausado enquanto a IA gera saída neste espaço de trabalho",
     "aiStreamingBusySaveHint": "Não é possível salvar enquanto a IA gera saída neste espaço de trabalho. Suas edições não salvas foram mantidas no editor.",
     "aiSiblingBusyWhileApprovalBanner": "Esta conversa está aguardando sua aprovação, mas outra sessão ou especialista continua em execução neste espaço de trabalho. Criar, renomear, excluir e salvar arquivos será desbloqueado assim que pausar ou concluir.",
-    "aiSiblingBusyWhileApprovalBannerNamed": "Esta conversa está aguardando sua aprovação, mas outra sessão ({{sessions}}) continua em execução neste espaço de trabalho. Criar, renomear, excluir e salvar arquivos será desbloqueado assim que pausar ou concluir."
+    "aiSiblingBusyWhileApprovalBannerNamed": "Esta conversa está aguardando sua aprovação, mas outra sessão ({{sessions}}) continua em execução neste espaço de trabalho. Criar, renomear, excluir e salvar arquivos será desbloqueado assim que pausar ou concluir.",
+    "saveSecretRedactionBlocked": "Informações potencialmente sensíveis foram detectadas; o salvamento foi bloqueado e o arquivo local não foi modificado.",
+    "diffCheckpointHunksTitle": "Blocos do ponto de controle do turno ({{count}})"
   },
   "keepAwake": {
     "title": "Manter ativo",
@@ -1653,7 +1673,9 @@
     "haltOptionReviewLimits": "Revisar limites antes de tentar novamente",
     "liveExternalWriteReconciliationSummary": "Gravação externa interrompida em execução — requer reconciliação manual",
     "separateApprovalRequiredSummary": "Aprovação manual separada necessária",
-    "localProjectionSummary": "Ponto de verificação de estado local"
+    "localProjectionSummary": "Ponto de verificação de estado local",
+    "liveProcessCleanupReconciliationSummaryUnbound": "Limpeza de processos da sessão nativa pendente de revisão; verifique se não há processos residuais antes de desbloquear",
+    "unknownProcessCleanupWarnUnbound": "Não foi possível verificar o estado da limpeza do processo nativo. Confirme com atenção antes de retomar."
   },
   "permission": {
     "title": "Modo de permissão",
@@ -2137,7 +2159,11 @@
     "guardianNoteUnavailableOrTimedOut": "A revisão de segurança ficou indisponível ou excedeu o tempo.",
     "guardianNoteTimeout": "A revisão de segurança expirou; escalado para aprovação manual.",
     "guardianNoteMalformedReply": "A resposta da revisão de segurança foi inválida; escalado para aprovação manual.",
-    "guardianNoteApprovalReview": "Aguardando revisão de aprovação."
+    "guardianNoteApprovalReview": "Aguardando revisão de aprovação.",
+    "summaryUnverifiedEffect": "Efeito não verificado: verificação somente leitura necessária",
+    "summaryWorkspaceChanges": "Alterações no workspace: {{target}}",
+    "summaryProcessCleanupUnconfirmedUnbound": "Limpeza do grupo de processos do motor nativo não confirmada; sessão isolada até verificação",
+    "summaryReconciliationRequiredUnbound": "Verificação do estado do processo nativo necessária antes de continuar"
   },
   "shell": {
     "nativePromptWaiting": "Aguardando confirmação do sistema…",
@@ -2633,7 +2659,10 @@
     "conflictContinueBtn": "Continuar entrevista original",
     "conflictReplaceBtn": "Descartar rascunho e iniciar nova",
     "conflictCancelBtn": "Cancelar",
-    "prestudyCompletedSummary": "{{files}} arquivos analisados em somente leitura (~{{tokens}} tokens)"
+    "prestudyCompletedSummary": "{{files}} arquivos analisados em somente leitura (~{{tokens}} tokens)",
+    "nativeCliOnlyNoticeTitle": "A entrevista ao vivo exige um provedor de modelo HTTP",
+    "nativeCliOnlyNoticeDesc": "Os motores CLI nativos locais estão prontos para o chat, mas as entrevistas de contratação funcionam em modo rascunho offline até que um provedor HTTP seja configurado.",
+    "configureHttpProviderBtn": "Configurar provedor"
   },
   "speech": {
     "diag": {

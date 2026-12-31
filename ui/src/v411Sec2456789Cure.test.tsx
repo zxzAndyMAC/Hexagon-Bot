@@ -1067,11 +1067,11 @@ describe('V411 §5 (INV-V411-SEC5-05, 06, 07): Approval dual-map optimistic sync
 })
 
 describe('V411 §9 (INV-V411-SEC9-10) + §4 + §2: AskWizard SystemNotice localization, worktreePolicyHint, and shadow-diff- edit icon', () => {
-  it('localizes Ask wizard answered SystemNotice across all 7 locales with 0 English/UUID/FORBIDDEN_RE leaks and verifies 3,176-key symmetry', async () => {
+  it('localizes Ask wizard answered SystemNotice across all 7 locales with 0 English/UUID/FORBIDDEN_RE leaks and verifies 3,205-key symmetry', async () => {
     const rawNotice = 'Ask wizard 0195f1a2-3b4c-7d8e-9f0a-1b2c3d4e5f6a answered'
     const enFlat = flattenKeys(enLocale)
     const enKeys = Object.keys(enFlat).sort()
-    expect(enKeys).toHaveLength(3176)
+    expect(enKeys).toHaveLength(3205)
 
     for (const [locale, data] of Object.entries(ALL_LOCALES) as Array<[LocaleCode, typeof enLocale]>) {
       const flat = flattenKeys(data)

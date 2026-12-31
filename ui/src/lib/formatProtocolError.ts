@@ -29,6 +29,7 @@ export type StructuredErrorActionKind =
   | 'continue_truncated_turn'
   | 'switch_backend'
   | 'inspect_unknown_side_effect'
+  | 'open_turn_diff'
 
 export interface StructuredErrorAction {
   kind: StructuredErrorActionKind
@@ -163,6 +164,14 @@ const MEMORY_ROLLBACK_CONFLICT_RE =
 const NATIVE_WORKSPACE_EDIT_RE = /^native\s+workspace\s+edit(?:\s*[:：\-—]\s*(.*))?$/i
 const NATIVE_WORKSPACE_COMMAND_RE = /^native\s+workspace\s+command(?:\s*[:：\-—]\s*(.*))?$/i
 const REUSED_SESSION_GRANT_RE = /^reused\s+approved\s+session\s+grant(?:\s*[:：\-—]\s*(.*))?$/i
+const WORKSPACE_CHANGES_SUMMARY_RE = /^workspace\s+changes\s*:\s*(.+)$/i
+const CODEX_WORKSPACE_APPROVALS_UNVERIFIED_RE =
+  /^cannot\s+verify\s+codex\s+workspace\s+approvals\.(?:\s*use\s+read-only\s+mode\s+or\s+a\s+supported\s+engine\.?)?$/i
+const ASSIGNMENT_CHANGED_RE =
+  /^assignment\s+changed\.\s*review\s+the\s+group\s+tasks\s+before\s+continuing\.?$/i
+const SKILL_DIGEST_CHANGED_RE = /\bSkillDigestChanged\s*[:：]\s*([A-Za-z0-9_.-]{1,128})\b/i
+const SKILL_WORKTREE_DIVERGENCE_RE =
+  /\bSkillWorktreeDivergence\s*[:：]\s*([A-Za-z0-9_.-]{1,128})\b/i
 
 const EXEC_VERIFY_NOT_FOUND_RE =
   /(?:executable(?:\s+file)?|binary|file|path)\s+(?:does\s+not\s+exist|not\s+found|missing)|no\s+such\s+file\s+or\s+directory|\benoent\b/i
@@ -176,19 +185,25 @@ const EXEC_VERIFY_SHA_MISMATCH_RE =
   /(?:sha-?256|digest|checksum|hash)\s+(?:mismatch|does\s+not\s+match|verification\s+failed)/i
 
 const TOOL_ACTION_NAME_KEYS: Readonly<Record<string, string>> = {
+  native: 'toolCard.actionNativeOperation',
   native_permission_denied: 'toolCard.nativePermissionDeniedLabel',
   native_write: 'toolCard.actionWriteFile',
   write_file: 'toolCard.actionWriteFile',
+  file_edit: 'toolCard.actionEditFile',
   native_command: 'toolCard.actionRunCommand',
   run_shell: 'toolCard.actionRunCommand',
+  bash: 'toolCard.actionRunCommand',
   apply_patch: 'toolCard.actionApplyPatch',
+  mcp: 'toolCard.actionExternalTool',
   mcp_invoke: 'toolCard.actionMcpInvoke',
 }
 
 const RECEIPT_BUILTIN_TOOL_LABEL_KEYS: Readonly<Record<string, string>> = {
+  native: 'toolCard.actionNativeOperation',
   native_permission_denied: 'toolCard.nativePermissionDeniedLabel',
   native_write: 'toolCard.actionWriteFile',
   write_file: 'toolCard.actionWriteFile',
+  file_edit: 'toolCard.actionEditFile',
   edit_file: 'toolCard.actionEditFile',
   replace_file_content: 'toolCard.actionEditFile',
   native_command: 'toolCard.actionRunCommand',
@@ -198,6 +213,7 @@ const RECEIPT_BUILTIN_TOOL_LABEL_KEYS: Readonly<Record<string, string>> = {
   shell: 'toolCard.actionRunCommand',
   exec: 'toolCard.actionRunCommand',
   apply_patch: 'toolCard.actionApplyPatch',
+  mcp: 'toolCard.actionExternalTool',
   mcp_invoke: 'toolCard.actionExternalTool',
   proc_start: 'toolCard.actionBackgroundProcess',
   read_file: 'toolCard.actionReadFile',
@@ -263,12 +279,24 @@ const GUARDIAN_RISK_NOTE_KEYS: Readonly<Record<string, string>> = {
 
 const OUTCOME_UNKNOWN_SUMMARY_KEYS: Readonly<Record<string, string>> = {
   'read-only reconciliation required': 'toolCard.summaryReconciliationRequired',
+  'unverified effect - read-only reconciliation required': 'toolCard.summaryUnverifiedEffect',
   'unverified native turn completion - read-only reconciliation required':
     'toolCard.summaryUnverifiedTurnCompletion',
   'unverified native write/command outcome - read-only reconciliation required':
     'toolCard.summaryUnverifiedWriteOutcome',
   'native process group cleanup unconfirmed - read-only reconciliation required':
     'toolCard.summaryProcessCleanupUnconfirmed',
+}
+
+const OUTCOME_UNKNOWN_UNBOUND_SUMMARY_KEYS: Readonly<Record<string, string>> = {
+  'read-only reconciliation required': 'toolCard.summaryReconciliationRequiredUnbound',
+  'unverified effect - read-only reconciliation required': 'toolCard.summaryUnverifiedEffect',
+  'unverified native turn completion - read-only reconciliation required':
+    'toolCard.summaryProcessCleanupUnconfirmedUnbound',
+  'unverified native write/command outcome - read-only reconciliation required':
+    'toolCard.summaryProcessCleanupUnconfirmedUnbound',
+  'native process group cleanup unconfirmed - read-only reconciliation required':
+    'toolCard.summaryProcessCleanupUnconfirmedUnbound',
 }
 
 const STATIC_TOOL_RECEIPT_SUMMARY_KEYS: Readonly<Record<string, string>> = {
@@ -321,9 +349,15 @@ function matchGuardianRiskNoteKey(rawNote: string): string | null {
   return null
 }
 
-function matchOutcomeUnknownSummaryKey(rawSummary: string): string | null {
+function matchOutcomeUnknownSummaryKey(
+  rawSummary: string,
+  workspaceBound?: boolean | null,
+): string | null {
   const norm = normalizeClosedSetPhrase(rawSummary).replace(/\s*(?:—|–|\s-\s)\s*/g, ' - ')
   if (!norm) return null
+  if (workspaceBound === false) {
+    return OUTCOME_UNKNOWN_UNBOUND_SUMMARY_KEYS[norm] ?? OUTCOME_UNKNOWN_SUMMARY_KEYS[norm] ?? null
+  }
   return OUTCOME_UNKNOWN_SUMMARY_KEYS[norm] ?? null
 }
 
@@ -467,6 +501,14 @@ export function localizeSystemNoticeMessage(
   if (DAEMON_RESTART_NOTICE_RE.test(trimmed)) {
     return i18n.t('chat.systemNoticeDaemonRestart')
   }
+  if (ASSIGNMENT_CHANGED_RE.test(trimmed)) {
+    return i18n.t('chat.systemNoticeAssignmentChanged')
+  }
+  const wsChangesNotice = WORKSPACE_CHANGES_SUMMARY_RE.exec(trimmed)
+  if (wsChangesNotice) {
+    const target = cleanAffectedTargetSummary(wsChangesNotice[1]) || wsChangesNotice[1].trim()
+    return i18n.t('toolCard.summaryWorkspaceChanges', { target })
+  }
   if (ASK_WIZARD_ANSWERED_RE.test(trimmed)) {
     return i18n.t('chat.systemNoticeAskWizardAnswered')
   }
@@ -549,11 +591,26 @@ export function localizeSystemNoticeMessage(
   return fragmentMapped !== trimmed ? fragmentMapped : rawMessage
 }
 
-function matchHistoricalStructuredNoticeMessage(raw: string): string | null {
+function matchHistoricalStructuredNoticeMessage(
+  raw: string,
+  ctx?: PermissionHintContext,
+): string | null {
   const trimmed = raw.trim()
   if (!trimmed) return null
+  const outcomeKey = matchOutcomeUnknownSummaryKey(trimmed, ctx?.workspaceBound)
+  if (outcomeKey) {
+    return i18n.t(outcomeKey)
+  }
+  if (CODEX_WORKSPACE_APPROVALS_UNVERIFIED_RE.test(trimmed)) {
+    return i18n.t('errors.codexWorkspaceApprovalsUnverified')
+  }
+  if (ASSIGNMENT_CHANGED_RE.test(trimmed)) {
+    return i18n.t('chat.systemNoticeAssignmentChanged')
+  }
   if (UNVERIFIED_NATIVE_ACTION_RE.test(trimmed)) {
-    return i18n.t('errors.unknownSideEffect')
+    return i18n.t(
+      ctx?.workspaceBound === false ? 'errors.unknownSideEffectUnbound' : 'errors.unknownSideEffect',
+    )
   }
   if (GROUP_LOOP_STOPPED_RE.test(trimmed)) {
     return i18n.t('chat.systemNoticeGroupLoopStopped')
@@ -760,7 +817,13 @@ export function isApprovalClosedWithoutAuthMessage(raw?: string | null): boolean
 /** Localizes tool receipt summary text, stripping raw JSON-RPC `-32xxx` codes and system/rejection strings. */
 export function localizeToolReceiptSummary(
   rawSummary: string,
-  opts?: { toolName?: string; failed?: boolean; approved?: boolean; omitExitCodePrefix?: boolean },
+  opts?: {
+    toolName?: string
+    failed?: boolean
+    approved?: boolean
+    omitExitCodePrefix?: boolean
+    workspaceBound?: boolean
+  },
 ): string {
   const cleaned = stripJsonRpcErrorCode(rawSummary)
   if (!cleaned) {
@@ -772,11 +835,16 @@ export function localizeToolReceiptSummary(
   if (TURN_NOT_COMPLETED_RE.test(cleaned)) {
     return i18n.t('errors.turnNotCompletedTitle')
   }
+  const wsChangesMatch = WORKSPACE_CHANGES_SUMMARY_RE.exec(cleaned)
+  if (wsChangesMatch) {
+    const target = cleanAffectedTargetSummary(wsChangesMatch[1]) || wsChangesMatch[1].trim()
+    return i18n.t('toolCard.summaryWorkspaceChanges', { target })
+  }
   const guardianKey = matchGuardianRiskNoteKey(cleaned)
   if (guardianKey) {
     return i18n.t(guardianKey)
   }
-  const outcomeUnknownKey = matchOutcomeUnknownSummaryKey(cleaned)
+  const outcomeUnknownKey = matchOutcomeUnknownSummaryKey(cleaned, opts?.workspaceBound)
   if (outcomeUnknownKey) {
     return i18n.t(outcomeUnknownKey)
   }
@@ -928,6 +996,7 @@ export function isFileUrlBlockedError(
 const DAEMON_PROMPT_I18N_MAP: Readonly<Record<string, string>> = {
   'Bot question': 'needsYou.botQuestionTitle',
   'Coordinator budget reached. Review the remaining assignments.': 'needsYou.coordinatorBudgetReached',
+  'Assignment changed. Review the group tasks before continuing.': 'chat.systemNoticeAssignmentChanged',
   'Keep stopped': 'needsYou.haltOptionKeepStopped',
   'Review limits before retrying': 'needsYou.haltOptionReviewLimits',
 }
@@ -937,6 +1006,8 @@ const LIVE_RECOVERY_SUMMARY = 'Live external write requires reconciliation'
 const RECOVERY_SUMMARY_I18N_MAP: Readonly<Record<string, string>> = {
   [LIVE_RECOVERY_SUMMARY]: 'needsYou.liveExternalWriteReconciliationSummary',
   'External write requires reconciliation': 'needsYou.externalWriteReconciliationSummary',
+  'Unverified effect — read-only reconciliation required': 'toolCard.summaryUnverifiedEffect',
+  'Read-only reconciliation required': 'toolCard.summaryReconciliationRequired',
   'Separate approval required': 'needsYou.separateApprovalRequiredSummary',
   'Local projection': 'needsYou.localProjectionSummary',
 }
@@ -946,12 +1017,27 @@ export function isLiveRecoverySummary(summary?: string | null): boolean {
   return (summary ?? '').trim() === LIVE_RECOVERY_SUMMARY
 }
 
-/** Localizes all 4 backend `recovery.rs` summary strings across all 7 locales (single shared table). */
+/** Localizes all backend `recovery.rs` summary strings across all 7 locales (single shared table). */
 export function localizeRecoverySummary(
   raw: string,
   translate?: (key: string) => string,
+  opts?: { workspaceBound?: boolean },
 ): string {
-  const key = RECOVERY_SUMMARY_I18N_MAP[raw.trim()]
+  const trimmed = raw.trim()
+  if (opts?.workspaceBound === false) {
+    if (
+      trimmed === LIVE_RECOVERY_SUMMARY ||
+      trimmed === 'External write requires reconciliation'
+    ) {
+      const unboundKey = 'needsYou.liveProcessCleanupReconciliationSummaryUnbound'
+      return translate ? translate(unboundKey) : i18n.t(unboundKey)
+    }
+    const unboundOutcome = matchOutcomeUnknownSummaryKey(trimmed, false)
+    if (unboundOutcome) {
+      return translate ? translate(unboundOutcome) : i18n.t(unboundOutcome)
+    }
+  }
+  const key = RECOVERY_SUMMARY_I18N_MAP[trimmed]
   if (!key) return raw
   return translate ? translate(key) : i18n.t(key)
 }
@@ -1207,7 +1293,11 @@ export function isStructuredSystemNoticeError(
     POLICY_DENIED_RE.test(msg) ||
     SCHEMA_REJECTED_RE.test(msg) ||
     REJECTED_ACTION_RE.test(msg) ||
-    WORKSPACE_MODIFIED_FAILURE_RE.test(msg)
+    WORKSPACE_MODIFIED_FAILURE_RE.test(msg) ||
+    SKILL_DIGEST_CHANGED_RE.test(msg) ||
+    SKILL_WORKTREE_DIVERGENCE_RE.test(msg) ||
+    CODEX_WORKSPACE_APPROVALS_UNVERIFIED_RE.test(msg) ||
+    matchOutcomeUnknownSummaryKey(msg) !== null
   ) {
     return true
   }
@@ -1227,6 +1317,25 @@ export function matchSystemRejectionMessage(
   const normalized = stripJsonRpcErrorCode(trimmed) || trimmed
   const unprefixed = normalized.replace(NATIVE_PERMISSION_DENIED_PREFIX_RE, '').trim()
   const matchTarget = unprefixed || normalized
+
+  const skillDigestMatch = SKILL_DIGEST_CHANGED_RE.exec(matchTarget)
+  if (skillDigestMatch) {
+    return {
+      title: i18n.t('errors.skillDigestChangedTitle', { name: skillDigestMatch[1].trim() }),
+      reason: i18n.t('errors.skillDigestChangedHint'),
+      rawCode: 'policy_hard_refusal',
+    }
+  }
+  const skillDivergenceMatch = SKILL_WORKTREE_DIVERGENCE_RE.exec(matchTarget)
+  if (skillDivergenceMatch) {
+    return {
+      title: i18n.t('errors.skillWorktreeDivergenceTitle', {
+        name: skillDivergenceMatch[1].trim(),
+      }),
+      reason: i18n.t('errors.skillWorktreeDivergenceHint'),
+      rawCode: 'policy_hard_refusal',
+    }
+  }
 
   const deniedByPolicyMatch = DENIED_BY_POLICY_RE.exec(matchTarget)
   if (deniedByPolicyMatch) {
@@ -1469,12 +1578,17 @@ const TECHNICAL_DETAILS_BOILERPLATE_PATTERNS: readonly RegExp[] = [
   GROUP_HANDOFF_UNAVAILABLE_RE,
   SPEND_LIMIT_STOPPED_RE,
   SPEND_LIMIT_APPROACHING_RE,
+  CODEX_WORKSPACE_APPROVALS_UNVERIFIED_RE,
+  ASSIGNMENT_CHANGED_RE,
+  /^live\s+external\s+write\s+requires\s+reconciliation\.?$/i,
+  /^external\s+write\s+requires\s+reconciliation\.?$/i,
 ]
 
 function isTechnicalDetailsBoilerplateLine(line: string): boolean {
   const cleaned = stripJsonRpcErrorCode(line).trim()
   if (!cleaned) return true
   if (BARE_ENUM_RE.test(cleaned)) return true
+  if (matchOutcomeUnknownSummaryKey(cleaned) !== null) return true
   if (TECHNICAL_DETAILS_BOILERPLATE_PATTERNS.some((re) => re.test(cleaned))) return true
   return matchSystemRejectionMessage(cleaned) !== null
 }
@@ -1569,7 +1683,10 @@ export function parseStructuredChatError(input: {
           count: wsModified.count,
         }),
         reason,
-        primaryAction: null,
+        primaryAction: {
+          kind: 'open_turn_diff',
+          label: i18n.t('diff.viewChangesAction'),
+        },
         secondaryAction: null,
         rawCode: code ?? 'internal',
         rawDetails: formatWorkspaceModifiedDetailLines(wsModified),
@@ -1895,19 +2012,23 @@ export function parseStructuredChatError(input: {
   }
 
   const historicalLocalized =
-    matchHistoricalStructuredNoticeMessage(sanitizedMessage) ??
-    (!sanitizedMessage ? matchHistoricalStructuredNoticeMessage(sanitizedDetails) : null)
+    matchHistoricalStructuredNoticeMessage(sanitizedMessage, permCtx) ??
+    (!sanitizedMessage ? matchHistoricalStructuredNoticeMessage(sanitizedDetails, permCtx) : null)
   const normalizedMsg =
     historicalLocalized ??
-    (sanitizedMessage && !BARE_ENUM_RE.test(sanitizedMessage) && !TURN_NOT_COMPLETED_RE.test(sanitizedMessage)
-      ? sanitizedMessage
-      : formatProtocolErrorMessage({
-          code: (code as ErrorCode) ?? 'internal',
-          message: sanitizedMessage,
-          details: details || null,
-          retryable: false,
-          recovery_action: action ?? { kind: 'none' },
-        }))
+    (code === 'unknown_side_effect_in_flight' && permCtx?.workspaceBound === false
+      ? i18n.t('errors.unknownSideEffectUnbound')
+      : sanitizedMessage &&
+          !BARE_ENUM_RE.test(sanitizedMessage) &&
+          !TURN_NOT_COMPLETED_RE.test(sanitizedMessage)
+        ? sanitizedMessage
+        : formatProtocolErrorMessage({
+            code: (code as ErrorCode) ?? 'internal',
+            message: sanitizedMessage,
+            details: details || null,
+            retryable: false,
+            recovery_action: action ?? { kind: 'none' },
+          }))
 
   let primaryAction: StructuredErrorAction | null = null
   if (action?.kind === 'inspect_unknown_side_effect') {

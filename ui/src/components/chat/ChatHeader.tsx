@@ -14,6 +14,7 @@ import {
   GitBranch,
   Layers,
   LayoutGrid,
+  MoreHorizontal,
   PanelRightOpen,
   Pencil,
   RectangleHorizontal,
@@ -163,6 +164,10 @@ export function ChatHeader({
   const [splitMenuPos, setSplitMenuPos] = useState<CSSProperties | null>(null)
   const splitTriggerRef = useRef<HTMLButtonElement | null>(null)
   const splitPopRef = useRef<HTMLDivElement | null>(null)
+  const [overflowMenuOpen, setOverflowMenuOpen] = useState(false)
+  const [overflowMenuPos, setOverflowMenuPos] = useState<CSSProperties | null>(null)
+  const overflowTriggerRef = useRef<HTMLButtonElement | null>(null)
+  const overflowPopRef = useRef<HTMLDivElement | null>(null)
   const epochHistoryTriggerRef = useRef<HTMLButtonElement | null>(null)
 
   useEffect(() => {
@@ -207,6 +212,32 @@ export function ChatHeader({
       window.removeEventListener('keydown', onKey)
     }
   }, [splitMenuOpen])
+
+  useLayoutEffect(() => {
+    if (!overflowMenuOpen) return
+    const update = () => setOverflowMenuPos(computeDownwardPopoverStyle(overflowTriggerRef.current, 210, true))
+    update()
+    window.addEventListener('resize', update)
+    return () => window.removeEventListener('resize', update)
+  }, [overflowMenuOpen])
+
+  useEffect(() => {
+    if (!overflowMenuOpen) return
+    const onDown = (e: MouseEvent) => {
+      const node = e.target as Node
+      if (overflowTriggerRef.current?.contains(node) || overflowPopRef.current?.contains(node)) return
+      setOverflowMenuOpen(false)
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOverflowMenuOpen(false)
+    }
+    document.addEventListener('mousedown', onDown)
+    window.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('mousedown', onDown)
+      window.removeEventListener('keydown', onKey)
+    }
+  }, [overflowMenuOpen])
 
   const commitRename = async () => {
     const trimmed = titleDraft.trim()
@@ -266,7 +297,7 @@ export function ChatHeader({
       data-slot="chat-header"
       data-tauri-drag-region=""
       className={[
-        '@container flex h-11 min-w-0 shrink-0 items-center justify-between gap-2 border-b border-line bg-page select-none',
+        '@container flex h-11 min-w-0 shrink-0 items-center justify-between gap-2 overflow-hidden border-b border-line bg-page select-none',
         showCollapsedTitlebarControls ? 'pr-4 pl-0' : 'px-4',
       ].join(' ')}
     >
@@ -351,7 +382,7 @@ export function ChatHeader({
               className="group/title hx-focus inline-flex min-w-0 @[180px]:min-w-[72px] @[220px]:min-w-[88px] @[360px]:min-w-[112px] max-w-[140px] shrink cursor-pointer items-center gap-1 rounded-[6px] px-1.5 py-0.5 text-left text-[13px] font-medium text-ink transition-colors hover:bg-hover @lg:max-w-[200px]"
             >
               <span className="min-w-0 truncate">{stripLeadingEmoji(sessionTitle)}</span>
-              <Pencil className="size-3 shrink-0 text-ink-3 opacity-0 transition-opacity group-hover/title:opacity-100" />
+              <Pencil className="hidden size-3 shrink-0 text-ink-3 group-hover/title:inline-block" />
             </button>
           ))}
 
@@ -380,7 +411,7 @@ export function ChatHeader({
         {workspace.kind !== 'unbound' && (
           <div
             data-slot="chat-header-ide-controls"
-            className="hidden h-[26px] shrink-0 items-center gap-0.5 rounded-full bg-inset p-0.5 ring-1 ring-line-soft @sm:inline-flex"
+            className="hidden h-[26px] shrink-0 items-center gap-0.5 rounded-full bg-inset p-0.5 ring-1 ring-line-soft @lg:inline-flex"
           >
             <button
               type="button"
@@ -501,7 +532,7 @@ export function ChatHeader({
             }
             onClick={handleToggleNativeCli}
             className={[
-              'hx-focus inline-flex h-[26px] shrink-0 items-center gap-1.5 rounded-full px-2 text-[11.5px] ring-1 transition-colors @2xl:px-2.5',
+              'hx-focus hidden h-[26px] shrink-0 items-center gap-1.5 rounded-full px-2 text-[11.5px] ring-1 transition-colors @[460px]:inline-flex @2xl:px-2.5',
               isCliOwner || canRetryCliReturn
                 ? 'cursor-pointer bg-hover-2 font-medium text-ink ring-line-strong'
                 : isCliTransitioning || (!canSwitchToCli || isStreaming)
@@ -527,7 +558,9 @@ export function ChatHeader({
         )}
 
         {!(isColdStart && workspace.kind === 'unbound') && (
-          <ManagedProcessesPopover sessionId={sessionId} />
+          <div className="hidden shrink-0 items-center @[460px]:inline-flex">
+            <ManagedProcessesPopover sessionId={sessionId} />
+          </div>
         )}
 
         {sessionId && !isColdStart && (
@@ -537,7 +570,7 @@ export function ChatHeader({
             aria-label={t('sessions.exportMarkdown')}
             title={t('sessions.exportMarkdown')}
             onClick={() => void downloadSessionMarkdown(sessionId)}
-            className="hx-focus inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-[7px] text-ink-2 transition-colors hover:bg-hover hover:text-ink"
+            className="hx-focus hidden size-7 shrink-0 cursor-pointer items-center justify-center rounded-[7px] text-ink-2 transition-colors hover:bg-hover hover:text-ink @[460px]:inline-flex"
           >
             <Download className="size-3.5" />
           </button>
@@ -554,13 +587,34 @@ export function ChatHeader({
             title={`${t('chat.splitLayout')}${isSplitActive ? ` (${paneCount})` : ''}`}
             onClick={() => setSplitMenuOpen((v) => !v)}
             className={[
-              'hx-focus inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-[7px] transition-colors',
+              'hx-focus hidden size-7 shrink-0 cursor-pointer items-center justify-center rounded-[7px] transition-colors @[460px]:inline-flex',
               isSplitActive || splitMenuOpen
                 ? 'bg-hover-2 text-ink ring-1 ring-line-strong'
                 : 'text-ink-2 hover:bg-hover hover:text-ink',
             ].join(' ')}
           >
             <SplitIcon className="size-3.5" />
+          </button>
+        )}
+
+        {sessionId && (
+          <button
+            ref={overflowTriggerRef}
+            type="button"
+            data-chat-header-overflow-btn
+            aria-haspopup="menu"
+            aria-expanded={overflowMenuOpen}
+            aria-label={t('chat.headerMoreActions')}
+            title={t('chat.headerMoreActions')}
+            onClick={() => setOverflowMenuOpen((v) => !v)}
+            className={[
+              'hx-focus inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-[7px] transition-colors @[460px]:hidden',
+              overflowMenuOpen
+                ? 'bg-hover-2 text-ink ring-1 ring-line-strong'
+                : 'text-ink-2 hover:bg-hover hover:text-ink',
+            ].join(' ')}
+          >
+            <MoreHorizontal className="size-3.5" />
           </button>
         )}
 
@@ -576,6 +630,115 @@ export function ChatHeader({
           </IconButton>
         )}
       </div>
+
+      {overflowMenuOpen &&
+        overflowMenuPos &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            ref={overflowPopRef}
+            style={overflowMenuPos}
+            role="menu"
+            data-slot="chat-header-overflow-menu"
+            aria-label={t('chat.headerMoreActions')}
+            className="hx-reveal z-[80] flex min-w-[190px] flex-col gap-0.5 rounded-[var(--r-card)] bg-surface p-1.5 shadow-[var(--shadow-overlay)] ring-1 ring-line"
+          >
+            {workspace.kind !== 'unbound' && (
+              <>
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-overflow-open-ide
+                  onClick={() => {
+                    setOverflowMenuOpen(false)
+                    void openProjectInBuiltinIde(workspace.scope_id)
+                  }}
+                  className="flex w-full cursor-pointer items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12px] text-ink-2 hover:bg-hover hover:text-ink"
+                >
+                  <Code2 className="size-3.5 shrink-0 text-ink-3" />
+                  <span className="truncate">{t('projects.openInBuiltinIde')}</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-overflow-open-external-editor
+                  onClick={() => {
+                    setOverflowMenuOpen(false)
+                    void openProjectInExternalEditor(workspace.scope_id)
+                  }}
+                  className="flex w-full cursor-pointer items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12px] text-ink-2 hover:bg-hover hover:text-ink"
+                >
+                  <ExternalLink className="size-3.5 shrink-0 text-ink-3" />
+                  <span className="truncate">{externalEditorLabel}</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-overflow-open-terminal
+                  onClick={() => {
+                    setOverflowMenuOpen(false)
+                    void openProjectInTerminal(workspace.scope_id)
+                  }}
+                  className="flex w-full cursor-pointer items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12px] text-ink-2 hover:bg-hover hover:text-ink"
+                >
+                  <Terminal className="size-3.5 shrink-0 text-ink-3" />
+                  <span className="truncate">{t('projects.openInTerminal')}</span>
+                </button>
+              </>
+            )}
+            {sessionId && !isColdStart && (
+              <>
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-overflow-cli-toggle
+                  disabled={
+                    isCliTransitioning || (!isCliOwner && !canRetryCliReturn && (!canSwitchToCli || isStreaming))
+                  }
+                  onClick={() => {
+                    setOverflowMenuOpen(false)
+                    handleToggleNativeCli()
+                  }}
+                  className="flex w-full cursor-pointer items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12px] text-ink-2 hover:bg-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <Terminal className="size-3.5 shrink-0 text-ink-3" />
+                  <span className="truncate">
+                    {isCliOwner || canRetryCliReturn ? t('cliInterop.returnToChat') : t('cliInterop.switchToCli')}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-overflow-export-markdown
+                  onClick={() => {
+                    setOverflowMenuOpen(false)
+                    void downloadSessionMarkdown(sessionId)
+                  }}
+                  className="flex w-full cursor-pointer items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12px] text-ink-2 hover:bg-hover hover:text-ink"
+                >
+                  <Download className="size-3.5 shrink-0 text-ink-3" />
+                  <span className="truncate">{t('sessions.exportMarkdown')}</span>
+                </button>
+              </>
+            )}
+            {(!(isColdStart && workspace.kind === 'unbound' && sessions.length <= 1) || isSplitActive) && (
+              <button
+                type="button"
+                role="menuitem"
+                data-overflow-split-layout
+                onClick={() => {
+                  setOverflowMenuOpen(false)
+                  setSplitMenuOpen(true)
+                }}
+                className="flex w-full cursor-pointer items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12px] text-ink-2 hover:bg-hover hover:text-ink"
+              >
+                <SplitIcon className="size-3.5 shrink-0 text-ink-3" />
+                <span className="truncate">{t('chat.splitLayout')}</span>
+              </button>
+            )}
+          </div>,
+          document.body,
+        )}
 
       {splitMenuOpen &&
         splitMenuPos &&

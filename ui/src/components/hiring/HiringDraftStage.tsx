@@ -23,6 +23,8 @@ const STARTER_KEYS = [
 
 export interface HiringDraftStageProps {
   hasReadyEngine: boolean
+  isNativeCliOnly?: boolean
+  onOpenProvidersSettings?: () => void
   workspaceOptions: { value: string; label: string }[]
   groups: Group[]
   roleIntent: string
@@ -39,6 +41,8 @@ export interface HiringDraftStageProps {
 
 export function HiringDraftStage({
   hasReadyEngine,
+  isNativeCliOnly = false,
+  onOpenProvidersSettings,
   workspaceOptions,
   groups,
   roleIntent,
@@ -77,6 +81,30 @@ export function HiringDraftStage({
               <span>{t('hiring.goToEnginesBtn')}</span>
               <ArrowRight className="size-3" />
             </Button>
+          </div>
+        )}
+
+        {/* V413 §12E (INV-V413-SEC12E-02): Gentle upfront notice when only local native CLIs are ready */}
+        {hasReadyEngine && isNativeCliOnly && (
+          <div
+            role="note"
+            data-slot="hiring-native-cli-only-notice"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-card)] border-l-2 border-l-[var(--orange)] bg-inset px-3.5 py-2.5 text-[12px] text-ink ring-1 ring-line-soft"
+          >
+            <div className="min-w-0 flex-1">
+              <div className="font-medium text-ink">{t('hiring.nativeCliOnlyNoticeTitle')}</div>
+              <p className="mt-0.5 text-[11.5px] text-ink-2">{t('hiring.nativeCliOnlyNoticeDesc')}</p>
+            </div>
+            {onOpenProvidersSettings && (
+              <Button
+                size="xs"
+                variant="default"
+                data-hiring-configure-provider-btn
+                onClick={onOpenProvidersSettings}
+              >
+                {t('hiring.configureHttpProviderBtn')}
+              </Button>
+            )}
           </div>
         )}
 

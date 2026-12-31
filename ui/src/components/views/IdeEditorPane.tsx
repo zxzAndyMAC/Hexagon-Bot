@@ -143,6 +143,11 @@ export default function IdeEditorPane() {
   const worktreesByScope = useAppStore((s) => s.worktreesByScope)
   const boundWorkspaces = useAppStore((s) => s.boundWorkspaces)
   const turnDiffBySession = useAppStore((s) => s.turnDiffBySession)
+  const revertingHunkKey = useAppStore((s) =>
+    s.activeSessionId ? (s.revertingHunkBySession[s.activeSessionId] ?? null) : null,
+  )
+  const loadTurnDiff = useAppStore((s) => s.loadTurnDiff)
+  const revertTurnHunk = useAppStore((s) => s.revertTurnHunk)
   const liveTurns = useAppStore((s) => s.liveTurns)
   const liveTurnsBySession = useAppStore((s) => s.liveTurnsBySession)
   const activeRuns = useAppStore((s) => s.activeRuns)
@@ -709,11 +714,17 @@ export default function IdeEditorPane() {
 
   const gitDiffKey = scopeId && effectiveActivePath ? `${scopeId}:${effectiveActivePath}:wt` : ''
   const activeGitDiffEntry = gitDiffKey ? (ideWorkingDiffByKey[gitDiffKey] ?? null) : null
+  const activeTurnDiff = activeSessionId ? (turnDiffBySession[activeSessionId] ?? null) : null
   const activeCheckpointDiffEntry = useMemo(() => {
-    if (!activeSessionId || !effectiveActivePath) return null
-    const turnDiff = turnDiffBySession[activeSessionId]
-    return turnDiff?.files.find((f) => f.relative_path === effectiveActivePath) ?? null
-  }, [activeSessionId, effectiveActivePath, turnDiffBySession])
+    if (!effectiveActivePath || !activeTurnDiff) return null
+    return activeTurnDiff.files.find((f) => f.relative_path === effectiveActivePath) ?? null
+  }, [effectiveActivePath, activeTurnDiff])
+
+  // V413 §12A (INV-V413-SEC12A-02): Automatically hydrate Turn Shadow Checkpoint diff when opening IDE Diff.
+  useEffect(() => {
+    if (!ideDiffMode || !activeSessionId || isVirtual) return
+    void loadTurnDiff(activeSessionId, null, { silent: true })
+  }, [ideDiffMode, activeSessionId, isVirtual, diffRetryNonce, loadTurnDiff])
 
   const diffLoading = Boolean(ideDiffMode && gitDiffKey && !isVirtual && loadedDiffKey !== gitDiffKey)
   const activeDiffError = gitDiffKey ? (diffErrorByKey[gitDiffKey] ?? null) : null
@@ -2108,11 +2119,26 @@ export default function IdeEditorPane() {
                     modifiedContent={activeContent}
                     gitDiffEntry={activeGitDiffEntry}
                     checkpointDiffEntry={activeCheckpointDiffEntry}
+                    turnId={activeTurnDiff?.turn_id ?? null}
+                    checkpointAvailable={Boolean(activeTurnDiff?.checkpoint_available)}
+                    isLiveTurnRunning={isActiveTurnRunning}
+                    revertingHunkKey={revertingHunkKey}
                     loading={diffLoading}
                     errorMessage={activeDiffError}
                     onRetry={() => {
                       setLoadedDiffKey('')
                       setDiffRetryNonce((n) => n + 1)
+                    }}
+                    onRevertHunk={(relPath, hunkIdx, expectedSha) => {
+                      if (activeSessionId && activeTurnDiff?.turn_id) {
+                        void revertTurnHunk(
+                          activeSessionId,
+                          activeTurnDiff.turn_id,
+                          relPath,
+                          hunkIdx,
+                          expectedSha,
+                        )
+                      }
                     }}
                     onAskAiReview={(prompt) => {
                       insertComposerText(prompt)
