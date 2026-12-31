@@ -18,7 +18,11 @@ import {
   shouldRoutePermissionModeNative,
   type HexClient,
 } from '@/transport'
-import { loadFullSessionSnapshot } from './sessionSnapshotLoader'
+import {
+  hydrateSingleAssistantFullTextEntry,
+  loadFullSessionSnapshot,
+  type EntryFullTextHydrationError,
+} from './sessionSnapshotLoader'
 import { pickPreferredDefaultBot, upsertSnapshotWithLru } from './streamDeltaCoalescer'
 import type { SessionControlSlice, W3Slice, W3SliceHost } from './w3Types'
 import type { WorkbenchIdeExtensions } from './workbenchSlice'
@@ -85,6 +89,7 @@ export function createSessionControlSlice<T extends W3Slice & W3SliceHost>(
   get: () => T,
 ): SessionControlSlice {
   const inFlightSnapshotRefreshes = new Map<SessionId, Promise<CanonicalSessionSnapshot | null>>()
+  const inFlightFullTextRetries = new Set<string>()
 
   const pushErr = (err: unknown) => {
     const pe = normalizeProtocolError(err)
@@ -96,9 +101,90 @@ export function createSessionControlSlice<T extends W3Slice & W3SliceHost>(
 
   return {
     includeArchivedSessions: false,
+    loadingSessionId: null,
+    hydrationErrorsBySession: {},
+
+    setLoadingSessionId: (sessionId: SessionId | null) => {
+      if (get().loadingSessionId === sessionId) return
+      set({ loadingSessionId: sessionId } as Partial<T>)
+    },
+
+    setSessionHydrationErrors: (
+      sessionId: SessionId,
+      errors: Record<number, EntryFullTextHydrationError>,
+    ) => {
+      set((s) => {
+        const hasErr = Object.keys(errors).length > 0
+        const prev = s.hydrationErrorsBySession[sessionId]
+        if (!hasErr && !prev) return {} as Partial<T>
+        const next = { ...s.hydrationErrorsBySession }
+        if (hasErr) next[sessionId] = errors
+        else delete next[sessionId]
+        return { hydrationErrorsBySession: next } as Partial<T>
+      })
+    },
+
+    retryEntryFullTextHydration: async (sessionId: SessionId, seq: number) => {
+      const retryKey = `${sessionId}:${seq}`
+      if (inFlightFullTextRetries.has(retryKey)) return false
+      const client = get().client
+      const snap = get().snapshots[sessionId]
+      const targetEntry = snap?.entries.find((e) => e.seq === seq)
+      if (!snap || !targetEntry) return false
+      inFlightFullTextRetries.add(retryKey)
+      try {
+        const result = await hydrateSingleAssistantFullTextEntry(
+          client,
+          sessionId,
+          targetEntry,
+          () => get().client !== client,
+        )
+        if (get().client !== client) return false
+        if (result.error) {
+          set((s) => ({
+            hydrationErrorsBySession: {
+              ...s.hydrationErrorsBySession,
+              [sessionId]: {
+                ...(s.hydrationErrorsBySession[sessionId] ?? {}),
+                [seq]: result.error!,
+              },
+            },
+          }) as Partial<T>)
+          return false
+        }
+        set((s) => {
+          const curSnap = s.snapshots[sessionId]
+          const nextErrors = { ...s.hydrationErrorsBySession }
+          if (nextErrors[sessionId]) {
+            const nextSessionErrs = { ...nextErrors[sessionId] }
+            delete nextSessionErrs[seq]
+            if (Object.keys(nextSessionErrs).length > 0) nextErrors[sessionId] = nextSessionErrs
+            else delete nextErrors[sessionId]
+          }
+          if (!curSnap) {
+            return { hydrationErrorsBySession: nextErrors } as Partial<T>
+          }
+          const nextEntries = curSnap.entries.map((e) => (e.seq === seq ? result.entry : e))
+          const nextSnap: CanonicalSessionSnapshot = { ...curSnap, entries: nextEntries }
+          return {
+            snapshots: upsertSnapshotWithLru(s.snapshots, sessionId, nextSnap, [
+              s.activeSessionId,
+              sessionId,
+              ...s.splitPaneSessionIds,
+            ]),
+            hydrationErrorsBySession: nextErrors,
+          } as Partial<T>
+        })
+        return true
+      } finally {
+        inFlightFullTextRetries.delete(retryKey)
+      }
+    },
 
     clearInFlightSessionRefreshes: () => {
       inFlightSnapshotRefreshes.clear()
+      inFlightFullTextRetries.clear()
+      set({ loadingSessionId: null, hydrationErrorsBySession: {} } as Partial<T>)
     },
 
     bindDesktopClientEvents: (client: HexClient) => bindDesktopClientEventHandlers(client, get),
@@ -127,20 +213,29 @@ export function createSessionControlSlice<T extends W3Slice & W3SliceHost>(
       if (existing) return existing
       const client = get().client
       let jobRef: Promise<CanonicalSessionSnapshot | null> | null = null
+      const commitSnapshot = (snap: CanonicalSessionSnapshot) => {
+        set((s) => ({
+          snapshots: upsertSnapshotWithLru(s.snapshots, sessionId, snap, [s.activeSessionId, ...s.splitPaneSessionIds]),
+          sessions: s.sessions.map((x) => (x.session_id === sessionId ? snap.summary : x)),
+          permissionModeBySession: snap.summary.permission_mode
+            ? { ...s.permissionModeBySession, [sessionId]: snap.summary.permission_mode }
+            : s.permissionModeBySession,
+        }) as Partial<T>)
+      }
       const job = (async (): Promise<CanonicalSessionSnapshot | null> => {
         try {
           const snap = await loadFullSessionSnapshot(client, sessionId, {
             isStale: () => get().client !== client,
+            onBaseSnapshot: (baseSnap) => {
+              if (get().client === client) commitSnapshot(baseSnap)
+            },
+            onHydrationErrors: (errs) => {
+              if (get().client === client) get().setSessionHydrationErrors(sessionId, errs)
+            },
           })
           if (get().client !== client) return null
           if (snap) {
-            set((s) => ({
-              snapshots: upsertSnapshotWithLru(s.snapshots, sessionId, snap, [s.activeSessionId, ...s.splitPaneSessionIds]),
-              sessions: s.sessions.map((x) => (x.session_id === sessionId ? snap.summary : x)),
-              permissionModeBySession: snap.summary.permission_mode
-                ? { ...s.permissionModeBySession, [sessionId]: snap.summary.permission_mode }
-                : s.permissionModeBySession,
-            }) as Partial<T>)
+            commitSnapshot(snap)
             return snap
           }
           return null

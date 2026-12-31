@@ -23,6 +23,15 @@ import { IconButton } from '@/components/ui/icon-button'
 import { Badge } from '@/components/ui/badge'
 import { Dot } from '@/components/ui/dot'
 import { Input } from '@/components/ui/input'
+import {
+  getPtySizePolicy,
+  prunePtySizePolicies,
+  resetAllPtySizePolicies,
+  setPtyAutoMode,
+  setPtyManualDimensions,
+  setPtySizePolicy,
+  usePtySizePolicy,
+} from './ptySizePolicy'
 
 const FALLBACK_TERMINAL_MONO_FONT =
   '"JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace'
@@ -124,6 +133,7 @@ function activateLocalhostLink(url: string): void {
 
 export function PtyDrawer() {
   const { t } = useTranslation()
+  const client = useAppStore((s) => s.client)
   const open = useAppStore((s) => s.ptyDrawerOpen)
   const setOpen = useAppStore((s) => s.setPtyDrawerOpen)
   const activeSessionId = useAppStore((s) => s.activeSessionId)
@@ -163,12 +173,14 @@ export function PtyDrawer() {
 
   const [cmdInput, setCmdInput] = useState('')
   const [xtermMounted, setXtermMounted] = useState(false)
+  const prevClientRef = useRef(client)
   const xtermHostRef = useRef<HTMLDivElement | null>(null)
   const xtermTermRef = useRef<{
     write: (s: string) => void
     reset: () => void
     dispose: () => void
     refresh: (start: number, end: number) => void
+    resize: (cols: number, rows: number) => void
     cols: number
     rows: number
   } | null>(null)
@@ -176,6 +188,20 @@ export function PtyDrawer() {
   const writtenTotalChunksRef = useRef(0)
   const writtenTabIdRef = useRef<string | null>(null)
   const sanitizerRef = useRef(new StreamingPtySanitizer())
+  const sizePolicy = usePtySizePolicy(ptySession?.pty_session_id)
+
+  useEffect(() => {
+    if (prevClientRef.current !== client) {
+      prevClientRef.current = client
+      resetAllPtySizePolicies()
+    }
+  }, [client])
+
+  useEffect(() => {
+    const liveIds: string[] = ptyTabs.map((tab) => tab.id)
+    if (ptySession?.pty_session_id) liveIds.push(ptySession.pty_session_id)
+    prunePtySizePolicies(liveIds)
+  }, [ptyTabs, ptySession?.pty_session_id])
 
   const sanitizedOutput = useMemo(() => sanitizePtyChunks(ptyChunks), [ptyChunks])
   const plainOutputText = useMemo(() => stripAnsiSequences(sanitizedOutput.text), [sanitizedOutput.text])
@@ -204,6 +230,7 @@ export function PtyDrawer() {
       reset: () => void
       dispose: () => void
       refresh: (start: number, end: number) => void
+      resize: (cols: number, rows: number) => void
       loadAddon: (addon: unknown) => void
       onData: (cb: (data: string) => void) => { dispose: () => void }
       registerLinkProvider: (provider: {
@@ -244,7 +271,12 @@ export function PtyDrawer() {
         const fitAddon = new FitAddon()
         instance.loadAddon(fitAddon)
         instance.open(hostEl)
-        fitAddon.fit()
+        const initialPolicy = getPtySizePolicy(useAppStore.getState().ptySession?.pty_session_id)
+        if (initialPolicy.mode === 'manual') {
+          instance.resize(initialPolicy.dimensions.cols, initialPolicy.dimensions.rows)
+        } else {
+          fitAddon.fit()
+        }
 
         const syncCursorBlink = () => {
           if (disposed) return
@@ -290,9 +322,28 @@ export function PtyDrawer() {
         const fitAndSyncPty = (forceResizeSync = false) => {
           if (disposed || !xtermHostRef.current) return
           try {
+            const runningPty = useAppStore.getState().ptySession
+            const policy = getPtySizePolicy(runningPty?.pty_session_id)
+            if (policy.mode === 'manual') {
+              const { cols, rows } = policy.dimensions
+              if (instance.cols !== cols || instance.rows !== rows) {
+                instance.resize(cols, rows)
+              }
+              instance.refresh(0, Math.max(0, instance.rows - 1))
+              lastCols = cols
+              lastRows = rows
+              if (
+                runningPty?.state === 'running' &&
+                (runningPty.dimensions.cols !== cols || runningPty.dimensions.rows !== rows)
+              ) {
+                void useAppStore
+                  .getState()
+                  .resizePtySession({ cols, rows }, runningPty.pty_session_id)
+              }
+              return
+            }
             fitAddon.fit()
             instance.refresh(0, Math.max(0, instance.rows - 1))
-            const runningPty = useAppStore.getState().ptySession
             if (
               instance.cols > 0 &&
               instance.rows > 0 &&
@@ -445,6 +496,54 @@ export function PtyDrawer() {
         activeCliLeasePhase === 'error'),
   )
 
+  const handleManualResize = async (dimensions: { cols: number; rows: number }) => {
+    const targetPty = useAppStore.getState().ptySession
+    if (!targetPty || targetPty.state !== 'running') return
+    const targetId = targetPty.pty_session_id
+    const prevPolicy = setPtyManualDimensions(targetId, dimensions)
+    const term = xtermTermRef.current
+    const prevTermDims = term ? { cols: term.cols, rows: term.rows } : null
+    if (term) {
+      try {
+        term.resize(dimensions.cols, dimensions.rows)
+        term.refresh(0, Math.max(0, dimensions.rows - 1))
+      } catch {
+        // Ignore xterm resize race
+      }
+    }
+    const ok = await resizePtySession(dimensions, targetId)
+    if (!ok) {
+      setPtySizePolicy(targetId, prevPolicy)
+      const curTerm = xtermTermRef.current
+      if (useAppStore.getState().ptySession?.pty_session_id === targetId) {
+        if (curTerm && prevTermDims) {
+          try {
+            curTerm.resize(prevTermDims.cols, prevTermDims.rows)
+            curTerm.refresh(0, Math.max(0, prevTermDims.rows - 1))
+          } catch {
+            // Ignore xterm rollback race
+          }
+        }
+        if (prevPolicy.mode === 'auto') {
+          xtermFitRef.current?.()
+        }
+      }
+    }
+  }
+
+  const handleAutoResize = () => {
+    const targetPty = useAppStore.getState().ptySession
+    if (!targetPty) return
+    setPtyAutoMode(targetPty.pty_session_id)
+    xtermFitRef.current?.()
+  }
+
+  const isManualMode = sizePolicy.mode === 'manual'
+  const isCompactActive =
+    isManualMode && sizePolicy.dimensions.cols === 80 && sizePolicy.dimensions.rows === 24
+  const isWideActive =
+    isManualMode && sizePolicy.dimensions.cols === 120 && sizePolicy.dimensions.rows === 36
+
   const handleRun = async () => {
     const line = cmdInput.trim()
     if (!line) return
@@ -580,10 +679,34 @@ export function PtyDrawer() {
             </Button>
           ) : (
             <>
-              <Button size="xs" variant="ghost" data-pty-resize-compact onClick={() => void resizePtySession({ cols: 80, rows: 24 })}>
+              <Button
+                size="xs"
+                variant="ghost"
+                aria-pressed={!isManualMode}
+                className={!isManualMode ? 'bg-hover-2 text-ink' : undefined}
+                data-pty-resize-auto
+                onClick={handleAutoResize}
+              >
+                {t('pty.resizeAuto')}
+              </Button>
+              <Button
+                size="xs"
+                variant="ghost"
+                aria-pressed={isCompactActive}
+                className={isCompactActive ? 'bg-hover-2 text-ink' : undefined}
+                data-pty-resize-compact
+                onClick={() => void handleManualResize({ cols: 80, rows: 24 })}
+              >
                 {t('pty.resizeCompact')}
               </Button>
-              <Button size="xs" variant="ghost" data-pty-resize-wide onClick={() => void resizePtySession({ cols: 120, rows: 36 })}>
+              <Button
+                size="xs"
+                variant="ghost"
+                aria-pressed={isWideActive}
+                className={isWideActive ? 'bg-hover-2 text-ink' : undefined}
+                data-pty-resize-wide
+                onClick={() => void handleManualResize({ cols: 120, rows: 36 })}
+              >
                 {t('pty.resizeWide')}
               </Button>
               <Button size="xs" variant="ghost" className="text-red-ink" data-pty-terminate-btn onClick={() => void terminatePtySession(false)}>
@@ -656,7 +779,14 @@ export function PtyDrawer() {
         <div
           ref={xtermHostRef}
           data-slot="pty-xterm-host"
-          className={xtermReady ? 'min-h-0 flex-1 overflow-hidden px-2 py-1' : 'invisible absolute inset-0 overflow-hidden px-2 py-1'}
+          data-pty-size-mode={sizePolicy.mode}
+          className={
+            xtermReady
+              ? isManualMode
+                ? 'min-h-0 flex-1 overflow-auto px-2 py-1'
+                : 'min-h-0 flex-1 overflow-hidden px-2 py-1'
+              : 'invisible absolute inset-0 overflow-hidden px-2 py-1'
+          }
         />
 
         {!xtermReady && (

@@ -98,6 +98,7 @@ import type { RichComposerAttachment } from '@/lib/attachments'
 import type { PastedSnippet } from '@/lib/markdownComposer'
 import type { BoundWorkspaceScope } from '@/lib/workspaceScope'
 import type { CustomAvatarMeta } from '@/components/ui/BotAvatarWithPresence'
+import type { EntryFullTextHydrationError } from './sessionSnapshotLoader'
 
 export type SessionSortMode = 'recent' | 'category' | 'project' | 'status'
 export type EnginesSubTab = 'usage' | 'engines'
@@ -558,6 +559,14 @@ export interface ComposerQueueSlice {
 
 export interface SessionControlSlice {
   includeArchivedSessions: boolean
+  loadingSessionId: SessionId | null
+  hydrationErrorsBySession: Record<SessionId, Record<number, EntryFullTextHydrationError>>
+  setLoadingSessionId: (sessionId: SessionId | null) => void
+  setSessionHydrationErrors: (
+    sessionId: SessionId,
+    errors: Record<number, EntryFullTextHydrationError>,
+  ) => void
+  retryEntryFullTextHydration: (sessionId: SessionId, seq: number) => Promise<boolean>
   clearInFlightSessionRefreshes: () => void
   bindDesktopClientEvents: (client: HexClient) => void
   unbindDesktopClientEvents: (client: HexClient) => void

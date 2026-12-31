@@ -21,6 +21,7 @@ import { resolveAuthoritativeDefaultEffort, toDaemonWireEffort } from '@/lib/ven
 import { getBotReasoningPref, resolveEffectiveBotRoute } from '@/lib/botReasoningPrefs'
 import { rollbackBotChainMutation, saveBotFallbackSlots } from '@/lib/botRoutePersistence'
 import { dedupeFallbackSlots } from '@/lib/fallbackSlotHelpers'
+import { resolveEffectivePermissionMode } from '@/lib/effectivePermission'
 import {
   hasModifiedWorkspaceFailure,
   isInlineSessionErrorVisibleInChat,
@@ -34,6 +35,7 @@ import { useAvatarResolver } from '@/lib/useResolvedAvatar'
 import { useStickToBottom } from '@/hooks/useStickToBottom'
 import { Icon } from '@/components/Icon'
 import { Button } from '@/components/ui/button'
+import { PixelGrid } from '@/components/ui/spinner'
 import { isBackendReady, isDemoBackend, isDemoBackendId } from '@/components/ui/routeCascaderHelpers'
 import { isBackendDispatchReady } from '@/components/engines/enginesHelpers'
 import { ChatHeader } from '@/components/chat/ChatHeader'
@@ -70,9 +72,15 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
   const boundWorkspaces = useAppStore((s) => s.boundWorkspaces)
   const boundWorkspacesLoaded = useAppStore((s) => s.boundWorkspacesLoaded)
   const sessions = useAppStore((s) => s.sessions)
+  const archivedSessions = useAppStore((s) => s.archivedSessions)
   const activeSessionId = useAppStore((s) => s.activeSessionId)
   const composerFocusSeq = useAppStore((s) => s.composerFocusSeq)
   const snapshots = useAppStore((s) => s.snapshots)
+  const loadingSessionId = useAppStore((s) => s.loadingSessionId)
+  const hydrationErrorsBySession = useAppStore((s) => s.hydrationErrorsBySession)
+  const retryEntryFullTextHydration = useAppStore((s) => s.retryEntryFullTextHydration)
+  const permissionModeBySession = useAppStore((s) => s.permissionModeBySession)
+  const globalAutonomyCeiling = useAppStore((s) => s.appSettings.default_autonomy_tier ?? 'l1')
   const liveTurns = useAppStore((s) => s.liveTurns)
   const sessionErrors = useAppStore((s) => s.sessionErrors)
   const recoveryQueue = useAppStore((s) => s.recoveryQueue)
@@ -293,7 +301,43 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
     return null
   }, [activeGroup, liveTurn, bots, groupReplyTarget, activeGroupMembers])
   const isTauriMode = clientMode === 'tauri'
-  const isColdStart = entries.length === 0 && !liveTurn
+  const isSessionLoading = Boolean(activeSessionId && !snapshot && loadingSessionId === activeSessionId)
+  const isColdStart = entries.length === 0 && !liveTurn && !isSessionLoading
+  const workspaceBound = workspace.kind !== 'unbound'
+  const requestedPermissionMode =
+    activeSummary?.permission_mode ??
+    (activeSessionId ? permissionModeBySession[activeSessionId] : undefined) ??
+    'controlled_approval'
+  const isReadOnlyBotSession = Boolean(!activeGroup && activeBot?.tool_permissions.kind === 'read_only')
+  const effectivePermissionMode = useMemo(
+    () =>
+      resolveEffectivePermissionMode({
+        requestedMode: requestedPermissionMode,
+        globalCeiling: globalAutonomyCeiling,
+        sessionId: activeSessionId,
+        readOnlyBot: isReadOnlyBotSession,
+        sessions,
+        archivedSessions,
+        snapshots,
+        permissionModeBySession,
+      }).effectiveMode,
+    [
+      requestedPermissionMode,
+      globalAutonomyCeiling,
+      activeSessionId,
+      isReadOnlyBotSession,
+      sessions,
+      archivedSessions,
+      snapshots,
+      permissionModeBySession,
+    ],
+  )
+  const sessionHydrationErrors = activeSessionId ? hydrationErrorsBySession[activeSessionId] : undefined
+  const handleRetryFullTextHydration = useCallback(
+    (seq: number) =>
+      activeSessionId ? retryEntryFullTextHydration(activeSessionId, seq) : Promise.resolve(false),
+    [activeSessionId, retryEntryFullTextHydration],
+  )
   const isSessionArchived = Boolean(activeSummary?.archived)
   const hasUnansweredLastUser = useMemo(() => {
     if (snapshot?.truncated === true) return false
@@ -336,9 +380,11 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
             details: inlineError.error.details,
             recovery_action: inlineError.error.recovery_action,
             backends,
+            effectivePermissionMode,
+            workspaceBound,
           })
         : null,
-    [inlineError, backends],
+    [inlineError, backends, effectivePermissionMode, workspaceBound],
   )
   const isPreSendRejection = Boolean(
     inlineError && !inlineError.turn_id && isNonRetryableErrorCode(inlineError.error.code),
@@ -1013,9 +1059,19 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
           ].join(' ')}
         >
           <div ref={scrollRef} onScroll={onScroll} onWheel={onWheel} onPointerDown={cancelPin} data-slot="chat-scroll-region" className="min-h-0 min-w-0 flex-1 overflow-y-auto px-6 pt-6 pb-14 [overflow-anchor:none]" style={{ scrollPaddingBottom: 180, overflowAnchor: 'none' }}>
-            <div className={isColdStart ? 'mx-auto flex min-h-full min-w-0 w-full flex-col justify-center gap-4' : 'mx-auto flex min-w-0 w-full flex-col'} style={{ maxWidth: 'var(--col-w)' }}>
-              {isColdStart ? (
-                <ChatWelcomeState workspaceBound={workspace.kind !== 'unbound'} starters={starters} onPickStarter={handlePickStarter} />
+            <div className={isColdStart || isSessionLoading ? 'mx-auto flex min-h-full min-w-0 w-full flex-col justify-center gap-4' : 'mx-auto flex min-w-0 w-full flex-col'} style={{ maxWidth: 'var(--col-w)' }}>
+              {isSessionLoading ? (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  data-slot="chat-session-loading"
+                  className="mx-auto flex items-center gap-2 py-8 text-[12.5px] text-ink-3"
+                >
+                  <PixelGrid />
+                  <span>{t('chat.loadingSession')}</span>
+                </div>
+              ) : isColdStart ? (
+                <ChatWelcomeState workspaceBound={workspaceBound} starters={starters} onPickStarter={handlePickStarter} />
               ) : (
                 <ChatMessageList
                   entries={entries}
@@ -1035,6 +1091,10 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
                   onForkFromHere={handleListForkFromHere}
                   workspaceRootPath={workspaceRootPath}
                   workspaceScopeId={workspaceScopeId}
+                  effectivePermissionMode={effectivePermissionMode}
+                  workspaceBound={workspaceBound}
+                  hydrationErrorsBySeq={sessionHydrationErrors}
+                  onRetryFullTextHydration={handleRetryFullTextHydration}
                   onOpenFile={workspaceScopeId ? handleOpenFileInIde : undefined}
                   onResolveApproval={resolveToolApproval}
                   onContinueTruncatedTurn={handleListContinueTruncated}

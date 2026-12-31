@@ -15,6 +15,7 @@ import {
   isFileUrlBlockedError,
   isFileUrlString,
 } from '@/lib/formatProtocolError'
+import { sha256Hex } from '@/lib/sha256'
 import { setBrowserScreencast, type BrowserStatusEventV45 } from '@/lib/v45AdditiveProtocol'
 import { normalizeProtocolError, type CuaStopTriggerSource, type HexClient, type StreamSubscriptionHandle } from '@/transport'
 
@@ -110,8 +111,7 @@ function decodeBase64Strict(raw: string): Uint8Array | null {
   } catch { return null }
 }
 
-async function computeChunksSha256Hex(chunks: readonly Uint8Array[], totalBytes: number): Promise<Sha256Hex | null> {
-  if (typeof globalThis.crypto?.subtle?.digest !== 'function') return null
+function computeChunksSha256Hex(chunks: readonly Uint8Array[], totalBytes: number): Sha256Hex | null {
   try {
     const merged = new Uint8Array(totalBytes)
     let pos = 0
@@ -119,12 +119,7 @@ async function computeChunksSha256Hex(chunks: readonly Uint8Array[], totalBytes:
       merged.set(chunk, pos)
       pos += chunk.byteLength
     }
-    const digest = await globalThis.crypto.subtle.digest('SHA-256', merged)
-    const bytes = new Uint8Array(digest)
-    let hex = ''
-    for (let i = 0; i < bytes.length; i += 1) {
-      hex += bytes[i].toString(16).padStart(2, '0')
-    }
+    const hex = sha256Hex(merged)
     return hex.length === 64 ? hex : null
   } catch {
     return null

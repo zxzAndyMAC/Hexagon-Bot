@@ -6,6 +6,7 @@ import { useTranslation } from 'react-i18next'
 import { ArrowUpLeft, X } from 'lucide-react'
 import type { SessionId } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
+import { resolveEffectivePermissionMode } from '@/lib/effectivePermission'
 import { useAvatarResolver } from '@/lib/useResolvedAvatar'
 import { StyledSelect } from '@/components/ui/native-select'
 import { ChatMessageList, type LiveTurnViewModel } from './ChatMessageList'
@@ -29,7 +30,12 @@ export function SplitChatPane({
 }) {
   const { t } = useTranslation()
   const sessions = useAppStore((s) => s.sessions)
+  const archivedSessions = useAppStore((s) => s.archivedSessions)
   const snapshots = useAppStore((s) => s.snapshots)
+  const hydrationErrorsBySession = useAppStore((s) => s.hydrationErrorsBySession)
+  const retryEntryFullTextHydration = useAppStore((s) => s.retryEntryFullTextHydration)
+  const permissionModeBySession = useAppStore((s) => s.permissionModeBySession)
+  const globalAutonomyCeiling = useAppStore((s) => s.appSettings.default_autonomy_tier ?? 'l1')
   const liveTurns = useAppStore((s) => s.liveTurns)
   const bots = useAppStore((s) => s.bots)
   const backends = useAppStore((s) => s.backends)
@@ -63,8 +69,44 @@ export function SplitChatPane({
   )
 
   const entries = snapshot?.entries ?? []
-  const isGroupChat = snapshot?.summary.target.kind === 'group_chat'
-  const workspace = snapshot?.summary.workspace ?? { kind: 'unbound' as const }
+  const paneSummary = snapshot?.summary ?? (sessionId ? sessions.find((s) => s.session_id === sessionId) : undefined)
+  const isGroupChat = paneSummary?.target.kind === 'group_chat'
+  const workspace = paneSummary?.workspace ?? { kind: 'unbound' as const }
+  const workspaceBound = workspace.kind !== 'unbound'
+  const paneTarget = paneSummary?.target
+  const paneBot =
+    paneTarget?.kind === 'direct_bot'
+      ? bots.find((b) => b.bot_id === paneTarget.bot_id) ?? null
+      : null
+  const requestedPermissionMode =
+    paneSummary?.permission_mode ??
+    (sessionId ? permissionModeBySession[sessionId] : undefined) ??
+    'controlled_approval'
+  const effectivePermissionMode = useMemo(
+    () =>
+      resolveEffectivePermissionMode({
+        requestedMode: requestedPermissionMode,
+        globalCeiling: globalAutonomyCeiling,
+        sessionId,
+        readOnlyBot: Boolean(!isGroupChat && paneBot?.tool_permissions.kind === 'read_only'),
+        sessions,
+        archivedSessions,
+        snapshots,
+        permissionModeBySession,
+      }).effectiveMode,
+    [
+      requestedPermissionMode,
+      globalAutonomyCeiling,
+      sessionId,
+      isGroupChat,
+      paneBot,
+      sessions,
+      archivedSessions,
+      snapshots,
+      permissionModeBySession,
+    ],
+  )
+  const paneHydrationErrors = sessionId ? hydrationErrorsBySession[sessionId] : undefined
   const backendDisplayName = (backendId: string) =>
     backends.find((b) => b.backend_id === backendId)?.display_name ?? backendId
 
@@ -167,6 +209,10 @@ export function SplitChatPane({
                   ? (relPath, line) => void openWorkspaceFile(sessionId, workspace.scope_id, relPath, line)
                   : undefined
               }
+              effectivePermissionMode={effectivePermissionMode}
+              workspaceBound={workspaceBound}
+              hydrationErrorsBySeq={paneHydrationErrors}
+              onRetryFullTextHydration={(seq) => retryEntryFullTextHydration(sessionId, seq)}
               onResolveApproval={resolveToolApproval}
             />
           </div>

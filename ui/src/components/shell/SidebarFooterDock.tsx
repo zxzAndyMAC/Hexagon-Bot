@@ -61,6 +61,7 @@ function extractActiveContext(st: {
   activeSessionId: string | null
   liveTurns: ReturnType<typeof useAppStore.getState>['liveTurns']
   liveTurnsBySession?: ReturnType<typeof useAppStore.getState>['liveTurnsBySession']
+  getObservedTurnTtftByTurnId?: ReturnType<typeof useAppStore.getState>['getObservedTurnTtftByTurnId']
 }): LiveRateActiveContext {
   const streamingTurns = collectStreamingTurns(st)
   const active = st.activeRuns.length > 0 || streamingTurns.length > 0
@@ -69,8 +70,16 @@ function extractActiveContext(st: {
     (st.activeSessionId ? st.activeRuns.find((r) => r.session_id === st.activeSessionId) : undefined) ??
     st.activeRuns[0]
   const primaryTurn = streamingTurns[0]
+  const primaryRunTtft =
+    primaryRun?.ttft_ms != null && primaryRun.ttft_ms > 0
+      ? primaryRun.ttft_ms
+      : primaryRun
+        ? (st.getObservedTurnTtftByTurnId?.(primaryRun.turn_id) ?? null)
+        : null
   const liveTtftMs =
-    streamingTurns.find((t) => t.ttft_ms != null && t.ttft_ms > 0)?.ttft_ms ?? null
+    streamingTurns.find((t) => t.ttft_ms != null && t.ttft_ms > 0)?.ttft_ms ??
+    primaryRunTtft ??
+    null
   const isThinking =
     (primaryRun?.phase === 'thinking' && !(primaryTurn && primaryTurn.text.length > 0)) ||
     (primaryRun == null && Boolean(primaryTurn && primaryTurn.text.length === 0 && primaryTurn.reasoning.length > 0))
@@ -88,7 +97,19 @@ function extractCompletionFallback(st: ReturnType<typeof useAppStore.getState>):
       ? activeTurn
       : Object.values(st.liveTurns).find((turn) => turn.live_tok_per_sec != null && turn.live_tok_per_sec > 0)
   const streamingTurns = collectStreamingTurns(st)
-  const liveTtft = streamingTurns.find((t) => t.ttft_ms != null && t.ttft_ms > 0)?.ttft_ms ?? null
+  const primaryRun =
+    (st.activeSessionId ? st.activeRuns.find((r) => r.session_id === st.activeSessionId) : undefined) ??
+    st.activeRuns[0]
+  const primaryRunTtft =
+    primaryRun?.ttft_ms != null && primaryRun.ttft_ms > 0
+      ? primaryRun.ttft_ms
+      : primaryRun
+        ? (st.getObservedTurnTtftByTurnId?.(primaryRun.turn_id) ?? null)
+        : null
+  const liveTtft =
+    streamingTurns.find((t) => t.ttft_ms != null && t.ttft_ms > 0)?.ttft_ms ??
+    primaryRunTtft ??
+    null
   const avgTtft = st.usageReport?.kpi.avg_ttft_ms
   const fallbackTtft =
     liveTtft ??
@@ -200,6 +221,7 @@ export function SidebarFooterDock({ collapsed }: { collapsed: boolean }) {
     activeSessionId,
     liveTurns,
     liveTurnsBySession,
+    getObservedTurnTtftByTurnId: useAppStore.getState().getObservedTurnTtftByTurnId,
   })
   const rateView = evaluateLiveRatePhase(rateState.sample, rateState.nowMs, activeContext)
 

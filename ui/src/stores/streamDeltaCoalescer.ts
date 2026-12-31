@@ -36,6 +36,7 @@ export interface CoalescedLiveDelta {
   reasoningElapsedMs: number | null
   liveTokPerSec: number | null
   firstTextAtMs: number | null
+  authoritativeTtftMs: number | null
 }
 
 type DeltaBatchInput =
@@ -129,12 +130,23 @@ export function createStreamDeltaCoalescer(
           : {
               sessionId: sid, turnId: delta.turn_id, attemptEpoch: delta.attempt_epoch, lastSeq: delta.seq,
               resetText: epochAdvanced || Boolean(prev?.resetText),
-              textDelta: '', reasoningDelta: '', reasoningElapsedMs: null, liveTokPerSec: null, firstTextAtMs: null,
+              textDelta: '', reasoningDelta: '', reasoningElapsedMs: null, liveTokPerSec: null,
+              firstTextAtMs: null, authoritativeTtftMs: null,
             }
       next.attemptEpoch = delta.attempt_epoch
       next.lastSeq = delta.seq
       if (delta.kind === 'text_delta') {
-        if (delta.delta.length > 0 && next.firstTextAtMs === null) next.firstTextAtMs = Date.now()
+        if (delta.delta.length > 0) {
+          if (next.firstTextAtMs === null) next.firstTextAtMs = Date.now()
+          if (
+            next.authoritativeTtftMs === null &&
+            delta.ttft_ms != null &&
+            Number.isFinite(delta.ttft_ms) &&
+            delta.ttft_ms > 0
+          ) {
+            next.authoritativeTtftMs = delta.ttft_ms
+          }
+        }
         next.textDelta += delta.delta
       } else {
         next.reasoningDelta += delta.delta

@@ -11,11 +11,26 @@ import {
   type SessionId,
   type TimelineEntry,
 } from '@hexagon/protocol-ts'
+import { sha256Hex } from '@/lib/sha256'
 import type { HexClient } from '@/transport'
+
+export interface EntryFullTextHydrationError {
+  seq: number
+  code: string
+  message: string
+}
+
+export interface HydrateEntryFullTextResult {
+  entry: TimelineEntry
+  hydrated: boolean
+  error: EntryFullTextHydrationError | null
+}
 
 export interface LoadFullSessionSnapshotOptions {
   isStale?: () => boolean
   maxPages?: number
+  onBaseSnapshot?: (snapshot: CanonicalSessionSnapshot) => void
+  onHydrationErrors?: (errors: Record<number, EntryFullTextHydrationError>) => void
 }
 
 const DEFAULT_MAX_PAGES = 64
@@ -27,19 +42,6 @@ function utf8ByteLength(text: string): number {
   return utf8Encoder.encode(text).length
 }
 
-async function computeSha256Hex(bytes: Uint8Array): Promise<string | null> {
-  const subtle = globalThis.crypto?.subtle
-  if (!subtle || typeof subtle.digest !== 'function') return null
-  const buf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer
-  const digest = await subtle.digest('SHA-256', buf)
-  const out = new Uint8Array(digest)
-  let hex = ''
-  for (let i = 0; i < out.length; i += 1) {
-    hex += out[i].toString(16).padStart(2, '0')
-  }
-  return hex
-}
-
 function maxEntrySeq(entries: readonly TimelineEntry[]): number | null {
   if (entries.length === 0) return null
   let max = entries[0].seq
@@ -49,15 +51,24 @@ function maxEntrySeq(entries: readonly TimelineEntry[]): number | null {
   return max
 }
 
-async function hydrateAssistantFullTextEntry(
+export async function hydrateSingleAssistantFullTextEntry(
   client: HexClient,
   sessionId: SessionId,
   entry: TimelineEntry,
   isStale?: () => boolean,
-): Promise<TimelineEntry> {
-  if (entry.kind.kind !== 'assistant_message') return entry
+): Promise<HydrateEntryFullTextResult> {
+  if (entry.kind.kind !== 'assistant_message') {
+    return { entry, hydrated: false, error: null }
+  }
   const fullTextBytes = entry.kind.full_text_bytes
-  if (fullTextBytes == null) return entry
+  if (fullTextBytes == null) {
+    return { entry, hydrated: false, error: null }
+  }
+  const fail = (code: string, message: string): HydrateEntryFullTextResult => ({
+    entry,
+    hydrated: false,
+    error: { seq: entry.seq, code, message },
+  })
   if (
     !Number.isInteger(entry.seq) ||
     entry.seq < 1 ||
@@ -66,112 +77,131 @@ async function hydrateAssistantFullTextEntry(
     fullTextBytes <= 0 ||
     fullTextBytes > MAX_ASSISTANT_FULL_TEXT_BYTES
   ) {
-    return entry
+    return fail('invalid_full_text_metadata', 'Invalid full-text metadata')
   }
 
   const expectedShaRaw = entry.kind.full_text_sha256 ?? null
   if (expectedShaRaw !== null && !SHA256_HEX_RE.test(expectedShaRaw)) {
-    return entry
+    return fail('invalid_full_text_sha256', 'Invalid expected SHA-256 metadata')
   }
   const expectedSha256 = expectedShaRaw ? expectedShaRaw.toLowerCase() : null
 
-  let offset = utf8ByteLength(entry.kind.text)
-  if (offset > fullTextBytes) return entry
-  if (offset === fullTextBytes) return entry
+  try {
+    let offset = utf8ByteLength(entry.kind.text)
+    if (offset > fullTextBytes) {
+      return fail('invalid_full_text_offset', 'Prefix length exceeds declared full-text bytes')
+    }
+    if (offset === fullTextBytes) {
+      return { entry, hydrated: false, error: null }
+    }
 
-  const parts: string[] = [entry.kind.text]
-  let seenContentSha256: string | null = null
-  let iterations = 0
-  let completed = false
+    const parts: string[] = [entry.kind.text]
+    let seenContentSha256: string | null = null
+    let iterations = 0
+    let completed = false
 
-  while (offset < fullTextBytes && iterations < MAX_TEXT_CHUNK_ITERATIONS) {
-    if (isStale?.()) return entry
-    if (offset > MAX_ASSISTANT_FULL_TEXT_BYTES) return entry
-    iterations += 1
+    while (offset < fullTextBytes && iterations < MAX_TEXT_CHUNK_ITERATIONS) {
+      if (isStale?.()) return { entry, hydrated: false, error: null }
+      if (offset > MAX_ASSISTANT_FULL_TEXT_BYTES) {
+        return fail('full_text_offset_overflow', 'Full-text chunk offset exceeded limit')
+      }
+      iterations += 1
 
-    let res: Awaited<ReturnType<HexClient['query']>>
-    try {
-      res = await client.query({
+      const res = await client.query({
         op: 'read_timeline_entry_text_chunk',
         session_id: sessionId,
         seq: entry.seq,
         offset,
         max_bytes: MAX_TIMELINE_TEXT_CHUNK_BYTES,
       })
-    } catch {
-      return entry
-    }
 
-    if (isStale?.() || res.op !== 'timeline_entry_text_chunk') return entry
-    if (
-      res.session_id !== sessionId ||
-      res.seq !== entry.seq ||
-      res.offset !== offset ||
-      res.total_bytes !== fullTextBytes ||
-      typeof res.text_chunk !== 'string' ||
-      typeof res.content_sha256 !== 'string' ||
-      !SHA256_HEX_RE.test(res.content_sha256) ||
-      typeof res.done !== 'boolean'
-    ) {
-      return entry
-    }
-
-    const chunkSha = res.content_sha256.toLowerCase()
-    if (expectedSha256 !== null && chunkSha !== expectedSha256) return entry
-    if (seenContentSha256 === null) {
-      seenContentSha256 = chunkSha
-    } else if (chunkSha !== seenContentSha256) {
-      return entry
-    }
-
-    const chunkUtf8Bytes = utf8ByteLength(res.text_chunk)
-    if (chunkUtf8Bytes > MAX_TIMELINE_TEXT_CHUNK_BYTES) return entry
-    const endOffset = offset + chunkUtf8Bytes
-
-    if (!res.done) {
+      if (isStale?.()) return { entry, hydrated: false, error: null }
       if (
-        chunkUtf8Bytes <= 0 ||
-        typeof res.next_offset !== 'number' ||
-        !Number.isInteger(res.next_offset) ||
-        res.next_offset !== endOffset ||
-        res.next_offset <= offset ||
-        res.next_offset >= res.total_bytes
+        res.op !== 'timeline_entry_text_chunk' ||
+        res.session_id !== sessionId ||
+        res.seq !== entry.seq ||
+        res.offset !== offset ||
+        res.total_bytes !== fullTextBytes ||
+        typeof res.text_chunk !== 'string' ||
+        typeof res.content_sha256 !== 'string' ||
+        !SHA256_HEX_RE.test(res.content_sha256) ||
+        typeof res.done !== 'boolean'
       ) {
-        return entry
+        return fail('invalid_text_chunk', 'Malformed full-text chunk response')
       }
-      parts.push(res.text_chunk)
-      offset = res.next_offset
-    } else {
-      if (res.next_offset != null || endOffset !== res.total_bytes) {
-        return entry
+
+      const chunkSha = res.content_sha256.toLowerCase()
+      if (expectedSha256 !== null && chunkSha !== expectedSha256) {
+        return fail('sha256_mismatch', 'Chunk SHA-256 metadata mismatch')
       }
-      parts.push(res.text_chunk)
-      offset = endOffset
-      completed = true
-      break
+      if (seenContentSha256 === null) {
+        seenContentSha256 = chunkSha
+      } else if (chunkSha !== seenContentSha256) {
+        return fail('sha256_mismatch', 'Inconsistent chunk SHA-256 metadata across chunks')
+      }
+
+      const chunkUtf8Bytes = utf8ByteLength(res.text_chunk)
+      if (chunkUtf8Bytes > MAX_TIMELINE_TEXT_CHUNK_BYTES) {
+        return fail('chunk_oversized', 'Received oversized full-text chunk')
+      }
+      const endOffset = offset + chunkUtf8Bytes
+
+      if (!res.done) {
+        if (
+          chunkUtf8Bytes <= 0 ||
+          typeof res.next_offset !== 'number' ||
+          !Number.isInteger(res.next_offset) ||
+          res.next_offset !== endOffset ||
+          res.next_offset <= offset ||
+          res.next_offset >= res.total_bytes
+        ) {
+          return fail('invalid_next_offset', 'Invalid next_offset in full-text chunk')
+        }
+        parts.push(res.text_chunk)
+        offset = res.next_offset
+      } else {
+        if (res.next_offset != null || endOffset !== res.total_bytes) {
+          return fail('invalid_terminal_chunk', 'Terminal full-text chunk length mismatch')
+        }
+        parts.push(res.text_chunk)
+        offset = endOffset
+        completed = true
+        break
+      }
     }
-  }
 
-  if (!completed || offset !== fullTextBytes) return entry
-
-  const assembled = parts.join('')
-  const assembledBytes = utf8Encoder.encode(assembled)
-  if (assembledBytes.length !== fullTextBytes) return entry
-
-  const targetSha256 = expectedSha256 ?? seenContentSha256
-  if (targetSha256 !== null) {
-    const actualSha256 = await computeSha256Hex(assembledBytes)
-    if (actualSha256 !== null && actualSha256 !== targetSha256) {
-      return entry
+    if (!completed || offset !== fullTextBytes) {
+      return fail('chunk_incomplete', 'Full-text hydration did not complete within chunk limit')
     }
-  }
 
-  return {
-    ...entry,
-    kind: {
-      ...entry.kind,
-      text: assembled,
-    },
+    const assembled = parts.join('')
+    const assembledBytes = utf8Encoder.encode(assembled)
+    if (assembledBytes.length !== fullTextBytes) {
+      return fail('byte_length_mismatch', 'Reassembled full-text byte length mismatch')
+    }
+
+    const targetSha256 = expectedSha256 ?? seenContentSha256
+    if (targetSha256 !== null) {
+      const actualSha256 = sha256Hex(assembledBytes)
+      if (actualSha256 !== targetSha256) {
+        return fail('sha256_mismatch', 'Reassembled full-text SHA-256 verification failed')
+      }
+    }
+
+    return {
+      entry: {
+        ...entry,
+        kind: {
+          ...entry.kind,
+          text: assembled,
+        },
+      },
+      hydrated: true,
+      error: null,
+    }
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err)
+    return fail('chunk_fetch_failed', message || 'Failed to fetch full-text chunk')
   }
 }
 
@@ -179,20 +209,37 @@ async function hydrateSnapshotEntries(
   client: HexClient,
   sessionId: SessionId,
   snapshot: CanonicalSessionSnapshot,
-  isStale?: () => boolean,
+  opts?: Pick<LoadFullSessionSnapshotOptions, 'isStale' | 'onHydrationErrors'>,
 ): Promise<CanonicalSessionSnapshot> {
   const hasFullTextEntries = snapshot.entries.some(
     (e) => e.kind.kind === 'assistant_message' && e.kind.full_text_bytes != null,
   )
-  if (!hasFullTextEntries) return snapshot
+  if (!hasFullTextEntries) {
+    if (!opts?.isStale?.()) opts?.onHydrationErrors?.({})
+    return snapshot
+  }
 
   let changed = false
   const nextEntries: TimelineEntry[] = []
+  const errors: Record<number, EntryFullTextHydrationError> = {}
   for (const entry of snapshot.entries) {
-    if (isStale?.()) return snapshot
-    const hydrated = await hydrateAssistantFullTextEntry(client, sessionId, entry, isStale)
-    if (hydrated !== entry) changed = true
-    nextEntries.push(hydrated)
+    if (opts?.isStale?.()) return snapshot
+    try {
+      const result = await hydrateSingleAssistantFullTextEntry(client, sessionId, entry, opts?.isStale)
+      if (result.hydrated) changed = true
+      if (result.error) errors[entry.seq] = result.error
+      nextEntries.push(result.entry)
+    } catch (err) {
+      errors[entry.seq] = {
+        seq: entry.seq,
+        code: 'chunk_fetch_failed',
+        message: err instanceof Error ? err.message : String(err),
+      }
+      nextEntries.push(entry)
+    }
+  }
+  if (!opts?.isStale?.()) {
+    opts?.onHydrationErrors?.(errors)
   }
   return changed ? { ...snapshot, entries: nextEntries } : snapshot
 }
@@ -216,7 +263,8 @@ export async function loadFullSessionSnapshot(
     return firstPage
   }
   if (!firstPage.truncated) {
-    return hydrateSnapshotEntries(client, sessionId, firstPage, opts?.isStale)
+    opts?.onBaseSnapshot?.(firstPage)
+    return hydrateSnapshotEntries(client, sessionId, firstPage, opts)
   }
 
   const entryMap = new Map<number, TimelineEntry>()
@@ -283,5 +331,6 @@ export async function loadFullSessionSnapshot(
     ...(proposedPlans !== undefined ? { proposed_plans: proposedPlans } : {}),
   }
   if (opts?.isStale?.()) return mergedSnapshot
-  return hydrateSnapshotEntries(client, sessionId, mergedSnapshot, opts?.isStale)
+  opts?.onBaseSnapshot?.(mergedSnapshot)
+  return hydrateSnapshotEntries(client, sessionId, mergedSnapshot, opts)
 }

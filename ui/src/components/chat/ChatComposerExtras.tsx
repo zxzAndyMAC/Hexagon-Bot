@@ -17,6 +17,7 @@ import type {
   SessionId,
 } from '@hexagon/protocol-ts'
 import { useAppStore, type GroupReplyTarget, type PermissionMode } from '@/store'
+import { resolveEffectivePermissionMode } from '@/lib/effectivePermission'
 import { stripLeadingEmoji } from '@/lib/grapheme'
 import { resolveEffectiveBotRoute } from '@/lib/botReasoningPrefs'
 import {
@@ -33,8 +34,6 @@ const PERMISSION_MODES: { id: PermissionMode; level: 'L0' | 'L1' | 'L2' | 'L3'; 
   { id: 'workspace_auto', level: 'L2', rank: 2, labelKey: 'permission.workspaceAuto', descKey: 'permission.workspaceAutoDesc' },
   { id: 'full_autonomy', level: 'L3', rank: 3, labelKey: 'permission.fullAutonomy', descKey: 'permission.fullAutonomyDesc' },
 ]
-
-const AUTONOMY_TIER_RANK: Record<AutonomyTier, number> = { l0: 0, l1: 1, l2: 2, l3: 3 }
 
 function modeMeta(mode: PermissionMode) {
   return PERMISSION_MODES.find((m) => m.id === mode) ?? PERMISSION_MODES[1]
@@ -113,32 +112,24 @@ export function PermissionShieldControl({
   }
 
   const requestedMeta = modeMeta(mode)
-  const ceilingRank = AUTONOMY_TIER_RANK[globalCeiling]
-  // N5: Walk `parent_session_id` ancestor chain (cycle-guarded) to match backend `resolve_effective`.
   const resolvedSessionId = sessionId !== undefined ? sessionId : activeSessionId
-  let ancestorRank = 3
-  if (resolvedSessionId) {
-    const findSummary = (sid: SessionId) =>
-      snapshots[sid]?.summary ??
-      sessions.find((x) => x.session_id === sid) ??
-      archivedSessions.find((x) => x.session_id === sid)
-    const visited = new Set<string>([resolvedSessionId])
-    let curParent = findSummary(resolvedSessionId)?.parent_session_id ?? null
-    while (curParent && !visited.has(curParent)) {
-      visited.add(curParent)
-      const parentSummary = findSummary(curParent)
-      const parentMode = parentSummary?.permission_mode ?? permissionModeBySession[curParent]
-      if (parentMode) {
-        ancestorRank = Math.min(ancestorRank, modeMeta(parentMode).rank)
-      }
-      curParent = parentSummary?.parent_session_id ?? null
-    }
-  }
-  const effectiveCeilingRank = Math.min(ceilingRank, ancestorRank)
-  const effectiveRank = Math.min(requestedMeta.rank, effectiveCeilingRank)
+  const {
+    effectiveMode,
+    ceilingRank,
+    effectiveCeilingRank,
+    effectiveRank,
+    isClampedByCeiling,
+  } = resolveEffectivePermissionMode({
+    requestedMode: mode,
+    globalCeiling,
+    sessionId: resolvedSessionId,
+    readOnlyBot: false,
+    sessions,
+    archivedSessions,
+    snapshots,
+    permissionModeBySession,
+  })
   const effectiveMeta = PERMISSION_MODES[effectiveRank] ?? PERMISSION_MODES[1]
-  const effectiveMode = effectiveMeta.id
-  const isClampedByCeiling = effectiveRank < requestedMeta.rank
   const isCaution = effectiveMode === 'full_autonomy'
   const effectiveLabel = t(effectiveMeta.labelKey)
   const requestedLabel = t(requestedMeta.labelKey)

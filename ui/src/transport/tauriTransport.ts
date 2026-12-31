@@ -192,6 +192,7 @@ async function loadDefaultBridge(): Promise<TauriBridge> {
 
 const CLIENT_VALIDATED_QUERY_OPS = new Set<QueryRequest['op']>([
   'read_workspace_file_chunk',
+  'read_timeline_entry_text_chunk',
   'resolve_workspace_git_remote',
   'fetch_git_hub_failed_check_logs',
   'list_managed_processes',

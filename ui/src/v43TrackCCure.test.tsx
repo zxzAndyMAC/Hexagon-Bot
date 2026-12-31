@@ -41,6 +41,7 @@ import { InlineArtifactPreviewCard } from './components/artifacts/InlineArtifact
 import { inlineArtifactPool, resetInlineArtifactPoolForTest } from './components/artifacts/inlineArtifactPool'
 import {
   CHAT_VIRTUALIZE_CHAR_THRESHOLD,
+  CHAT_VIRTUALIZE_MIN_ROWS_FOR_CHAR_BUDGET,
   CHAT_VIRTUALIZE_THRESHOLD,
   ChatMessageList,
 } from './components/chat/ChatMessageList'
@@ -1021,14 +1022,15 @@ describe('V43-TRACK-C: IDE, Multi-Repo, LSP & Zero-Jargon 7-Locale Polish (INV-V
     }
 
     try {
-      const cases: Array<{ n: number; overCharBudget: boolean }> = [
-        { n: 2, overCharBudget: true },
-        { n: 10, overCharBudget: true },
-        { n: 25, overCharBudget: false },
-        { n: 46, overCharBudget: false },
-        { n: 50, overCharBudget: false },
+      const cases: Array<{ n: number; overCharBudget: boolean; expectedVirtualized: boolean }> = [
+        { n: 2, overCharBudget: true, expectedVirtualized: false },
+        { n: CHAT_VIRTUALIZE_MIN_ROWS_FOR_CHAR_BUDGET, overCharBudget: true, expectedVirtualized: true },
+        { n: 10, overCharBudget: true, expectedVirtualized: true },
+        { n: 25, overCharBudget: false, expectedVirtualized: true },
+        { n: 46, overCharBudget: false, expectedVirtualized: true },
+        { n: 50, overCharBudget: false, expectedVirtualized: true },
       ]
-      for (const { n, overCharBudget } of cases) {
+      for (const { n, overCharBudget, expectedVirtualized } of cases) {
         const entries = buildEntries(n, overCharBudget)
         const host = await mountNode(
           <div data-slot="chat-scroll-region" style={{ height: '640px', overflowY: 'auto' }}>
@@ -1048,7 +1050,12 @@ describe('V43-TRACK-C: IDE, Multi-Repo, LSP & Zero-Jargon 7-Locale Polish (INV-V
         )
         const listEl = host.querySelector<HTMLElement>('[data-slot="chat-message-list"]')
         expect(listEl, `N=${n} list must mount`).not.toBeNull()
-        expect(listEl?.dataset.virtualized, `N=${n} must virtualize`).toBe('true')
+        expect(listEl?.dataset.virtualized, `N=${n} virtualization gate`).toBe(
+          expectedVirtualized ? 'true' : 'false',
+        )
+        if (!expectedVirtualized) {
+          expect(host.querySelectorAll('[data-entry-seq]').length, `N=${n} normal-flow rows`).toBe(n)
+        }
         expect(host.innerHTML.length, `N=${n} rendered DOM must be non-empty`).toBeGreaterThan(0)
       }
     } finally {

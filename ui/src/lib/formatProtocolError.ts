@@ -7,6 +7,7 @@ import type {
   ErrorCode,
   ErrorRecoveryAction,
   ProtocolError,
+  SessionPermissionMode,
   TimelineEntry,
 } from '@hexagon/protocol-ts'
 import i18n from '@/i18n'
@@ -361,12 +362,53 @@ function extractSafeSchemaToolName(rawTail: string): string {
   return cleaned
 }
 
+export interface PermissionHintContext {
+  effectivePermissionMode?: SessionPermissionMode | null
+  workspaceBound?: boolean | null
+}
+
+const POLICY_BOUNDARY_CONTEXT_AWARE_KEYS = new Set<string>([
+  'errors.policyDeniedWorkspaceBoundary',
+  'errors.policyDeniedInvalidScopeEscalationOrReadOnly',
+  'errors.policyDeniedOnlyWorkspaceReads',
+])
+
+function resolvePolicyBoundaryHintKey(
+  defaultKey: string,
+  ctx?: PermissionHintContext,
+): string {
+  if (!ctx) return defaultKey
+  if (ctx.workspaceBound === false) return 'errors.policyDeniedUnboundWorkspace'
+  if (ctx.effectivePermissionMode === 'read_only_plan') {
+    return 'errors.policyDeniedWorkspaceBoundaryReadOnly'
+  }
+  if (ctx.effectivePermissionMode === 'controlled_approval') {
+    return 'errors.policyDeniedWorkspaceBoundaryControlled'
+  }
+  if (
+    ctx.effectivePermissionMode === 'workspace_auto' ||
+    ctx.effectivePermissionMode === 'full_autonomy'
+  ) {
+    return 'errors.policyDeniedWorkspaceBoundaryAuto'
+  }
+  return defaultKey
+}
+
 /**
  * Closed-set 7-locale translator for `AcpRejectionReason::PolicyDenied` details.
  * Fail-closed: any unknown or unmatched detail NEVER echoes `rawDetail`; returns `errors.policyDeniedHint`.
  */
-export function localizePolicyDeniedDetail(rawDetail: string): string {
+export function localizePolicyDeniedDetail(
+  rawDetail: string,
+  ctx?: PermissionHintContext,
+): string {
   const key = matchPolicyDeniedDetailKey(rawDetail)
+  if (key && POLICY_BOUNDARY_CONTEXT_AWARE_KEYS.has(key)) {
+    return i18n.t(resolvePolicyBoundaryHintKey(key, ctx))
+  }
+  if (!key && ctx?.workspaceBound === false) {
+    return i18n.t('errors.policyDeniedUnboundWorkspace')
+  }
   return i18n.t(key ?? 'errors.policyDeniedHint')
 }
 
@@ -1102,6 +1144,7 @@ export function isStructuredSystemNoticeError(
  */
 export function matchSystemRejectionMessage(
   rawText: string,
+  ctx?: PermissionHintContext,
 ): { title: string; reason: string; rawCode: string } | null {
   const trimmed = rawText.trim()
   if (!trimmed) return null
@@ -1114,7 +1157,7 @@ export function matchSystemRejectionMessage(
     const title = i18n.t('errors.policyDeniedTitle')
     const rawDetail = stripJsonRpcErrorCode(deniedByPolicyMatch[1] ?? '').trim()
     const guardianKey = matchGuardianRiskNoteKey(rawDetail)
-    const reason = guardianKey ? i18n.t(guardianKey) : localizePolicyDeniedDetail(rawDetail)
+    const reason = guardianKey ? i18n.t(guardianKey) : localizePolicyDeniedDetail(rawDetail, ctx)
     return {
       title,
       reason: reason === title ? '' : reason,
@@ -1163,7 +1206,11 @@ export function matchSystemRejectionMessage(
   if (CURRENT_PERMISSIONS_DENIED_RE.test(matchTarget)) {
     return {
       title: i18n.t('errors.currentPermissionsDeniedTitle'),
-      reason: i18n.t('errors.policyDeniedHint'),
+      reason: i18n.t(
+        ctx?.workspaceBound === false
+          ? 'errors.policyDeniedUnboundWorkspace'
+          : 'errors.policyDeniedHint',
+      ),
       rawCode: 'policy_hard_refusal',
     }
   }
@@ -1178,7 +1225,7 @@ export function matchSystemRejectionMessage(
   if (policyMatch) {
     const title = i18n.t('errors.policyDeniedTitle')
     const rawDetail = stripJsonRpcErrorCode(policyMatch[1] ?? '').trim()
-    const reason = localizePolicyDeniedDetail(rawDetail)
+    const reason = localizePolicyDeniedDetail(rawDetail, ctx)
     return {
       title,
       reason: reason === title ? '' : reason,
@@ -1188,7 +1235,11 @@ export function matchSystemRejectionMessage(
   if (NATIVE_PERMISSION_DENIED_RE.test(normalized)) {
     return {
       title: i18n.t('errors.nativePermissionDeniedTitle'),
-      reason: i18n.t('errors.nativePermissionDeniedHint'),
+      reason: i18n.t(
+        ctx?.workspaceBound === false
+          ? 'errors.policyDeniedUnboundWorkspace'
+          : 'errors.nativePermissionDeniedHint',
+      ),
       rawCode: 'policy_hard_refusal',
     }
   }
@@ -1196,13 +1247,16 @@ export function matchSystemRejectionMessage(
 }
 
 /** Localizes known assistant-message rejection sentinels without misattributing system denials to user decline. */
-export function localizeAssistantRejectionText(text: string): string | null {
+export function localizeAssistantRejectionText(
+  text: string,
+  ctx?: PermissionHintContext,
+): string | null {
   const trimmed = text.trim()
   if (!trimmed) return null
   if (isApprovalClosedWithoutAuthMessage(trimmed)) {
     return i18n.t('errors.approvalClosedWithTurnTitle')
   }
-  const systemMatch = matchSystemRejectionMessage(trimmed)
+  const systemMatch = matchSystemRejectionMessage(trimmed, ctx)
   if (systemMatch) {
     return systemMatch.reason ? `${systemMatch.title} ${systemMatch.reason}` : systemMatch.title
   }
@@ -1402,7 +1456,16 @@ export function parseStructuredChatError(input: {
   committedToolCount?: number | null
   canRetry?: boolean
   hideSwitchBackend?: boolean
+  effectivePermissionMode?: SessionPermissionMode | null
+  workspaceBound?: boolean | null
 }): StructuredErrorModel {
+  const permCtx: PermissionHintContext | undefined =
+    input.effectivePermissionMode !== undefined || input.workspaceBound !== undefined
+      ? {
+          effectivePermissionMode: input.effectivePermissionMode,
+          workspaceBound: input.workspaceBound,
+        }
+      : undefined
   const code = input.code ? String(input.code) : null
   const message = (input.message ?? '').trim()
   const details = (input.details ?? '').trim()
@@ -1664,7 +1727,7 @@ export function parseStructuredChatError(input: {
     }
   }
 
-  const systemRejection = matchSystemRejectionMessage(combined)
+  const systemRejection = matchSystemRejectionMessage(combined, permCtx)
   if (systemRejection) {
     return {
       category: 'generic',
