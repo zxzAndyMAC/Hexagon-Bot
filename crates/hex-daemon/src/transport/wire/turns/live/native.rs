@@ -865,14 +865,18 @@ impl Host {
         };
         let mut host_stream = false;
         let mut host_stream_redaction = false;
-        let result = bridge.serve(install, prompt_text, images.as_deref(), || {
-            drain(self, runtime, &mut seq, &bridge.channel).inspect_err(|err| {
+        let record_drain_err =
+            |err: &Error, host_stream: &mut bool, host_stream_redaction: &mut bool| {
                 if acp_mode {
-                    host_stream = true;
+                    *host_stream = true;
                     if matches!(err, Error::Rpc(ErrorCode::SecretRedactionBlocked)) {
-                        host_stream_redaction = true;
+                        *host_stream_redaction = true;
                     }
                 }
+            };
+        let result = bridge.serve(install, prompt_text, images.as_deref(), || {
+            drain(self, runtime, &mut seq, &bridge.channel).inspect_err(|err| {
+                record_drain_err(err, &mut host_stream, &mut host_stream_redaction)
             })
         });
         self.native_spawn_attempted = bridge.registered.load(Ordering::Acquire);
@@ -931,21 +935,20 @@ impl Host {
         // A peer may exit between ticks. Final events use the same registered failure path.
         let result = result.and_then(|reply| {
             drain(self, runtime, &mut seq, &bridge.channel).inspect_err(|err| {
-                if acp_mode {
-                    host_stream = true;
-                    if matches!(err, Error::Rpc(ErrorCode::SecretRedactionBlocked)) {
-                        host_stream_redaction = true;
-                    }
-                }
+                record_drain_err(err, &mut host_stream, &mut host_stream_redaction)
             })?;
             Ok(reply)
         });
+        let agent_output_redacted = !host_stream
+            && matches!(
+                bridge.acp_diagnostic.get(),
+                Some(
+                    agent::live::AcpDiagnostic::DeniedOutput
+                        | agent::live::AcpDiagnostic::HostStreamRedaction
+                )
+            );
         let result = match result {
-            Err(Error::Rpc(ErrorCode::PolicyHardRefusal))
-                if !host_stream
-                    && bridge.acp_diagnostic.get()
-                        == Some(&agent::live::AcpDiagnostic::DeniedOutput) =>
-            {
+            Err(Error::Rpc(ErrorCode::PolicyHardRefusal)) if agent_output_redacted => {
                 Err(Error::Rpc(ErrorCode::SecretRedactionBlocked))
             }
             other => other,
@@ -992,7 +995,7 @@ impl Host {
             return Err(Error::OutcomeUnknown);
         }
         // A successful truncation is not the cause of a subsequent host failure.
-        let cause = if host_stream_redaction {
+        let cause = if host_stream_redaction || agent_output_redacted {
             Some(agent::live::AcpDiagnostic::HostStreamRedaction)
         } else if host_stream {
             Some(agent::live::AcpDiagnostic::HostStream)

@@ -159,6 +159,9 @@ fn extract_find(args: &[String], paths: &mut Vec<String>) -> Option<()> {
         paths.push(path.clone());
     }
     (!paths.is_empty()).then_some(())?;
+    if paths.iter().any(|p| super::skill_discovery_operand(p)) {
+        return super::is_safe_skill_discovery_find(args).then_some(());
+    }
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "-not" | "!" | "-and" | "-or" | "-o" | "-a" | "-print" | "-print0" | "-prune"

@@ -391,6 +391,15 @@ impl Kernel {
                 {
                     return Err(Error::Stale);
                 }
+                // Construct and validate the full returnable WorktreeSummary BEFORE
+                // any SQLite activation, in-memory root update, or cache eviction.
+                let worktree = tree.summary(&git, tree.checkout.path())?;
+                require(
+                    worktree.is_current == Some(true)
+                        && worktree.is_bound == Some(true)
+                        && worktree.active_turn_count == 0
+                        && worktree.lifecycle == Life::Active,
+                )?;
                 let dir_fp = workspace::fingerprint(tree.checkout.path())?;
                 let canon = tree.checkout.path().to_path_buf();
                 let scope_key = workspace_scope_id.clone();
@@ -409,7 +418,7 @@ impl Kernel {
                 self.changes.notify();
                 Ok(A::ActiveWorktreeSelected {
                     workspace_scope_id,
-                    worktree: tree.summary(&git, tree.checkout.path())?,
+                    worktree,
                 })
             }
             C::ReclaimManagedWorktree { worktree_id, stage } => {

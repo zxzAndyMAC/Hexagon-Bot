@@ -1584,7 +1584,7 @@ pub(super) fn bound_path(
     validate_path(raw, root, dot, write, skill || !write)
 }
 
-fn bound_skill_discovery_dir(
+pub(super) fn bound_skill_discovery_dir(
     raw: &str,
     root: &Root,
     links: &[agent::live::LinkedNativeRoot],
@@ -1660,6 +1660,53 @@ fn is_posix_for_ident(s: &str) -> bool {
     bs.next()
         .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
         && bs.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Strict safe-variable policy for static read-only `for <var> in ...` loops:
+/// only ordinary lowercase local identifiers (`^[a-z][a-z0-9_]*$`), excluding all
+/// POSIX/bash/zsh special or tied variables and dangerous environment names.
+fn is_safe_readonly_for_ident(s: &str) -> bool {
+    const FORBIDDEN_LOWERCASE_FOR_VARS: &[&str] = &[
+        "path",
+        "fpath",
+        "cdpath",
+        "manpath",
+        "mailpath",
+        "ifs",
+        "optind",
+        "optarg",
+        "reply",
+        "status",
+        "signals",
+        "watch",
+        "module_path",
+        "argv",
+        "prompt",
+        "pipestatus",
+        "username",
+        "histchars",
+        "wordchars",
+        "nullcmd",
+        "readnullcmd",
+        "tmpfile",
+        "match",
+        "mbegin",
+        "mend",
+        "lbuffer",
+        "rbuffer",
+        "zsh_eval_context",
+        "funcstack",
+        "funcfiletrace",
+        "functrace",
+        "funcsourcetrace",
+    ];
+    let mut bs = s.bytes();
+    !s.is_empty()
+        && s.len() <= 64
+        && bs.next().is_some_and(|b| b.is_ascii_lowercase())
+        && bs.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        && !FORBIDDEN_LOWERCASE_FOR_VARS.contains(&s)
+        && !tools::is_dangerous_bucket_env(s)
 }
 
 fn parse_for_var(src: &str, start: usize) -> Option<(String, usize)> {
@@ -1809,8 +1856,8 @@ fn tokenize_for_subset(src: &str) -> Option<Vec<ForTok>> {
                     });
                     i = next;
                 }
-                b'<' | b'>' | b'(' | b')' | b'`' | b'*' | b'?' | b'[' | b'~' | b'\\' | b'#'
-                | b'\0' | b'\r' => return None,
+                b'<' | b'>' | b'(' | b')' | b'`' | b'*' | b'?' | b'[' | b']' | b'{' | b'}'
+                | b'~' | b'^' | b'!' | b'\\' | b'#' | b'\0' | b'\r' => return None,
                 b if b < 0x20 => return None,
                 _ => {
                     let ch = src[i..].chars().next()?;
@@ -1861,7 +1908,7 @@ fn expand_static_readonly_for_loop(
     }
     pos += 1;
     let ident = unquoted_for_lit(toks.get(pos)?)?;
-    if !is_posix_for_ident(ident) {
+    if !is_safe_readonly_for_ident(ident) {
         return None;
     }
     pos += 1;
@@ -1931,7 +1978,35 @@ fn expand_static_readonly_for_loop(
     if body_toks.is_empty() {
         return None;
     }
-    let items_have_ws = items.iter().any(|w| w.chars().any(|c| c.is_whitespace()));
+    let items_unsafe_unquoted = items.iter().any(|w| {
+        w.chars().any(|c| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '*' | '?'
+                        | '['
+                        | ']'
+                        | '{'
+                        | '}'
+                        | '~'
+                        | '^'
+                        | '#'
+                        | '\\'
+                        | '\''
+                        | '"'
+                        | ';'
+                        | '&'
+                        | '|'
+                        | '<'
+                        | '>'
+                        | '('
+                        | ')'
+                        | '$'
+                        | '`'
+                        | '!'
+                )
+        })
+    });
     type BodyCmd<'a> = (bool, Vec<&'a [ForPart]>, Vec<String>);
     let mut body_cmds: Vec<BodyCmd<'_>> = Vec::new();
     let mut cur_words: Vec<&[ForPart]> = Vec::new();
@@ -1965,9 +2040,10 @@ fn expand_static_readonly_for_loop(
                 {
                     return None;
                 }
+                let is_cmd_pos = cur_words.is_empty();
                 for part in parts {
                     if let ForPart::Var { name, quoted: vq } = part
-                        && (name != ident || (!*vq && items_have_ws))
+                        && (is_cmd_pos || name != ident || (!*vq && items_unsafe_unquoted))
                     {
                         return None;
                     }
@@ -2024,6 +2100,13 @@ fn expand_static_readonly_for_loop(
     let mut expanded = Vec::with_capacity(items.len() * body_cmds.len());
     for item in &items {
         for (pipe, words, redirs) in &body_cmds {
+            if words
+                .first()?
+                .iter()
+                .any(|part| matches!(part, ForPart::Var { .. }))
+            {
+                return None;
+            }
             let mut argv = Vec::with_capacity(words.len());
             for word_parts in words {
                 let mut rendered = String::new();
@@ -2036,7 +2119,30 @@ fn expand_static_readonly_for_loop(
                 argv.push(rendered);
             }
             let (cmd, args) = argv.split_first()?;
-            if cmd.is_empty() || cmd == "cd" || cmd.contains('=') {
+            let bin = cmd.rsplit('/').next().unwrap_or(cmd);
+            if cmd.is_empty()
+                || cmd == "cd"
+                || cmd.contains('=')
+                || matches!(
+                    bin,
+                    "env"
+                        | "command"
+                        | "builtin"
+                        | "exec"
+                        | "nohup"
+                        | "nice"
+                        | "time"
+                        | "timeout"
+                        | "xargs"
+                        | "sh"
+                        | "bash"
+                        | "zsh"
+                        | "dash"
+                        | "ksh"
+                        | "fish"
+                        | "ash"
+                )
+            {
                 return None;
             }
             expanded.push(shell_lex::StaticBucketCommand {

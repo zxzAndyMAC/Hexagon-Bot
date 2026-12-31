@@ -314,14 +314,22 @@ fn reconcile_exit_cmd(
     let pty_id = lease.pty_session_id.as_ref().ok_or(Error::Invalid)?;
     let grace = if natural_exit { 1_500 } else { 150 };
     let (cleanup, raw_tail) = match k.wait_and_take_cli_pty_tail(s, pty_id, grace) {
+        Ok((ProcessCleanupStatus::Confirmed, tail)) if (k.cleanup_check)() => {
+            (ProcessCleanupStatus::Confirmed, tail)
+        }
+        Ok((ProcessCleanupStatus::Confirmed, _)) => (ProcessCleanupStatus::Unknown, String::new()),
         Ok(pair) => pair,
-        Err(Error::Rpc(ErrorCode::NotFound))
-            if matches!(
-                lease.state,
-                CliInteropLeaseState::CliPtyOwner | CliInteropLeaseState::ReconcilingOnExit
-            ) =>
-        {
-            (ProcessCleanupStatus::Confirmed, String::new())
+        Err(Error::Rpc(ErrorCode::NotFound)) => {
+            // D61 fail-closed: `NotFound` alone NEVER proves process-group exit.
+            // Require explicit exit proof (either confirmed in-memory revoke/reap or durable
+            // `ReconcilingOnExit` persisted only after `Cleanup::Confirmed` + `cleanup_check`).
+            let proven = k.resources.terminals.cli_exit_confirmed(pty_id)
+                || lease.state == CliInteropLeaseState::ReconcilingOnExit;
+            if proven {
+                (ProcessCleanupStatus::Confirmed, String::new())
+            } else {
+                (ProcessCleanupStatus::Unknown, String::new())
+            }
         }
         Err(err) => return Err(err),
     };

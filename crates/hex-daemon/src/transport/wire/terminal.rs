@@ -17,7 +17,20 @@ use uuid::Uuid;
 #[derive(Default, Clone)]
 pub(super) struct Pool {
     jobs: Arc<Mutex<HashMap<PtySessionId, Arc<Job>>>>,
+    cli_exits: Arc<Mutex<HashMap<PtySessionId, Cleanup>>>,
     session_guards: Arc<Mutex<HashMap<SessionId, crate::pty::proc_host::ManagedProcSessionGuard>>>,
+}
+pub(super) struct PtySubGuard(Arc<Job>);
+impl PtySubGuard {
+    fn new(job: Arc<Job>) -> Self {
+        job.subscribers.fetch_add(1, Ordering::AcqRel);
+        Self(job)
+    }
+}
+impl Drop for PtySubGuard {
+    fn drop(&mut self) {
+        self.0.subscribers.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 struct Job {
     pgid: i32,
@@ -27,11 +40,17 @@ struct Job {
     sending: Mutex<()>,
     stop: Arc<AtomicBool>,
     cli_held: AtomicBool,
+    subscribers: AtomicUsize,
     log: Arc<Mutex<Log>>,
     tail: Option<Arc<Mutex<crate::pty::cli_lease::BoundedTailRing>>>,
     thread: Mutex<Option<thread::JoinHandle<Result<()>>>>,
 }
 impl Job {
+    fn pinned(&self) -> bool {
+        self.cli_held.load(Ordering::Acquire)
+            || self.subscribers.load(Ordering::Acquire) > 0
+            || !self.log.lock().is_ok_and(|l| l.exit.is_some())
+    }
     fn stop(&self) -> Result<Cleanup> {
         self.stop.store(true, Ordering::Release);
         let mut worker = self.thread.lock().map_err(|_| Error::Stopped)?;
@@ -76,11 +95,41 @@ impl Pool {
         Ok(active)
     }
 
-    pub(super) fn reap_exited(&self) {
-        if let Ok(mut jobs) = self.jobs.try_lock() {
+    fn evict_for_slot(jobs: &mut HashMap<PtySessionId, Arc<Job>>) {
+        if jobs.len() >= 16 {
+            jobs.retain(|_, j| j.pinned());
+        }
+        // Under full 16-slot churn, exited non-CLI jobs can leave the pool map
+        // because active subscribers hold their own `PtySubGuard(Arc<Job>)` to
+        // drain `PtyStreamEvent::Exited` cleanly without spurious `ResyncRequired`.
+        if jobs.len() >= 16 {
             jobs.retain(|_, j| {
                 j.cli_held.load(Ordering::Acquire) || !j.log.lock().is_ok_and(|l| l.exit.is_some())
             });
+        }
+    }
+
+    fn record_cli_exit(&self, id: PtySessionId, status: Cleanup) {
+        if let Ok(mut exits) = self.cli_exits.lock() {
+            if exits.len() >= 256 && !exits.contains_key(&id) {
+                exits.retain(|_, v| *v != Cleanup::Confirmed);
+                if exits.len() >= 256 {
+                    exits.clear();
+                }
+            }
+            exits.insert(id, status);
+        }
+    }
+
+    pub(super) fn cli_exit_confirmed(&self, id: &PtySessionId) -> bool {
+        self.cli_exits
+            .lock()
+            .is_ok_and(|exits| exits.get(id) == Some(&Cleanup::Confirmed))
+    }
+
+    pub(super) fn reap_exited(&self) {
+        if let Ok(mut jobs) = self.jobs.try_lock() {
+            jobs.retain(|_, j| j.pinned());
             jobs.shrink_to_fit();
         }
     }
@@ -94,6 +143,9 @@ impl Pool {
                 ring.clear();
             }
             job.cli_held.store(false, Ordering::Release);
+        }
+        if let Ok(mut exits) = self.cli_exits.lock() {
+            exits.remove(id);
         }
     }
     pub(super) fn ensure_session_guard(&self, sid: SessionId) {
@@ -157,12 +209,19 @@ impl Pool {
             .map(|(id, _)| id.clone())
             .collect::<Vec<_>>();
         let retired = ids
-            .iter()
-            .filter_map(|id| jobs.remove(id))
+            .into_iter()
+            .filter_map(|id| jobs.remove(&id).map(|job| (id, job)))
             .collect::<Vec<_>>();
+        // Record `Unknown` BEFORE dropping the `jobs` lock so any concurrent
+        // `ReconcileCliPtyExit` interleaving fails closed until `stop()` + `check()` confirm.
+        for (id, j) in &retired {
+            if j.cli_held.load(Ordering::Acquire) {
+                self.record_cli_exit(id.clone(), Cleanup::Unknown);
+            }
+        }
         drop(jobs);
         let mut result = Ok(());
-        for j in retired {
+        for (id, j) in retired {
             if let Some(sid) = &j.owner.session {
                 let guard = self
                     .session_guards
@@ -174,7 +233,11 @@ impl Pool {
                 }
                 w3_work::files::shared_chunked_uploads().cleanup_session(sid);
             }
-            if !matches!(j.stop(), Ok(Cleanup::Confirmed)) || !check() {
+            let confirmed = matches!(j.stop(), Ok(Cleanup::Confirmed)) && check();
+            if j.cli_held.load(Ordering::Acquire) && confirmed {
+                self.record_cli_exit(id, Cleanup::Confirmed);
+            }
+            if !confirmed {
                 result = Err(Error::OutcomeUnknown);
             }
         }
@@ -617,17 +680,34 @@ impl Kernel {
         }
         Ok(job)
     }
+    pub(super) fn attach_pty_subscriber(
+        &self,
+        s: &Session,
+        id: &PtySessionId,
+    ) -> Option<PtySubGuard> {
+        self.job(s, id).ok().map(PtySubGuard::new)
+    }
+
     pub(super) fn pty_page(
         &self,
         s: &Session,
         id: &PtySessionId,
         cursor: SafeU64,
+        attached: Option<&PtySubGuard>,
     ) -> Result<streams::Page> {
-        let job = match self.job(s, id) {
-            Err(Error::Rpc(ErrorCode::NotFound)) if cursor != SafeU64::ZERO => {
-                return Ok((SafeU64::ZERO, None));
+        let job = if let Some(guard) = attached {
+            let job = guard.0.clone();
+            if self.owner(s, job.owner.session.clone(), job.owner.scope.clone())? != job.owner {
+                return Err(Error::Denied);
             }
-            v => v?,
+            job
+        } else {
+            match self.job(s, id) {
+                Err(Error::Rpc(ErrorCode::NotFound)) if cursor != SafeU64::ZERO => {
+                    return Ok((SafeU64::ZERO, None));
+                }
+                v => v?,
+            }
         };
         let l = job.log.lock().map_err(|_| Error::Stopped)?;
         let next = l
@@ -641,6 +721,43 @@ impl Kernel {
                 )
             });
         Ok((safe(l.head)?, next))
+    }
+
+    /// Clean daemon shutdown: reap live PTYs and durably mark CLI leases whose process
+    /// groups were explicitly confirmed exited (`Cleanup::Confirmed`) as `reconciling_on_exit`.
+    pub(in crate::transport) fn shutdown_cli_ptys(&self) {
+        let drained: Vec<(PtySessionId, Arc<Job>)> = self
+            .resources
+            .terminals
+            .jobs
+            .lock()
+            .map(|mut jobs| jobs.drain().collect())
+            .unwrap_or_default();
+        let mut confirmed_ids = Vec::new();
+        for (id, job) in drained {
+            let is_cli = job.cli_held.load(Ordering::Acquire);
+            if matches!(job.stop(), Ok(Cleanup::Confirmed)) && (self.cleanup_check)() && is_cli {
+                confirmed_ids.push(id);
+            }
+        }
+        if let Ok(exits) = self.resources.terminals.cli_exits.lock() {
+            for (id, status) in exits.iter() {
+                if *status == Cleanup::Confirmed {
+                    confirmed_ids.push(id.clone());
+                }
+            }
+        }
+        if !confirmed_ids.is_empty() {
+            let _ = self.store.db.write(move |db| {
+                for id in confirmed_ids {
+                    let _ = db.execute(
+                        "UPDATE cli_interop_leases SET state='reconciling_on_exit' WHERE pty_session_id=?1 AND state='cli_pty_owner'",
+                        [id.as_str()],
+                    );
+                }
+                Ok(())
+            });
+        }
     }
     pub(super) fn terminal(&self, s: &Session, c: C) -> Result<A> {
         // Serialize just dispatch against the unbind commit. No SQLite
@@ -710,12 +827,7 @@ impl Kernel {
                     .jobs
                     .lock()
                     .map_err(|_| Error::Stopped)?;
-                if jobs.len() >= 16 {
-                    jobs.retain(|_, j| {
-                        j.cli_held.load(Ordering::Acquire)
-                            || !j.log.lock().is_ok_and(|l| l.exit.is_some())
-                    });
-                }
+                Pool::evict_for_slot(&mut jobs);
                 if jobs.len() >= 16 {
                     return Err(Error::Rpc(ErrorCode::QuotaExhausted));
                 }
@@ -734,6 +846,7 @@ impl Kernel {
                         sending: Mutex::new(()),
                         stop,
                         cli_held: AtomicBool::new(false),
+                        subscribers: AtomicUsize::new(0),
                         log,
                         tail: None,
                         thread: Mutex::new(Some(worker)),
@@ -959,11 +1072,7 @@ impl Kernel {
             .jobs
             .lock()
             .map_err(|_| Error::Stopped)?;
-        if jobs.len() >= 16 {
-            jobs.retain(|_, j| {
-                j.cli_held.load(Ordering::Acquire) || !j.log.lock().is_ok_and(|l| l.exit.is_some())
-            });
-        }
+        Pool::evict_for_slot(&mut jobs);
         if jobs.len() >= 16 {
             return Err(Error::Rpc(ErrorCode::QuotaExhausted));
         }
@@ -987,6 +1096,7 @@ impl Kernel {
                 sending: Mutex::new(()),
                 stop,
                 cli_held: AtomicBool::new(true),
+                subscribers: AtomicUsize::new(0),
                 log,
                 tail: Some(tail),
                 thread: Mutex::new(Some(worker)),
@@ -1318,6 +1428,28 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn inv_v413_sec8_cli_exit_provenance_fail_closed_under_revoke_interleaving() {
+        let pool = Pool::default();
+        let id = PtySessionId::new("pty-race-01");
+        assert!(!pool.cli_exit_confirmed(&id));
+        // Simulates Pool::revoke recording Unknown BEFORE dropping the jobs lock.
+        pool.record_cli_exit(id.clone(), Cleanup::Unknown);
+        assert!(
+            !pool.cli_exit_confirmed(&id),
+            "in-flight or failed revoke must stay fail-closed"
+        );
+        pool.record_cli_exit(id.clone(), Cleanup::Partial);
+        assert!(
+            !pool.cli_exit_confirmed(&id),
+            "partial process-group cleanup must stay fail-closed"
+        );
+        pool.record_cli_exit(id.clone(), Cleanup::Confirmed);
+        assert!(pool.cli_exit_confirmed(&id));
+        pool.release_cli(&id);
+        assert!(!pool.cli_exit_confirmed(&id));
     }
     proptest! {
         #![proptest_config(ProptestConfig {

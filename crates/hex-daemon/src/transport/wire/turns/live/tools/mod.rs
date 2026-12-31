@@ -143,7 +143,7 @@ pub(crate) fn workspace_skill_discovery(cmd: &str) -> bool {
     discovered
 }
 
-fn is_safe_skill_discovery_find(args: &[String]) -> bool {
+pub(super) fn is_safe_skill_discovery_find(args: &[String]) -> bool {
     let mut it = args.iter().map(String::as_str).peekable();
     while it.next_if(|a| matches!(*a, "-P" | "-E" | "-x")).is_some() {}
     let mut dirs = 0usize;
@@ -156,8 +156,12 @@ fn is_safe_skill_discovery_find(args: &[String]) -> bool {
     if dirs == 0 {
         return false;
     }
-    let (mut has_name_skill, mut maxdepth, mut type_arg) = (false, None::<&str>, None::<&str>);
+    let (mut has_name_skill, mut maxdepth, mut type_arg, mut seen_print) =
+        (false, None::<&str>, None::<&str>, false);
     while let Some(arg) = it.next() {
+        if seen_print {
+            return false;
+        }
         match arg {
             "-name" => {
                 if it.next() != Some("SKILL.md") {
@@ -186,7 +190,14 @@ fn is_safe_skill_discovery_find(args: &[String]) -> bool {
                     return false;
                 }
             }
-            "-print" => {}
+            "-print" => {
+                let filtered = (has_name_skill && type_arg != Some("d"))
+                    || (!has_name_skill && maxdepth == Some("1") && type_arg != Some("f"));
+                if !filtered {
+                    return false;
+                }
+                seen_print = true;
+            }
             _ => return false,
         }
     }
@@ -719,7 +730,7 @@ fn check_shell_rel(
     }
 }
 
-fn is_dangerous_bucket_env(assign: &str) -> bool {
+pub(in crate::transport::wire::turns::live) fn is_dangerous_bucket_env(assign: &str) -> bool {
     let n = assign
         .split_once('=')
         .map_or(assign, |(k, _)| k)

@@ -391,7 +391,30 @@ fn inv_v412_sec11_01_to_05_select_active_worktree_roundtrip_restart_and_negative
     })?;
     d.stop()?;
     let d = desktop(h.path())?;
-    // Cold start: verify main persisted, then immediately call SelectActiveWorktree(ext) BEFORE ListWorktrees!
+    // Fix #9 (§11): BEFORE calling any new SelectActiveWorktree (or ListWorktrees),
+    // verify the previously selected active root (`main`) persisted across restart!
+    let R::WorkspaceFileContent { file, .. } = d.client()?.query(Q::ReadWorkspaceFile {
+        session_id: sid.clone(),
+        scope_id: scope_id.clone(),
+        rel_path: "only-main.txt".into(),
+        max_bytes: None,
+    })?
+    else {
+        return Err("expected persisted main file before new SelectActiveWorktree".into());
+    };
+    assert_eq!(file.content_utf8, "main-body\n");
+    refused(
+        &d,
+        Q::ReadWorkspaceFile {
+            session_id: sid.clone(),
+            scope_id: scope_id.clone(),
+            rel_path: "only-ext.txt".into(),
+            max_bytes: None,
+        },
+        ErrorCode::NotFound,
+    )?;
+
+    // Cold start: immediately call SelectActiveWorktree(ext) BEFORE ListWorktrees!
     let A::ActiveWorktreeSelected { worktree, .. } = d.client()?.cmd(C::SelectActiveWorktree {
         workspace_scope_id: scope_id.clone(),
         worktree_id: wt_ext.worktree_id.clone(),
@@ -402,13 +425,44 @@ fn inv_v412_sec11_01_to_05_select_active_worktree_roundtrip_restart_and_negative
     assert_eq!(worktree.is_current, Some(true));
     assert_eq!(worktree.worktree_id, wt_ext.worktree_id);
     let R::WorkspaceFileContent { file, .. } = d.client()?.query(Q::ReadWorkspaceFile {
-        session_id: sid,
+        session_id: sid.clone(),
         scope_id: scope_id.clone(),
         rel_path: "only-ext.txt".into(),
         max_bytes: None,
     })?
     else {
         return Err("read ext file".into());
+    };
+    assert_eq!(file.content_utf8, "ext-body\n");
+
+    // INV-V412-SEC11-05: SelectActiveWorktree while a turn is active returns Conflict
+    // and leaves the active directory completely unchanged.
+    let mut active_sub = d.client()?;
+    active_sub.sub(
+        "active-turn",
+        StreamTopic::SessionTimeline {
+            session_id: sid.clone(),
+        },
+        None,
+    )?;
+    d.client()?.chat(&sid, "keep workspace busy")?;
+    assert_eq!(
+        d.client()?.call(C::SelectActiveWorktree {
+            workspace_scope_id: scope_id.clone(),
+            worktree_id: wt_main.worktree_id.clone(),
+        })?,
+        Err(ErrorCode::Conflict),
+        "SelectActiveWorktree during active turn must fail with Conflict"
+    );
+    let _ = active_sub.turn("active-turn", 1)?;
+    let R::WorkspaceFileContent { file, .. } = d.client()?.query(Q::ReadWorkspaceFile {
+        session_id: sid,
+        scope_id: scope_id.clone(),
+        rel_path: "only-ext.txt".into(),
+        max_bytes: None,
+    })?
+    else {
+        return Err("active dir must stay ext after Conflict".into());
     };
     assert_eq!(file.content_utf8, "ext-body\n");
 
@@ -427,5 +481,191 @@ fn inv_v412_sec11_01_to_05_select_active_worktree_roundtrip_restart_and_negative
     };
     assert_eq!(worktree.is_bound, Some(true));
     assert_eq!(worktree.is_current, Some(true));
+    d.stop()
+}
+
+#[test]
+fn inv_v413_sec8_slow_pty_subscriber_full_pool_and_reap_delivers_exited_once() -> Test {
+    let h = home()?;
+    let main = repo(h.path())?;
+    let d = desktop(h.path())?;
+    let w = pick(&d, &main)?;
+    let scope_id = w.scope_id().ok_or("scope")?.clone();
+    let sid = session(&d, w)?;
+
+    // Start target PTY #0 and subscribe BEFORE reading any output (slow subscriber).
+    let slow_pty = terminal(&mut d.client()?, Some(sid.clone()), Some(scope_id.clone()))?;
+    let mut slow_sub = output(&d, &slow_pty)?;
+    write(&mut d.client()?, &slow_pty, "echo slow_ok && exit 0\n")?;
+    std::thread::sleep(Duration::from_millis(250));
+
+    // Churn 16+ additional PTYs (full 16-slot pool pressure + eviction) while slow_sub
+    // has NOT yet drained PTY #0's Exited event!
+    for i in 0..17 {
+        let pty = terminal(&mut d.client()?, Some(sid.clone()), Some(scope_id.clone()))?;
+        write(
+            &mut d.client()?,
+            &pty,
+            &format!("echo churn_{i} && exit 0\n"),
+        )?;
+        let mut sub = output(&d, &pty)?;
+        let mut seq = 1u64;
+        loop {
+            let ev = pty_event(&mut sub, seq)?;
+            seq += 1;
+            if matches!(ev, PtyStreamEvent::Exited { .. }) {
+                break;
+            }
+        }
+    }
+
+    // Slow subscriber MUST still receive PTY #0's Exited event exactly once (never ResyncRequired).
+    let mut seq = 1u64;
+    let mut exits = 0usize;
+    loop {
+        let ev = pty_event(&mut slow_sub, seq)?;
+        seq += 1;
+        if matches!(ev, PtyStreamEvent::Exited { .. }) {
+            exits += 1;
+            break;
+        }
+    }
+    assert_eq!(exits, 1);
+    let _ = d.client()?.cmd(C::SetDebugLogging { enabled: false })?;
+    slow_sub
+        .0
+        .set_read_timeout(Some(Duration::from_millis(200)))?;
+    let after: Test<ServerFrame> = slow_sub.read();
+    assert!(
+        !matches!(
+            after,
+            Ok(ServerFrame::ResyncRequired { .. })
+                | Ok(ServerFrame::StreamEvent {
+                    payload: StreamPayload::PtyOutput {
+                        event: PtyStreamEvent::Exited { .. }
+                    },
+                    ..
+                })
+        ),
+        "slow subscriber must get Exited exactly once without spurious ResyncRequired: {after:?}"
+    );
+
+    // Post-restart fresh Subscribe { since: Some(1) } MUST still return ResyncRequired(head=0).
+    d.stop()?;
+    let d = desktop(h.path())?;
+    let mut fresh_sub = d.client()?;
+    fresh_sub.sub(
+        "post-restart-pty",
+        StreamTopic::PtyOutput {
+            pty_session_id: slow_pty,
+        },
+        Some(1.into()),
+    )?;
+    let frame = fresh_sub.read()?;
+    assert!(
+        matches!(
+            frame,
+            ServerFrame::ResyncRequired {
+                current_head_seq,
+                ..
+            } if current_head_seq == SafeU64::ZERO
+        ),
+        "post-restart fresh subscribe with since>0 must return ResyncRequired(0), got: {frame:?}"
+    );
+    d.stop()
+}
+
+#[test]
+fn inv_v413_sec11_select_active_worktree_summary_failure_zero_mutation() -> Test {
+    let h = home()?;
+    let main = repo(h.path())?;
+    fs::write(main.join("only-main.txt"), "main-body\n")?;
+    git(&main, &["add", "only-main.txt"])?;
+    git(
+        &main,
+        &[
+            "-c",
+            "user.name=fixture",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-q",
+            "-m",
+            "init",
+        ],
+    )?;
+    let ext = h.path().join("ext_rename_fail");
+    git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "valid_ext",
+            ext.to_str().ok_or("ext")?,
+        ],
+    )?;
+    fs::write(ext.join("only-ext.txt"), "ext-body\n")?;
+
+    let d = desktop(h.path())?;
+    let w = pick(&d, &main)?;
+    let scope_id = w.scope_id().ok_or("scope")?.clone();
+    let _ = pick(&d, &ext)?;
+    let sid = session(&d, w)?;
+    let list = trees(&mut d.client()?, &scope_id)?;
+    let wt_main = list
+        .iter()
+        .find(|t| t.branch_name == "main")
+        .ok_or("main")?
+        .clone();
+    let wt_ext = list
+        .iter()
+        .find(|t| t.branch_name == "valid_ext")
+        .ok_or("ext")?
+        .clone();
+    // Switch active root to main and keep wt_ext cached in resources.trees.entries.
+    d.client()?.cmd(C::SelectActiveWorktree {
+        workspace_scope_id: scope_id.clone(),
+        worktree_id: wt_main.worktree_id.clone(),
+    })?;
+
+    // Externally rename ext's branch to a secret-bearing branch name so check_branch fails!
+    git(
+        &ext,
+        &["branch", "-m", "sk-ant-api03-1234567890abcdefghijklmnop"],
+    )?;
+    assert_eq!(
+        d.client()?.call(C::SelectActiveWorktree {
+            workspace_scope_id: scope_id.clone(),
+            worktree_id: wt_ext.worktree_id,
+        })?,
+        Err(ErrorCode::SecretRedactionBlocked)
+    );
+
+    // Immediate query MUST prove active root is still `main` (zero DB/cache mutation).
+    let R::WorkspaceFileContent { file, .. } = d.client()?.query(Q::ReadWorkspaceFile {
+        session_id: sid.clone(),
+        scope_id: scope_id.clone(),
+        rel_path: "only-main.txt".into(),
+        max_bytes: None,
+    })?
+    else {
+        return Err("expected main active immediately after failed select".into());
+    };
+    assert_eq!(file.content_utf8, "main-body\n");
+
+    // Post-restart query MUST ALSO prove SQLite persisted active root is still `main`.
+    d.stop()?;
+    let d = desktop(h.path())?;
+    let R::WorkspaceFileContent { file, .. } = d.client()?.query(Q::ReadWorkspaceFile {
+        session_id: sid,
+        scope_id,
+        rel_path: "only-main.txt".into(),
+        max_bytes: None,
+    })?
+    else {
+        return Err("expected main active after restart".into());
+    };
+    assert_eq!(file.content_utf8, "main-body\n");
     d.stop()
 }

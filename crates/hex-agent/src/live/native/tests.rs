@@ -717,18 +717,33 @@ fn d65_stream_sanitizer_strips_cross_chunk_ansi_csi_and_osc() -> Check {
 fn d65_stream_sanitizer_blocks_cross_chunk_secret_leak_and_cross_boundary_bearer() -> Check {
     let (_dir, host) = RecordingHost::dummy()?;
     let mut sanitizer = stream::StreamSanitizer::default();
+    let mut rejected = false;
     for part in [
         "prefix ",
         "sk-proj-",
         "1234567890abcdefghijklmnop",
         " suffix",
     ] {
-        sanitizer.push(part, host.redactor(), &host)?;
+        match sanitizer.push(part, host.redactor(), &host) {
+            Ok(()) => {}
+            Err(AgentError::Denied) => {
+                rejected = true;
+                break;
+            }
+            Err(other) => return Err(other.into()),
+        }
     }
-    let full = sanitizer.finish(host.redactor(), &host)?;
+    assert!(rejected, "split sk-proj- secret must be rejected");
+    assert!(sanitizer.is_poisoned() && sanitizer.redaction_rejected());
+    assert_eq!(
+        sanitizer.push(" after", host.redactor(), &host),
+        Err(AgentError::Denied)
+    );
+    assert_eq!(
+        sanitizer.finish(host.redactor(), &host),
+        Err(AgentError::Denied)
+    );
     let chunks = host.chunks();
-    assert_eq!(chunks.concat(), full);
-    assert!(full.contains("[REDACTED]"));
     for chunk in &chunks {
         assert!(!chunk.contains("sk-proj-"), "leaked prefix: {chunk:?}");
         assert!(
@@ -743,6 +758,11 @@ fn d65_stream_sanitizer_blocks_cross_chunk_secret_leak_and_cross_boundary_bearer
     sanitizer2.push("Bearer ", host2.redactor(), &host2)?;
     let err = sanitizer2.push("abcdefgh1234 ", host2.redactor(), &host2);
     assert_eq!(err, Err(AgentError::Denied));
+    assert!(sanitizer2.is_poisoned() && sanitizer2.redaction_rejected());
+    assert_eq!(
+        sanitizer2.finish(host2.redactor(), &host2),
+        Err(AgentError::Denied)
+    );
     assert!(
         host2.chunks().iter().all(|c| !c.contains("abcdefgh1234")),
         "secret token must never be emitted before fail-closed check"
@@ -851,6 +871,7 @@ struct AcpTestHost {
     driver_error: std::sync::OnceLock<AgentError>,
     diagnostics: std::sync::Mutex<Vec<(u64, &'static str)>>,
     revoke_during_quiesce: Option<TurnCancel>,
+    revoked_output: std::sync::atomic::AtomicBool,
     binding: session::NativeBinding,
     redactor: SecretRedactor,
     deltas: std::sync::Mutex<Vec<String>>,
@@ -990,6 +1011,7 @@ impl AcpTestHost {
                 fault: None,
                 diagnostics: Default::default(),
                 revoke_during_quiesce: None,
+                revoked_output: std::sync::atomic::AtomicBool::new(false),
                 redactor: SecretRedactor::new(),
                 deltas: std::sync::Mutex::new(Vec::new()),
                 decisions: std::sync::Mutex::new(decisions.into()),
@@ -1014,6 +1036,9 @@ impl session::NativeHost for AcpTestHost {
         if let Ok(mut codes) = self.diagnostics.lock() {
             codes.push((turn, cause.token()));
         }
+    }
+    fn revoke_output(&self) {
+        self.revoked_output.store(true, Ordering::Release);
     }
     fn binding(&self) -> Result<session::NativeBinding> {
         Ok(self.binding.clone())
@@ -1838,4 +1863,84 @@ fn inv_v412_sec2_08_acp_diagnostic_tokens_are_distinct() {
         AcpDiagnostic::DeniedToolResult.token(),
         "acp_denied:tool_result"
     );
+}
+
+#[tokio::test]
+async fn inv_v413_sec2_hard_secret_and_canary_reject_before_benign_redaction() -> Check {
+    // 1. Single-chunk, trailing-flush-chunk, and cross-chunk split hard secrets & canaries
+    // MUST fail closed BEFORE benign redaction and poison the sanitizer.
+    for parts in [
+        vec!["leak sk-ant-api03-1234567890abcdefghijklmnop done "],
+        vec!["trailing canary-v413-secret-marker"],
+        vec!["prefix ", "canary-v413-", "secret-marker", " tail"],
+        vec!["-----BEGIN ", "PRIVATE ", "KEY-----"],
+        vec!["prefix ", "ghp_1234567890", "abcdefghijklmnop"],
+        vec!["token ", "AKIAIOSFODNN7EXAMPLE"],
+    ] {
+        let (_dir, mut host) = RecordingHost::dummy()?;
+        host.redactor.register_canary("canary-v413-secret-marker");
+        let mut sanitizer = stream::StreamSanitizer::default();
+        let mut rejected = false;
+        for part in &parts {
+            if let Err(err) = sanitizer.push(part, host.redactor(), &host) {
+                assert_eq!(err, AgentError::Denied, "parts={parts:?}");
+                rejected = true;
+                break;
+            }
+        }
+        if !rejected {
+            let fin = sanitizer.finish(host.redactor(), &host);
+            assert_eq!(fin, Err(AgentError::Denied), "parts={parts:?}");
+        }
+        assert!(
+            sanitizer.is_poisoned() && sanitizer.redaction_rejected(),
+            "sanitizer must stay poisoned after secret hit: {parts:?}"
+        );
+        assert_eq!(
+            sanitizer.finish(host.redactor(), &host),
+            Err(AgentError::Denied)
+        );
+    }
+
+    // 2. End-to-end ACP turn with hard secret/canary split across chunks MUST reject,
+    // revoke output, NEVER complete normally, and emit `acp_host_stream:redaction`.
+    for (label, chunks) in [
+        (
+            "single",
+            vec!["secret sk-ant-api03-1234567890abcdefghijklmnop "],
+        ),
+        ("trailing", vec!["ok prefix ", "canary-v413-secret-marker"]),
+        ("split", vec!["ok ", "canary-v413-", "secret-marker"]),
+    ] {
+        let updates: String = chunks
+            .iter()
+            .map(|c| {
+                format!(
+                    "echo '{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"sessionId\":\"agy-u1\",\"update\":{{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{{\"type\":\"text\",\"text\":\"{c}\"}}}}}}}}'\n"
+                )
+            })
+            .collect();
+        let script = format!(
+            r#"{ACP_HANDSHAKE}
+{updates}echo '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"end_turn"}}}}'
+read -r _eof || true
+"#
+        );
+        let (_dir, install, mut host) = AcpTestHost::new(&script, vec![])?;
+        host.redactor.register_canary("canary-v413-secret-marker");
+        let (res, reply) = serve_acp_turn(install, &host).await?;
+        assert!(res.is_err(), "{label} must reject turn");
+        assert!(reply.is_none(), "{label} must never complete normally");
+        assert_eq!(host.driver_error.get(), Some(&Denied), "{label}");
+        assert!(
+            host.revoked_output.load(Ordering::Acquire),
+            "{label} must revoke output buffer"
+        );
+        assert_eq!(
+            host.diagnostics.lock().map_err(|_| "poison")?.as_slice(),
+            &[(1, "acp_host_stream:redaction")],
+            "{label} must report unified acp_host_stream:redaction diagnostic"
+        );
+    }
+    Ok(())
 }

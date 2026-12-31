@@ -432,6 +432,7 @@ impl Lane {
             rusqlite::params![transfer.id, seal.to_hex(), body],
         )?;
         usage::stop(db, &t.turn_id)?;
+        self.sent = None;
         self.active.sent_effort = None;
         t.state = TurnState::Switching;
         t.attempt_epoch = trace.to_attempt_epoch;

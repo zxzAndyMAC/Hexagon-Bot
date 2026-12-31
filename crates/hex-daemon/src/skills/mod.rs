@@ -223,11 +223,17 @@ pub(crate) fn verify_workspace_skill_discovery_dir(
     for item in listing.iter() {
         let item = item.map_err(|_| Error::Denied)?;
         let name = item.file_name().to_str().map_err(|_| Error::Denied)?;
-        if matches!(name, "." | ".." | ".DS_Store") {
+        if matches!(name, "." | "..") {
             continue;
         }
         let st = fstatat(&skills, name, AtFlags::AT_SYMLINK_NOFOLLOW).map_err(|_| Error::Denied)?;
         let kind = st.st_mode & nix::libc::S_IFMT;
+        if name == ".DS_Store" {
+            if kind != nix::libc::S_IFREG || st.st_nlink != 1 {
+                return Err(Error::Denied);
+            }
+            continue;
+        }
         if kind == nix::libc::S_IFLNK
             || hex_core::is_builtin_high_risk_segment(name)
             || redactor.inspect(name).is_err()

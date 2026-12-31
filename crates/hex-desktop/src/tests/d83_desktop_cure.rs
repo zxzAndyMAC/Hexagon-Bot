@@ -1335,58 +1335,179 @@ async fn sec8_short_replay_cannot_shorten_verified_prefix() -> Test {
 #[tokio::test]
 async fn inv_v412_sec4_09_eight_slot_history_hydrates_six_plus_cross_chunk_messages() -> Test {
     assert!(size_of::<std::sync::Mutex<crate::rpc::History>>() <= 2048);
-    let m = mock()?;
-    let sid: SessionId = uuid::Uuid::now_v7().to_string().into();
-    let body = "task-list-summary";
-    let entries: Vec<TimelineEntry> = (1..=7u64)
-        .map(|seq| TimelineEntry {
-            seq: SafeU64::new(seq).unwrap_or(SafeU64::ZERO),
-            session_id: sid.clone(),
-            timestamp_ms: SafeU64::new(1_765_700_000_000 + seq).unwrap_or(SafeU64::ZERO),
-            kind: TimelineEntryKind::AssistantMessage {
-                bot_id: BotId::new("01960c1a-7b01-7a11-8f30-1a2b3c4d5e03"),
-                turn_id: TurnId::new("01960c1a-7b30-7a11-8f30-1a2b3c4d5e02"),
-                attempt_epoch: SafeU64::from_u32(1),
-                backend_id: BackendId::new("01960c1a-7b02-7a11-8f30-1a2b3c4d5e04"),
-                model_id: "demo".into(),
-                text: body[..2].to_owned(),
-                full_text_bytes: Some(SafeU64::from_u32(body.len() as u32)),
-                full_text_sha256: Some(Sha256Hex::new(sha256_hex_str(body))),
-                reasoning_summary: None,
-                tool_receipts: vec![],
-                routing_rationale: None,
-            },
-        })
+    let m_a = mock()?;
+    let m_b = mock()?;
+    let sid_a: SessionId = uuid::Uuid::now_v7().to_string().into();
+    let sid_b: SessionId = uuid::Uuid::now_v7().to_string().into();
+    // 7 distinct long-body messages each strictly > 32 KiB (> 32_768 B) for peer A,
+    // each split across a cross-chunk seam (`ta` + `sk-manager-v2`) that ONLY passes
+    // when the prior chunk's tail stays cached in the 8-slot History ring.
+    let preview_len = 256usize;
+    let chunk_size = 16_384usize;
+    let make_long_body = |tag: &str| -> String {
+        let mut prefix = format!("{tag}: ");
+        while prefix.len() + 2 < preview_len {
+            prefix.push('a');
+        }
+        prefix.truncate(preview_len - 2);
+        prefix.push_str("ta");
+        assert_eq!(prefix.len(), preview_len);
+        let tail_line = format!("sk-manager-v2 {tag} report-payload-line-alpha-beta-gamma.\n");
+        let filler =
+            format!("{tag} body-line-0123456789-abcdefghijklmnopqrstuvwxyz.\n").repeat(700);
+        let body = format!("{prefix}{tail_line}{filler}");
+        assert!(
+            body.len() > 32_768,
+            "{tag} must be strictly > 32 KiB, got {}",
+            body.len()
+        );
+        body
+    };
+    let bodies_a: Vec<String> = (1..=7u64)
+        .map(|seq| make_long_body(&format!("peerA-msg-{seq:02}")))
         .collect();
-    let (load_q, mut load_r) = load_history(&sid, body, 2);
-    if let QueryResponse::SessionLoaded { snapshot } = &mut load_r {
-        snapshot.entries = entries;
-        snapshot.head_seq = SafeU64::from_u32(7);
+    let body_b = make_long_body("peerB-isolated-01");
+
+    let build_entries = |sid: &SessionId, bodies: &[String]| -> Vec<TimelineEntry> {
+        bodies
+            .iter()
+            .enumerate()
+            .map(|(idx, body)| {
+                let seq = (idx as u64) + 1;
+                TimelineEntry {
+                    seq: SafeU64::new(seq).unwrap_or(SafeU64::ZERO),
+                    session_id: sid.clone(),
+                    timestamp_ms: SafeU64::new(1_765_700_000_000 + seq).unwrap_or(SafeU64::ZERO),
+                    kind: TimelineEntryKind::AssistantMessage {
+                        bot_id: BotId::new("01960c1a-7b01-7a11-8f30-1a2b3c4d5e03"),
+                        turn_id: TurnId::new("01960c1a-7b30-7a11-8f30-1a2b3c4d5e02"),
+                        attempt_epoch: SafeU64::from_u32(1),
+                        backend_id: BackendId::new("01960c1a-7b02-7a11-8f30-1a2b3c4d5e04"),
+                        model_id: "demo".into(),
+                        text: body[..preview_len].to_owned(),
+                        full_text_bytes: Some(SafeU64::from_u32(body.len() as u32)),
+                        full_text_sha256: Some(Sha256Hex::new(sha256_hex_str(body))),
+                        reasoning_summary: None,
+                        tool_receipts: vec![],
+                        routing_rationale: None,
+                    },
+                }
+            })
+            .collect()
+    };
+
+    let (load_q_a, mut load_r_a) = load_history(&sid_a, &bodies_a[0], preview_len);
+    if let QueryResponse::SessionLoaded { snapshot } = &mut load_r_a {
+        snapshot.entries = build_entries(&sid_a, &bodies_a);
+        snapshot.head_seq = SafeU64::from_u32(bodies_a.len() as u32);
     }
-    exchange(&m, load_q, load_r).await?;
-    for seq in 1..=7u64 {
-        let mut q = QueryRequest::ReadTimelineEntryTextChunk {
-            session_id: sid.clone(),
-            seq: SafeU64::new(seq).unwrap_or(SafeU64::ZERO),
-            offset: SafeU64::from_u32(2),
-            max_bytes: SafeU64::from_u32(64),
+    exchange(&m_a, load_q_a, load_r_a).await?;
+
+    let (load_q_b, mut load_r_b) = load_history(&sid_b, &body_b, preview_len);
+    if let QueryResponse::SessionLoaded { snapshot } = &mut load_r_b {
+        snapshot.entries = build_entries(&sid_b, std::slice::from_ref(&body_b));
+        snapshot.head_seq = SafeU64::from_u32(1);
+    }
+    exchange(&m_b, load_q_b, load_r_b).await?;
+
+    // Per-peer isolation: peer B has NOT loaded peer A's `ta` prefix, so hydrating peer A's
+    // `sk-manager-v2` continuation chunk on peer B MUST fail closed!
+    let cross_end =
+        bodies_a[0].floor_char_boundary((preview_len + chunk_size).min(bodies_a[0].len()));
+    let cross_q = QueryRequest::ReadTimelineEntryTextChunk {
+        session_id: sid_a.clone(),
+        seq: SafeU64::from_u32(1),
+        offset: SafeU64::from_u32(preview_len as u32),
+        max_bytes: SafeU64::from_u32(chunk_size as u32),
+    };
+    let cross_r = QueryResponse::TimelineEntryTextChunk {
+        session_id: sid_a.clone(),
+        seq: SafeU64::from_u32(1),
+        content_sha256: Sha256Hex::new(sha256_hex_str(&bodies_a[0])),
+        total_bytes: SafeU64::from_u32(bodies_a[0].len() as u32),
+        offset: SafeU64::from_u32(preview_len as u32),
+        text_chunk: bodies_a[0][preview_len..cross_end].to_owned(),
+        next_offset: Some(SafeU64::from_u32(cross_end as u32)),
+        done: false,
+    };
+    assert!(
+        history_reply(&m_b, cross_q, cross_r, false).await?.is_err(),
+        "peer B must not reuse peer A's History cache state"
+    );
+
+    // Interleave multi-chunk deferred reads across all 7 (>32 KiB) messages simultaneously
+    // on peer A, verifying every seam stays cached, chunk reassembly is exact, and SHA-256 matches.
+    let mut offsets = vec![preview_len; bodies_a.len()];
+    let mut assembled: Vec<String> = bodies_a
+        .iter()
+        .map(|b| b[..preview_len].to_owned())
+        .collect();
+    while offsets.iter().zip(&bodies_a).any(|(&off, b)| off < b.len()) {
+        for (idx, body) in bodies_a.iter().enumerate() {
+            let off = offsets[idx];
+            if off >= body.len() {
+                continue;
+            }
+            let seq = (idx as u64) + 1;
+            let end = body.floor_char_boundary((off + chunk_size).min(body.len()));
+            let done = end == body.len();
+            let q = QueryRequest::ReadTimelineEntryTextChunk {
+                session_id: sid_a.clone(),
+                seq: SafeU64::new(seq).unwrap_or(SafeU64::ZERO),
+                offset: SafeU64::from_u32(off as u32),
+                max_bytes: SafeU64::from_u32(chunk_size as u32),
+            };
+            let r = QueryResponse::TimelineEntryTextChunk {
+                session_id: sid_a.clone(),
+                seq: SafeU64::new(seq).unwrap_or(SafeU64::ZERO),
+                content_sha256: Sha256Hex::new(sha256_hex_str(body)),
+                total_bytes: SafeU64::from_u32(body.len() as u32),
+                offset: SafeU64::from_u32(off as u32),
+                text_chunk: body[off..end].to_owned(),
+                next_offset: (!done).then_some(SafeU64::from_u32(end as u32)),
+                done,
+            };
+            let reply = history_reply(&m_a, q, r, false).await?;
+            assert!(
+                reply.is_ok(),
+                "peer A seq {seq} offset {off}..{end} must stay cached in 8-slot History"
+            );
+            assembled[idx].push_str(&body[off..end]);
+            offsets[idx] = end;
+        }
+    }
+    for (idx, (got, want)) in assembled.iter().zip(&bodies_a).enumerate() {
+        assert_eq!(got, want, "reassembled message {} mismatch", idx + 1);
+        assert_eq!(sha256_hex_str(got), sha256_hex_str(want));
+    }
+
+    // Peer B's own >32 KiB cross-chunk message still hydrates cleanly in its own History.
+    let mut off_b = preview_len;
+    let mut got_b = body_b[..preview_len].to_owned();
+    while off_b < body_b.len() {
+        let end = body_b.floor_char_boundary((off_b + chunk_size).min(body_b.len()));
+        let done = end == body_b.len();
+        let q = QueryRequest::ReadTimelineEntryTextChunk {
+            session_id: sid_b.clone(),
+            seq: SafeU64::from_u32(1),
+            offset: SafeU64::from_u32(off_b as u32),
+            max_bytes: SafeU64::from_u32(chunk_size as u32),
         };
         let r = QueryResponse::TimelineEntryTextChunk {
-            session_id: sid.clone(),
-            seq: SafeU64::new(seq).unwrap_or(SafeU64::ZERO),
-            content_sha256: Sha256Hex::new(sha256_hex_str(body)),
-            total_bytes: SafeU64::from_u32(body.len() as u32),
-            offset: SafeU64::from_u32(2),
-            text_chunk: body[2..].to_owned(),
-            next_offset: None,
-            done: true,
+            session_id: sid_b.clone(),
+            seq: SafeU64::from_u32(1),
+            content_sha256: Sha256Hex::new(sha256_hex_str(&body_b)),
+            total_bytes: SafeU64::from_u32(body_b.len() as u32),
+            offset: SafeU64::from_u32(off_b as u32),
+            text_chunk: body_b[off_b..end].to_owned(),
+            next_offset: (!done).then_some(SafeU64::from_u32(end as u32)),
+            done,
         };
-        let _ = &mut q;
-        assert!(
-            history_reply(&m, q, r, false).await?.is_ok(),
-            "seq {seq} must remain cached in 8-slot History"
-        );
+        assert!(history_reply(&m_b, q, r, false).await?.is_ok());
+        got_b.push_str(&body_b[off_b..end]);
+        off_b = end;
     }
+    assert_eq!(got_b, body_b);
     Ok(())
 }
 

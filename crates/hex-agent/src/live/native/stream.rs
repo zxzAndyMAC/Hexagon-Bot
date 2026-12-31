@@ -23,6 +23,9 @@ pub(super) struct StreamSanitizer {
     raw_bytes: usize,
     pending: Zeroizing<String>,
     emitted: Zeroizing<String>,
+    raw_tail: Zeroizing<String>,
+    poisoned: bool,
+    redaction_rejected: bool,
 }
 
 fn last_safe_cut(s: &str) -> usize {
@@ -173,12 +176,62 @@ pub(super) fn sanitize(raw: &str, redactor: &SecretRedactor) -> String {
 }
 
 impl StreamSanitizer {
+    pub(super) fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
+
+    pub(super) fn redaction_rejected(&self) -> bool {
+        self.redaction_rejected
+    }
+
+    fn poison(&mut self, redaction: bool) {
+        self.poisoned = true;
+        self.redaction_rejected |= redaction;
+        self.pending.clear();
+        self.emitted.clear();
+        self.raw_tail.clear();
+    }
+
+    fn append_raw_tail(&mut self, raw: &str) {
+        self.raw_tail.push_str(raw);
+        if self.raw_tail.len() > CROSS_WINDOW {
+            let mut drop_len = self.raw_tail.len() - CROSS_WINDOW;
+            while drop_len < self.raw_tail.len() && !self.raw_tail.is_char_boundary(drop_len) {
+                drop_len += 1;
+            }
+            self.raw_tail.drain(..drop_len);
+        }
+    }
+
+    /// Strict hard-secret / canary inspection on raw unredacted text + rolling seam
+    /// BEFORE any benign workspace replacement runs.
+    fn check_hard_secret(&mut self, raw: &str, redactor: &SecretRedactor) -> Result<()> {
+        if redactor.inspect_workspace_source(raw).is_err() {
+            self.poison(true);
+            return Err(Denied);
+        }
+        if !self.raw_tail.is_empty() {
+            let tail = char_tail(&self.raw_tail, CROSS_WINDOW);
+            let mut window = Zeroizing::new(String::with_capacity(tail.len() + raw.len()));
+            window.push_str(tail);
+            window.push_str(raw);
+            if redactor.inspect_workspace_source(&window).is_err() {
+                self.poison(true);
+                return Err(Denied);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn push(
         &mut self,
         part: &str,
         redactor: &SecretRedactor,
         host: &impl session::NativeHost,
     ) -> Result<()> {
+        if self.poisoned {
+            return Err(Denied);
+        }
         self.raw_bytes = self
             .raw_bytes
             .checked_add(part.len())
@@ -188,23 +241,30 @@ impl StreamSanitizer {
         if self.emitted.len() + self.pending.len() > MAX_TEXT {
             return Err(AgentError::TooLarge);
         }
+        // Hard secrets & registered canaries MUST fail closed BEFORE any benign
+        // workspace digest/path/key-value replacement can mask them.
+        let pending_snapshot = Zeroizing::new(self.pending.as_str().to_owned());
+        self.check_hard_secret(&pending_snapshot, redactor)?;
         let cut = last_safe_cut(&self.pending);
         if cut == 0 {
             return Ok(());
         }
-        let mut safe = redact_workspace_chunk(&self.pending[..cut], redactor);
-        redactor.inspect(&safe).map_err(|_| Denied)?;
+        let raw_chunk = Zeroizing::new(self.pending[..cut].to_owned());
+        let mut safe = redact_workspace_chunk(&raw_chunk, redactor);
+        if redactor.inspect(&safe).is_err() {
+            self.poison(true);
+            return Err(Denied);
+        }
         if self.emitted.len() + safe.len() > MAX_TEXT {
             return Err(AgentError::TooLarge);
         }
         let tail = char_tail(&self.emitted, CROSS_WINDOW);
         let mut window = Zeroizing::new(String::from(tail));
         window.push_str(&safe);
-        // Cross-boundary hard secrets (canary, PEM, known keys, JWT, Bearer, URL creds)
-        // must fail closed immediately without emission.
-        redactor
-            .inspect_workspace_source(&window)
-            .map_err(|_| Denied)?;
+        if redactor.inspect_workspace_source(&window).is_err() {
+            self.poison(true);
+            return Err(Denied);
+        }
         if redactor.inspect(&window).is_err() {
             safe = redact_leading_token(&safe);
             if self.emitted.len() + safe.len() > MAX_TEXT {
@@ -218,12 +278,21 @@ impl StreamSanitizer {
                 window.clear();
                 window.push_str(tail);
                 window.push_str(&safe);
-                redactor.inspect(&window).map_err(|_| Denied)?;
+                if redactor.inspect(&window).is_err() {
+                    self.poison(true);
+                    return Err(Denied);
+                }
             }
         }
+        self.append_raw_tail(&raw_chunk);
         self.pending.drain(..cut);
         if !safe.is_empty() {
-            host.on_delta(&safe)?;
+            if let Err(err) = host.on_delta(&safe) {
+                if err == Denied {
+                    self.poison(false);
+                }
+                return Err(err);
+            }
             self.emitted.push_str(&safe);
         }
         Ok(())
@@ -234,6 +303,13 @@ impl StreamSanitizer {
         redactor: &SecretRedactor,
         host: &impl session::NativeHost,
     ) -> Result<String> {
+        if self.poisoned {
+            return Err(Denied);
+        }
+        if !self.pending.is_empty() {
+            let pending_snapshot = Zeroizing::new(self.pending.as_str().to_owned());
+            self.check_hard_secret(&pending_snapshot, redactor)?;
+        }
         let mut tail = if self.pending.is_empty() {
             String::new()
         } else {
@@ -245,11 +321,13 @@ impl StreamSanitizer {
         let mut full = Zeroizing::new(String::with_capacity(self.emitted.len() + tail.len()));
         full.push_str(&self.emitted);
         full.push_str(&tail);
-        redactor
-            .inspect_workspace_source(&full)
-            .map_err(|_| Denied)?;
+        if redactor.inspect_workspace_source(&full).is_err() {
+            self.poison(true);
+            return Err(Denied);
+        }
         if redactor.inspect(&full).is_err() {
             if tail.is_empty() {
+                self.poison(true);
                 return Err(Denied);
             }
             tail = redact_leading_token(&tail);
@@ -259,10 +337,18 @@ impl StreamSanitizer {
             full.clear();
             full.push_str(&self.emitted);
             full.push_str(&tail);
-            redactor.inspect(&full).map_err(|_| Denied)?;
+            if redactor.inspect(&full).is_err() {
+                self.poison(true);
+                return Err(Denied);
+            }
         }
-        if !tail.is_empty() {
-            host.on_delta(&tail)?;
+        if !tail.is_empty()
+            && let Err(err) = host.on_delta(&tail)
+        {
+            if err == Denied {
+                self.poison(false);
+            }
+            return Err(err);
         }
         *self = Self::default();
         Ok(std::mem::take(&mut *full))
@@ -277,11 +363,33 @@ impl<H: session::NativeHost> session::Run<'_, H> {
         }
         self.text.push_str(part);
         let host = self.host();
-        self.stream.push(part, host.redactor(), host)
+        if let Err(err) = self.stream.push(part, host.redactor(), host) {
+            self.text.clear();
+            if err == Denied {
+                host.revoke_output();
+                if self.stream.redaction_rejected() {
+                    self.mark_output_redaction_blocked();
+                }
+            }
+            return Err(err);
+        }
+        Ok(())
     }
 
     pub(super) fn finish_stream(&mut self) -> Result<String> {
         self.text = Zeroizing::default();
-        self.stream.finish(self.host().redactor(), self.host())
+        let host = self.host();
+        match self.stream.finish(host.redactor(), host) {
+            Ok(out) => Ok(out),
+            Err(err) => {
+                if err == Denied {
+                    host.revoke_output();
+                    if self.stream.redaction_rejected() {
+                        self.mark_output_redaction_blocked();
+                    }
+                }
+                Err(err)
+            }
+        }
     }
 }

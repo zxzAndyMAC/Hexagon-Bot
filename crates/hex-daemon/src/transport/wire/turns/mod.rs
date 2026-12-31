@@ -672,8 +672,15 @@ pub(super) struct RunTools {
     ttft_ms: Option<SafeU64>,
 }
 impl RunTools {
-    // Scan each committed delta once. Never poll, retain output, or replay prior turns.
-    fn update(&mut self, db: &Connection, sid: &SessionId, id: &TurnId) -> Result<()> {
+    // Scan each committed delta once per (turn_id, attempt_epoch).
+    // Never poll, retain output, or leak prior attempt_epoch TTFT across switchover.
+    fn update(
+        &mut self,
+        db: &Connection,
+        sid: &SessionId,
+        id: &TurnId,
+        epoch: SafeU64,
+    ) -> Result<()> {
         let topic = json(&StreamTopic::SessionTimeline {
             session_id: sid.clone(),
         })?;
@@ -690,15 +697,28 @@ impl RunTools {
                 continue;
             };
             match delta {
-                StreamDeltaEvent::TurnStarted { turn_id, .. } if turn_id == *id => break,
+                StreamDeltaEvent::TurnStarted {
+                    turn_id,
+                    attempt_epoch,
+                    ..
+                } if turn_id == *id && attempt_epoch == epoch => break,
+                StreamDeltaEvent::Switchover { trace, .. }
+                    if trace.turn_id == *id && trace.to_attempt_epoch == epoch =>
+                {
+                    break;
+                }
                 StreamDeltaEvent::ToolEvent {
-                    turn_id, receipt, ..
-                } if turn_id == *id => events.push(receipt),
+                    turn_id,
+                    attempt_epoch,
+                    receipt,
+                    ..
+                } if turn_id == *id && attempt_epoch == epoch => events.push(receipt),
                 StreamDeltaEvent::TextDelta {
                     turn_id,
+                    attempt_epoch,
                     ttft_ms: Some(ms),
                     ..
-                } if turn_id == *id => {
+                } if turn_id == *id && attempt_epoch == epoch => {
                     found_ttft = Some(ms);
                 }
                 _ => {}
@@ -730,9 +750,10 @@ impl RunTools {
 }
 pub(super) fn active_runs(
     db: &Connection,
-    tools: &mut std::collections::HashMap<TurnId, RunTools>,
+    tools: &mut std::collections::HashMap<(TurnId, SafeU64), RunTools>,
 ) -> Result<Vec<ActiveRunEntry>> {
     let mut runs = Vec::new();
+    let mut active_keys = std::collections::HashSet::new();
     for a in Active::all(db)? {
         let t = a.summary;
         let mut phase = match t.state {
@@ -742,8 +763,10 @@ pub(super) fn active_runs(
         };
         let s = SessionSummary::get(db, &a.session_id)?;
         let mut name = None;
-        let cursor = tools.entry(t.turn_id.clone()).or_default();
-        cursor.update(db, &a.session_id, &t.turn_id)?;
+        let key = (t.turn_id.clone(), t.attempt_epoch);
+        active_keys.insert(key.clone());
+        let cursor = tools.entry(key).or_default();
+        cursor.update(db, &a.session_id, &t.turn_id, t.attempt_epoch)?;
         if let Some((_, tool, p)) = cursor.running.last() {
             phase = *p;
             if !tool.trim().is_empty() && tool.len() <= 128 && !tool.chars().any(char::is_control) {
@@ -772,7 +795,7 @@ pub(super) fn active_runs(
     }
     runs.sort_by(|a, b| a.turn_id.as_str().cmp(b.turn_id.as_str()));
     runs.truncate(MAX_ACTIVE_RUNS);
-    tools.retain(|id, _| runs.iter().any(|r| r.turn_id == *id));
+    tools.retain(|key, _| active_keys.contains(key) && runs.iter().any(|r| r.turn_id == key.0));
     if json(&runs)?.len() > MAX_ACTIVE_RUNS_FRAME_BYTES {
         for run in &mut runs {
             run.session_title.clear();
@@ -2336,6 +2359,128 @@ mod d74_preserve_terminal_tests {
                     .any(|r| r.status == ToolExecutionStatus::OutcomeUnknown),
                 "preserve_terminal must include OutcomeUnknown marker: {receipts:?}"
             );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn inv_v413_sec3_ttft_ms_isolated_by_turn_id_and_attempt_epoch() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path())?;
+        store.db.write(|db| {
+            let bot = Bot::all(db)?.into_iter().next().ok_or(Error::Invalid)?;
+            let session = sessions::create(
+                db,
+                SessionTarget::DirectBot {
+                    bot_id: bot.bot_id.clone(),
+                },
+                WorkspaceScope::Unbound,
+                Some("v413-ttft-epoch".into()),
+            )?;
+            let tid = TurnId::new(fresh());
+            let back1 = BackendId::new(fresh());
+            let back2 = BackendId::new(fresh());
+            let mut active = Active {
+                turn_id: tid.clone(),
+                session_id: session.session_id.clone(),
+                online: false,
+                sent_effort: None,
+                summary: TurnSummary {
+                    turn_id: tid.clone(),
+                    bot_id: bot.bot_id.clone(),
+                    attempt_epoch: 1.into(),
+                    backend_id: back1.clone(),
+                    model_id: "demo-1".into(),
+                    state: TurnState::Streaming,
+                    started_at_ms: now()?,
+                    finished_at_ms: None,
+                },
+            };
+            active.save(db)?;
+            active.emit(db, |seq| StreamDeltaEvent::TurnStarted {
+                session_id: active.session_id.clone(),
+                turn_id: tid.clone(),
+                bot_id: bot.bot_id.clone(),
+                attempt_epoch: 1.into(),
+                backend_id: back1.clone(),
+                model_id: "demo-1".into(),
+                seq,
+                timestamp_ms: active.summary.started_at_ms,
+                routing_rationale: None,
+            })?;
+            active.emit(db, |seq| StreamDeltaEvent::TextDelta {
+                session_id: active.session_id.clone(),
+                turn_id: tid.clone(),
+                bot_id: bot.bot_id.clone(),
+                attempt_epoch: 1.into(),
+                seq,
+                delta: "attempt-1".into(),
+                ttft_ms: Some(42.into()),
+            })?;
+
+            // Both hot cursor and cold join observe Attempt 1's TTFT (42ms).
+            let mut hot = std::collections::HashMap::new();
+            let hot_a1 = active_runs(db, &mut hot)?;
+            let cold_a1 = active_runs(db, &mut std::collections::HashMap::new())?;
+            assert_eq!(hot_a1[0].ttft_ms, Some(42.into()));
+            assert_eq!(cold_a1[0].ttft_ms, Some(42.into()));
+
+            // Switch to Attempt 2 (Switching state, before TurnStarted(epoch=2) or text).
+            active.summary.attempt_epoch = 2.into();
+            active.summary.state = TurnState::Switching;
+            active.summary.backend_id = back2.clone();
+            active.summary.model_id = "demo-2".into();
+            active.save(db)?;
+            let hot_sw = active_runs(db, &mut hot)?;
+            let cold_sw = active_runs(db, &mut std::collections::HashMap::new())?;
+            assert_eq!(
+                hot_sw[0].ttft_ms, None,
+                "hot cursor must clear stale T1 on Switching"
+            );
+            assert_eq!(
+                cold_sw[0].ttft_ms, None,
+                "cold join must ignore Attempt 1 T1 on Switching"
+            );
+
+            // Attempt 2 starts Streaming (still before first non-empty TextDelta).
+            active.summary.state = TurnState::Streaming;
+            active.save(db)?;
+            active.emit(db, |seq| StreamDeltaEvent::TurnStarted {
+                session_id: active.session_id.clone(),
+                turn_id: tid.clone(),
+                bot_id: bot.bot_id.clone(),
+                attempt_epoch: 2.into(),
+                backend_id: back2,
+                model_id: "demo-2".into(),
+                seq,
+                timestamp_ms: active.summary.started_at_ms,
+                routing_rationale: None,
+            })?;
+            let hot_pre = active_runs(db, &mut hot)?;
+            let cold_pre = active_runs(db, &mut std::collections::HashMap::new())?;
+            assert_eq!(
+                hot_pre[0].ttft_ms, None,
+                "hot cursor must stay None before Attempt 2 text"
+            );
+            assert_eq!(
+                cold_pre[0].ttft_ms, None,
+                "cold join must stay None before Attempt 2 text"
+            );
+
+            // Attempt 2 emits its first non-empty text with TTFT = 137ms.
+            active.emit(db, |seq| StreamDeltaEvent::TextDelta {
+                session_id: active.session_id.clone(),
+                turn_id: tid.clone(),
+                bot_id: bot.bot_id.clone(),
+                attempt_epoch: 2.into(),
+                seq,
+                delta: "attempt-2".into(),
+                ttft_ms: Some(137.into()),
+            })?;
+            let hot_a2 = active_runs(db, &mut hot)?;
+            let cold_a2 = active_runs(db, &mut std::collections::HashMap::new())?;
+            assert_eq!(hot_a2[0].ttft_ms, Some(137.into()));
+            assert_eq!(cold_a2[0].ttft_ms, Some(137.into()));
             Ok(())
         })
     }

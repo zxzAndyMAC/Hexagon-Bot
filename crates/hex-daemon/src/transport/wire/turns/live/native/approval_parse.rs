@@ -1581,13 +1581,30 @@ printf 'bytes=%s\n' "$(wc -c < i7.html)" && test -s i7.html"#;
                 "must fail closed: {bad}"
             );
         }
-        // Dynamic/mutating RW for-loops must NEVER be classified as Operation::Read
+        // Dynamic/mutating RW for-loops and unsafe loop variables/positions/splitting
+        // must NEVER be classified as Operation::Read (Fix #1).
+        std::fs::write(rw_dir.join("space file.md"), "spaced\n")?;
         for non_read in [
             "for f in 需求.md; do echo $(ls); cat \"$f\"; done",
             "for f in 需求.md; do cat \"$f\" > out.txt; done",
             "for f in 需求.md; do rm \"$f\"; done",
             "for f in 需求.md; do cat \"$OTHER\"; done",
             "for f in 需求.md; do for g in 需求.md; do cat \"$g\"; done; done",
+            "for PATH in 需求.md; do cat \"$PATH\"; done",
+            "for IFS in 需求.md; do cat \"$IFS\"; done",
+            "for path in 需求.md; do cat \"$path\"; done",
+            "for LD_PRELOAD in 需求.md; do cat \"$LD_PRELOAD\"; done",
+            "for fpath in 需求.md; do cat \"$fpath\"; done",
+            "for cdpath in 需求.md; do cat \"$cdpath\"; done",
+            "for manpath in 需求.md; do cat \"$manpath\"; done",
+            "for argv in 需求.md; do cat \"$argv\"; done",
+            "for _x in 需求.md; do cat \"$_x\"; done",
+            "for Foo in 需求.md; do cat \"$Foo\"; done",
+            "for cmd in cat; do \"$cmd\" 需求.md; done",
+            "for cmd in cat; do $cmd 需求.md; done",
+            "for p in at; do \"c$p\" 需求.md; done",
+            "for f in \"space file.md\"; do cat $f; done",
+            "for f in {需求.md,space}; do cat \"$f\"; done",
         ] {
             assert!(
                 !matches!(
@@ -1597,6 +1614,14 @@ printf 'bytes=%s\n' "$(wc -c < i7.html)" && test -s i7.html"#;
                 "must never auto-allow as Read: {non_read}"
             );
         }
+        // Double-quoted loop variable with spaced filename matches shell argv 1:1.
+        assert!(matches!(
+            parse_codex(
+                "for f in \"space file.md\"; do cat \"$f\"; done",
+                unknown("for f in \"space file.md\"; do cat \"$f\"; done"),
+            )?,
+            Operation::Read(_)
+        ));
 
         // INV-V412-SEC1-06: commandActions multi-target listFiles / search alignment
         let multi_ls = format!("ls . {atlas}");
@@ -1670,7 +1695,10 @@ printf 'bytes=%s\n' "$(wc -c < i7.html)" && test -s i7.html"#;
             "ls .hexagon/skills".to_owned(),
             "ls -la .hexagon/skills/".to_owned(),
             "find .hexagon/skills -maxdepth 2 -name SKILL.md".to_owned(),
+            "find .hexagon/skills -maxdepth 2 -type f -name SKILL.md -print".to_owned(),
             "find .hexagon/skills -maxdepth 1 -type d".to_owned(),
+            "find .hexagon/skills -maxdepth 1 -type d -print".to_owned(),
+            "find .hexagon/skills -maxdepth 1 -print".to_owned(),
             "rg --files -g SKILL.md .hexagon/skills".to_owned(),
             "rg --files -g '*/SKILL.md' .hexagon/skills | sort".to_owned(),
             format!("cd {} && ls .hexagon/skills", dir.display()),
@@ -1685,12 +1713,22 @@ printf 'bytes=%s\n' "$(wc -c < i7.html)" && test -s i7.html"#;
             Operation::Read(_)
         ));
 
-        // INV-V412-SEC5-03 & 04 & 07: Forbidden enumeration, metadata bypass, writes
+        // INV-V412-SEC5-03 & 04 & 07 + Fix #5: Forbidden enumeration, find ordering, metadata bypass, writes
         for bad in [
             "ls -R .hexagon/skills",
             "ls --recursive .hexagon/skills",
             "find .hexagon/skills",
+            "find .hexagon/skills -print -name SKILL.md",
+            "find .hexagon/skills -maxdepth 2 -print -name SKILL.md",
+            "find .hexagon/skills -maxdepth 1 -print -name SKILL.md",
+            "find .hexagon/skills -maxdepth 1 -print -type d",
+            "find .hexagon/skills -maxdepth 2 -print",
+            "find .hexagon/skills -maxdepth 2 -name SKILL.md -print -print",
+            "find .hexagon/skills -print0 -name SKILL.md",
+            "find .hexagon/skills -ls -name SKILL.md",
+            "find .hexagon/skills -printf '%p\\n' -name SKILL.md",
             "find .hexagon/skills -name SKILL.md -o -print",
+            "find .hexagon/skills -name SKILL.md -or -print",
             "find .hexagon/skills ! -name SKILL.md",
             "rg --files .hexagon/skills",
             "rg --files --hidden -g SKILL.md .hexagon/skills",
@@ -1707,6 +1745,12 @@ printf 'bytes=%s\n' "$(wc -c < i7.html)" && test -s i7.html"#;
             "ls .hexagon/skills || true",
         ] {
             assert!(parse_codex(bad).is_err(), "must reject: {bad}");
+            if bad.starts_with("find .hexagon/skills") {
+                assert!(
+                    tools::shell_risk::extract_readonly_inspection_paths(bad).is_none(),
+                    "shell_risk::extract_find must also reject: {bad}"
+                );
+            }
         }
 
         // INV-V412-SEC5-06: shared bound_path & non-command callers stay 100% isolated
@@ -1742,6 +1786,31 @@ printf 'bytes=%s\n' "$(wc -c < i7.html)" && test -s i7.html"#;
             parse_codex("ls .hexagon/skills")?,
             Operation::Read(_)
         ));
+
+        // Fix #3: `.DS_Store` symlink or hardlink (nlink == 2) MUST fail closed in BOTH
+        // approval-time (`parse_codex`) and commit-time (`bound_skill_discovery_dir` /
+        // `check_skill_discovery_dir`) re-verification, while regular single-link passes.
+        let ds_store = skills.join(".DS_Store");
+        std::fs::remove_file(&ds_store)?;
+        std::os::unix::fs::symlink(dir.join(".hexagon/hooks.json"), &ds_store)?;
+        assert!(parse_codex("ls .hexagon/skills").is_err());
+        assert!(approval::bound_skill_discovery_dir(".hexagon/skills", &root, &[]).is_err());
+        std::fs::remove_file(&ds_store)?;
+
+        let outside_file = dir.join("hardlink-source.txt");
+        std::fs::write(&outside_file, "linked")?;
+        std::fs::hard_link(&outside_file, &ds_store)?;
+        assert!(parse_codex("ls .hexagon/skills").is_err());
+        assert!(approval::bound_skill_discovery_dir(".hexagon/skills", &root, &[]).is_err());
+        std::fs::remove_file(&ds_store)?;
+        std::fs::remove_file(&outside_file)?;
+
+        std::fs::write(&ds_store, "regular-single-link")?;
+        assert!(matches!(
+            parse_codex("ls .hexagon/skills")?,
+            Operation::Read(_)
+        ));
+        assert!(approval::bound_skill_discovery_dir(".hexagon/skills", &root, &[]).is_ok());
         Ok(())
     }
 }
