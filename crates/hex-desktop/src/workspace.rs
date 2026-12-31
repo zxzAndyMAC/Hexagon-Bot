@@ -205,14 +205,24 @@ pub(crate) fn source_safe_text(text: &str, max_bytes: usize) -> bool {
 pub(crate) enum TextKind {
     Source,
     Assistant,
-    Chunk,
 }
 
 pub(crate) fn checked_text(text: &str, max_bytes: usize, kind: TextKind) -> bool {
-    if text.len() > max_bytes
-        || text
-            .chars()
-            .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+    text.len() <= max_bytes && scan_text(text, kind, false)
+}
+
+pub(crate) fn word_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '-' | '_')
+}
+
+pub(crate) fn history_text(text: &str, inside_word: bool) -> bool {
+    scan_text(text, TextKind::Assistant, inside_word)
+}
+
+fn scan_text(text: &str, kind: TextKind, inside_word: bool) -> bool {
+    if text
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
     {
         return false;
     }
@@ -226,25 +236,9 @@ pub(crate) fn checked_text(text: &str, max_bytes: usize, kind: TextKind) -> bool
             return false;
         }
     }
-    for (index, word) in text
-        .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_'))
-        .enumerate()
-    {
-        if word.starts_with("AKIA") {
-            return false;
-        }
-        let lower_word = word.to_ascii_lowercase();
-        if credential_prefix(&lower_word) {
-            // A bare lowercase word can be a suffix of an already screened identifier.
-            // Keep provider namespaces, mixed tokens and key-sized strings fail-closed.
-            if index == 0
-                && matches!(kind, TextKind::Chunk)
-                && word.strip_prefix("sk-").is_some_and(|tail| {
-                    tail.len() < 16 && tail.bytes().all(|b| b.is_ascii_lowercase())
-                })
-            {
-                continue;
-            }
+    // Clipping the left edge of an already checked word cannot start a new token.
+    for word in text.split(|c| !word_char(c)).skip(usize::from(inside_word)) {
+        if word.starts_with("AKIA") || credential_prefix(&word.to_ascii_lowercase()) {
             return false;
         }
     }

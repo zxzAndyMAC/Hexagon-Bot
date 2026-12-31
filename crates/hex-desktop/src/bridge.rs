@@ -356,6 +356,17 @@ impl Lane {
             } => return Err(unconfirmed()),
             result = self.exchange(peer, frame, id, (started, cycle, deadline), &mut written, valid) => result,
         };
+        // History already linearized under both lifecycle guards before parking.
+        if matches!(
+            &result,
+            Ok(ServerFrame::QueryResult {
+                result: QueryResponse::SessionLoaded { .. }
+                    | QueryResponse::TimelineEntryTextChunk { .. },
+                ..
+            })
+        ) {
+            return result;
+        }
         if (!peer.live() || cycle.is_some_and(|c| !c.active())) && result.is_ok() {
             return Err(self.stale(written));
         }
@@ -502,9 +513,18 @@ impl Lane {
                     ServerFrame::QueryResult { request_id, result },
                     ClientFrame::Query { query, .. },
                 ) if request_id == id
-                    && (crate::pair::query(query, result) || w35_pair_query(query, result)) =>
+                    && match result {
+                        QueryResponse::TimelineEntryTextChunk { .. } => {
+                            crate::rpc::chunk_pair(query, result)
+                        }
+                        _ => crate::pair::query(query, result) || w35_pair_query(query, result),
+                    } =>
                 {
                     match result {
+                        QueryResponse::SessionLoaded { .. }
+                        | QueryResponse::TimelineEntryTextChunk { .. } => {
+                            peer.accept_history(cycle, result)?
+                        }
                         QueryResponse::LookAroundSuggestionList { .. }
                         | QueryResponse::NeedsYouList { .. } => {
                             localize_patrol(result, crate::native::text::current());
