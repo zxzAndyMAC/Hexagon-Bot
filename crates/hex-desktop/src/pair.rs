@@ -625,6 +625,22 @@ pub fn command(c: &C, a: &A) -> bool {
                 && branch_name == &worktree.branch_name
         }
         (
+            C::SelectActiveWorktree {
+                workspace_scope_id,
+                worktree_id,
+            },
+            A::ActiveWorktreeSelected {
+                workspace_scope_id: res_scope,
+                worktree,
+            },
+        ) => {
+            public_tree(worktree)
+                && workspace_scope_id == res_scope
+                && workspace_scope_id == &worktree.workspace_scope_id
+                && worktree_id == &worktree.worktree_id
+                && worktree.is_current == Some(true)
+        }
+        (
             C::ReclaimManagedWorktree { worktree_id, .. },
             A::WorktreeReclaimed {
                 worktree_id: id, ..

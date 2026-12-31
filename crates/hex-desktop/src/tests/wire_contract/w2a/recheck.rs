@@ -389,6 +389,7 @@ fn log_delta(topic: &StreamTopic, seq: SafeU64) -> ServerFrame {
                 attempt_epoch: 1.into(),
                 seq,
                 delta: "test".into(),
+                ttft_ms: None,
             },
         }
     } else {

@@ -260,15 +260,25 @@ fn project_legacy_wizard(entry: &mut TimelineEntry) {
     }
 }
 
-// Prefer a token boundary, but a single long identifier must still make progress.
+const CHUNK_WORD_BACKTRACK_CAP: usize = 256;
+
+// Prefer an ASCII word boundary within <= 256 B so continuous CJK/tables advance
+// near `cap` while preserving cross-chunk ASCII token boundaries (e.g. `ta|sk-list`).
 fn chunk_end(text: &str, start: usize, cap: usize) -> usize {
     let limit = text.floor_char_boundary(start.saturating_add(cap).min(text.len()));
-    let word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-');
-    if text[limit..].starts_with(word)
-        && text[start..limit].ends_with(word)
-        && let Some((index, c)) = text[start..limit].char_indices().rfind(|(_, c)| !word(*c))
+    let word = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-');
+    let bytes = text.as_bytes();
+    if bytes.get(limit).copied().is_some_and(word)
+        && limit > start
+        && bytes.get(limit - 1).copied().is_some_and(word)
     {
-        return start + index + c.len_utf8();
+        let floor = start.max(limit.saturating_sub(CHUNK_WORD_BACKTRACK_CAP));
+        if let Some(pos) = (floor..limit).rev().find(|&i| !word(bytes[i])) {
+            let candidate = pos + 1;
+            if candidate > start && text.is_char_boundary(candidate) {
+                return candidate;
+            }
+        }
     }
     limit
 }
@@ -867,4 +877,36 @@ fn sec8_chunk_progress_at_word_and_scalar_boundaries() {
         assert_eq!(chunk_end(&text, 0, 4), 4);
         assert_eq!(chunk_end(&text, 4, 4), text.len());
     }
+}
+
+#[test]
+fn inv_v412_sec4_08_cjk_markdown_tables_advance_near_cap_and_preserve_ascii_words() {
+    // 64 KiB+ continuous CJK + markdown table rows
+    let row = "| 光学折射率介质说明 | 连续中文段落无空格表格内容测试数据验证 | 1.5168 |\n";
+    let text = row.repeat(700);
+    assert!(text.len() > 65_536);
+    let cap = 24_576usize;
+    let mut start = 0;
+    let mut chunks = 0usize;
+    while start < text.len() {
+        let end = chunk_end(&text, start, cap);
+        let step = end - start;
+        assert!(end > start && step <= cap && text.is_char_boundary(end));
+        if end < text.len() {
+            assert!(
+                step >= cap - CHUNK_WORD_BACKTRACK_CAP,
+                "CJK chunk step {step} fell below cap-256 ({})",
+                cap - CHUNK_WORD_BACKTRACK_CAP
+            );
+        }
+        start = end;
+        chunks += 1;
+    }
+    assert!(chunks < 16, "expected <16 chunks, got {chunks}");
+
+    // Preserve ASCII word boundary across `ta|sk-list`
+    let ascii = format!("{} task-list tail", "a".repeat(20));
+    let cut = chunk_end(&ascii, 0, 23); // lands inside `ta|sk-list`
+    assert_eq!(&ascii[..cut], format!("{} ", "a".repeat(20)));
+    assert!(ascii[cut..].starts_with("task-list"));
 }

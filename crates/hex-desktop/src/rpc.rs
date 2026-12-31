@@ -345,15 +345,34 @@ pub(crate) fn chunk_pair(q: &Q, s: &S) -> bool {
     }
 }
 
-const WINDOW: usize = 128;
+const WINDOW: usize = 96;
+const MAX_HISTORY_SESSION_ID: usize = 96;
+
+fn decode_sha256_bytes(hex: &str) -> Option<[u8; 32]> {
+    let raw = hex.as_bytes();
+    if raw.len() != 64 {
+        return None;
+    }
+    let nibble = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    };
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = (nibble(raw[i * 2])? << 4) | nibble(raw[i * 2 + 1])?;
+    }
+    Some(out)
+}
 
 // Keep exact bytes (including session IDs) in fixed storage. Oversize IDs
 // retain strict standalone validation, never a truncated or hashed identity.
 struct Tail {
-    session: [u8; 128],
+    session: [u8; MAX_HISTORY_SESSION_ID],
     session_len: u8,
     seq: u64,
-    hash: [u8; 64],
+    hash: [u8; 32],
     next: u32,
     total: u32,
     bytes: [u8; WINDOW],
@@ -369,17 +388,18 @@ impl Drop for Tail {
 }
 
 #[derive(Default)]
-pub(crate) struct History([Option<Tail>; 5]);
+pub(crate) struct History([Option<Tail>; 8]);
 
 const _: () = assert!(size_of::<std::sync::Mutex<History>>() <= 2048);
 
 impl History {
     fn find(&self, sid: &SessionId, seq: SafeU64, hash: &Sha256Hex, next: u64) -> Option<usize> {
+        let digest = decode_sha256_bytes(hash.as_str())?;
         self.0.iter().position(|slot| {
             slot.as_ref().is_some_and(|t| {
                 t.seq == seq.get()
                     && u64::from(t.next) == next
-                    && t.hash == hash.as_str().as_bytes()
+                    && t.hash == digest
                     && &t.session[..usize::from(t.session_len)] == sid.as_str().as_bytes()
             })
         })
@@ -394,16 +414,19 @@ impl History {
         inside_word: bool,
     ) {
         let id = sid.as_str().as_bytes();
-        if id.len() > 128 {
+        let Some(digest) = decode_sha256_bytes(hash.as_str()) else {
+            return;
+        };
+        if id.len() > MAX_HISTORY_SESSION_ID {
             return;
         }
         let start = text.ceil_char_boundary(text.len().saturating_sub(WINDOW));
         let suffix = &text.as_bytes()[start..];
         let mut tail = Tail {
-            session: [0; 128],
+            session: [0; MAX_HISTORY_SESSION_ID],
             session_len: id.len() as u8,
             seq: seq.get(),
-            hash: [0; 64],
+            hash: digest,
             total: total.get() as u32,
             next: next.get() as u32,
             bytes: [0; WINDOW],
@@ -415,7 +438,6 @@ impl History {
             },
         };
         tail.session[..id.len()].copy_from_slice(id);
-        tail.hash.copy_from_slice(hash.as_str().as_bytes());
         tail.bytes[..suffix.len()].copy_from_slice(suffix);
         let existing = self.find(sid, seq, hash, next.get());
         let i = existing
@@ -1393,11 +1415,15 @@ pub fn valid(c: &C) -> bool {
             body_markdown,
             ..
         } => {
-            id(name)
+            (1..=128).contains(&name.len())
                 && workspace::public_text(name)
-                && !name.contains(':')
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-".contains(&b))
                 && id(trigger_description)
+                && trigger_description.len() <= 512
                 && !body_markdown.trim().is_empty()
+                && !body_markdown.contains('\0')
                 && workspace::non_secret(body_markdown)
         }
         C::RotateContextEpoch {

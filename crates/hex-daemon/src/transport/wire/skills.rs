@@ -287,7 +287,7 @@ impl View<'_> {
                 .find(|m| m.name == b.skill_name && m.content_digest == b.content_digest)
         {
             require(
-                self.discover()?
+                self.discover_named(&b.skill_name)?
                     .iter()
                     .filter(|m| m.name == b.skill_name && m.content_digest == b.content_digest)
                     .count()
@@ -295,22 +295,41 @@ impl View<'_> {
             )?;
             return settings::manifests::eligible(m, &self.context, &binding);
         }
-        self.catalog.bind(&self.context, binding)?;
+        self.catalog.bind_target(&self.context, binding)?;
         if b.enabled {
             // Exercise the same eligibility and digest check as consumption.
             // No manifest body enters a response or an execution channel.
-            self.catalog.inject(&self.context, &b.skill_name)?;
+            self.catalog.inject_target(&self.context, &b.skill_name)?;
         }
         Ok(())
     }
-    fn discover(&self) -> Result<Vec<SkillManifestSummary>> {
-        self.manifests(false)
+    fn discover_named(&self, name: &str) -> Result<Vec<SkillManifestSummary>> {
+        let mut found = self
+            .catalog
+            .discover_target(&self.context, name)?
+            .into_iter()
+            .map(|s| self.project(s))
+            .collect::<Result<Vec<_>>>()?;
+        for entry in &self.created {
+            if entry.name != name {
+                continue;
+            }
+            require(
+                !found
+                    .iter()
+                    .any(|m| m.name == entry.name && m.scope == entry.scope),
+            )?;
+            found.push(entry.clone());
+        }
+        Ok(found)
     }
-    fn manifests(&self, listing: bool) -> Result<Vec<SkillManifestSummary>> {
-        let mut found = if listing {
-            self.catalog.discover_lenient(&self.context)?
-        } else {
-            self.catalog.discover(&self.context)?
+    fn manifests(&self, mode: crate::skills::ScanMode) -> Result<Vec<SkillManifestSummary>> {
+        let mut found = match mode {
+            crate::skills::ScanMode::Strict => self.catalog.discover(&self.context)?,
+            crate::skills::ScanMode::SkipMalformed => {
+                self.catalog.discover_skip_malformed(&self.context)?
+            }
+            crate::skills::ScanMode::Lenient => self.catalog.discover_lenient(&self.context)?,
         }
         .into_iter()
         .map(|s| self.project(s))
@@ -431,12 +450,49 @@ impl Kernel {
             }
             SkillScope::Bot { bot_id } => (None, Some(bot_id.clone())),
         };
-        let view = self.skill_view(s, workspace, bot, true)?;
+        let mut view = self.skill_view(s, workspace, bot, false)?;
+        let root = crate::upgrade::data_root(&self.store.root).canonicalize()?;
+        let target_scope = match scope {
+            SkillScope::Global => {
+                let dir = root.join("skills");
+                if dir.try_exists()? {
+                    view.catalog.mount_pick(h::SkillScope::Global, &dir)?;
+                }
+                h::SkillScope::Global
+            }
+            SkillScope::Bot { .. } => {
+                let b = view.context.target_bot.ok_or(Error::Invalid)?;
+                let dir = root.join("bots").join(b.to_string()).join("skills");
+                if dir.try_exists()? {
+                    view.catalog.mount_pick(h::SkillScope::Bot(b), &dir)?;
+                }
+                h::SkillScope::Bot(b)
+            }
+            SkillScope::Workspace { .. } => {
+                let w = view.context.workspace_scope_id.ok_or(Error::Invalid)?;
+                let picks = self.skill_paths(&view.owner)?;
+                if picks.is_empty() {
+                    return Err(Error::Denied);
+                }
+                for path in &picks {
+                    if path.join(".hexagon/skills").try_exists()? {
+                        mount_workspace(&mut view.catalog, w, path)?;
+                    }
+                }
+                view.picks = picks;
+                h::SkillScope::Workspace(w)
+            }
+        };
         require(
             !view
-                .discover()?
+                .created
                 .iter()
                 .any(|m| m.name == name && &m.scope == scope),
+        )?;
+        require(
+            !view
+                .catalog
+                .has_entry_in_scope(&view.context, target_scope, name)?,
         )?;
         if !view.picks.is_empty() {
             require(self.skill_paths(&view.owner)? == view.picks)?;
@@ -463,7 +519,12 @@ impl Kernel {
     ) -> Result<R> {
         let mut view = self.skill_view(s, scope.clone(), bot.clone(), true)?;
         let listing = bounded && scope.is_none();
-        let mut manifests = view.manifests(listing)?;
+        let scan_mode = if listing {
+            crate::skills::ScanMode::Lenient
+        } else {
+            crate::skills::ScanMode::SkipMalformed
+        };
+        let mut manifests = view.manifests(scan_mode)?;
         let mut checked = vec![];
         let mut locals = std::collections::HashMap::new();
         if scope.is_none() {
@@ -484,7 +545,7 @@ impl Kernel {
                             mount_workspace(&mut local.catalog, w, path)?;
                         }
                     }
-                    let items = local.manifests(listing)?;
+                    let items = local.manifests(scan_mode)?;
                     Ok((local, paths, items))
                 };
                 let (local, paths, items) = match load() {
@@ -649,7 +710,7 @@ impl Kernel {
         let prior = self.store.db.call(move |db| Binding::find(db, &k))?;
         let entry = if let Some(content_digest) = digest {
             let manifest = view
-                .discover()?
+                .discover_named(&name)?
                 .into_iter()
                 .find(|m| m.name == name && m.content_digest == content_digest)
                 .ok_or(Error::Denied)?;

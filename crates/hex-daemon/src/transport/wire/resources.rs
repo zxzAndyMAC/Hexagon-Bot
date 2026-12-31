@@ -315,7 +315,7 @@ pub(super) struct Owner {
     pub scope: Option<WorkspaceScopeId>,
     pub generation: Option<String>,
 }
-fn verify_rehydrated_root(
+pub(super) fn verify_rehydrated_root(
     scope: &WorkspaceScopeId,
     root: &workspace::PersistedRoot,
 ) -> Result<PathBuf> {

@@ -1444,4 +1444,304 @@ printf 'bytes=%s\n' "$(wc -c < i7.html)" && test -s i7.html"#;
         }).map_err(|e| std::io::Error::other(e.to_string()))?;
         Ok(())
     }
+
+    #[test]
+    fn inv_v412_sec1_01_to_06_rw_ro_static_reads_for_loop_printf_and_negatives() -> Result<()> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let tmp = tempfile::tempdir_in("/tmp")?;
+        let base = tmp.path().canonicalize()?;
+        let rw_dir = base.join("ray-studio");
+        let ro_dir = base.join("optics-atlas");
+        std::fs::create_dir_all(&rw_dir)?;
+        std::fs::create_dir_all(&ro_dir)?;
+        // Unborn HEAD git repo on RW root + UTF-8 filename 需求.md
+        let _ = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&rw_dir)
+            .status()?;
+        std::fs::write(rw_dir.join("需求.md"), "# 光学需求\n")?;
+        std::fs::write(rw_dir.join(".env"), "API_KEY=secret\n")?;
+        std::fs::write(ro_dir.join("README.md"), "# Optics Atlas\n")?;
+        std::fs::write(ro_dir.join("media.json"), "{\"n\":1.5}\n")?;
+        std::fs::write(ro_dir.join("vectors.json"), "{\"v\":[1,0,0]}\n")?;
+        // chmod -R a-w (0o555 dir / 0o444 files) on RO linked root
+        for f in ["README.md", "media.json", "vectors.json"] {
+            std::fs::set_permissions(ro_dir.join(f), std::fs::Permissions::from_mode(0o444))?;
+        }
+        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555))?;
+        let ro_meta = std::fs::metadata(&ro_dir)?;
+        let links = vec![agent::live::LinkedNativeRoot {
+            alias: "atlas".into(),
+            root: ro_dir.clone(),
+            identity: (ro_meta.dev(), ro_meta.ino()),
+            read_only: true,
+        }];
+        let scope = crate::memory::WorkspaceScope::resolve(Some(&rw_dir))?
+            .id()
+            .ok_or(Error::Invalid)?;
+        let root = Root::from_verified(
+            SessionId::new(fresh()),
+            scope.into(),
+            "gen".into(),
+            crate::auth::workspace::fingerprint(&rw_dir)?,
+            rw_dir.clone(),
+        )?;
+        let red = Red::new();
+        let ctx = ParseCtx {
+            root: &root,
+            red: &red,
+            linked_roots: &links,
+            shell: true,
+            skill: false,
+        };
+        let atlas = ro_dir.display();
+        let parse_codex = |cmd: &str, actions: Value| {
+            let item = json!({"command": cmd, "cwd": rw_dir, "commandActions": actions});
+            ctx.parse_codex("commandExecution", &item, &item)
+        };
+        let unknown = |cmd: &str| json!([{"type": "unknown", "command": cmd}]);
+
+        // INV-V412-SEC1-01: Direct RW+RO reads (sed 1,+120p, --quiet, nl -w4, od, rg --color=never, ls --color=never, cat --number, wc --lines)
+        for cmd in [
+            "sed -n '1,120p' 需求.md".to_owned(),
+            format!("sed -n '1,+120p' 需求.md {atlas}/README.md"),
+            format!("sed --quiet '1,+120p' {atlas}/media.json"),
+            format!("nl -ba -w4 {atlas}/README.md | sed -n '1,20p'"),
+            format!("od -An -tx1 {atlas}/media.json"),
+            format!("rg --files --color=never {atlas} && cat 需求.md"),
+            format!("ls --color=never --all {atlas} && cat --number 需求.md"),
+            format!("wc --lines 需求.md {atlas}/vectors.json"),
+            format!("cd {atlas} && cat README.md"),
+        ] {
+            let op = parse_codex(&cmd, unknown(&cmd))?;
+            assert!(matches!(op, Operation::Read(_)), "expected Read for: {cmd}");
+        }
+
+        // INV-V412-SEC1-02: printf banners + compound RW+RO reads
+        let banner_cmd = format!(
+            "printf '=== 需求.md ===\\n' && cat 需求.md && printf '\\n--- %s ---\\n' {atlas}/README.md && cat {atlas}/README.md && printf -- '--- %s ---\\n' 需求.md"
+        );
+        assert!(matches!(
+            parse_codex(&banner_cmd, unknown(&banner_cmd))?,
+            Operation::Read(_)
+        ));
+        for bad_printf in [
+            "printf -v X '%s' 需求.md",
+            "printf '%n' 1",
+            "printf '%x' 1",
+            r"printf '\x41'",
+        ] {
+            assert!(
+                parse_codex(bad_printf, unknown(bad_printf)).is_err(),
+                "must reject: {bad_printf}"
+            );
+        }
+
+        // INV-V412-SEC1-03: single-line & multi-line static for-loop batch reads
+        let for_single = format!(
+            "for f in 需求.md {atlas}/README.md {atlas}/media.json {atlas}/vectors.json; do echo \"=== $f ===\"; cat \"$f\"; done"
+        );
+        let op = parse_codex(&for_single, json!([{"type": "unknown"}]))?;
+        let Operation::Read(paths) = op else {
+            return Err(Error::Invalid);
+        };
+        assert!(paths.len() >= 4, "expected all 4 paths, got {paths:?}");
+
+        let for_multi = format!(
+            "for f in 需求.md {atlas}/README.md {atlas}/media.json {atlas}/vectors.json\ndo\n  printf '\\n--- %s ---\\n' \"$f\"\n  sed -n '1,+120p' \"$f\"\ndone"
+        );
+        assert!(matches!(
+            parse_codex(&for_multi, unknown(&for_multi))?,
+            Operation::Read(_)
+        ));
+
+        // INV-V412-SEC1-04: Security negative controls (hard fail-closed)
+        for bad in [
+            "for f in 需求.md .env; do cat \"$f\"; done".to_owned(),
+            "for f in .git/config; do cat \"$f\"; done".to_owned(),
+            "for f in .hexagon/hooks.json; do cat \"$f\"; done".to_owned(),
+            "for f in ~/.ssh/id_rsa; do cat \"$f\"; done".to_owned(),
+            "for f in ../outside; do cat \"$f\"; done".to_owned(),
+            format!("for f in {atlas}/*; do cat \"$f\"; done"),
+            format!("for f in {atlas}/README.md; do echo $(ls); cat \"$f\"; done"),
+            format!("for f in {atlas}/README.md; do cat \"$f\" > {atlas}/out.txt; done"),
+            format!("for f in {atlas}/README.md; do rm \"$f\"; done"),
+            format!("for f in {atlas}/README.md; do cat \"$OTHER\"; done"),
+            "python3 -c 'print(open(\"需求.md\").read())'".to_owned(),
+            "node -e 'console.log(1)'".to_owned(),
+            "perl -e 'print 1'".to_owned(),
+            "curl https://example.invalid".to_owned(),
+            // INV-V412-SEC1-05: RO linked root writes rejected
+            format!("touch {atlas}/x.txt"),
+            format!("echo hi > {atlas}/x.txt"),
+            format!("cd {atlas} && touch x.txt"),
+        ] {
+            assert!(
+                parse_codex(&bad, unknown(&bad)).is_err(),
+                "must fail closed: {bad}"
+            );
+        }
+        // Dynamic/mutating RW for-loops must NEVER be classified as Operation::Read
+        for non_read in [
+            "for f in 需求.md; do echo $(ls); cat \"$f\"; done",
+            "for f in 需求.md; do cat \"$f\" > out.txt; done",
+            "for f in 需求.md; do rm \"$f\"; done",
+            "for f in 需求.md; do cat \"$OTHER\"; done",
+            "for f in 需求.md; do for g in 需求.md; do cat \"$g\"; done; done",
+        ] {
+            assert!(
+                !matches!(
+                    parse_codex(non_read, unknown(non_read)),
+                    Ok(Operation::Read(_))
+                ),
+                "must never auto-allow as Read: {non_read}"
+            );
+        }
+
+        // INV-V412-SEC1-06: commandActions multi-target listFiles / search alignment
+        let multi_ls = format!("ls . {atlas}");
+        let actions = json!([
+            {"type": "listFiles", "command": multi_ls, "path": "."},
+            {"type": "listFiles", "command": multi_ls, "path": ro_dir}
+        ]);
+        assert!(matches!(
+            parse_codex(&multi_ls, actions)?,
+            Operation::Read(_)
+        ));
+        let forged = json!([
+            {"type": "listFiles", "command": multi_ls, "path": "."},
+            {"type": "listFiles", "command": multi_ls, "path": "/etc"}
+        ]);
+        assert!(parse_codex(&multi_ls, forged).is_err());
+
+        // Restore write bit so tempdir cleanup succeeds cleanly
+        let _ = std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o755));
+        for f in ["README.md", "media.json", "vectors.json"] {
+            let _ =
+                std::fs::set_permissions(ro_dir.join(f), std::fs::Permissions::from_mode(0o644));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn inv_v412_sec5_01_to_07_skill_discovery_whitelist_physical_and_isolation() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir_in("/tmp")?;
+        let dir = tmp.path().canonicalize()?;
+        let skills = dir.join(".hexagon/skills");
+        std::fs::create_dir_all(skills.join("moon"))?;
+        std::fs::create_dir_all(skills.join("太阳"))?;
+        std::fs::write(
+            skills.join("moon/SKILL.md"),
+            "---\nname: moon\ndescription: Moon\n---\nMoon skill\n",
+        )?;
+        std::fs::write(
+            skills.join("太阳/SKILL.md"),
+            "---\nname: 太阳\ndescription: Sun\n---\nSun skill\n",
+        )?;
+        std::fs::write(skills.join(".DS_Store"), "finder-meta")?;
+        std::fs::write(dir.join(".hexagon/hooks.json"), "{}")?;
+        std::fs::write(skills.join("moon/script.sh"), "echo hi")?;
+        let scope = crate::memory::WorkspaceScope::resolve(Some(&dir))?
+            .id()
+            .ok_or(Error::Invalid)?;
+        let root = Root::from_verified(
+            SessionId::new(fresh()),
+            scope.into(),
+            "gen".into(),
+            crate::auth::workspace::fingerprint(&dir)?,
+            dir.clone(),
+        )?;
+        let red = Red::new();
+        let ctx = ParseCtx {
+            root: &root,
+            red: &red,
+            linked_roots: &[],
+            shell: true,
+            skill: false,
+        };
+        let parse_codex = |cmd: &str| {
+            let item = json!({"command": cmd, "cwd": dir});
+            ctx.parse_codex("commandExecution", &item, &item)
+        };
+
+        // INV-V412-SEC5-01: Allowed read-only discovery commands (including .DS_Store present)
+        for ok in [
+            "ls .hexagon/skills".to_owned(),
+            "ls -la .hexagon/skills/".to_owned(),
+            "find .hexagon/skills -maxdepth 2 -name SKILL.md".to_owned(),
+            "find .hexagon/skills -maxdepth 1 -type d".to_owned(),
+            "rg --files -g SKILL.md .hexagon/skills".to_owned(),
+            "rg --files -g '*/SKILL.md' .hexagon/skills | sort".to_owned(),
+            format!("cd {} && ls .hexagon/skills", dir.display()),
+        ] {
+            let op = parse_codex(&ok)?;
+            assert!(matches!(op, Operation::Read(_)), "must allow: {ok}");
+        }
+
+        // INV-V412-SEC5-02: Bilingual ASCII + CJK SKILL.md reads continue passing
+        assert!(matches!(
+            parse_codex("cat .hexagon/skills/moon/SKILL.md .hexagon/skills/太阳/SKILL.md")?,
+            Operation::Read(_)
+        ));
+
+        // INV-V412-SEC5-03 & 04 & 07: Forbidden enumeration, metadata bypass, writes
+        for bad in [
+            "ls -R .hexagon/skills",
+            "ls --recursive .hexagon/skills",
+            "find .hexagon/skills",
+            "find .hexagon/skills -name SKILL.md -o -print",
+            "find .hexagon/skills ! -name SKILL.md",
+            "rg --files .hexagon/skills",
+            "rg --files --hidden -g SKILL.md .hexagon/skills",
+            "rg --files --no-ignore -g SKILL.md .hexagon/skills",
+            "rg -n foo .hexagon/skills",
+            "ls .hexagon",
+            "find .hexagon -maxdepth 1",
+            "ls .hexagon/skills/moon",
+            "cat .hexagon/hooks.json",
+            "cat .hexagon/skills/moon/script.sh",
+            "cat .hexagon/skills/*/SKILL.md",
+            "ls ././.hexagon/skills",
+            "ls .hexagon/skills > out.txt",
+            "ls .hexagon/skills || true",
+        ] {
+            assert!(parse_codex(bad).is_err(), "must reject: {bad}");
+        }
+
+        // INV-V412-SEC5-06: shared bound_path & non-command callers stay 100% isolated
+        assert!(bound_path(".hexagon/skills", &root, &[], false, true, false).is_err());
+        assert!(
+            parse_acp_read(
+                &json!({"filePath": skills}),
+                &[json!({"path": skills})],
+                &root,
+                true,
+                &[]
+            )
+            .is_err()
+        );
+
+        // INV-V412-SEC5-05: Physical & .hexignore checks (symlink child, .env child, 0o777, .hexignore)
+        std::os::unix::fs::symlink(dir.join(".hexagon/hooks.json"), skills.join("link-child"))?;
+        assert!(parse_codex("ls .hexagon/skills").is_err());
+        std::fs::remove_file(skills.join("link-child"))?;
+
+        std::fs::create_dir(skills.join(".env"))?;
+        assert!(parse_codex("ls .hexagon/skills").is_err());
+        std::fs::remove_dir(skills.join(".env"))?;
+
+        std::fs::set_permissions(&skills, std::fs::Permissions::from_mode(0o777))?;
+        assert!(parse_codex("ls .hexagon/skills").is_err());
+        std::fs::set_permissions(&skills, std::fs::Permissions::from_mode(0o755))?;
+
+        std::fs::write(dir.join(".hexignore"), ".hexagon/skills/moon/\n")?;
+        assert!(parse_codex("ls .hexagon/skills").is_err());
+        std::fs::remove_file(dir.join(".hexignore"))?;
+        assert!(matches!(
+            parse_codex("ls .hexagon/skills")?,
+            Operation::Read(_)
+        ));
+        Ok(())
+    }
 }

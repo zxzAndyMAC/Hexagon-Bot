@@ -669,6 +669,7 @@ record!(Active, TurnId, turn_id);
 pub(super) struct RunTools {
     through: i64,
     running: Vec<(String, String, ActiveRunPhase)>,
+    ttft_ms: Option<SafeU64>,
 }
 impl RunTools {
     // Scan each committed delta once. Never poll, retain output, or replay prior turns.
@@ -682,6 +683,7 @@ impl RunTools {
         let mut rows = stmt.query(rusqlite::params![topic, self.through])?;
         let mut through = self.through;
         let mut events = Vec::new();
+        let mut found_ttft = None;
         while let Some(row) = rows.next()? {
             through = through.max(row.get(0)?);
             let StreamPayload::SessionDelta { delta } = decode(row.get(1)?)? else {
@@ -692,8 +694,18 @@ impl RunTools {
                 StreamDeltaEvent::ToolEvent {
                     turn_id, receipt, ..
                 } if turn_id == *id => events.push(receipt),
+                StreamDeltaEvent::TextDelta {
+                    turn_id,
+                    ttft_ms: Some(ms),
+                    ..
+                } if turn_id == *id => {
+                    found_ttft = Some(ms);
+                }
                 _ => {}
             }
+        }
+        if self.ttft_ms.is_none() {
+            self.ttft_ms = found_ttft;
         }
         for r in events.into_iter().rev() {
             self.running.retain(|(call, _, _)| *call != r.call_id);
@@ -755,6 +767,7 @@ pub(super) fn active_runs(
             phase,
             started_at_ms: t.started_at_ms,
             updated_at_ms: t.started_at_ms,
+            ttft_ms: cursor.ttft_ms,
         });
     }
     runs.sort_by(|a, b| a.turn_id.as_str().cmp(b.turn_id.as_str()));

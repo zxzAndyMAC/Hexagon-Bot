@@ -30,6 +30,10 @@ impl BoundedTailRing {
         }
     }
 
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
     #[must_use]
     pub fn snapshot_utf8(&self) -> String {
         let (a, b) = self.0.as_slices();

@@ -787,8 +787,9 @@ fn d70_stream_sanitizer_allows_benign_code_and_html_over_64kib() -> Check {
     }
     let full = sanitizer.finish(host.redactor(), &host)?;
     assert!(full.len() > 65_536);
-    assert!(full.contains("const token = 'abc12345';"));
-    assert!(full.contains("session: 'local-demo'"));
+    assert!(host.redactor().inspect(&full).is_ok());
+    assert!(full.contains("const token = [REDACTED]"));
+    assert!(full.contains("session: [REDACTED]"));
     assert_eq!(host.chunks().concat(), full);
     Ok(())
 }
@@ -1768,4 +1769,73 @@ fn v44_only_availability_errors_enable_switching() {
         );
         assert_eq!(err == Unavailable, status == 503);
     }
+}
+
+#[test]
+fn inv_v412_sec1_07_codex_instructions_guide_static_reads() -> Check {
+    let (_base, host) = RecordingHost::dummy()?;
+    let dir = tempfile::tempdir()?;
+    let ro = dir.path().canonicalize()?;
+    let mut binding = host.binding()?;
+    binding.workspace_bound = true;
+    binding.linked_roots = vec![LinkedNativeRoot {
+        alias: "atlas".into(),
+        root: ro.clone(),
+        identity: (1, 2),
+        read_only: true,
+    }];
+    let mut params = serde_json::json!({});
+    binding.codex_instructions(&mut params, Some("SYS"));
+    let text = params["developerInstructions"]
+        .as_str()
+        .ok_or(AgentError::InvalidFrame)?;
+    assert!(text.contains(&ro.display().to_string()));
+    assert!(text.contains("\"read_only\":true"));
+    assert!(text.contains("do not use python3 -c, node -e, or globs to read files"));
+    assert!(text.contains("Never write read_only roots"));
+    Ok(())
+}
+
+#[test]
+fn inv_v412_sec2_03_stream_sanitizer_redacts_sha_and_benign_assignments_for_host() -> Check {
+    let (_dir, host) = RecordingHost::dummy()?;
+    let mut sanitizer = stream::StreamSanitizer::default();
+    let sha1 = "0123456789abcdef0123456789abcdef01234567";
+    let sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    assert!(host.redactor().inspect(sha1).is_err());
+    assert!(host.redactor().inspect(sha256).is_err());
+    assert!(host.redactor().inspect_workspace_source(sha1).is_ok());
+    assert!(host.redactor().inspect_workspace_source(sha256).is_ok());
+    for part in [
+        &format!("Created blue.txt and red.txt at commit {sha1} (digest {sha256}). "),
+        "Workspace session: local-demo and pwd: /work/demo complete.\n",
+    ] {
+        sanitizer.push(part, host.redactor(), &host)?;
+    }
+    let full = sanitizer.finish(host.redactor(), &host)?;
+    assert!(
+        host.redactor().inspect(&full).is_ok(),
+        "sanitized output must pass Host::project strict redactor.inspect: {full:?}"
+    );
+    assert!(full.contains("Created blue.txt and red.txt"));
+    assert!(full.contains("[REDACTED]"));
+    assert!(!full.contains(sha1));
+    assert!(!full.contains(sha256));
+    assert!(!full.contains("local-demo"));
+    assert!(!full.contains("/work/demo"));
+    Ok(())
+}
+
+#[test]
+fn inv_v412_sec2_08_acp_diagnostic_tokens_are_distinct() {
+    assert_eq!(
+        AcpDiagnostic::HostStreamRedaction.token(),
+        "acp_host_stream:redaction"
+    );
+    assert_eq!(AcpDiagnostic::HostSettled.token(), "acp_host_settled");
+    assert_eq!(AcpDiagnostic::DeniedOpen.token(), "acp_denied:open");
+    assert_eq!(
+        AcpDiagnostic::DeniedToolResult.token(),
+        "acp_denied:tool_result"
+    );
 }

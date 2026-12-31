@@ -1255,10 +1255,10 @@ async fn sec8_tail_lru_and_completion() -> Test {
     assert!(size_of::<std::sync::Mutex<crate::rpc::History>>() <= 2048);
     let m = mock()?;
     let body = "task-manager";
-    let ids: Vec<SessionId> = (0..6)
+    let ids: Vec<SessionId> = (0..9)
         .map(|_| uuid::Uuid::now_v7().to_string().into())
         .collect();
-    for i in [0, 1, 2, 3, 4, 0, 5] {
+    for i in [0, 1, 2, 3, 4, 5, 6, 7, 0, 8] {
         let (q, r) = load_history(&ids[i], body, 2);
         exchange(&m, q, r).await?;
     }
@@ -1330,4 +1330,188 @@ async fn sec8_short_replay_cannot_shorten_verified_prefix() -> Test {
     let (q, r) = history_chunk(&sid, body, 7, body.len());
     assert!(history_reply(&m, q, r, false).await?.is_err());
     Ok(())
+}
+
+#[tokio::test]
+async fn inv_v412_sec4_09_eight_slot_history_hydrates_six_plus_cross_chunk_messages() -> Test {
+    assert!(size_of::<std::sync::Mutex<crate::rpc::History>>() <= 2048);
+    let m = mock()?;
+    let sid: SessionId = uuid::Uuid::now_v7().to_string().into();
+    let body = "task-list-summary";
+    let entries: Vec<TimelineEntry> = (1..=7u64)
+        .map(|seq| TimelineEntry {
+            seq: SafeU64::new(seq).unwrap_or(SafeU64::ZERO),
+            session_id: sid.clone(),
+            timestamp_ms: SafeU64::new(1_765_700_000_000 + seq).unwrap_or(SafeU64::ZERO),
+            kind: TimelineEntryKind::AssistantMessage {
+                bot_id: BotId::new("01960c1a-7b01-7a11-8f30-1a2b3c4d5e03"),
+                turn_id: TurnId::new("01960c1a-7b30-7a11-8f30-1a2b3c4d5e02"),
+                attempt_epoch: SafeU64::from_u32(1),
+                backend_id: BackendId::new("01960c1a-7b02-7a11-8f30-1a2b3c4d5e04"),
+                model_id: "demo".into(),
+                text: body[..2].to_owned(),
+                full_text_bytes: Some(SafeU64::from_u32(body.len() as u32)),
+                full_text_sha256: Some(Sha256Hex::new(sha256_hex_str(body))),
+                reasoning_summary: None,
+                tool_receipts: vec![],
+                routing_rationale: None,
+            },
+        })
+        .collect();
+    let (load_q, mut load_r) = load_history(&sid, body, 2);
+    if let QueryResponse::SessionLoaded { snapshot } = &mut load_r {
+        snapshot.entries = entries;
+        snapshot.head_seq = SafeU64::from_u32(7);
+    }
+    exchange(&m, load_q, load_r).await?;
+    for seq in 1..=7u64 {
+        let mut q = QueryRequest::ReadTimelineEntryTextChunk {
+            session_id: sid.clone(),
+            seq: SafeU64::new(seq).unwrap_or(SafeU64::ZERO),
+            offset: SafeU64::from_u32(2),
+            max_bytes: SafeU64::from_u32(64),
+        };
+        let r = QueryResponse::TimelineEntryTextChunk {
+            session_id: sid.clone(),
+            seq: SafeU64::new(seq).unwrap_or(SafeU64::ZERO),
+            content_sha256: Sha256Hex::new(sha256_hex_str(body)),
+            total_bytes: SafeU64::from_u32(body.len() as u32),
+            offset: SafeU64::from_u32(2),
+            text_chunk: body[2..].to_owned(),
+            next_offset: None,
+            done: true,
+        };
+        let _ = &mut q;
+        assert!(
+            history_reply(&m, q, r, false).await?.is_ok(),
+            "seq {seq} must remain cached in 8-slot History"
+        );
+    }
+    Ok(())
+}
+
+fn sha256_hex_str(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(text.as_bytes());
+    let out = h.finalize();
+    let mut s = String::with_capacity(64);
+    for b in out {
+        use std::fmt::Write;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
+#[test]
+fn inv_v412_sec4_10_load_and_chunk_have_10s_read_budget() {
+    let sid = SessionId::new("01960c1a-7b2e-7a11-8f30-1a2b3c4d5e01");
+    let load = ClientFrame::Query {
+        request_id: "r1".into(),
+        query: QueryRequest::LoadSession {
+            session_id: sid.clone(),
+            since_seq: None,
+            limit: None,
+        },
+    };
+    let chunk = ClientFrame::Query {
+        request_id: "r2".into(),
+        query: QueryRequest::ReadTimelineEntryTextChunk {
+            session_id: sid,
+            seq: SafeU64::from_u32(1),
+            offset: SafeU64::ZERO,
+            max_bytes: SafeU64::from_u32(24_576),
+        },
+    };
+    assert_eq!(crate::bridge::reply_budget(&load), Duration::from_secs(10));
+    assert_eq!(crate::bridge::reply_budget(&chunk), Duration::from_secs(10));
+    assert!(!crate::bridge::execution(&load));
+    assert!(!crate::bridge::execution(&chunk));
+}
+
+#[test]
+fn inv_v412_sec7_05_desktop_create_skill_aligns_name_and_description_rules() {
+    let check = |name: &str, desc: &str| {
+        let cmd = CommandRequest::CreateSkill {
+            name: name.into(),
+            trigger_description: desc.into(),
+            scope: SkillScope::Global,
+            body_markdown: "Follow instructions".into(),
+            slash_command: None,
+            lifecycle_hook: None,
+            host_approval_receipt_id: None,
+        };
+        crate::rpc::valid(&cmd)
+    };
+    assert!(check("bright412", "光束问候练习"));
+    assert!(check("my_skill-01", "Valid description"));
+    assert!(!check("UpperBad", "desc"));
+    assert!(!check("has space", "desc"));
+    assert!(!check("中文名", "desc"));
+    assert!(!check("bad:name", "desc"));
+    assert!(!check(&"a".repeat(129), "desc"));
+    assert!(!check("ok_name", &"x".repeat(513)));
+}
+
+#[test]
+fn inv_v412_sec11_06_select_active_worktree_validation_and_pairing() {
+    let scope = WorkspaceScopeId::new("git-0123456789abcdef0123456789abcdef");
+    let wt_id = WorktreeId::new("wt-main-01");
+    let cmd = CommandRequest::SelectActiveWorktree {
+        workspace_scope_id: scope.clone(),
+        worktree_id: wt_id.clone(),
+    };
+    assert!(crate::bridge::renderer_command(&cmd).is_ok());
+    assert!(
+        crate::bridge::renderer_command(&CommandRequest::SelectActiveWorktree {
+            workspace_scope_id: WorkspaceScopeId::new(""),
+            worktree_id: wt_id.clone(),
+        })
+        .is_err()
+    );
+    let summary = WorktreeSummary {
+        is_main: Some(true),
+        is_current: Some(true),
+        is_bound: Some(true),
+        worktree_id: wt_id.clone(),
+        workspace_scope_id: scope.clone(),
+        kind: CheckoutKind::SharedCheckout,
+        branch_name: "main".into(),
+        head_oid: Some("0123456789abcdef0123456789abcdef01234567".into()),
+        display_label: "main".into(),
+        lifecycle: WorktreeLifecycle::Active,
+        active_turn_count: 0,
+        destructive_git_blocked: false,
+        active_leases: vec![],
+        account_scope: None,
+    };
+    assert!(crate::pair::command(
+        &cmd,
+        &CommandResponse::ActiveWorktreeSelected {
+            workspace_scope_id: scope.clone(),
+            worktree: summary.clone(),
+        }
+    ));
+    let not_current = WorktreeSummary {
+        is_current: Some(false),
+        ..summary.clone()
+    };
+    assert!(!crate::pair::command(
+        &cmd,
+        &CommandResponse::ActiveWorktreeSelected {
+            workspace_scope_id: scope.clone(),
+            worktree: not_current,
+        }
+    ));
+    let leaked_path = WorktreeSummary {
+        display_label: "/Users/secret/repo".into(),
+        ..summary
+    };
+    assert!(!crate::pair::command(
+        &cmd,
+        &CommandResponse::ActiveWorktreeSelected {
+            workspace_scope_id: scope,
+            worktree: leaked_path,
+        }
+    ));
 }

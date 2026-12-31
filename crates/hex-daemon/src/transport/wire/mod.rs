@@ -1064,6 +1064,7 @@ impl Kernel {
             }
             C::CreateManagedWorktree { .. }
             | C::SwitchWorktreeBranch { .. }
+            | C::SelectActiveWorktree { .. }
             | C::ReclaimManagedWorktree { .. } => return self.worktree_command(s, c),
             C::CreateGitHubPullRequest { .. } => {
                 return github::create_pull_request_command(self, s, c);

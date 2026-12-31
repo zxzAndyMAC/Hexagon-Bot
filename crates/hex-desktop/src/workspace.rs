@@ -63,6 +63,7 @@ pub(crate) fn diagnostic(
                 | C::DeleteAvatar { .. }
                 | C::GenerateAvatar { .. }
                 | C::SwitchWorktreeBranch { .. }
+                | C::SelectActiveWorktree { .. }
                 | C::ReclaimManagedWorktree { .. }
                 | C::PrepareScmHookPlan { .. }
                 | C::CreateManagedWorktree { .. }

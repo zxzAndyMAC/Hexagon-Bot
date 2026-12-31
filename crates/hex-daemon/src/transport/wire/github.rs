@@ -818,6 +818,7 @@ mod ade_p0_tests {
         let tree = WorktreeSummary {
             is_main: None,
             is_current: None,
+            is_bound: None,
             worktree_id: wt.clone(),
             workspace_scope_id: ws.clone(),
             kind: CheckoutKind::ManagedWorktree,
@@ -988,6 +989,7 @@ mod ade_p0_tests {
         let tree = WorktreeSummary {
             is_main: None,
             is_current: None,
+            is_bound: None,
             worktree_id: wt.clone(),
             workspace_scope_id: ws.clone(),
             kind: CheckoutKind::ManagedWorktree,

@@ -72,6 +72,8 @@ pub struct WorktreeSummary {
     pub is_main: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_current: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_bound: Option<bool>,
     pub worktree_id: WorktreeId,
     pub workspace_scope_id: WorkspaceScopeId,
     pub kind: CheckoutKind,

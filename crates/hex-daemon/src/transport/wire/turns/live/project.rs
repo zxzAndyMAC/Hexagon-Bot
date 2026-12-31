@@ -31,7 +31,7 @@ impl Active {
         &self,
         db: &Connection,
         delta: String,
-        event: impl Fn(SafeU64, String) -> StreamDeltaEvent,
+        mut event: impl FnMut(SafeU64, String) -> StreamDeltaEvent,
     ) -> Result<()> {
         for piece in delta_parts(&delta)? {
             self.emit(db, |seq| event(seq, piece.to_owned()))?;
@@ -116,8 +116,10 @@ fn guard_visible(redactor: &core::SecretRedactor, secret: &[u8], text: &str) -> 
                 .chars()
                 .any(|c| c.is_control() && !matches!(c, '\n' | '\t' | '\r')),
     )?;
-    redactor.inspect(text).map_err(|_| Error::Denied)?;
-    guard_secret_bytes(secret, text)
+    redactor
+        .inspect(text)
+        .map_err(|_| Error::Rpc(ErrorCode::SecretRedactionBlocked))?;
+    guard_secret_bytes(secret, text).map_err(|_| Error::Rpc(ErrorCode::SecretRedactionBlocked))
 }
 
 fn append_visible(
@@ -475,6 +477,9 @@ impl Host {
                     if let Err(err) =
                         append_visible(&mut self.output, text, &self.redactor, &self.secret)
                     {
+                        if matches!(err, Error::Rpc(ErrorCode::SecretRedactionBlocked)) {
+                            self.mark_redaction_blocked();
+                        }
                         self.discard_output();
                         self.coalescer.reset();
                         return Err(err);
@@ -558,7 +563,8 @@ impl Host {
             MeasurementSource::Estimated
         };
         let active = safe(metrics.active_generation_ms)?;
-        let ttft = safe(metrics.ttft_ms.unwrap_or(0))?;
+        let first_ttft = metrics.ttft_ms.map(safe).transpose()?;
+        let ttft = first_ttft.unwrap_or(SafeU64::ZERO);
         let counts = self.counts;
         let mut lane = self.lane.clone();
         lane.state = state.clone();
@@ -642,9 +648,12 @@ impl Host {
                 Ok(())
             })
         {
+            if matches!(err, Error::Rpc(ErrorCode::SecretRedactionBlocked)) {
+                self.mark_redaction_blocked();
+            }
             self.discard_output();
             // Do not join a flusher waiting for the emission gate held here.
-            self.coalescer.drain_all(rate, rate_source)?;
+            self.coalescer.drain_all(None, rate, rate_source)?;
             return Err(err);
         }
         let mut flush = if !non_delta && delta.is_some() && thinking.is_none() {
@@ -653,7 +662,7 @@ impl Host {
                 &self.token,
                 &lane,
                 delta.as_deref().unwrap_or(""),
-                (rate, rate_source),
+                (first_ttft, rate, rate_source),
                 false,
             )?;
             if f.is_empty() {
@@ -678,7 +687,7 @@ impl Host {
             }
             f
         } else {
-            let mut f = self.coalescer.drain_all(rate, rate_source)?;
+            let mut f = self.coalescer.drain_all(first_ttft, rate, rate_source)?;
             if let Some(t) = thinking {
                 match &mut f.reasoning {
                     Some((buf, ms, r)) => {
@@ -694,6 +703,9 @@ impl Host {
                     Some(buf) => buf.push_str(&d),
                     None => f.text = Some(d),
                 }
+            }
+            if f.ttft_ms.is_none() && f.text.as_deref().is_some_and(|s| !s.is_empty()) {
+                f.ttft_ms = self.coalescer.claim_text_ttft(first_ttft)?;
             }
             f
         };
@@ -970,5 +982,35 @@ mod visible_output_tests {
         });
         assert!(result.is_ok(), "{result:?}");
         Ok(())
+    }
+
+    #[test]
+    fn inv_v412_sec2_04_guard_visible_returns_secret_redaction_blocked() {
+        let mut redactor = core::SecretRedactor::new();
+        redactor.register_canary("canary-v413-marker");
+        for secret in [
+            "canary-v413-marker",
+            "sk-ant-api03-1234567890abcdefghijklmnop",
+            "ghp_1234567890abcdefghijklmnopqrstuvwxyz",
+            "AKIAIOSFODNN7EXAMPLE",
+            "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----",
+            "Bearer supersecrettoken12345",
+        ] {
+            assert!(
+                matches!(
+                    guard_visible(&redactor, b"host-secret-bytes", secret),
+                    Err(Error::Rpc(ErrorCode::SecretRedactionBlocked))
+                ),
+                "real secret must produce SecretRedactionBlocked: {secret}"
+            );
+        }
+        assert!(matches!(
+            guard_visible(
+                &redactor,
+                b"host-secret-bytes",
+                "prefix host-secret-bytes suffix"
+            ),
+            Err(Error::Rpc(ErrorCode::SecretRedactionBlocked))
+        ));
     }
 }

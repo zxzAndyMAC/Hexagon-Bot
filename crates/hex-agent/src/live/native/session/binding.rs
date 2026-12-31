@@ -7,6 +7,12 @@ impl<H: NativeHost> Run<'_, H> {
         self.diagnostic = Some(AcpDiagnostic::DeniedOutput);
     }
 
+    pub(in crate::live::native) fn mark_denied(&mut self, err: AgentError, cause: AcpDiagnostic) {
+        if err == Denied && self.diagnostic.is_none() {
+            self.diagnostic = Some(cause);
+        }
+    }
+
     pub(in crate::live::native) fn acp_terminal_failure(&mut self, stop: Stop) -> AgentError {
         let (error, cause) =
             AcpDiagnostic::terminal_failure(stop, self.lease.cancel.is_cancelled());
@@ -151,7 +157,7 @@ impl NativeBinding {
                 })
                 .collect();
             params["developerInstructions"] = json!(format!(
-                "{}\nRead linked_roots directly. Never write read_only roots. Use native apply_patch for edits. Never modify .hexagon/** metadata except through explicit host approval for a workspace skill. linked_roots={}",
+                "{}\nRead linked_roots directly via their absolute root paths using simple read commands (cat, sed -n, head, rg, ls); do not use python3 -c, node -e, or globs to read files. Never write read_only roots. Use native apply_patch for edits. Never modify .hexagon/** metadata except through explicit host approval for a workspace skill. linked_roots={}",
                 sys.unwrap_or_default(),
                 json!(links)
             ));

@@ -162,6 +162,7 @@ fn standard_turn_wire_payload_within_4000_bytes() -> TestResult {
                 attempt_epoch: epoch,
                 seq: SafeU64::from_u32(13),
                 delta: "The workspace defines 8 crates across 4 acyclic layers: ".to_owned(),
+                ttft_ms: None,
             },
         },
     };
@@ -179,6 +180,7 @@ fn standard_turn_wire_payload_within_4000_bytes() -> TestResult {
                 seq: SafeU64::from_u32(14),
                 delta: "L0 (hex-core, hex-protocol), L1 adapters, L2 hex-daemon, L3 hex-desktop."
                     .to_owned(),
+                ttft_ms: None,
             },
         },
     };
@@ -1457,6 +1459,7 @@ fn d16_d18_worktree_github_and_hook_toctou_roundtrip() -> TestResult {
     let shared_wt = WorktreeSummary {
         is_main: None,
         is_current: None,
+        is_bound: None,
         worktree_id: wt_shared,
         workspace_scope_id: ws_scope_id.clone(),
         kind: CheckoutKind::SharedCheckout,
@@ -1474,10 +1477,15 @@ fn d16_d18_worktree_github_and_hook_toctou_roundtrip() -> TestResult {
         account_scope: Some(account.clone()),
     };
     let legacy = roundtrip(&shared_wt)?;
-    assert!(!legacy.contains("is_main") && !legacy.contains("is_current"));
+    assert!(
+        !legacy.contains("is_main")
+            && !legacy.contains("is_current")
+            && !legacy.contains("is_bound")
+    );
     let managed_wt = WorktreeSummary {
         is_main: None,
         is_current: None,
+        is_bound: None,
         worktree_id: wt_managed.clone(),
         workspace_scope_id: ws_scope_id.clone(),
         kind: CheckoutKind::ManagedWorktree,
@@ -7590,6 +7598,7 @@ fn w34b_voice_stt_and_active_runs_contracts_compat_and_bounds() -> TestResult {
         phase: ActiveRunPhase::ToolExecuting,
         started_at_ms: SafeU64::new(1_700_000_100_000)?,
         updated_at_ms: SafeU64::new(1_700_000_105_000)?,
+        ttft_ms: None,
     };
     for phase in [
         ActiveRunPhase::Thinking,

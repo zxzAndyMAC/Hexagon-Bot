@@ -186,6 +186,67 @@ pub(crate) fn read_workspace_skill(
     Ok(data)
 }
 
+/// Fail-closed physical + `.hexignore` + direct-child validation for read-only `.hexagon/skills`
+/// discovery commands. Rejects symlinks, group/world-writable dirs, foreign UIDs, broken
+/// `.hexignore`, and any direct child that is a symlink, high-risk segment, or ignored/secret.
+pub(crate) fn verify_workspace_skill_discovery_dir(
+    base: &fs::File,
+    path: &Path,
+    shield: &hex_core::PrivacyShield,
+) -> Result<()> {
+    use nix::fcntl::AtFlags;
+    use nix::sys::stat::fstatat;
+    if matches!(shield.state(), hex_core::HexignoreState::Error { .. })
+        || !shield
+            .evaluate_skill_readable(".hexagon", true)
+            .is_allowed()
+        || !shield
+            .evaluate_skill_readable(".hexagon/skills", true)
+            .is_allowed()
+    {
+        return Err(Error::Denied);
+    }
+    let meta_path = path.join(".hexagon");
+    let root = meta_path.join("skills");
+    let meta = child(base, ".hexagon".as_ref(), OFlag::O_DIRECTORY)?;
+    let skills = child(&meta, "skills".as_ref(), OFlag::O_DIRECTORY)?;
+    matches_file(&meta_path, &meta)?;
+    matches_file(&root, &skills)?;
+    let mut listing = nix::dir::Dir::openat(
+        &skills,
+        ".",
+        OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK,
+        Mode::empty(),
+    )
+    .map_err(|_| Error::Denied)?;
+    let redactor = SecretRedactor::new();
+    for item in listing.iter() {
+        let item = item.map_err(|_| Error::Denied)?;
+        let name = item.file_name().to_str().map_err(|_| Error::Denied)?;
+        if matches!(name, "." | ".." | ".DS_Store") {
+            continue;
+        }
+        let st = fstatat(&skills, name, AtFlags::AT_SYMLINK_NOFOLLOW).map_err(|_| Error::Denied)?;
+        let kind = st.st_mode & nix::libc::S_IFMT;
+        if kind == nix::libc::S_IFLNK
+            || hex_core::is_builtin_high_risk_segment(name)
+            || redactor.inspect(name).is_err()
+        {
+            return Err(Error::Denied);
+        }
+        let is_dir = kind == nix::libc::S_IFDIR;
+        if !shield
+            .evaluate_skill_readable(&format!(".hexagon/skills/{name}"), is_dir)
+            .is_allowed()
+        {
+            return Err(Error::Denied);
+        }
+    }
+    matches_file(&root, &skills)?;
+    matches_file(&meta_path, &meta)?;
+    Ok(())
+}
+
 fn visible(scope: SkillScope, c: &SkillResolutionContext) -> bool {
     match scope {
         SkillScope::Global => true,
@@ -193,6 +254,13 @@ fn visible(scope: SkillScope, c: &SkillResolutionContext) -> bool {
         SkillScope::Bot(b) => Some(b) == c.target_bot,
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScanMode {
+    Strict,
+    SkipMalformed,
+    Lenient,
+}
+
 impl<'a> Catalog<'a> {
     pub fn new(gate: &'a AuthGate, session: &'a Session) -> Result<Self> {
         Ok(Self {
@@ -244,7 +312,7 @@ impl<'a> Catalog<'a> {
         });
         Ok(())
     }
-    fn scan(&self, c: &SkillResolutionContext, lenient: bool) -> Result<Vec<(Summary, String)>> {
+    fn scan(&self, c: &SkillResolutionContext, mode: ScanMode) -> Result<Vec<(Summary, String)>> {
         self.check()?;
         let mut found = vec![];
         for root in self.roots.iter().filter(|r| visible(r.scope, c)) {
@@ -304,7 +372,8 @@ impl<'a> Catalog<'a> {
                         found.push(entry);
                     }
                     Ok(None) => {}
-                    Err(_) if lenient => continue,
+                    Err(_) if mode == ScanMode::Lenient => continue,
+                    Err(Error::Invalid) if mode == ScanMode::SkipMalformed => continue,
                     Err(e) => return Err(e),
                 }
             }
@@ -313,6 +382,10 @@ impl<'a> Catalog<'a> {
                 return Err(Error::Denied);
             }
         }
+        self.dedup_entries(found)
+    }
+
+    fn dedup_entries(&self, mut found: Vec<(Summary, String)>) -> Result<Vec<(Summary, String)>> {
         found.sort_by_key(|(s, _)| {
             (
                 s.manifest.name().to_owned(),
@@ -343,19 +416,149 @@ impl<'a> Catalog<'a> {
         self.check()?;
         Ok(unique)
     }
-    pub fn discover(&self, c: &SkillResolutionContext) -> Result<Vec<Summary>> {
-        Ok(self.scan(c, false)?.into_iter().map(|(s, _)| s).collect())
-    }
-    pub(crate) fn discover_lenient(&self, c: &SkillResolutionContext) -> Result<Vec<Summary>> {
-        Ok(self.scan(c, true)?.into_iter().map(|(s, _)| s).collect())
-    }
-    pub fn bind(&mut self, c: &SkillResolutionContext, b: SkillBinding) -> Result<()> {
+
+    /// Targeted single-skill scan: validates ONLY `<root>/<name>/SKILL.md` across mounted
+    /// visible roots so unrelated malformed siblings never poison valid skill binding/injection,
+    /// while remaining 100% fail-closed on the target's own frontmatter, links, perms, secrets,
+    /// `.hexignore`, and cross-worktree digest divergence.
+    fn scan_target(
+        &self,
+        c: &SkillResolutionContext,
+        name: &str,
+    ) -> Result<Vec<(Summary, String)>> {
         self.check()?;
-        if matches!(b.target,SkillBindingTarget::Bot(id) if Some(id)!=c.target_bot) {
+        if name.is_empty() || matches!(name, "." | "..") || name.contains(['/', '\\', '\0']) {
             return Err(Error::Denied);
         }
+        if !hex_core::privacy_shield::is_safe_workspace_skill_dir_name(name) {
+            return Ok(Vec::new());
+        }
+        let mut found = Vec::new();
+        for root in self.roots.iter().filter(|r| visible(r.scope, c)) {
+            if !trusted(&root.path)?.is_dir()
+                || workspace::fingerprint(&root.path)? != root.identity
+            {
+                return Err(Error::Denied);
+            }
+            let fd = directory(&root.path)?;
+            matches_file(&root.path, &fd)?;
+            if root.shield.as_ref().is_some_and(|shield| {
+                shield
+                    .evaluate_skill_readable(&format!(".hexagon/skills/{name}/SKILL.md"), false)
+                    .is_blocked()
+            }) {
+                matches_file(&root.path, &fd)?;
+                continue;
+            }
+            let dir = root.path.join(name);
+            match dir.symlink_metadata() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    matches_file(&root.path, &fd)?;
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+                Ok(_) => {
+                    if !trusted(&dir)?.is_dir() {
+                        return Err(Error::Denied);
+                    }
+                }
+            }
+            let path = dir.join("SKILL.md");
+            match path.symlink_metadata() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    matches_file(&root.path, &fd)?;
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+                Ok(_) => {}
+            }
+            let data = read_document(&fd, &root.path, name)?;
+            let entry = parse(&data, root.scope)?;
+            if dir.file_name().and_then(|n| n.to_str()) != Some(entry.0.manifest.name()) {
+                return Err(Error::Denied);
+            }
+            found.push(entry);
+            matches_file(&root.path, &fd)?;
+            if workspace::fingerprint(&root.path)? != root.identity {
+                return Err(Error::Denied);
+            }
+        }
+        self.dedup_entries(found)
+    }
+
+    /// Scoped conflict check for `CreateSkill`: checks `<root>/<name>` via `symlink_metadata()`
+    /// FIRST (blocking creation over even a malformed or symlinked directory), then leniently
+    /// checks unrelated siblings in `target_scope` only.
+    pub(crate) fn has_entry_in_scope(
+        &self,
+        c: &SkillResolutionContext,
+        target_scope: SkillScope,
+        name: &str,
+    ) -> Result<bool> {
+        self.check()?;
+        if name.is_empty() || matches!(name, "." | "..") || name.contains(['/', '\\', '\0']) {
+            return Err(Error::Invalid);
+        }
+        for root in self
+            .roots
+            .iter()
+            .filter(|r| r.scope == target_scope && visible(r.scope, c))
+        {
+            if !trusted(&root.path)?.is_dir()
+                || workspace::fingerprint(&root.path)? != root.identity
+            {
+                return Err(Error::Denied);
+            }
+            let dir = root.path.join(name);
+            match dir.symlink_metadata() {
+                Ok(_) => return Ok(true),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let found = self.scan(c, ScanMode::Lenient)?;
+        Ok(found
+            .iter()
+            .any(|(s, _)| s.manifest.scope() == target_scope && s.manifest.name() == name))
+    }
+
+    pub fn discover(&self, c: &SkillResolutionContext) -> Result<Vec<Summary>> {
+        Ok(self
+            .scan(c, ScanMode::Strict)?
+            .into_iter()
+            .map(|(s, _)| s)
+            .collect())
+    }
+    pub(crate) fn discover_skip_malformed(
+        &self,
+        c: &SkillResolutionContext,
+    ) -> Result<Vec<Summary>> {
+        Ok(self
+            .scan(c, ScanMode::SkipMalformed)?
+            .into_iter()
+            .map(|(s, _)| s)
+            .collect())
+    }
+    pub(crate) fn discover_lenient(&self, c: &SkillResolutionContext) -> Result<Vec<Summary>> {
+        Ok(self
+            .scan(c, ScanMode::Lenient)?
+            .into_iter()
+            .map(|(s, _)| s)
+            .collect())
+    }
+    pub(crate) fn discover_target(
+        &self,
+        c: &SkillResolutionContext,
+        name: &str,
+    ) -> Result<Vec<Summary>> {
+        Ok(self
+            .scan_target(c, name)?
+            .into_iter()
+            .map(|(s, _)| s)
+            .collect())
+    }
+    fn bind_with_candidates(&mut self, b: SkillBinding, all: Vec<Summary>) -> Result<()> {
         let same = |x: &SkillBinding| x.target == b.target && x.skill_name == b.skill_name;
-        // Revocation must work even when the file has vanished or become invalid.
         let (scope, hook) = if !b.enabled {
             self.bindings
                 .iter()
@@ -363,7 +566,6 @@ impl<'a> Catalog<'a> {
                 .map(|(s, _, hook)| (*s, *hook))
                 .unwrap_or((SkillScope::Global, false))
         } else {
-            let all = self.discover(c)?;
             let mut candidates = all.iter().filter(|s| {
                 s.manifest.name() == b.skill_name && s.manifest.content_digest() == b.content_digest
             });
@@ -380,10 +582,40 @@ impl<'a> Catalog<'a> {
         self.bindings.push((scope, b, hook));
         Ok(())
     }
-    /// Re-read the entire manifest at injection. A changed or removed bot
-    /// override masks the lower layer until a human explicitly rebinds it.
-    pub fn inject(&self, c: &SkillResolutionContext, name: &str) -> Result<String> {
-        let entries = self.scan(c, false)?;
+    pub fn bind(&mut self, c: &SkillResolutionContext, b: SkillBinding) -> Result<()> {
+        self.check()?;
+        if matches!(b.target,SkillBindingTarget::Bot(id) if Some(id)!=c.target_bot) {
+            return Err(Error::Denied);
+        }
+        let all = if b.enabled {
+            self.discover(c)?
+        } else {
+            Vec::new()
+        };
+        self.bind_with_candidates(b, all)
+    }
+    pub(crate) fn bind_target(
+        &mut self,
+        c: &SkillResolutionContext,
+        b: SkillBinding,
+    ) -> Result<()> {
+        self.check()?;
+        if matches!(b.target,SkillBindingTarget::Bot(id) if Some(id)!=c.target_bot) {
+            return Err(Error::Denied);
+        }
+        let all = if b.enabled {
+            self.discover_target(c, &b.skill_name)?
+        } else {
+            Vec::new()
+        };
+        self.bind_with_candidates(b, all)
+    }
+    fn inject_from(
+        &self,
+        c: &SkillResolutionContext,
+        name: &str,
+        entries: Vec<(Summary, String)>,
+    ) -> Result<String> {
         let (scope, b, had_hook) = self
             .bindings
             .iter()
@@ -417,6 +649,16 @@ impl<'a> Catalog<'a> {
             return Err(Error::Denied);
         }
         Ok(body)
+    }
+    /// Re-read the entire manifest at injection. A changed or removed bot
+    /// override masks the lower layer until a human explicitly rebinds it.
+    pub fn inject(&self, c: &SkillResolutionContext, name: &str) -> Result<String> {
+        let entries = self.scan(c, ScanMode::Strict)?;
+        self.inject_from(c, name, entries)
+    }
+    pub(crate) fn inject_target(&self, c: &SkillResolutionContext, name: &str) -> Result<String> {
+        let entries = self.scan_target(c, name)?;
+        self.inject_from(c, name, entries)
     }
 }
 // Explicit scalar front matter subset. Unknown/duplicate fields fail

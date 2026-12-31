@@ -26,6 +26,7 @@ struct Job {
     express: AtomicUsize,
     sending: Mutex<()>,
     stop: Arc<AtomicBool>,
+    cli_held: AtomicBool,
     log: Arc<Mutex<Log>>,
     tail: Option<Arc<Mutex<crate::pty::cli_lease::BoundedTailRing>>>,
     thread: Mutex<Option<thread::JoinHandle<Result<()>>>>,
@@ -77,13 +78,22 @@ impl Pool {
 
     pub(super) fn reap_exited(&self) {
         if let Ok(mut jobs) = self.jobs.try_lock() {
-            jobs.retain(|_, j| j.tail.is_some() || !j.log.lock().is_ok_and(|l| l.exit.is_some()));
+            jobs.retain(|_, j| {
+                j.cli_held.load(Ordering::Acquire) || !j.log.lock().is_ok_and(|l| l.exit.is_some())
+            });
             jobs.shrink_to_fit();
         }
     }
     pub(super) fn release_cli(&self, id: &PtySessionId) {
-        if let Ok(mut jobs) = self.jobs.lock() {
-            jobs.remove(id);
+        if let Ok(jobs) = self.jobs.lock()
+            && let Some(job) = jobs.get(id)
+        {
+            if let Some(tail) = &job.tail
+                && let Ok(mut ring) = tail.lock()
+            {
+                ring.clear();
+            }
+            job.cli_held.store(false, Ordering::Release);
         }
     }
     pub(super) fn ensure_session_guard(&self, sid: SessionId) {
@@ -702,7 +712,8 @@ impl Kernel {
                     .map_err(|_| Error::Stopped)?;
                 if jobs.len() >= 16 {
                     jobs.retain(|_, j| {
-                        j.tail.is_some() || !j.log.lock().is_ok_and(|l| l.exit.is_some())
+                        j.cli_held.load(Ordering::Acquire)
+                            || !j.log.lock().is_ok_and(|l| l.exit.is_some())
                     });
                 }
                 if jobs.len() >= 16 {
@@ -722,6 +733,7 @@ impl Kernel {
                         express: AtomicUsize::new(0),
                         sending: Mutex::new(()),
                         stop,
+                        cli_held: AtomicBool::new(false),
                         log,
                         tail: None,
                         thread: Mutex::new(Some(worker)),
@@ -948,7 +960,9 @@ impl Kernel {
             .lock()
             .map_err(|_| Error::Stopped)?;
         if jobs.len() >= 16 {
-            jobs.retain(|_, j| j.tail.is_some() || !j.log.lock().is_ok_and(|l| l.exit.is_some()));
+            jobs.retain(|_, j| {
+                j.cli_held.load(Ordering::Acquire) || !j.log.lock().is_ok_and(|l| l.exit.is_some())
+            });
         }
         if jobs.len() >= 16 {
             return Err(Error::Rpc(ErrorCode::QuotaExhausted));
@@ -972,6 +986,7 @@ impl Kernel {
                 express: AtomicUsize::new(0),
                 sending: Mutex::new(()),
                 stop,
+                cli_held: AtomicBool::new(true),
                 log,
                 tail: Some(tail),
                 thread: Mutex::new(Some(worker)),

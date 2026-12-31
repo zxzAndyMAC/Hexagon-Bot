@@ -815,6 +815,8 @@ pub enum StreamDeltaEvent {
         attempt_epoch: SafeU64,
         seq: SafeU64,
         delta: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ttft_ms: Option<SafeU64>,
     },
     ReasoningDelta {
         session_id: SessionId,

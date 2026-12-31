@@ -268,6 +268,12 @@ impl Streams {
         match data {
             Err(e) => return super::super::send(io, &failure(None, Some(sub.id), code(e))),
             Ok((head, Some((seq, payload)))) => {
+                let exited_pty = matches!(
+                    payload,
+                    StreamPayload::PtyOutput {
+                        event: PtyStreamEvent::Exited { .. }
+                    }
+                );
                 super::super::send(
                     io,
                     &ServerFrame::StreamEvent {
@@ -277,6 +283,9 @@ impl Streams {
                         payload,
                     },
                 )?;
+                if exited_pty {
+                    return Ok(());
+                }
                 if sub.topic == StreamTopic::CuaGlobalStatus {
                     sub.round = k.cua.challenge(&sub.id, seq)?;
                 }

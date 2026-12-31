@@ -148,5 +148,6 @@ fn pty_event(p: &mut Peer, n: u64) -> Test<E> {
 
 mod browser;
 mod pty;
+mod v413_cure;
 mod workspace;
 mod worktrees;

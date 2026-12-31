@@ -677,13 +677,42 @@ exit 0
         "modifying CLAUDE.md during Claude CLI escape hatch must recommend a new ContextEpoch"
     );
 
-    let R::CliInteropLeaseDetail { lease: final_l, .. } =
-        daemon.query(Q::GetCliInteropLease { session_id: sid })?
+    let R::CliInteropLeaseDetail { lease: final_l, .. } = daemon.query(Q::GetCliInteropLease {
+        session_id: sid.clone(),
+    })?
     else {
         return Err("expected CliInteropLeaseDetail".into());
     };
     let final_l = final_l.ok_or("missing persisted lease")?;
     assert_eq!(final_l.state, CliInteropLeaseState::StructuredActive);
     assert!(final_l.reconciled_at_ms.is_some());
+
+    // INV-V412-SEC8-08: Orphan cli_pty_owner lease after daemon restart (where in-memory
+    // Pool::jobs is empty) must gracefully converge to StructuredActive instead of deadlocking
+    // with NotFound.
+    let A::CliPtySwitched { lease: orphan } = daemon.command(C::SwitchToCliPty {
+        session_id: sid.clone(),
+        bot_id: bot_id.clone(),
+        manifest_id: Some("tier0-sleep".into()),
+        cols: None,
+        rows: None,
+    })?
+    else {
+        return Err("expected CliPtySwitched (orphan)".into());
+    };
+    // Restart daemon while lease is still in cli_pty_owner state so in-memory PTY pool is empty.
+    drop(daemon);
+    let daemon = Daemon::start(&home)?;
+    let A::CliPtyExitReconciled {
+        lease: recovered, ..
+    } = daemon.command(C::ReconcileCliPtyExit {
+        session_id: sid.clone(),
+        lease_id: orphan.lease_id,
+        exit_code: None,
+    })?
+    else {
+        return Err("expected orphan CliPtyExitReconciled".into());
+    };
+    assert_eq!(recovered.state, CliInteropLeaseState::StructuredActive);
     Ok(())
 }

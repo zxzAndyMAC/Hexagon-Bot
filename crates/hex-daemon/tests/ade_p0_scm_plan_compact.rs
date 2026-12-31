@@ -4092,6 +4092,7 @@ fn real_create_github_pull_request_command_enforces_0_1_1_post_counts() -> TestR
     let tree = WorktreeSummary {
         is_main: None,
         is_current: None,
+        is_bound: None,
         worktree_id: wt.clone(),
         workspace_scope_id: ws.clone(),
         kind: CheckoutKind::ManagedWorktree,

@@ -71,6 +71,7 @@ fn sample_run(tool: Option<&str>) -> ActiveRunEntry {
         phase: ActiveRunPhase::ToolExecuting,
         started_at_ms: SafeU64::from_u32(1_000),
         updated_at_ms: SafeU64::from_u32(2_000),
+        ttft_ms: None,
     }
 }
 

@@ -457,6 +457,12 @@ impl Root {
     pub fn read_skill(&self, rel: &str, shield: &hex_core::PrivacyShield) -> Result<String> {
         crate::skills::read_workspace_skill(&self.dir(None)?, self.path(), rel, shield)
     }
+    pub(in crate::transport::wire) fn check_skill_discovery_dir(
+        &self,
+        shield: &hex_core::PrivacyShield,
+    ) -> Result<()> {
+        crate::skills::verify_workspace_skill_discovery_dir(&self.dir(None)?, self.path(), shield)
+    }
     pub fn shield(&self) -> Result<hex_core::PrivacyShield> {
         let root_fd = self.dir(None)?;
         Ok(workspace_policy::load_shield_at_dir(&root_fd))
