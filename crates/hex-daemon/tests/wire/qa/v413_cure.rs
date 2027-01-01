@@ -855,3 +855,323 @@ fn inv_v413_sec11_select_active_worktree_summary_failure_zero_mutation() -> Test
     assert_main_active(&d, true)?;
     d.stop()
 }
+
+#[test]
+fn v414_active_catalog_after_restart() -> Test {
+    let h = home()?;
+    let main = repo(h.path())?;
+    git(&main, &["worktree", "add", "-b", "linked", "../linked"])?;
+    let linked = h.path().join("linked");
+    for tree in [&main, &linked] {
+        write_skill(&tree.join(".hexagon"), "moon", "Moon", "旧暗号")?;
+        write_skill(&tree.join(".hexagon"), "sun", "Sun", "太阳")?;
+    }
+    let trial = main.join(".hexagon/skills/trial");
+    fs::create_dir_all(&trial)?;
+    fs::write(trial.join("SKILL.md"), "malformed")?;
+    let d = desktop(h.path())?;
+    pick(&d, &linked)?;
+    let scope = pick(&d, &main)?.scope_id().ok_or("scope")?.clone();
+    let bot = d.client()?.bots()?.remove(0).bot_id;
+    let q = Q::ListSkills {
+        workspace_scope_id: Some(scope.clone()),
+        bot_id: Some(bot.clone()),
+    };
+    let R::SkillCatalog { manifests, .. } = d.client()?.query(q.clone())? else {
+        return Err("list".into());
+    };
+    let old = manifests
+        .iter()
+        .find(|m| m.name == "moon")
+        .ok_or("moon")?
+        .content_digest
+        .clone();
+    let bind = |content_digest| C::BindBotSkill {
+        bot_id: bot.clone(),
+        workspace_scope_id: Some(scope.clone()),
+        skill_name: "moon".into(),
+        content_digest,
+        credential_ref: None,
+    };
+    d.client()?.cmd(bind(old.clone()))?;
+    let layer = SkillScope::Workspace {
+        workspace_scope_id: scope.clone(),
+    };
+    let mut c = d.client()?;
+    let create = signed_create_skill(&mut c, "sea-breeze413", "Sea breeze", layer.clone(), "海风")?;
+    c.cmd(create)?;
+    drop(c);
+    d.stop()?;
+    let changed = write_skill(&main.join(".hexagon"), "moon", "Moon", "白帆四一三")?;
+    let digest = hex_core::sha256(&fs::read(changed)?).to_hex();
+    let d = desktop(h.path())?;
+    for (scoped, request) in [
+        q.clone(),
+        Q::ListSkills {
+            workspace_scope_id: None,
+            bot_id: None,
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let R::SkillCatalog {
+            manifests,
+            bindings,
+            ..
+        } = d.client()?.query(request)?
+        else {
+            return Err("catalog".into());
+        };
+        assert_eq!(manifests.len(), 3);
+        assert!(
+            manifests
+                .iter()
+                .any(|m| m.name == "moon" && m.content_digest.as_str() == digest)
+        );
+        for name in ["sun", "sea-breeze413"] {
+            assert!(manifests.iter().any(|m| m.name == name));
+        }
+        if scoped == 0 {
+            assert_eq!(
+                bindings,
+                [SkillBindingSummary {
+                    target: SkillBindingTarget::Bot {
+                        bot_id: bot.clone()
+                    },
+                    skill_name: "moon".into(),
+                    content_digest: digest.clone().into(),
+                    enabled: true,
+                    credential_ref: None,
+                }]
+            );
+        } else {
+            assert!(bindings.is_empty());
+        }
+    }
+    d.client()?.cmd(bind(digest.into()))?;
+    d.client()?.cmd(C::DeleteSkill {
+        name: "sea-breeze413".into(),
+        scope: layer,
+    })?;
+    pick(&d, &linked)?;
+    let R::SkillCatalog {
+        manifests,
+        bindings,
+        ..
+    } = d.client()?.query(q)?
+    else {
+        return Err("catalog".into());
+    };
+    assert!(
+        manifests
+            .iter()
+            .any(|m| m.name == "moon" && m.content_digest == old)
+    );
+    assert_eq!(
+        bindings,
+        [SkillBindingSummary {
+            target: SkillBindingTarget::Bot { bot_id: bot },
+            skill_name: "moon".into(),
+            content_digest: old,
+            enabled: true,
+            credential_ref: None,
+        }]
+    );
+    d.stop()
+}
+
+fn skill_refusal(c: &mut Peer, id: &SessionId, expected: &str) -> Test {
+    let request_id = RequestId::from(uuid::Uuid::now_v7().to_string());
+    c.send(&ClientFrame::Command {
+        request_id: request_id.clone(),
+        command: send_text(id, "Check changed skill"),
+    })?;
+    let ServerFrame::Error {
+        request_id: Some(got),
+        error,
+        ..
+    } = c.read()?
+    else {
+        return Err("expected pre-dispatch skill refusal".into());
+    };
+    assert_eq!(got, request_id);
+    assert_eq!(error.code, ErrorCode::PolicyHardRefusal);
+    assert_eq!(error.message, expected);
+    Ok(())
+}
+
+#[test]
+fn v414_sec6_skill_source_names_and_turn_bytes() -> Test {
+    let h = home()?;
+    let main = repo(h.path())?;
+    let disk = write_skill(&main.join(".hexagon"), "绘图", "Draw", "DISK-MARKER")?;
+    let long = "a".repeat(65);
+    let server = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let list = vec![live::direct(&server)?];
+    let d = live::boot(h.path(), serde_json::json!(list))?;
+    let mut c = d.client()?;
+    let id = live::configure(&mut c, &list)?;
+    let w = pick(&d, &main)?;
+    let scope = w.scope_id().ok_or("scope")?.clone();
+    c.cmd(C::BindWorkspace {
+        session_id: id.clone(),
+        workspace: w,
+    })?;
+    let bot = c.bots()?.remove(0).bot_id;
+    let create = signed_create_skill(
+        &mut c,
+        &long,
+        "Learn",
+        SkillScope::Workspace {
+            workspace_scope_id: scope.clone(),
+        },
+        "CREATED-MARKER",
+    )?;
+    c.cmd(create)?;
+    let R::SkillCatalog { manifests, .. } = c.query(Q::ListSkills {
+        workspace_scope_id: Some(scope.clone()),
+        bot_id: Some(bot.clone()),
+    })?
+    else {
+        return Err("catalog".into());
+    };
+    for name in ["绘图", &long] {
+        let m = manifests.iter().find(|m| m.name == name).ok_or("skill")?;
+        let A::BotSkillBindingUpdated { binding } = c.cmd(C::BindBotSkill {
+            bot_id: bot.clone(),
+            workspace_scope_id: Some(scope.clone()),
+            skill_name: name.into(),
+            content_digest: m.content_digest.clone(),
+            credential_ref: None,
+        })?
+        else {
+            return Err("bind".into());
+        };
+        assert!(
+            binding.enabled
+                && binding.skill_name == name
+                && binding.content_digest == m.content_digest
+        );
+    }
+    let mut sub = d.client()?;
+    sub.sub("skills", timeline(&id), None)?;
+    c.chat(&id, "Use the active skills")?;
+    let (mut io, body) = live::accept_body(&server)?;
+    for marker in [
+        "## Active Skills",
+        "绘图",
+        "DISK-MARKER",
+        &long,
+        "CREATED-MARKER",
+    ] {
+        assert!(body.contains(marker), "{marker}");
+    }
+    live::headers(&mut io)?;
+    live::delta(&mut io, serde_json::json!({"content":"done"}))?;
+    live::done(&mut io)?;
+    assert!(matches!(
+        sub.turn("skills", 1)?.last(),
+        Some(StreamDeltaEvent::TurnCompleted { .. })
+    ));
+    let original = fs::read_to_string(&disk)?;
+    fs::write(
+        &disk,
+        original.replace("description: Draw", "description: Draw\nhook: PreTool"),
+    )?;
+    skill_refusal(&mut c, &id, "SkillDigestChanged:绘图")?;
+    fs::write(&disk, original)?;
+    d.stop()?;
+    let db = rusqlite::Connection::open(h.path().join(".hexagon/v2/db/main.sqlite"))?;
+    assert_eq!(db.execute("UPDATE wire_records SET body=json_set(body,'$.body','modified') WHERE kind='CreatedSkill'",[])?,1);
+    drop(db);
+    let d = live::boot(h.path(), serde_json::json!(list))?;
+    skill_refusal(&mut d.client()?, &id, "SkillDigestChanged:[redacted]")?;
+    d.stop()
+}
+
+#[test]
+fn v414_sec7_collision_keeps_healthy_skills_and_pinned_source() -> Test {
+    let h = home()?;
+    let main = repo(h.path())?;
+    git(&main, &["worktree", "add", "-b", "linked", "../linked"])?;
+    let linked = h.path().join("linked");
+    let moon = write_skill(&linked.join(".hexagon"), "moon", "Moon", "disk")?;
+    write_skill(&linked.join(".hexagon"), "sun", "Sun", "healthy")?;
+    let server = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let list_routes = vec![live::direct(&server)?];
+    let d = live::boot(h.path(), serde_json::json!(list_routes))?;
+    live::configure(&mut d.client()?, &list_routes)?;
+    pick(&d, &linked)?;
+    let w = pick(&d, &main)?;
+    let scope = w.scope_id().ok_or("scope")?.clone();
+    let bot = d.client()?.bots()?.remove(0).bot_id;
+    let id = session(&d, w)?;
+    let mut c = d.client()?;
+    let create = signed_create_skill(
+        &mut c,
+        "moon",
+        "Moon",
+        SkillScope::Workspace {
+            workspace_scope_id: scope.clone(),
+        },
+        "created",
+    )?;
+    let A::SkillCreated { skill } = c.cmd(create)? else {
+        return Err("create".into());
+    };
+    let bind = C::BindBotSkill {
+        bot_id: bot.clone(),
+        workspace_scope_id: Some(scope.clone()),
+        skill_name: "moon".into(),
+        content_digest: skill.content_digest.clone(),
+        credential_ref: None,
+    };
+    c.cmd(bind.clone())?;
+    let list = Q::ListSkills {
+        workspace_scope_id: Some(scope.clone()),
+        bot_id: Some(bot),
+    };
+    pick(&d, &linked)?;
+    let conflict = |d: &Daemon| -> Test {
+        let mut c = d.client()?;
+        let R::SkillCatalog {
+            manifests,
+            bindings,
+        } = c.query(list.clone())?
+        else {
+            return Err("catalog".into());
+        };
+        assert_eq!(
+            manifests
+                .iter()
+                .map(|m| m.name.as_str())
+                .collect::<Vec<_>>(),
+            ["sun"]
+        );
+        assert!(!bindings.iter().any(|b| b.enabled));
+        assert_eq!(c.call(bind.clone())?, Err(ErrorCode::Unauthorized));
+        skill_refusal(&mut c, &id, "SkillWorktreeDivergence:moon")
+    };
+    conflict(&d)?;
+    drop(c);
+    d.stop()?;
+    let d = live::boot(h.path(), serde_json::json!(list_routes))?;
+    conflict(&d)?;
+    fs::remove_dir_all(moon.parent().ok_or("dir")?)?;
+    let R::SkillCatalog {
+        manifests,
+        bindings,
+    } = d.client()?.query(list)?
+    else {
+        return Err("catalog".into());
+    };
+    assert_eq!(manifests.len(), 2);
+    assert_eq!(bindings.len(), 1);
+    assert!(
+        bindings[0].enabled
+            && bindings[0].skill_name == "moon"
+            && bindings[0].content_digest == skill.content_digest
+    );
+    d.stop()
+}

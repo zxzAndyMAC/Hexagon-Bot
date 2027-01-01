@@ -558,6 +558,15 @@ impl Language {
 
     pub fn tool_label(self, tool_name: &str) -> &str {
         match tool_name.strip_prefix("mcp__ade__").unwrap_or(tool_name) {
+            "native" => [
+                "原生引擎",
+                "原生引擎",
+                "Native engine",
+                "ネイティブエンジン",
+                "Motor nativo",
+                "Motor nativo",
+                "Moteur natif",
+            ][self as usize],
             "native_write" => self.tool_native_write(),
             "native_command" | "run_shell" => self.tool_native_command(),
             "read_file" => [
@@ -811,7 +820,8 @@ impl Language {
     // into localized static copy; arbitrary text is NEVER treated as a key.
     pub fn known_recovery_summary(self, raw: &str) -> Option<&'static str> {
         match raw.trim() {
-            "External write requires reconciliation" => {
+            "External write requires reconciliation"
+            | "Live external write requires reconciliation" => {
                 Some(self.recovery_summary_external_write())
             }
             "Separate approval required" => Some(self.recovery_summary_separate_approval()),
@@ -825,7 +835,8 @@ impl Language {
             "Native process group cleanup unconfirmed — read-only reconciliation required" => {
                 Some(self.recovery_summary_cleanup_unconfirmed())
             }
-            "Read-only reconciliation required" => {
+            "Read-only reconciliation required"
+            | "Unverified effect — read-only reconciliation required" => {
                 Some(self.recovery_summary_reconciliation_required())
             }
             _ => None,
@@ -1141,6 +1152,24 @@ messages! {
         "{{action}}\nEspaço de trabalho {{scope}}\nItem {{item}} · revisão {{rev}}\nDecisão {{decision}}\nNota {{note}}",
         "{{action}}\nEspace de travail {{scope}}\nÉlément {{item}} · révision {{rev}}\nDécision {{decision}}\nNote {{note}}"
     ];
+    process_review(action, item, rev, decision, note) => [
+        "{{action}}\n条目 {{item}} · 修订 {{rev}}\n决定 {{decision}}\n备注 {{note}}",
+        "{{action}}\n項目 {{item}} · 修訂 {{rev}}\n決定 {{decision}}\n備註 {{note}}",
+        "{{action}}\nItem {{item}} · revision {{rev}}\nDecision {{decision}}\nNote {{note}}",
+        "{{action}}\n項目 {{item}} · リビジョン {{rev}}\n決定 {{decision}}\nメモ {{note}}",
+        "{{action}}\nElemento {{item}} · revisión {{rev}}\nDecisión {{decision}}\nNota {{note}}",
+        "{{action}}\nItem {{item}} · revisão {{rev}}\nDecisão {{decision}}\nNota {{note}}",
+        "{{action}}\nÉlément {{item}} · révision {{rev}}\nDécision {{decision}}\nNote {{note}}"
+    ];
+    process_cleanup(session,turn,command,action,attempt) => [
+        "会话 {{session}} · 轮次 {{turn}}\n命令 {{command}} · 操作 {{action}}\n尝试次数 {{attempt}}\n尚未确认原生引擎进程组已清理。请确认没有残留进程后再解锁。放弃将关闭此检查点。",
+        "工作階段 {{session}} · 回合 {{turn}}\n命令 {{command}} · 操作 {{action}}\n嘗試次數 {{attempt}}\n尚未確認原生引擎程序群組已清理。請確認沒有殘留程序後再解鎖。放棄會關閉此檢查點。",
+        "Session {{session}} · Turn {{turn}}\nCommand {{command}} · Action {{action}}\nAttempt {{attempt}}\nNative process group cleanup is unconfirmed. Check for remaining processes before unlocking. Abandoning closes this checkpoint.",
+        "セッション {{session}} · ターン {{turn}}\nコマンド {{command}} · 操作 {{action}}\n試行回数 {{attempt}}\nネイティブプロセスの終了を確認できません。残っていないことを確認してからロックを解除してください。中止するとチェックポイントを閉じます。",
+        "Sesión {{session}} · Turno {{turn}}\nComando {{command}} · Acción {{action}}\nIntento {{attempt}}\nNo se pudo confirmar el cierre del grupo de procesos nativos. Comprueba que no queden procesos antes de desbloquear. Abandonar cierra este punto de control.",
+        "Sessão {{session}} · Turno {{turn}}\nComando {{command}} · Ação {{action}}\nTentativa {{attempt}}\nO encerramento dos processos nativos não foi confirmado. Verifique se ainda há processos antes de desbloquear. Abandonar fecha este ponto de controle.",
+        "Session {{session}} · Tour {{turn}}\nCommande {{command}} · Action {{action}}\nTentative {{attempt}}\nLa fin des processus natifs n’a pas été confirmée. Vérifiez qu’il ne reste aucun processus avant de déverrouiller. Abandonner ferme ce point de contrôle.",
+    ];
     recovery(summary, session, turn, command, action, attempt, unknown) => [
         "恢复 · {{summary}}\n会话 {{session}} · 轮次 {{turn}}\n命令 {{command}} · 操作 {{action}}\n尝试次数 {{attempt}} · 外部写入结果未知 {{unknown}}\n确认后将标记核查完成并解除工作区隔离，不会自动重放历史写入；放弃会关闭此检查点。",
         "恢復 · {{summary}}\n工作階段 {{session}} · 回合 {{turn}}\n命令 {{command}} · 操作 {{action}}\n嘗試次數 {{attempt}} · 外部寫入結果未知 {{unknown}}\n確認後將標記核查完成並解除工作區隔離，不會自動重放歷史寫入；放棄會關閉此檢查點。",
@@ -1252,6 +1281,7 @@ fn locale_header_is_exact_and_labels_cover_seven_languages() {
     {
         assert_eq!(requested(Some(tag)), Some(lang));
         for name in [
+            "native",
             "read_file",
             "list_dir",
             "find_files",

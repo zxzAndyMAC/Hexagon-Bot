@@ -289,6 +289,8 @@ pub(crate) fn review_with_scope<'a>(
         return Err(denied());
     }
     let lang = native::text::current();
+    let unbound_recovery = e.workspace_scope_id.is_none()
+        && matches!(e.detail, NeedsYouDetail::RecoveryCheckpoint { .. });
     let scope = if matches!(e.detail, NeedsYouDetail::RecoveryCheckpoint { .. }) {
         format_recovery_scope(lang, e.workspace_scope_id.as_ref(), scope_display_name)
     } else {
@@ -339,15 +341,25 @@ pub(crate) fn review_with_scope<'a>(
             };
             (
                 Kind::NeedsYouRecoveryConfirm,
-                lang.recovery((
-                    &summary_display,
-                    &r.session_id,
-                    &r.turn_id,
-                    &r.command_id,
-                    &r.action_id,
-                    &r.attempt_count,
-                    &lang.flag(r.has_unknown_external_write),
-                ))?,
+                if unbound_recovery {
+                    lang.process_cleanup((
+                        &r.session_id,
+                        &r.turn_id,
+                        &r.command_id,
+                        &r.action_id,
+                        &r.attempt_count,
+                    ))?
+                } else {
+                    lang.recovery((
+                        &summary_display,
+                        &r.session_id,
+                        &r.turn_id,
+                        &r.command_id,
+                        &r.action_id,
+                        &r.attempt_count,
+                        &lang.flag(r.has_unknown_external_write),
+                    ))?
+                },
                 match choice {
                     RecoveryHumanDecision::ConfirmResume => lang.resume(),
                     RecoveryHumanDecision::Abandon => lang.abandon(),
@@ -359,7 +371,11 @@ pub(crate) fn review_with_scope<'a>(
     let note_text = note
         .as_ref()
         .map_or_else(|| "—".to_owned(), |n| format!("{n:?}"));
-    let body = lang.review((&action, &scope, &e.item_id, &e.rev, &choice, &note_text))?;
+    let body = if unbound_recovery {
+        lang.process_review((&action, &e.item_id, &e.rev, &choice, &note_text))?
+    } else {
+        lang.review((&action, &scope, &e.item_id, &e.rev, &choice, &note_text))?
+    };
     Ok((
         Request::AttestHumanApproval {
             kind,

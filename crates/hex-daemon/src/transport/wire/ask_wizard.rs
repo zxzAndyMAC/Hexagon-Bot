@@ -49,6 +49,13 @@ pub trait AskQuestionDispatcher: Send + Sync {
     ) -> std::result::Result<String, (i32, String)>;
 }
 
+fn question_error(err: Error) -> (i32, String) {
+    match err {
+        Error::Invalid=>(-32602,"Use 1-4 questions, 2-4 options each, ASCII question_id and option_id, and no extra fields. Include Skip within the 2-4 options for skippable questions.".into()),
+        _=>(-32003,"Question unavailable".into()),
+    }
+}
+
 struct Dispatcher;
 impl AskQuestionDispatcher for Dispatcher {
     fn is_enabled(&self) -> bool {
@@ -58,7 +65,7 @@ impl AskQuestionDispatcher for Dispatcher {
         &self,
         req: &AskQuestionRequest,
     ) -> std::result::Result<String, (i32, String)> {
-        ade::dispatch(req).map_err(|_| (-32003, "Question unavailable".into()))
+        ade::dispatch(req).map_err(question_error)
     }
 }
 fn dispatcher_registry() -> &'static RwLock<Arc<dyn AskQuestionDispatcher>> {

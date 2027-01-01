@@ -644,3 +644,188 @@ fn w32b1_r2_edit_and_regenerate_branch_preserves_instruction_context_tokens() ->
     assert!(branch_rules > baseline_rules);
     d.stop()
 }
+
+#[test]
+fn v414_active_tree_attachment_delivery() -> Test {
+    let h = home()?;
+    repo(h.path())?;
+    let main = h.path().join("repo");
+    let linked = h.path().join("tree");
+    fs::write(main.join(".hexignore"), "练习簿.md\n")?;
+    fs::write(linked.join(".hexignore"), "hidden.txt\n")?;
+    let server = TcpListener::bind("127.0.0.1:0")?;
+    let list = vec![live::direct(&server)?];
+    let d = live::boot(h.path(), json!(list))?;
+    let mut c = d.client()?;
+    let sid = live::configure(&mut c, &list)?;
+    let ws = c.bind(&main)?;
+    c.cmd(C::BindWorkspace {
+        session_id: sid.clone(),
+        workspace: ws.clone(),
+    })?;
+    c.bind(&linked)?;
+    c.query(Q::GetWorkspaceContextPolicy {
+        session_id: sid.clone(),
+    })?;
+    let body = "海风".repeat(152) + "ok";
+    assert_eq!(body.len(), 914);
+    for (id, mode) in [
+        (sid, SessionPermissionMode::ReadOnlyPlan),
+        (c.direct()?, SessionPermissionMode::ControlledApproval),
+    ] {
+        if mode == SessionPermissionMode::ControlledApproval {
+            c.cmd(C::BindWorkspace {
+                session_id: id.clone(),
+                workspace: ws.clone(),
+            })?;
+        }
+        c.cmd(C::SetSessionPermissionMode {
+            session_id: id.clone(),
+            mode,
+            host_approval_receipt_id: None,
+        })?;
+        for name in ["hidden.txt", "练习簿.md"] {
+            let token = stage_doc(&mut c, &id, name, body.as_bytes())?;
+            let mut cmd = send_text(&id, "Review the document");
+            if let C::SendMessage {
+                attachment_tokens, ..
+            } = &mut cmd
+            {
+                attachment_tokens.push(token);
+            }
+            if name == "hidden.txt" {
+                assert_eq!(c.call(cmd)?, Err(ErrorCode::Unauthorized));
+                continue;
+            }
+            assert!(matches!(c.cmd(cmd)?, A::MessageAccepted { .. }));
+            let (mut io, sent) = live::accept_body(&server)?;
+            assert!(sent.contains(&body));
+            live::headers(&mut io)?;
+            live::delta(&mut io, json!({"content":"done"}))?;
+            live::done(&mut io)?;
+        }
+    }
+    d.stop()
+}
+
+#[test]
+fn v414_sec8_deleted_pick_cold_restart_shared_root() -> Test {
+    let h = home()?;
+    repo(h.path())?;
+    let main = h.path().join("repo");
+    let linked = h.path().join("tree");
+    for (tree, marker) in [(&main, "main-authority"), (&linked, "obsolete-tree")] {
+        fs::write(tree.join("AGENTS.md"), marker)?;
+        let dir = tree.join(".hexagon/skills/sun");
+        fs::create_dir_all(&dir)?;
+        fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: sun\ndescription: {marker}\n---\n{marker}"),
+        )?;
+    }
+    fs::write(main.join(".hexignore"), "hidden.txt\n")?;
+    fs::write(linked.join(".hexignore"), "open.txt\n")?;
+    let server = TcpListener::bind("127.0.0.1:0")?;
+    let list = vec![live::direct(&server)?];
+    let d = live::boot(h.path(), json!(list))?;
+    let mut c = d.client()?;
+    let id = live::configure(&mut c, &list)?;
+    let ws = c.bind(&main)?;
+    c.cmd(C::BindWorkspace {
+        session_id: id.clone(),
+        workspace: ws.clone(),
+    })?;
+    c.bind(&linked)?;
+    let policy = Q::GetWorkspaceContextPolicy {
+        session_id: id.clone(),
+    };
+    c.query(policy.clone())?;
+    drop(c);
+    d.stop()?;
+    fs::remove_dir_all(&linked)?;
+    let d = live::boot(h.path(), json!(list))?;
+    let mut c = d.client()?;
+    let skills = Q::ListSkills {
+        workspace_scope_id: ws.scope_id().cloned(),
+        bot_id: None,
+    };
+    let R::SkillCatalog { manifests, .. } = c.query(skills.clone())? else {
+        return Err("catalog".into());
+    };
+    assert_eq!(manifests.len(), 1);
+    assert_eq!(manifests[0].trigger_description, "main-authority");
+    c.query(policy.clone())?;
+    for name in ["hidden.txt", "open.txt"] {
+        let token = stage_doc(&mut c, &id, name, b"attachment-marker")?;
+        let mut cmd = send_text(&id, "Review the document");
+        let C::SendMessage {
+            attachment_tokens, ..
+        } = &mut cmd
+        else {
+            return Err("send".into());
+        };
+        attachment_tokens.push(token);
+        if name == "hidden.txt" {
+            assert_eq!(c.call(cmd)?, Err(ErrorCode::Unauthorized));
+            continue;
+        }
+        c.cmd(cmd)?;
+        let (mut io, body) = live::accept_body(&server)?;
+        assert!(
+            body.contains("attachment-marker")
+                && body.contains("main-authority")
+                && !body.contains("obsolete-tree")
+        );
+        live::headers(&mut io)?;
+        live::delta(&mut io, json!({"content":"done"}))?;
+        live::done(&mut io)?;
+    }
+    fs::create_dir(&linked)?;
+    for q in [policy, skills] {
+        assert_eq!(c.ask(q)?, Err(ErrorCode::Unauthorized));
+    }
+    d.stop()
+}
+
+#[test]
+fn v414_sec8_pick_order_is_persisted_even_after_clock_drift() -> Test {
+    let h = home()?;
+    repo(h.path())?;
+    let main = h.path().join("repo");
+    let other = h.path().join("tree");
+    let d = Daemon::launch(h.path(), false)?;
+    let mut c = d.client()?;
+    let ws = c.bind(&main)?;
+    c.bind(&other)?;
+    for (path, name) in [(&main, "sun"), (&other, "moon")] {
+        let dir = path.join(".hexagon/skills").join(name);
+        fs::create_dir_all(&dir)?;
+        fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: Sky\n---\nSky"),
+        )?;
+    }
+    let list = Q::ListSkills {
+        workspace_scope_id: ws.scope_id().cloned(),
+        bot_id: None,
+    };
+    let active = |c: &mut Peer, name: &str| -> Test {
+        let R::SkillCatalog { manifests, .. } = c.query(list.clone())? else {
+            return Err("catalog".into());
+        };
+        assert_eq!(manifests.len(), 1);
+        assert_eq!(manifests[0].name, name);
+        Ok(())
+    };
+    active(&mut c, "moon")?;
+    let db = rusqlite::Connection::open(h.path().join(".hexagon/v2/db/main.sqlite"))?;
+    assert_eq!(db.execute("UPDATE workspace_path_roots SET selected_at_ms=selected_at_ms+600000 WHERE canonical_path=?",[main.canonicalize()?.to_str().ok_or("path")?])?,1);
+    drop(db);
+    active(&mut c, "sun")?;
+    c.bind(&other)?;
+    active(&mut c, "moon")?;
+    d.stop()?;
+    let d = Daemon::launch(h.path(), false)?;
+    active(&mut d.client()?, "moon")?;
+    d.stop()
+}

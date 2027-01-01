@@ -361,7 +361,20 @@ impl Ticket {
                 proposal.check(s, &bot)?
             }
         };
-        let (current, verdict) = decision_for_session(db, s, risk)?;
+        let (current, verdict) = if matches!(
+            tool_name.as_str(),
+            "native_write" | "native_command" | "apply_patch" | "run_shell" | "proc_start"
+        ) {
+            let mode = turn_mode(
+                db,
+                session_id,
+                &bot,
+                Some((&self.turn.backend_id, &self.turn.model_id)),
+            )?;
+            (super::tier(mode), mode.evaluate_tool_risk(risk, false))
+        } else {
+            decision_for_session(db, s, risk)?
+        };
         // Only the host's live broker can create these tickets. Ordinary proposals
         // cannot select native_write or native_command, including via an agent-supplied call id.
         let (expected_args, hook_review) = live_args(&proposal, self.mcp_min_autonomy)?;

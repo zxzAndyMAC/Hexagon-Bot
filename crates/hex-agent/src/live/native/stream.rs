@@ -42,12 +42,17 @@ fn last_safe_cut(s: &str) -> usize {
     cut
 }
 
-fn char_tail(s: &str, max_bytes: usize) -> &str {
-    let mut i = s.len().saturating_sub(max_bytes);
-    while i < s.len() && !s.is_char_boundary(i) {
-        i += 1;
-    }
-    &s[i..]
+const RAW_TAIL_MAX: usize = 512;
+
+fn token_aligned_tail(s: &str) -> &str {
+    let start = s.floor_char_boundary(s.len().saturating_sub(CROSS_WINDOW));
+    let floor = s.ceil_char_boundary(s.len().saturating_sub(RAW_TAIL_MAX));
+    let delim = |c: char| !c.is_ascii_graphic() || "\"'\x60,;()[]{}<>".contains(c);
+    let index = s[floor..start]
+        .rmatch_indices(delim)
+        .next()
+        .map_or(floor, |(i, c)| floor + i + c.len());
+    &s[index..]
 }
 
 fn strip_into(state: &mut AnsiState, part: &str, out: &mut String) {
@@ -194,31 +199,31 @@ impl StreamSanitizer {
 
     fn append_raw_tail(&mut self, raw: &str) {
         self.raw_tail.push_str(raw);
-        if self.raw_tail.len() > CROSS_WINDOW {
-            let mut drop_len = self.raw_tail.len() - CROSS_WINDOW;
-            while drop_len < self.raw_tail.len() && !self.raw_tail.is_char_boundary(drop_len) {
-                drop_len += 1;
-            }
+        if self.raw_tail.len() > RAW_TAIL_MAX {
+            let drop_len = self.raw_tail.len() - token_aligned_tail(&self.raw_tail).len();
             self.raw_tail.drain(..drop_len);
         }
     }
 
     /// Strict hard-secret / canary inspection on raw unredacted text + rolling seam
     /// BEFORE any benign workspace replacement runs.
-    fn check_hard_secret(&mut self, raw: &str, redactor: &SecretRedactor) -> Result<()> {
-        if redactor.inspect_workspace_source(raw).is_err() {
+    fn check_hard_secret(&mut self, cut: usize, redactor: &SecretRedactor) -> Result<()> {
+        let raw = self.pending.as_str();
+        let held = raw.len() - cut;
+        let incomplete = held <= HOLDBACK_MAX && raw[cut..].contains(['-', '_', '/']);
+        let blocked = |text: &str| match redactor.inspect_workspace_source(text) {
+            Ok(()) => false,
+            // Only entropy depends on token completion. Check all bytes being released now.
+            Err(hex_core::SecretFinding::HighEntropyToken) if incomplete => redactor
+                .inspect_workspace_source(&text[..text.len() - held])
+                .is_err(),
+            Err(_) => true,
+        };
+        let mut window = Zeroizing::new(token_aligned_tail(&self.raw_tail).to_owned());
+        window.push_str(raw);
+        if blocked(raw) || !self.raw_tail.is_empty() && blocked(&window) {
             self.poison(true);
             return Err(Denied);
-        }
-        if !self.raw_tail.is_empty() {
-            let tail = char_tail(&self.raw_tail, CROSS_WINDOW);
-            let mut window = Zeroizing::new(String::with_capacity(tail.len() + raw.len()));
-            window.push_str(tail);
-            window.push_str(raw);
-            if redactor.inspect_workspace_source(&window).is_err() {
-                self.poison(true);
-                return Err(Denied);
-            }
         }
         Ok(())
     }
@@ -243,9 +248,8 @@ impl StreamSanitizer {
         }
         // Hard secrets & registered canaries MUST fail closed BEFORE any benign
         // workspace digest/path/key-value replacement can mask them.
-        let pending_snapshot = Zeroizing::new(self.pending.as_str().to_owned());
-        self.check_hard_secret(&pending_snapshot, redactor)?;
         let cut = last_safe_cut(&self.pending);
+        self.check_hard_secret(cut, redactor)?;
         if cut == 0 {
             return Ok(());
         }
@@ -258,7 +262,7 @@ impl StreamSanitizer {
         if self.emitted.len() + safe.len() > MAX_TEXT {
             return Err(AgentError::TooLarge);
         }
-        let tail = char_tail(&self.emitted, CROSS_WINDOW);
+        let tail = token_aligned_tail(&self.emitted);
         let mut window = Zeroizing::new(String::from(tail));
         window.push_str(&safe);
         if redactor.inspect_workspace_source(&window).is_err() {
@@ -307,8 +311,7 @@ impl StreamSanitizer {
             return Err(Denied);
         }
         if !self.pending.is_empty() {
-            let pending_snapshot = Zeroizing::new(self.pending.as_str().to_owned());
-            self.check_hard_secret(&pending_snapshot, redactor)?;
+            self.check_hard_secret(self.pending.len(), redactor)?;
         }
         let mut tail = if self.pending.is_empty() {
             String::new()
@@ -391,5 +394,22 @@ impl<H: session::NativeHost> session::Run<'_, H> {
                 Err(err)
             }
         }
+    }
+}
+
+#[test]
+fn v414_token_window_is_bounded_superset() {
+    let mut seed = 414_u32;
+    let mut s = String::new();
+    let mut stream = StreamSanitizer::default();
+    for _ in 0..1024 {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        let part = ["海", "a", "/", "中文", " ", ",", "file:///", "segment"][seed as usize >> 29];
+        s.push_str(part);
+        stream.append_raw_tail(part);
+        let tail = token_aligned_tail(&s);
+        assert!(tail.ends_with(&s[s.floor_char_boundary(s.len().saturating_sub(CROSS_WINDOW))..]));
+        assert!(tail.len() <= RAW_TAIL_MAX && stream.raw_tail.len() <= RAW_TAIL_MAX);
+        assert!(stream.raw_tail.ends_with(tail));
     }
 }

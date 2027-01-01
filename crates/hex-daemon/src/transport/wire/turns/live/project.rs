@@ -290,9 +290,58 @@ impl Host {
         guard_secret_bytes(&self.secret, text)
     }
 
+    // HTTP chunks are not token boundaries. Keep an unfinished token outside
+    // both the timer-driven coalescer and the recoverable assistant output.
+    fn publishable(&mut self, text: &str, finish: bool) -> Result<Option<String>> {
+        let mut next = std::mem::take(&mut self.pending_text);
+        next.push_str(text);
+        if self.cwd.is_none() {
+            require((self.output.len() + next.len()) as u64 <= MAX_ASSISTANT_FULL_TEXT_BYTES)?;
+            let mut candidate = zeroize::Zeroizing::new(self.output.clone());
+            candidate.push_str(&next);
+            // Keep frame boundaries for hard markers without splitting entropy tokens.
+            let mut partial = false;
+            for result in [
+                self.redactor.inspect_framed(&candidate, &self.frame_starts),
+                self.redactor.inspect(&next),
+            ] {
+                match result {
+                    Ok(()) => (),
+                    Err(core::SecretFinding::HighEntropyToken) if !finish => partial = true,
+                    Err(_) => return Err(Error::Rpc(ErrorCode::SecretRedactionBlocked)),
+                }
+            }
+            guard_secret_bytes(&self.secret, &candidate)
+                .map_err(|_| Error::Rpc(ErrorCode::SecretRedactionBlocked))?;
+            let tail = candidate
+                .rsplit(|c: char| !c.is_ascii_graphic())
+                .next()
+                .unwrap_or_default();
+            // Short plain words can stream immediately. Mixed identifiers and
+            // incomplete credentials wait for a delimiter or the final scan.
+            if !finish
+                && (partial
+                    || self.redactor.pending_secret_prefix(tail)
+                    || !tail.is_empty() && self.secret.starts_with(tail.as_bytes())
+                    || tail.len() > 16
+                    || !tail
+                        .bytes()
+                        .enumerate()
+                        .all(|(i, b)| b.is_ascii_lowercase() || i == 0 && b.is_ascii_uppercase()))
+            {
+                self.pending_text = next;
+                return Ok(None);
+            }
+        }
+        append_visible(&mut self.output, &next, &self.redactor, &self.secret)?;
+        Ok(Some(std::mem::take(&mut *next)))
+    }
+
     fn discard_output(&mut self) {
         use zeroize::Zeroize;
         self.token.revoke_output();
+        self.pending_text.zeroize();
+        self.frame_starts.clear();
         self.output.zeroize();
     }
 
@@ -300,6 +349,7 @@ impl Host {
         if self.token.output_revoked() {
             self.discard_output();
         }
+        self.frame_starts.clear();
         VisibleOutput {
             text: std::mem::take(&mut self.output),
             redactor: self.redactor.clone(),
@@ -464,7 +514,7 @@ impl Host {
         let mut sample = None;
         let mut late = false;
         let mut measured = self.counts;
-        let mut delta = None;
+        let mut incoming = zeroize::Zeroizing::new(String::new());
         if matches!(event.map(|e| &e.payload), Some(agent::Payload::ThinkingDelta(s)) if !s.is_empty())
         {
             self.meter
@@ -473,19 +523,13 @@ impl Host {
         for effect in effects {
             match effect {
                 Effect::EmitVisibleText { text, .. } => {
-                    require(!self.token.output_revoked())?;
-                    if let Err(err) =
-                        append_visible(&mut self.output, text, &self.redactor, &self.secret)
-                    {
-                        if matches!(err, Error::Rpc(ErrorCode::SecretRedactionBlocked)) {
-                            self.mark_redaction_blocked();
-                        }
-                        self.discard_output();
-                        self.coalescer.reset();
-                        return Err(err);
+                    if self.cwd.is_none() && !text.is_empty() {
+                        self.frame_starts
+                            .push(self.output.len() + self.pending_text.len() + incoming.len());
                     }
+                    incoming.push_str(text);
+                    require(!self.token.output_revoked())?;
                     self.meter.effect(clock, effect);
-                    delta.get_or_insert_with(String::new).push_str(text);
                 }
                 Effect::RecordUsage { delta, late_fenced } => {
                     late = *late_fenced || delta.request_id != self.request_id;
@@ -511,6 +555,24 @@ impl Host {
                 }
                 _ => {}
             }
+        }
+        let finish_text = matches!(event.map(|e| &e.payload), Some(agent::Payload::Terminal(_)))
+            || effects
+                .iter()
+                .any(|e| matches!(e, Effect::TurnTerminated { .. }));
+        let mut delta = None;
+        if !incoming.is_empty() || finish_text && !self.pending_text.is_empty() {
+            delta = match self.publishable(&incoming, finish_text) {
+                Ok(text) => text,
+                Err(err) => {
+                    if matches!(err, Error::Rpc(ErrorCode::SecretRedactionBlocked)) {
+                        self.mark_redaction_blocked();
+                    }
+                    self.discard_output();
+                    self.coalescer.reset();
+                    return Err(err);
+                }
+            };
         }
         let thinking = if let Some(agent::Payload::ThinkingDelta(s)) = event.map(|e| &e.payload)
             && self.lane.draft.is_none()

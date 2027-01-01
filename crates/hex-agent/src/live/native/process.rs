@@ -2,10 +2,11 @@ use super::*;
 use crate::attachments::NativeImageInput;
 use nix::{
     errno::Errno,
-    sys::signal::{Signal, killpg},
     unistd::{Pid, getpgid},
 };
-use std::{os::unix::process::ExitStatusExt, process::Child, time::Instant};
+use std::{process::Child, time::Instant};
+#[path = "teardown.rs"]
+mod teardown;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::{ChildStdin, ChildStdout},
@@ -50,56 +51,6 @@ impl Group {
             }
     }
 }
-impl Drop for Group {
-    fn drop(&mut self) {
-        self.child.stdin.take();
-        self.child.stdout.take();
-        // No wait/try_wait until the last signal: the child still owns its PID.
-        if self.owned() {
-            let _ = killpg(self.id, Signal::SIGTERM);
-            std::thread::sleep(Duration::from_millis(30));
-        }
-        if !self.owned() || killpg(self.id, Signal::SIGKILL).is_err() {
-            let _ = self.child.kill();
-        }
-        let until = Instant::now() + Duration::from_millis(600);
-        let mut status = None;
-        let group = loop {
-            if status.is_none() {
-                match self.child.try_wait() {
-                    Ok(s) => status = s,
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                    Err(_) => break Cleanup::Unknown,
-                }
-            }
-            // A group probe can be inconclusive while descendants are exiting.
-            // After wait, only observe. Never signal again, even on an error.
-            let probe = if status.is_some() {
-                if !self.verified {
-                    break Cleanup::Unknown;
-                }
-                match killpg(self.id, None) {
-                    Err(Errno::ESRCH) => break Cleanup::Confirmed,
-                    Err(_) => Cleanup::Unknown,
-                    Ok(()) => Cleanup::Partial,
-                }
-            } else {
-                Cleanup::Unknown
-            };
-            if Instant::now() >= until {
-                break probe;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        };
-        let _ = self.cancel.0.exit.set(GroupExit {
-            leader_reaped: status.is_some(),
-            code: status.and_then(|s| s.code()),
-            signal: status.and_then(|s| s.signal()),
-            group,
-        });
-    }
-}
-
 impl<H: LiveHost> LiveTurn<'_, H> {
     pub(in crate::live) async fn native(
         &mut self,
@@ -366,6 +317,16 @@ impl Channel {
             .write_all(text.as_bytes())
             .await
             .map_err(|_| Unavailable)
+    }
+
+    // Never consume a frame or mistake a partial message for a clean EOF.
+    pub(super) async fn at_eof(&mut self) -> bool {
+        use tokio::io::AsyncBufReadExt;
+        self.partial.is_empty()
+            && matches!(
+                tokio::time::timeout(Duration::ZERO, self.output.fill_buf()).await,
+                Ok(Ok([]))
+            )
     }
 
     pub(super) async fn read(&mut self) -> Result<Value> {

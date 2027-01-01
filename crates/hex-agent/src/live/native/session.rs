@@ -112,7 +112,7 @@ pub trait NativeHost: Sync {
                 .ok_or(AcpRejectionReason::UserDeclined))
         }
     }
-    fn on_acp_rejection(&self, _reason: &AcpRejectionReason) -> Result<()> {
+    fn on_acp_rejection(&self, _: &AcpRejectionReason, _: Option<String>) -> Result<()> {
         Ok(())
     }
     fn on_failed_effect(&self, _key: &str, _summary: &str) -> Result<()> {
@@ -434,7 +434,7 @@ impl Installation {
             } => Err(if cancel.is_cancelled() { Stale } else { Denied }),
             () = tokio::time::sleep(Duration::from_secs(1800)) => Err(AgentError::Timeout),
             result = run.drive(self.acp_model.as_deref(), resume, turns, &turn_settled) => result,
-            err = scope.watchdog(host, &cancel, pid, &turn_settled) => Err(err),
+            err = scope.watchdog(host, &cancel, pid, &turn_settled) => Err(run.watchdog_error(err, acp).await),
         };
         run.report_result(&result, acp);
         let unresolved = run.lease.unresolved;

@@ -1117,6 +1117,25 @@ recv unused
 }
 
 #[tokio::test]
+async fn v414_native_questions() -> Check {
+    let body = r#"
+emit '{"id":88,"method":"item/tool/requestUserInput","params":{"threadId":"bound1","turnId":"t"}}'
+IFS= read -r row || exit 81
+case "$row" in *mcp__ade__ask_question*) ;; *) exit 82;; esac
+emit '{"method":"item/completed","params":{"threadId":"bound1","turnId":"t","item":{"type":"agentMessage","id":"q","questions":[{"title":"海风","options":["蓝色","跳过","sk-test-marker"]}]}}}'
+"#;
+    let prog = codex_cmd_script("on-request", "readOnly", body);
+    let (inst, host) = fixture(CodexAppServer, MODES[0], Response::Auto, &prog)?;
+    let reply = &exchange(inst, &host, None, 1).await?[0].text;
+    assert!(
+        reply.contains("海风")
+            && reply.contains("蓝色")
+            && reply.contains("跳过")
+            && !reply.contains("sk-test")
+    );
+    Ok(())
+}
+#[tokio::test]
 async fn codex_dynamic_floor_multi_callback_and_escalation_refusal() -> Check {
     let multi_body = r#"
 emit '{"method":"item/started","params":{"threadId":"bound1","turnId":"t","item":{"id":"cmd1","type":"commandExecution","command":"/bin/zsh -lc '\''cat source.rs'\''","commandActions":[{"type":"read","path":"source.rs"}]}}}'

@@ -315,6 +315,60 @@ pub(super) struct Owner {
     pub scope: Option<WorkspaceScopeId>,
     pub generation: Option<String>,
 }
+// persisted_roots joins the selected fingerprints and orders newest first.
+// Only a deleted checkout can be skipped. A substituted directory is never a fallback.
+pub(super) fn active_root(
+    db: &Connection,
+    scope: &WorkspaceScopeId,
+    generation: &str,
+) -> Result<workspace::PersistedRoot> {
+    let rows = workspace::persisted_roots(db, scope)?;
+    let authorized = |ok: bool| ok.then_some(()).ok_or(Error::Denied);
+    for row in rows {
+        let path = &row.canonical_path;
+        authorized(
+            row.generation == generation
+                && path.is_absolute()
+                && path.to_str().is_some()
+                && !path.iter().any(|part| part.eq_ignore_ascii_case(".git")),
+        )?;
+        let meta = match path.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // A missing ancestor or dangling link cannot attest checkout deletion.
+                let parent = path.parent().ok_or(Error::Denied)?;
+                crate::scm::open_dir_nofollow(parent).map_err(|_| Error::Denied)?;
+                continue;
+            }
+            result => result?,
+        };
+        authorized(
+            meta.is_dir()
+                && path.canonicalize()? == *path
+                && workspace::allowed(path)?
+                && workspace::directory_fingerprint(path, &meta)? == row.directory,
+        )?;
+        let resolved = match crate::memory::WorkspaceScope::resolve(Some(path)) {
+            Err(Error::Invalid) if missing_linked_repository(path, scope)? => continue,
+            result => result?,
+        };
+        authorized(resolved.id().as_deref() == Some(scope.as_str()))?;
+        return Ok(row);
+    }
+    Err(Error::Denied)
+}
+
+// Recheck against database order inside the same transaction that consumes the scan.
+pub(super) fn confirm_skill_path(
+    db: &Connection,
+    owner: &Owner,
+    path: &std::path::Path,
+) -> Result<()> {
+    let scope = owner.scope.as_ref().ok_or(Error::Denied)?;
+    let generation = owner.generation.as_deref().ok_or(Error::Denied)?;
+    let active = active_root(db, scope, generation)?;
+    require(active.canonical_path == path)
+}
+
 pub(super) fn verify_rehydrated_root(
     scope: &WorkspaceScopeId,
     root: &workspace::PersistedRoot,
@@ -437,123 +491,44 @@ impl Kernel {
         ids.sort_by(|a, b| a.as_str().cmp(b.as_str()));
         Ok(ids)
     }
-    pub(super) fn skill_paths(&self, owner: &Owner) -> Result<Vec<PathBuf>> {
+    pub(super) fn active_skill_path(&self, owner: &Owner) -> Result<PathBuf> {
         let scope = owner.scope.clone().ok_or(Error::Denied)?;
         let generation = owner.generation.clone().ok_or(Error::Denied)?;
-        let cached = self
-            .resources
-            .paths
-            .lock()
-            .map_err(|_| Error::Stopped)?
-            .get(&scope)
-            .filter(|p| p.generation == generation)
-            .map(|p| p.directories.clone());
-        // directory() may have rehydrated just the most recent checkout. Compare
-        // all selected copies without changing the current working directory.
-        let id = scope.clone();
-        let rows = self
-            .store
+        self.store
             .db
-            .call(move |db| workspace::persisted_roots(db, &id))?;
-        let mut paths = cached.unwrap_or_default();
-        for row in rows.iter().rev() {
-            // Run cold and cached selections through the same checks below. A failed
-            // Git lookup is not evidence that a conflicting checkout disappeared.
-            if row.generation == generation && !paths.contains(&row.canonical_path) {
-                paths.push(row.canonical_path.clone());
-            }
-        }
-        if paths.is_empty() {
-            return Err(Error::Denied);
-        }
-        let mut valid = vec![];
-        for path in paths {
-            require(
-                path.is_absolute()
-                    && path.to_str().is_some()
-                    && !path.iter().any(|part| part.eq_ignore_ascii_case(".git")),
-            )?;
-            // A checkout can have been reclaimed or replaced since selection.
-            // Never follow an alias or transfer a grant to a new inode.
-            let meta = match path.symlink_metadata() {
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                    ) =>
-                {
-                    continue;
-                }
-                result => result?,
-            };
-            if !meta.is_dir() || path.canonicalize()? != path || !workspace::allowed(&path)? {
-                continue;
-            }
-            let fingerprint = workspace::fingerprint(&path)?;
-            let (id, g) = (scope.clone(), generation.clone());
-            if !self
-                .store
-                .db
-                .call(move |db| workspace::selected(db, &id, &g, &fingerprint))?
-            {
-                continue;
-            }
-            let resolved = match crate::memory::WorkspaceScope::resolve(Some(&path)) {
-                Err(Error::Invalid) if missing_linked_repository(&path, &scope)? => continue,
-                result => result?,
-            };
-            if resolved.id().as_deref() == Some(scope.as_str()) {
-                valid.push(path);
-            }
-        }
-        Ok(valid)
+            .call(move |db| Ok(active_root(db, &scope, &generation)?.canonical_path))
     }
     pub(crate) fn directory(&self, id: &WorkspaceScopeId) -> Result<PathBuf> {
-        let cached = self
-            .resources
-            .paths
-            .lock()
-            .map_err(|_| Error::Stopped)?
-            .get(id)
-            .map(|p| (p.directories.clone(), p.generation.clone()));
-        let scope = id.clone();
-        let current_gen = self
-            .store
-            .db
-            .call(move |db| workspace::generation(db, &scope))?;
-        if let Some((dirs, expected)) = cached
-            && current_gen == expected
-        {
-            for path in dirs.into_iter().rev() {
-                let Ok(fingerprint) = workspace::fingerprint(&path) else {
-                    continue;
-                };
-                let (sc, gen_chk) = (id.clone(), expected.clone());
+        // A bound plain directory may acquire a .git directory while the editor
+        // is open. Only that exact live pick retains its original directory grant.
+        if id.as_str().starts_with("dir-") {
+            let pick = self
+                .resources
+                .paths
+                .lock()
+                .map_err(|_| Error::Stopped)?
+                .get(id)
+                .and_then(|p| Some((p.directories.last()?.clone(), p.generation.clone())));
+            if let Some((path, generation)) = pick {
+                let scope = id.clone();
+                let fp = workspace::fingerprint(&path).map_err(|_| Error::Denied)?;
                 if self
                     .store
                     .db
-                    .call(move |db| workspace::selected(db, &sc, &gen_chk, &fingerprint))?
+                    .call(move |db| workspace::selected(db, &scope, &generation, &fp))?
                 {
                     return Ok(path);
                 }
             }
         }
         let scope = id.clone();
-        let roots = self
+        let row = self
             .store
             .db
-            .call(move |db| workspace::persisted_roots(db, &scope))?;
-        for row in &roots {
-            if row.generation != current_gen {
-                continue;
-            }
-            if let Ok(path) = verify_rehydrated_root(id, row) {
-                self.resources
-                    .remember(id, path.clone(), row.generation.clone())?;
-                return Ok(path);
-            }
-        }
-        Err(Error::Denied)
+            .call(move |db| active_root(db, &scope, &workspace::generation(db, &scope)?))?;
+        self.resources
+            .remember(id, row.canonical_path.clone(), row.generation)?;
+        Ok(row.canonical_path)
     }
 }
 

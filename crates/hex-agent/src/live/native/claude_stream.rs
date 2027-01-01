@@ -100,7 +100,7 @@ impl<H: NativeHost> Run<'_, H> {
             let why = reason.unwrap_or(AcpRejectionReason::PolicyDenied {
                 reason: "Invalid action or read-only linked workspace",
             });
-            self.host().on_acp_rejection(&why)?;
+            self.reject(&why, &request["input"])?;
             json!({"behavior":"deny","message":why.message()})
         };
         self.send(json!({"type":"control_response","response":{

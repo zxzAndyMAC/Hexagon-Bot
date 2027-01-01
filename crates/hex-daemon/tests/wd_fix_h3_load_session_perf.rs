@@ -733,16 +733,21 @@ fn scenario4_security_fail_closed_negative_controls() -> Test {
     assert!(load_system_rules(&mut c, &sid)? > baseline);
     assert!(load_system_rules(&mut c, &sid)? > baseline);
 
-    // 4. Adding 2nd worktree (workspace_paths count == 2) -> fail-closed.
+    // 4. A second checkout changes both the instruction and shield cache identity.
     let wt2 = tmp.path().join("wt2");
     let wt2_str = wt2.to_string_lossy().into_owned();
     git_cmd(&repo, &["worktree", "add", "-b", "second-wt", &wt2_str])?;
-    let _ = bind_path(&mut c, &wt2)?;
-    assert_eq!(
-        load_system_rules(&mut c, &sid)?,
-        baseline,
-        "workspace_paths count == 2 must fail closed"
-    );
+    fs::write(
+        wt2.join("AGENTS.md"),
+        "Second checkout has separate instructions.\n".repeat(24),
+    )?;
+    fs::write(wt2.join(".hexignore"), "private/\n")?;
+    let first = load_system_rules(&mut c, &sid)?;
+    bind_path(&mut c, &wt2)?;
+    let second = load_system_rules(&mut c, &sid)?;
+    assert!(second > baseline && second != first);
+    bind_path(&mut c, &repo)?;
+    assert_eq!(load_system_rules(&mut c, &sid)?, first);
 
     // 5. Revoking workspace via UnbindWorkspace -> fail-closed.
     let dir_rev = tmp.path().join("dir_revoke");

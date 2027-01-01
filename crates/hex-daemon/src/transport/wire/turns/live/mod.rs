@@ -490,6 +490,8 @@ struct Host {
     secret: zeroize::Zeroizing<Vec<u8>>,
     last_guard_error: std::cell::Cell<Option<ErrorCode>>,
     redaction_blocked: std::cell::Cell<bool>,
+    pending_text: zeroize::Zeroizing<String>,
+    frame_starts: Vec<usize>,
     output: String,
     reasoning: String,
     meter: Generation,
@@ -2107,6 +2109,8 @@ impl Host {
             secret: Default::default(),
             last_guard_error: std::cell::Cell::new(None),
             redaction_blocked: std::cell::Cell::new(false),
+            pending_text: Default::default(),
+            frame_starts: Vec::new(),
             output: String::new(),
             reasoning: String::new(),
             meter: Generation::new(0),
@@ -2193,6 +2197,8 @@ impl Host {
             self.secret = Default::default();
             self.last_guard_error.set(None);
             self.redaction_blocked.set(false);
+            self.pending_text = Default::default();
+            self.frame_starts.clear();
             self.reasoning.clear();
             self.counts = Default::default();
             self.coalescer.reset();
@@ -2273,7 +2279,12 @@ impl Host {
                 Ok((
                     s.last_seq.get(),
                     context::history(db, &s, &a.summary.bot_id)?,
-                    handoff::instruction(db, &s)?,
+                    handoff::instruction(
+                        db,
+                        &s,
+                        &Bot::get(db, &a.summary.bot_id)?,
+                        Some((&a.summary.backend_id, &a.summary.model_id)),
+                    )?,
                 ))
             })?
         };
@@ -2354,7 +2365,12 @@ impl Host {
             if out.masked_through_seq.is_some() {
                 context::cache::save_masked_through_seq(db, &a.session_id, out.masked_through_seq)?;
             }
-            let perm = handoff::instruction(db, &s)?;
+            let perm = handoff::instruction(
+                db,
+                &s,
+                &b,
+                Some((&a.summary.backend_id, &a.summary.model_id)),
+            )?;
             let ctx = NativeTurnMeta {
                 workspace_bound: !matches!(s.workspace, WorkspaceScope::Unbound),
                 is_group: matches!(s.target, SessionTarget::GroupChat { .. }),

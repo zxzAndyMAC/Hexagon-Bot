@@ -351,23 +351,37 @@ impl SecretRedactor {
         Ok(())
     }
 
+    /// Whether the final word could be a split credential introducer or canary.
+    #[must_use]
+    pub fn pending_secret_prefix(&self, word: &str) -> bool {
+        !word.is_empty()
+            && (word.len() > 1 && KEY_PREFIXES.iter().any(|p| p.starts_with(word))
+                || self.canaries.iter().any(|c| c.starts_with(word.as_bytes())))
+    }
+
     /// Inspects UTF-8 text and returns `Err(SecretFinding)` if any secret pattern or canary is detected.
     pub fn inspect(&self, text: &str) -> Result<(), SecretFinding> {
+        self.inspect_framed(text, &[])
+    }
+
+    /// Sorted byte offsets of original frames also delimit credential introducers.
+    /// Entropy and file names still use complete words across those boundaries.
+    pub fn inspect_framed(&self, text: &str, starts: &[usize]) -> Result<(), SecretFinding> {
         self.inspect_canaries(text)?;
 
         if contains_pem_private_key(text) {
             return Err(SecretFinding::PemPrivateKey);
         }
 
-        if let Some(prefix) = detect_known_key_prefix(text) {
+        if let Some(prefix) = detect_known_key_prefix(text, starts) {
             return Err(SecretFinding::KnownKeyPrefix(prefix));
         }
 
-        if contains_jwt_token(text) {
+        if contains_jwt_token(text, starts) {
             return Err(SecretFinding::JwtToken);
         }
 
-        if contains_bearer_token(text) {
+        if contains_bearer_token(text, starts) {
             return Err(SecretFinding::BearerToken);
         }
 
@@ -375,7 +389,7 @@ impl SecretRedactor {
             return Err(SecretFinding::UrlCredential);
         }
 
-        if let Some(field) = detect_credential_assignment(text) {
+        if let Some(field) = detect_credential_assignment(text, starts) {
             return Err(SecretFinding::CredentialAssignment(field));
         }
 
@@ -401,15 +415,15 @@ impl SecretRedactor {
             return Err(SecretFinding::PemPrivateKey);
         }
 
-        if let Some(prefix) = detect_known_key_prefix(text) {
+        if let Some(prefix) = detect_known_key_prefix(text, &[]) {
             return Err(SecretFinding::KnownKeyPrefix(prefix));
         }
 
-        if contains_jwt_token(text) {
+        if contains_jwt_token(text, &[]) {
             return Err(SecretFinding::JwtToken);
         }
 
-        if contains_bearer_token(text) {
+        if contains_bearer_token(text, &[]) {
             return Err(SecretFinding::BearerToken);
         }
 
@@ -478,34 +492,41 @@ fn contains_pem_private_key(text: &str) -> bool {
     lower.contains("-----begin ") && lower.contains("private key-----")
 }
 
-fn detect_known_key_prefix(text: &str) -> Option<&'static str> {
-    const PREFIXES: &[&str] = &[
-        "sk-ant-",
-        "sk-proj-",
-        "sk-",
-        "AIza",
-        "github_pat_",
-        "ghp_",
-        "gho_",
-        "ghs_",
-        "ghu_",
-        "ghr_",
-        "xoxb-",
-        "xoxp-",
-        "xoxa-",
-        "xoxr-",
-        "xoxs-",
-        "xoxe-",
-        "xoxc-",
-        "glpat-",
-        "AKIA",
-        "ASIA",
-    ];
-    for &prefix in PREFIXES {
+const KEY_PREFIXES: &[&str] = &[
+    "sk-ant-",
+    "sk-proj-",
+    "sk-",
+    "AIza",
+    "github_pat_",
+    "ghp_",
+    "gho_",
+    "ghs_",
+    "ghu_",
+    "ghr_",
+    "xoxb-",
+    "xoxp-",
+    "xoxa-",
+    "xoxr-",
+    "xoxs-",
+    "xoxe-",
+    "xoxc-",
+    "glpat-",
+    "AKIA",
+    "ASIA",
+];
+
+fn credential_boundary(text: &str, pos: usize, starts: &[usize]) -> bool {
+    pos == 0
+        || !text.as_bytes()[pos - 1].is_ascii_alphanumeric()
+        || starts.binary_search(&pos).is_ok()
+}
+
+fn detect_known_key_prefix(text: &str, starts: &[usize]) -> Option<&'static str> {
+    for &prefix in KEY_PREFIXES {
         let mut start = 0usize;
         while let Some(rel) = text[start..].find(prefix) {
             let pos = start + rel;
-            let boundary_ok = pos == 0 || !text.as_bytes()[pos - 1].is_ascii_alphanumeric();
+            let boundary_ok = credential_boundary(text, pos, starts);
             let tail = &text[pos + prefix.len()..];
             let token_chars = tail
                 .bytes()
@@ -520,11 +541,11 @@ fn detect_known_key_prefix(text: &str) -> Option<&'static str> {
     None
 }
 
-fn contains_jwt_token(text: &str) -> bool {
+fn contains_jwt_token(text: &str, starts: &[usize]) -> bool {
     let mut start = 0usize;
     while let Some(rel) = text[start..].find("eyJ") {
         let pos = start + rel;
-        let boundary_ok = pos == 0 || !text.as_bytes()[pos - 1].is_ascii_alphanumeric();
+        let boundary_ok = credential_boundary(text, pos, starts);
         if boundary_ok {
             let candidate: String = text[pos..]
                 .chars()
@@ -545,14 +566,14 @@ fn contains_jwt_token(text: &str) -> bool {
     false
 }
 
-fn contains_bearer_token(text: &str) -> bool {
+fn contains_bearer_token(text: &str, starts: &[usize]) -> bool {
     let lower = text.to_ascii_lowercase();
 
     // 1. Bearer\s+<token> (one or more ASCII whitespace characters: ' ', '\t', '\r', '\n')
     let mut start = 0usize;
     while let Some(rel) = lower[start..].find("bearer") {
         let pos = start + rel;
-        let boundary_ok = pos == 0 || !lower.as_bytes()[pos - 1].is_ascii_alphanumeric();
+        let boundary_ok = credential_boundary(text, pos, starts);
         let after_kw = &text[pos + "bearer".len()..];
         let has_ws = after_kw
             .as_bytes()
@@ -577,7 +598,7 @@ fn contains_bearer_token(text: &str) -> bool {
     let mut basic_start = 0usize;
     while let Some(rel) = lower[basic_start..].find("basic") {
         let pos = basic_start + rel;
-        let boundary_ok = pos == 0 || !lower.as_bytes()[pos - 1].is_ascii_alphanumeric();
+        let boundary_ok = credential_boundary(text, pos, starts);
         let after_kw = &text[pos + "basic".len()..];
         let has_ws = after_kw
             .as_bytes()
@@ -1262,7 +1283,7 @@ fn cookie_line_has_credential(line: &str) -> bool {
     false
 }
 
-fn detect_credential_assignment(text: &str) -> Option<&'static str> {
+fn detect_credential_assignment(text: &str, starts: &[usize]) -> Option<&'static str> {
     // Ordered longest/most-specific first so returned key is maximally descriptive.
     const KEYS: &[&str] = &[
         "aws_secret_access_key",
@@ -1313,7 +1334,7 @@ fn detect_credential_assignment(text: &str) -> Option<&'static str> {
         let mut start = 0usize;
         while let Some(rel) = lower[start..].find(key) {
             let pos = start + rel;
-            let boundary_ok = pos == 0 || !lower.as_bytes()[pos - 1].is_ascii_alphanumeric();
+            let boundary_ok = credential_boundary(text, pos, starts);
             let key_quoted = pos > 0 && matches!(text.as_bytes()[pos - 1], b'"' | b'\'');
             let orig_key_starts_lower = text.as_bytes()[pos].is_ascii_lowercase();
             let after_key = &text[pos + key.len()..];
@@ -1637,8 +1658,8 @@ fn is_benign_slash_identifier_list(token: &str) -> bool {
         || token.starts_with('/')
         || token.ends_with('/')
         || token.contains("//")
-        || detect_known_key_prefix(token).is_some()
-        || contains_jwt_token(token)
+        || detect_known_key_prefix(token, &[]).is_some()
+        || contains_jwt_token(token, &[])
     {
         return false;
     }
@@ -1655,9 +1676,11 @@ fn is_benign_slash_identifier_list(token: &str) -> bool {
         if seg.is_empty()
             || seg.len() > 24
             || !(b[0].is_ascii_alphabetic() || b[0] == b'_')
-            || !b.iter().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-'))
-            || detect_known_key_prefix(seg).is_some()
-            || contains_jwt_token(seg)
+            || !b
+                .iter()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-'))
+            || detect_known_key_prefix(seg, &[]).is_some()
+            || contains_jwt_token(seg, &[])
             || is_high_entropy_candidate(seg, 16, true)
         {
             return false;
@@ -1666,7 +1689,8 @@ fn is_benign_slash_identifier_list(token: &str) -> bool {
         let lowers = b.iter().filter(|c| c.is_ascii_lowercase()).count();
         let digits = b.iter().filter(|c| c.is_ascii_digit()).count();
         let non_lead_cluster = b.get(1..).is_some_and(|r| {
-            r.windows(2).any(|w| w[0].is_ascii_uppercase() && w[1].is_ascii_uppercase())
+            r.windows(2)
+                .any(|w| w[0].is_ascii_uppercase() && w[1].is_ascii_uppercase())
         });
         if uppers > 0 && (lowers == 0 || uppers > 3 || digits > 2 || non_lead_cluster) {
             return false;
@@ -1684,11 +1708,72 @@ fn is_benign_slash_identifier_list(token: &str) -> bool {
             mixed_segs += 1;
             all_short_mixed &= seg.len() <= 10 && uppers == 1 && digits == 1;
         }
-        if b.windows(2).any(|w| w[0].is_ascii_lowercase() && w[1].is_ascii_lowercase()) {
+        if b.windows(2)
+            .any(|w| w[0].is_ascii_lowercase() && w[1].is_ascii_lowercase())
+        {
             lower_words += 1;
         }
     }
-    lower_words >= 2 && total_digits <= 3 && (has_code_ext || mixed_segs <= 1 || all_short_mixed)
+    lower_words >= 2
+        && (total_digits <= 3 || (mixed_segs == 0 && has_code_ext && total_digits <= 12))
+        && (has_code_ext || mixed_segs <= 1 || all_short_mixed)
+}
+
+fn is_benign_delimited_identifier(token: &str) -> bool {
+    if !token.contains(['-', '_'])
+        || token.contains(['/', '+', '=', '%'])
+        || detect_known_key_prefix(token, &[]).is_some()
+        || contains_jwt_token(token, &[])
+    {
+        return false;
+    }
+    let stem = strip_benign_file_extension(token);
+    let (mut words, mut count) = (0, 0);
+    for part in stem.unwrap_or(token).split(['-', '_']) {
+        count += 1;
+        let p = part.as_bytes();
+        if p.is_empty() || p.len() > 16 {
+            return false;
+        }
+        if p.iter().all(u8::is_ascii_digit) {
+            if p.len() > 14 {
+                return false;
+            }
+            continue;
+        }
+        if p.len() > 8 && p.iter().all(u8::is_ascii_hexdigit) {
+            return false;
+        }
+        if p[0].is_ascii_alphabetic() && p[1..].iter().all(u8::is_ascii_lowercase) {
+            words += usize::from(p.len() >= 3);
+            continue;
+        }
+        if p.len() <= 6 && p.iter().all(u8::is_ascii_uppercase) {
+            continue;
+        }
+        let head = p.iter().take_while(|c| c.is_ascii_alphabetic()).count();
+        let digits = &part[head..];
+        if p.len() > 10
+            || !(1..=4).contains(&head)
+            || digits.is_empty()
+            || digits.len() > 8
+            || !(p[..head].iter().all(u8::is_ascii_lowercase)
+                || p[..head].iter().all(u8::is_ascii_uppercase))
+            || !(digits.bytes().all(|c| c.is_ascii_digit())
+                || stem.is_some()
+                    && part.starts_with('v')
+                    && digits
+                        .split('.')
+                        .all(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit())))
+        {
+            return false;
+        }
+    }
+    if stem.is_some() {
+        count >= 2 && words >= 1
+    } else {
+        count >= 3 && words >= 2 && words * 2 >= count
+    }
 }
 
 fn contains_high_entropy_in_tokens(text: &str, allow_hex: bool) -> bool {
@@ -1705,6 +1790,13 @@ fn contains_high_entropy_in_tokens(text: &str, allow_hex: bool) -> bool {
             || token.starts_with("./")
             || token.starts_with("../")
             || token.starts_with("~/")
+            || (raw == token
+                && is_canonical_rfc4122_uuid(token)
+                && matches!(token.as_bytes()[14], b'1'..=b'5')
+                && matches!(
+                    token.as_bytes()[19],
+                    b'8' | b'9' | b'a' | b'A' | b'b' | b'B'
+                ))
             || (!raw.ends_with('=') && is_benign_slash_identifier_list(token))
         {
             continue;
@@ -1716,7 +1808,22 @@ fn contains_high_entropy_in_tokens(text: &str, allow_hex: bool) -> bool {
             && token.bytes().any(|b| b.is_ascii_digit())
             && !token.bytes().any(|b| b.is_ascii_lowercase())
             && shannon_entropy_bits(token.as_bytes()) >= 4.0;
-        if is_high_entropy_candidate(token, 28, allow_hex) || upper_slash_secret {
+        // A delimited hex key needs no uppercase letter to carry entropy.
+        let hex_segment = token.matches(['-', '_']).nth(1).is_some()
+            && token.split(['-', '_']).any(|s| {
+                s.len() > 8
+                    && s.bytes().all(|b| b.is_ascii_hexdigit())
+                    && s.bytes().any(|b| b.is_ascii_digit())
+                    && s.bytes().any(|b| b.is_ascii_alphabetic())
+                    // An ordered alphabet has high unigram entropy but no random transitions.
+                    && !(s.len()==16 && s.chars().zip(0..).all(|(c,i)| c.to_digit(16)==Some(i)))
+                    && shannon_entropy_bits(s.as_bytes()) >= 3.8
+            });
+        if hex_segment
+            || upper_slash_secret
+            || (is_high_entropy_candidate(token, 28, allow_hex)
+                && (raw.ends_with('=') || !is_benign_delimited_identifier(token)))
+        {
             return true;
         }
     }
@@ -2132,6 +2239,34 @@ mod tests {
         let dir_a = WorkspaceScope::from_directory("/root-a/app", "app");
         let dir_b = WorkspaceScope::from_directory("/root-b/app", "app");
         assert_ne!(dir_a.scope_id(), dir_b.scope_id());
+    }
+
+    #[test]
+    fn v414_fix5_frame_starts_are_not_word_cuts() {
+        let redactor = SecretRedactor::new();
+        for marker in [
+            "AKIAIOSFODNN7EXAMPLE",
+            "ghp_fixture",
+            "password=fixturecredential",
+            "Bearer fixturecredential",
+            "Basic dXNlcjpwYXNz",
+            "eyJhbGci.eyJzdWIi.c2lnbmF0dXJl",
+        ] {
+            let expected = redactor.inspect(marker);
+            assert!(expected.is_err(), "{marker}");
+            for cut in 1..marker.len() {
+                assert_eq!(
+                    redactor.inspect_framed(&format!("x1{marker}"), &[0, 2, 2 + cut]),
+                    expected
+                );
+            }
+        }
+        let name = "Hexagon-v2.0.1-darwin-arm64.tar.gz";
+        assert!(
+            redactor
+                .inspect_framed(name, &(0..name.len()).collect::<Vec<_>>())
+                .is_ok()
+        );
     }
 
     #[test]

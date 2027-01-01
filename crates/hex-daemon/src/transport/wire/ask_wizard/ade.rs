@@ -144,7 +144,9 @@ pub(super) fn dispatch(req: &AskQuestionRequest) -> Result<String> {
         };
         hook.set_input(&req.arguments);
         require(matches!(
-            hooks::global_evaluator().evaluate_pre_tool(&req.store, &hook)?,
+            hooks::global_evaluator()
+                .evaluate_pre_tool(&req.store, &hook)
+                .map_err(|_| Error::Denied)?,
             HookPreToolVerdict::Allow
         ))?;
         Some(hook)
@@ -156,7 +158,14 @@ pub(super) fn dispatch(req: &AskQuestionRequest) -> Result<String> {
             notify()
         }
     })
-    .map_err(|_| (-32003, "Question unavailable".to_owned()));
+    .map_err(question_error);
     hooks::run_ade_post_tool(&req.store, hook.as_ref(), &mut result);
-    result.map_err(|_| Error::Denied)
+    // Post-hook errors always override argument feedback. Never forward hook text.
+    result.map_err(|(code, _)| {
+        if code == -32602 {
+            Error::Invalid
+        } else {
+            Error::Denied
+        }
+    })
 }

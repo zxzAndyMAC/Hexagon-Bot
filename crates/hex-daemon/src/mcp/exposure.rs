@@ -582,7 +582,7 @@ fn annotations(name: &str) -> Value {
             | "run_shell"
             | "group_delegate_bot"
     );
-    json!({"readOnlyHint":read,"destructiveHint":destructive,"idempotentHint":read,"openWorldHint":open})
+    json!({"readOnlyHint":read || name=="ask_question","destructiveHint":destructive,"idempotentHint":read,"openWorldHint":open})
 }
 
 pub(super) fn ade_tools(
@@ -618,4 +618,23 @@ pub(super) fn ade_tools(
     }
 
     tools
+}
+
+#[test]
+fn v414_read_only_question() {
+    assert_eq!(
+        annotations("ask_question"),
+        json!({"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false,"idempotentHint":false})
+    );
+    for name in [
+        "hex_session_rotate",
+        "hex_session_policy_set",
+        "group_create_task",
+        "apply_patch",
+        "run_shell",
+        "hex_proc_start",
+        "browser_interact",
+    ] {
+        assert_eq!(annotations(name)["readOnlyHint"], false);
+    }
 }

@@ -31,6 +31,7 @@ const PY_SENSITIVE: &str = ".env .ssh .aws .gnupg .hexagon .git";
 pub(crate) struct HeredocPlan {
     pub write_targets: Vec<String>,
     pub read_paths: Vec<String>,
+    pub search_inputs: Vec<(String, bool)>,
     pub scan_header: String,
     pub has_inline_verifier: bool,
 }
@@ -173,7 +174,33 @@ pub(crate) fn validate_heredoc_write_sinks(header: &str, delims: &[&str]) -> Opt
             (!EXEC_EXTS.split(' ').any(|e| low.ends_with(e))).then_some(())?;
         }
     }
+    // Zone 2 flattens checked substitutions into this header. Keep only explicit
+    // search inputs, with their relation to the preceding write sinks.
+    let mut search_inputs = Vec::new();
+    for seg in lex_script(&scan_header, true)? {
+        let command = seg
+            .toks
+            .iter()
+            .find(|t| t.kind == ShellTokenKind::Command)?;
+        let bin = shell_risk::std_bin(&command.val);
+        if !matches!(bin, "grep" | "rg" | "egrep" | "fgrep") {
+            continue;
+        }
+        let mut commands = super::lex_static_bucket_tokens(seg.raw)?;
+        let [cmd] = commands.as_mut_slice() else {
+            return None;
+        };
+        cmd.after_pipe = seg.after_pipe;
+        cmd.redirects.clear();
+        let paths = shell_risk::inspection_paths(cmd)?;
+        (!paths.is_empty() || super::super::readonly_inspect::stdin_search(cmd)).then_some(())?;
+        for path in paths {
+            let generated = written.contains(&path);
+            search_inputs.push((path, generated));
+        }
+    }
     Some(HeredocPlan {
+        search_inputs,
         write_targets,
         read_paths,
         scan_header,
@@ -732,6 +759,7 @@ mod tests {
             validate_heredoc_write_sinks(loop9b, &["EOF"]),
             Some(HeredocPlan {
                 write_targets: vec![],
+                search_inputs: vec![],
                 read_paths: vec!["pelican-smoke.html".to_owned()],
                 scan_header: "cat > pelican-smoke.html <<'EOF' && python3 -c".to_owned(),
                 has_inline_verifier: true,
@@ -882,6 +910,7 @@ EOF";
             validate_heredoc_write_sinks(&hdr, &ds),
             Some(HeredocPlan {
                 write_targets: vec![],
+                search_inputs: vec![],
                 read_paths: vec![],
                 scan_header: "set -o noclobber && cat > pelican-smoke.html <<'EOF'".to_owned(),
                 has_inline_verifier: false,

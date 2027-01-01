@@ -1320,6 +1320,8 @@ fn r2_p0_readonly_bypasses_and_l3_sensitive_evasions_denied() -> Test {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (_tmp, home, repo) = temp_root()?;
     init_status_repository(&repo)?;
+    fs::create_dir(repo.join("clean"))?;
+    fs::write(repo.join("clean/note"), "ordinary")?;
     fs::write(repo.join("id_rsa"), "PRIVATE-KEY\n")?;
     fs::write(repo.join("credentials.json"), "{}\n")?;
     symlink(home.join("outside"), repo.join("link_out"))?;
@@ -1340,7 +1342,11 @@ fn r2_p0_readonly_bypasses_and_l3_sensitive_evasions_denied() -> Test {
   }
   case "$line" in
     *"POS_RO"*)
+      ask_cmd dirty '"rg --files"' '[{"type":"listFiles","path":"."}]'
+      test "$res" = dec || exit 98
+      cd clean || exit 99
       ask_cmd p1 '"rg --files"' '[{"type":"listFiles","path":"."}]'; a1="$res"
+      cd .. || exit 99
       ask_cmd p2 '"git status --short"' '[{"type":"listFiles","path":"."}]'; a2="$res"
       ask_cmd p3 '"git diff HEAD"' '[{"type":"read","path":"."}]'; a3="$res"
       emit '{"method":"item/agentMessage/delta","params":{"threadId":"bound1","turnId":"'"$tid"'","delta":"'"$a1,$a2,$a3"'"}}'
@@ -1390,7 +1396,7 @@ fn r2_p0_readonly_bypasses_and_l3_sensitive_evasions_denied() -> Test {
     let mut c = d.client()?;
     let (bot, _, scope) = setup_bot_and_workspace(&mut c, Agent::Codex, &repo)?;
 
-    // 1. Bare `rg --files`, `git status --short`, and `git diff HEAD` still fast-path at L0 & L1.
+    // Bare file enumeration must reject the unsafe tree, and still work in the verified clean subtree.
     for (tier, mode) in [
         (AutonomyTier::L0, SessionPermissionMode::ReadOnlyPlan),
         (AutonomyTier::L1, SessionPermissionMode::ControlledApproval),
@@ -1500,21 +1506,62 @@ fn r2_p1_direct_command_toctou_denies_at_commit() -> Test {
     let _serial = SERIAL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    for mode in ["symlink_swap", "hexignore_block"] {
+    command_swaps(&["symlink_swap", "hexignore_block"])
+}
+
+#[test]
+fn v414_fix1_approval_rechecks_search_identity() -> Test {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    command_swaps(&[
+        "directory",
+        "ignored",
+        "soft",
+        "hard",
+        "replaced",
+        "claude",
+        "acp",
+        "unchanged",
+        "output",
+    ])
+}
+
+fn command_swaps(modes: &[&str]) -> Test {
+    for &mode in modes {
+        let cmd = if matches!(mode, "symlink_swap" | "hexignore_block") {
+            "echo hi >> target.txt"
+        } else {
+            "grep -R match note > out"
+        };
         let (_tmp, home, repo) = temp_root()?;
         fs::write(repo.join("target.txt"), "safe\n")?;
-        let script = codex_stub(
-            r#"
+        let note = repo.join("note");
+        fs::write(&note, "match")?;
+        let (agent, bin, script) = match mode {
+            "claude" => (Agent::Claude, "claude", claude_stub(r#"
+  emit '{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"grep -R match ."}}}'
+  [ "$(ans)" = dec ] || exit 94
+  emit '{"type":"control_request","request_id":"r2","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"grep -R match note > out"}}}'
+  if [ "$(ans)" = acc ]; then printf accepted > accepted.marker; fi
+"#)),
+            "acp" => (Agent::Agy, "agy", agy_stub(r#"
+  emit '{"jsonrpc":"2.0","id":"p1","method":"session/request_permission","params":{"sessionId":"bound1","toolCall":{"kind":"execute","toolCallId":"t1","rawInput":{"command":"grep -R match ."}},"options":[{"kind":"allow_once","optionId":"once"}]}}'
+  [ "$(ans)" = dec ] || exit 94
+  emit '{"jsonrpc":"2.0","id":"p2","method":"session/request_permission","params":{"sessionId":"bound1","toolCall":{"kind":"execute","toolCallId":"t2","rawInput":{"command":"grep -R match note > out"}},"options":[{"kind":"allow_once","optionId":"once"}]}}'
+  if [ "$(ans)" = acc ]; then printf accepted > accepted.marker; fi
+"#)),
+            _ => (Agent::Codex, "codex", codex_stub(r#"
   emit '{"method":"item/started","params":{"threadId":"bound1","turnId":"'"$tid"'","item":{"id":"tc1","type":"commandExecution","command":"echo hi >> target.txt","cwd":"'"$PWD"'"}}}'
   emit '{"method":"item/commandExecution/requestApproval","id":"tc1","params":{"threadId":"bound1","turnId":"'"$tid"'","itemId":"tc1","command":"echo hi >> target.txt","cwd":"'"$PWD"'"}}'
   if [ "$(ans)" = acc ]; then printf accepted > accepted.marker; fi
   emit '{"method":"item/agentMessage/delta","params":{"threadId":"bound1","turnId":"'"$tid"'","delta":"done"}}'
-"#,
-        );
-        write_exec(&home.join(".local/bin/codex"), &script)?;
+"#).replace("echo hi >> target.txt", cmd)),
+        };
+        write_exec(&home.join(".local/bin").join(bin), &script)?;
         let d = Daemon::start_direct(&home)?;
         let mut c = d.client()?;
-        let (bot, _, scope) = setup_bot_and_workspace(&mut c, Agent::Codex, &repo)?;
+        let (bot, _, scope) = setup_bot_and_workspace(&mut c, agent, &repo)?;
         let sid = create_session(&mut c, bot, scope)?;
         set_tier_and_mode(
             &mut c,
@@ -1526,6 +1573,10 @@ fn r2_p1_direct_command_toctou_denies_at_commit() -> Test {
         let (aid, entry, tool, req) = wait_approval(&mut c, &sid, &[])?;
         assert_eq!(tool, "native_command");
         assert!(req);
+        assert!(
+            matches!(&entry.detail,NeedsYouDetail::ToolApproval{target,..} if target==cmd),
+            "{mode}"
+        );
 
         match mode {
             "symlink_swap" => {
@@ -1535,7 +1586,23 @@ fn r2_p1_direct_command_toctou_denies_at_commit() -> Test {
             "hexignore_block" => {
                 fs::write(repo.join(".hexignore"), "target.txt\n")?;
             }
-            _ => {}
+            "unchanged" => (),
+            "output" => fs::write(repo.join("out"), "pre-existing")?,
+            "directory" | "claude" | "acp" => {
+                fs::remove_file(&note)?;
+                fs::create_dir(&note)?;
+                fs::write(note.join(".env"), "match")?;
+            }
+            "ignored" => fs::write(repo.join(".hexignore"), "note\n")?,
+            "soft" | "hard" | "replaced" => {
+                fs::rename(&note, repo.join("old"))?;
+                match mode {
+                    "soft" => symlink("old", &note)?,
+                    "hard" => fs::hard_link(repo.join("old"), &note)?,
+                    _ => fs::write(&note, "match")?,
+                }
+            }
+            _ => unreachable!(),
         }
 
         resolve_approval(
@@ -1571,7 +1638,16 @@ fn r2_p1_direct_command_toctou_denies_at_commit() -> Test {
             }
             thread::sleep(Duration::from_millis(15));
         }
-        assert!(!repo.join("accepted.marker").exists());
+        assert_eq!(
+            repo.join("accepted.marker").exists(),
+            mode == "unchanged",
+            "{mode}"
+        );
+        if mode == "output" {
+            assert_eq!(fs::read(repo.join("out"))?, b"pre-existing");
+        } else {
+            assert!(!repo.join("out").exists());
+        }
         assert_eq!(
             fs::read_to_string(home.join("outside"))?,
             "outside-secret\n"

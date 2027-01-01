@@ -721,11 +721,21 @@ impl NativeHost for NativeRun {
             .map_err(map_host_error)
     }
 
-    fn on_acp_rejection(&self, reason: &agent::live::AcpRejectionReason) -> agent::Result<()> {
+    fn on_acp_rejection(
+        &self,
+        reason: &agent::live::AcpRejectionReason,
+        preview: Option<String>,
+    ) -> agent::Result<()> {
         if matches!(reason, agent::live::AcpRejectionReason::UserDeclined) {
             return Ok(());
         }
         let summary = reason.message();
+        let affected_target = preview.filter(|_| {
+            !matches!(
+                reason,
+                agent::live::AcpRejectionReason::ProtectedPathDenied { .. }
+            )
+        });
         let turn = self.lane.active.turn_id.clone();
         self.rt
             .store
@@ -740,7 +750,7 @@ impl NativeHost for NativeRun {
                         status: ToolExecutionStatus::Failed,
                         summary,
                         digest: None,
-                        affected_target: None,
+                        affected_target,
                         payload: None,
                     },
                     None,

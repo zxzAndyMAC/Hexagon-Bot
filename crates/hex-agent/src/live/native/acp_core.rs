@@ -83,7 +83,7 @@ impl<H: NativeHost> Run<'_, H> {
             Some(allow)
         } else if self.check().is_ok() {
             let reason = reason.unwrap_or_else(|| self.rejection(call));
-            self.host().on_acp_rejection(rejected_tool.insert(reason))?;
+            self.reject(rejected_tool.insert(reason), call)?;
             acp_option(options, "reject_once")
         } else {
             None

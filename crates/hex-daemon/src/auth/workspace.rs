@@ -208,13 +208,6 @@ impl Selection {
     }
     pub(crate) fn register(self, db: &Connection) -> Result<WorkspaceScope> {
         let id = self.scope.scope_id().ok_or(Error::Invalid)?;
-        let canonical = self.path.to_str().ok_or(Error::Invalid)?;
-        let selected_at_ms: i64 = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|_| Error::Invalid)?
-            .as_millis()
-            .try_into()
-            .map_err(|_| Error::Invalid)?;
         db.execute(
             "INSERT INTO workspace_bindings VALUES (?,?) ON CONFLICT(scope) DO NOTHING",
             [id.as_str(), &Uuid::now_v7().to_string()],
@@ -224,13 +217,7 @@ impl Selection {
             ON CONFLICT(generation,directory) DO NOTHING",
             [self.directory.as_str(), id.as_str()],
         )?;
-        db.execute(
-            "INSERT INTO workspace_path_roots(generation, directory, canonical_path, selected_at_ms)
-             SELECT generation, ?1, ?2, ?3 FROM workspace_bindings WHERE scope=?4
-             ON CONFLICT(generation, directory) DO UPDATE
-             SET canonical_path=excluded.canonical_path, selected_at_ms=excluded.selected_at_ms",
-            rusqlite::params![self.directory.as_str(), canonical, selected_at_ms, id.as_str()],
-        )?;
+        activate_selected_root(db, id, &generation(db, id)?, &self.directory, &self.path)?;
         // One stable label per generation: picking a linked checkout
         // cannot invalidate the canonical DTO used by another session.
         let mut labels = labels(db)?;

@@ -1372,6 +1372,9 @@ impl Chat {
     }
 
     fn ask_ade(&self, ttl: u64) -> Test<UnixStream> {
+        self.ask_args(questions(ttl))
+    }
+    fn ask_args(&self, args: Value) -> Test<UnixStream> {
         let mut ctl = Client::connect(&self.c.path, &AppKey::new([42; 32]))?;
         let hex_daemon::transport::Reply::AdeMcpEndpoint {
             socket_path,
@@ -1383,7 +1386,7 @@ impl Chat {
         let mut io = UnixStream::connect(socket_path)?;
         io.set_read_timeout(Some(Duration::from_secs(8)))?;
         let req = json!({"id":1,"jsonrpc":"2.0","method":"tools/call",
-            "params":{"auth_token":auth_token,"name":"ask_question","arguments":questions(ttl)}});
+            "params":{"auth_token":auth_token,"name":"ask_question","arguments":args}});
         writeln!(io, "{req}")?;
         Ok(io)
     }
@@ -1455,6 +1458,70 @@ fn complete(io: TcpStream) -> Test {
 }
 
 // INV-V48-SEC3-01. The private lease clock is exercised in direct_launch::tests.
+#[test]
+fn v414_ade_question_schema_and_skip() -> Test {
+    let mut chat = Chat::new()?;
+    chat.c.command(C::SetSessionPermissionMode {
+        session_id: chat.sid.clone(),
+        mode: SessionPermissionMode::ReadOnlyPlan,
+        host_approval_receipt_id: None,
+    })?;
+    assert_eq!(
+        chat.summary()?.permission_mode,
+        SessionPermissionMode::ReadOnlyPlan
+    );
+    chat.dispatch()?;
+    let (io, request) = chat.request()?;
+    assert!(request.to_string().contains("ReadOnlyPlan (L0)"));
+    let mut args = questions(5000);
+    let mut last = args["questions"][0].clone();
+    last["question_id"] = json!("color");
+    args["questions"]
+        .as_array_mut()
+        .ok_or("questions")?
+        .push(last);
+    for q in args["questions"].as_array_mut().ok_or("questions")? {
+        q["options"].as_array_mut().ok_or("options")?.extend([
+            json!({"option_id":"three","label":"Third"}),
+            json!({"option_id":"skip","label":"跳过"}),
+        ]);
+    }
+    for (key, value) in [
+        ("question_id", json!("中文")),
+        ("skippable", json!(true)),
+        (
+            "options",
+            json!(vec![json!({"option_id":"bad","label":"bad"}); 5]),
+        ),
+    ] {
+        let mut bad = args.clone();
+        bad["questions"][0][key] = value;
+        let mut line = String::new();
+        BufReader::new(chat.ask_args(bad)?).read_line(&mut line)?;
+        let reply: Value = serde_json::from_str(&line)?;
+        assert_eq!(reply["error"]["code"], -32602, "{reply}");
+        assert!(line.contains("ASCII") && line.contains("Skip") && !line.contains("中文"));
+    }
+    let ade = chat.ask_args(args)?;
+    let w = chat.wizard(AskWizardState::Pending)?;
+    chat.visible(&w, true)?;
+    let mut picked = answers();
+    picked.push(AskWizardDraftAnswer {
+        question_id: "color".into(),
+        selected_option_ids: vec!["skip".into()],
+        custom_text: None,
+    });
+    chat.c.command(C::SubmitAskWizard {
+        wizard_id: w.wizard_id,
+        answers: picked,
+    })?;
+    let mut line = String::new();
+    BufReader::new(ade).read_line(&mut line)?;
+    assert!(line.contains("skip"));
+    complete(io)?;
+    chat.idle()
+}
+
 #[test]
 fn inv_v48_sec3_01_ade_wait_survives_wizard_ttl() -> Test {
     let mut chat = Chat::new()?;
@@ -2127,6 +2194,12 @@ for line in sys.stdin:
     if v['method']=='initialize':
         send(id=v['id'],result=dict(userAgent='codex-cli 0.180.0'))
     elif v['method'] in ('thread/start','thread/resume'):
+        (home/'first').write_text(line)
+        if v['params']['sandbox']=='read-only':
+            assert v['params']['approvalPolicy']=='on-request'
+            send(id=v['id'],result=dict(thread=dict(id='bound'),approvalPolicy='on-request',approvalsReviewer='user',sandbox=dict(type='readOnly',networkAccess=False)))
+            send(method='mcpServer/startupStatus/updated',params=dict(name='ade',threadId='bound',status='ready'))
+            continue
         policy=dict(type='workspaceWrite',writableRoots=[str(root.parent/'partner')],networkAccess=False,
                     excludeTmpdirEnvVar=True,excludeSlashTmp=True)
         send(id=v['id'],result=dict(thread=dict(id='bound'),approvalPolicy='untrusted',
@@ -2134,6 +2207,7 @@ for line in sys.stdin:
         send(method='mcpServer/startupStatus/updated',params=dict(name='ade',threadId='bound',status='ready'))
     elif v['method']=='turn/start':
         send(id=v['id'],result=dict(turn=dict(id='active')))
+        (home/'turn').write_text(line)
         for i,(kind,raw) in enumerate(json.loads((home/'cases').read_text()),1):
             key='case-'+str(i)
             raw=raw.replace('@partner',str(root.parent/'partner')).replace('@docs',str(root.parent/'docs'))
@@ -2242,6 +2316,57 @@ fn configure_mode(
 }
 
 fn review_cases(hot_switch: bool, cases: &[(&str, &str)]) -> Test {
+    review_profile(
+        hot_switch,
+        cases,
+        None,
+        ToolPermissionProfile::StandardWorkspace,
+        None,
+    )
+}
+
+#[test]
+fn v414_sec9_slot_and_bot_limit_the_first_turn() -> Test {
+    use ToolPermissionProfile::*;
+    review_profile(
+        false,
+        &[("ask", "make test")],
+        Some("controlled_approval"),
+        StandardWorkspace,
+        Some("ControlledApproval"),
+    )?;
+    review_profile(
+        false,
+        &[("deny", "touch forbidden")],
+        Some("controlled_approval"),
+        ReadOnly,
+        Some("ReadOnlyPlan"),
+    )?;
+    review_profile(
+        false,
+        &[
+            ("deny", "ls"),
+            ("deny", "make test"),
+            ("auto", "edit:README.md"),
+        ],
+        None,
+        Custom {
+            allow_write: true,
+            allow_shell: false,
+            allow_browser: false,
+            allow_cua: false,
+        },
+        Some("WorkspaceAuto"),
+    )
+}
+
+fn review_profile(
+    hot_switch: bool,
+    cases: &[(&str, &str)],
+    profile: Option<&str>,
+    permissions: ToolPermissionProfile,
+    expected: Option<&str>,
+) -> Test {
     let _guard = PROBE_EPOCH.read().map_err(|_| "probe lock")?;
     use std::{
         fs,
@@ -2367,7 +2492,7 @@ exec /usr/bin/python3 -IBu "$HOME/peer.py" 2>>"$HOME/errors"
             backend_id,
             model_id: "gpt-5.4".into(),
             effort: None,
-            permission_profile: None,
+            permission_profile: profile.map(str::to_owned),
             health: FallbackSlotHealth::Ready,
         }],
     })?
@@ -2380,7 +2505,7 @@ exec /usr/bin/python3 -IBu "$HOME/peer.py" 2>>"$HOME/errors"
         color_token: "teal".into(),
         soul_markdown: "Review decisions".into(),
         fallback_chain_id: chain.chain_id,
-        tool_permissions: ToolPermissionProfile::StandardWorkspace,
+        tool_permissions: permissions,
         default_workspace_id: None,
         capability_overrides: None,
         look_around: None,
@@ -2514,6 +2639,28 @@ exec /usr/bin/python3 -IBu "$HOME/peer.py" 2>>"$HOME/errors"
                     matches!(*kind, "ask" | "skill" | "grant" | "review"),
                     "{raw}"
                 );
+            }
+        }
+        if let Some(label) = expected {
+            let prompt =
+                fs::read_to_string(dir.join("first"))? + &fs::read_to_string(dir.join("turn"))?;
+            for tier in [
+                "ReadOnlyPlan",
+                "ControlledApproval",
+                "WorkspaceAuto",
+                "FullAutonomy",
+            ] {
+                assert_eq!(prompt.contains(tier), tier == label, "{tier} for {label}");
+            }
+            if matches!(
+                permissions,
+                ToolPermissionProfile::Custom {
+                    allow_shell: false,
+                    ..
+                }
+            ) {
+                assert!(prompt.contains("Shell execution is disabled"));
+                assert!(!prompt.contains("commands are automatically allowed"));
             }
         }
         fs::remove_file(dir.join("reviewed"))?;
@@ -4024,7 +4171,7 @@ fn v49_migration_preserves_the_v48_catalog_and_rejects_downgrade() -> Test {
     let upgraded = upgrade::open(root, &System)?;
     assert_eq!(
         upgrade::status(&upgraded)?.current_version,
-        option_env!("HEX_APP_VERSION").unwrap_or("4.13.0")
+        option_env!("HEX_APP_VERSION").unwrap_or("4.14.0")
     );
     drop(upgraded);
     assert_eq!(catalog()?, before);

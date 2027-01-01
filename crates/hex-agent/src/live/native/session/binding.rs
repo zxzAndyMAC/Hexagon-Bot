@@ -62,6 +62,20 @@ impl<H: NativeHost> Run<'_, H> {
         })
     }
 
+    // The watchdog may win the race with the pipe reader during host review.
+    pub(super) async fn watchdog_error(&mut self, error: AgentError, acp: bool) -> AgentError {
+        if acp
+            && error == Unavailable
+            && self.turn > 0
+            && self.diagnostic.is_none()
+            && !alive(self.pipe.leader())
+            && self.pipe.at_eof().await
+        {
+            self.diagnostic = Some(AcpDiagnostic::Eof);
+        }
+        error
+    }
+
     pub(super) fn report_result(&mut self, result: &Result<()>, acp: bool) {
         let host = self.host();
         if let Err(err) = result {
@@ -173,8 +187,9 @@ impl NativeBinding {
                 })
                 .collect();
             params["developerInstructions"] = json!(format!(
-                "{}\nRead linked_roots directly via their absolute root paths using simple read commands (cat, sed -n, head, rg, ls); do not use python3 -c, node -e, or globs to read files. Never write read_only roots. Use native apply_patch for edits. Never modify .hexagon/** metadata except through explicit host approval for a workspace skill. linked_roots={}",
+                "{}\nHexagon enforces {:?} for this session. workspace-write and untrusted are Codex transport settings, not Hexagon permission tiers. Use the verified absolute paths in linked_roots. Never use alias:// in native commands. When shell execution is enabled, search explicit files only using simple read commands (ls, find, rg, grep, cat, head, tail, sed -n, wc, tree); do not use python3 -c, node -e, or globs to read files. Never write read_only roots. When writable, invoke native apply_patch directly for .hexagon/skills/<name>/SKILL.md to request one-time approval. Never use shell or request_permissions for that edit. Never modify .hexagon/** metadata except through explicit host approval for a workspace skill. linked_roots={}",
                 sys.unwrap_or_default(),
+                self.mode(),
                 json!(links)
             ));
         } else if let Some(sys) = sys {
@@ -415,6 +430,53 @@ impl NativeBinding {
         path.into()
     }
 
+    pub(in crate::live::native) fn targets_writable(
+        &self,
+        input: &Value,
+        locations: &Value,
+        risk: Risk,
+    ) -> bool {
+        if matches!(risk, Risk::ReadOnlyProbe | Risk::CommandExec) {
+            return true;
+        }
+        let mut targets = Self::PATH_KEYS
+            .split_ascii_whitespace()
+            .filter_map(|key| input.get(key))
+            .chain(
+                locations
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|l| &l["path"]),
+            )
+            .filter(|v| !v.is_null())
+            .peekable();
+        (targets.peek().is_some() || self.may_mutate(risk, None))
+            && targets.all(|path| self.may_mutate(Risk::WorkspaceWrite, path.as_str()))
+    }
+
+    pub(in crate::live::native) fn scoped_reads<'a>(
+        &self,
+        value: &'a Value,
+    ) -> Option<&'a [Value]> {
+        let paths = Self::permission_reads(value)?;
+        for v in paths {
+            let path = Self::workspace_path(Path::new(Self::permission_path(v).as_str()?));
+            let inside = path.starts_with(&self.root)
+                || self.linked_roots.iter().any(|r| path.starts_with(&r.root));
+            if !self.workspace_bound
+                || !path.is_absolute()
+                || !inside
+                || path
+                    .components()
+                    .any(|c| c == std::path::Component::ParentDir)
+            {
+                return None;
+            }
+        }
+        Some(paths)
+    }
+
     pub const COMMAND_KEYS: &'static str = "command cmd CommandLine commandLine command_line";
     pub fn status_probe(cmd: &str) -> bool {
         let args: Vec<_> = cmd.split_ascii_whitespace().collect();
@@ -467,7 +529,7 @@ impl NativeBinding {
             || !(net["enabled"].is_null() || net["enabled"] == false)
             || !keys(fs, &["read", "write", "entries", "globScanMaxDepth"])
             || !empty(&fs["write"])
-            || !fs["globScanMaxDepth"].is_null()
+            || !(fs["globScanMaxDepth"].is_null() || fs["globScanMaxDepth"].is_u64())
         {
             return None;
         }
@@ -676,7 +738,7 @@ impl<H: NativeHost> Run<'_, H> {
             let schema = &p["requestedSchema"];
             let meta = &p["_meta"];
             let empty = p["threadId"] == self.id
-                && p["turnId"] == active
+                && (p["turnId"] == active || p.get("turnId").is_some_and(Value::is_null))
                 && p.as_object().is_some_and(|fields| {
                     fields.keys().all(|k| {
                         matches!(
@@ -692,7 +754,10 @@ impl<H: NativeHost> Run<'_, H> {
                         )
                     })
                 })
-                && p["mode"] == "form"
+                && matches!(
+                    p["mode"].as_str(),
+                    Some("form" | "openai/form" | "openaiForm")
+                )
                 && (p["environmentId"].is_null() || acp_identifier(&p["environmentId"]).is_ok())
                 && schema.as_object().is_some_and(|m| {
                     m.keys().all(|key| {
@@ -837,6 +902,19 @@ impl<H: NativeHost> Run<'_, H> {
         }
     }
 
+    pub(in crate::live::native) fn reject(
+        &self,
+        reason: &AcpRejectionReason,
+        request: &Value,
+    ) -> Result<()> {
+        let preview = if matches!(reason, AcpRejectionReason::ProtectedPathDenied { .. }) {
+            None
+        } else {
+            engine_policy::safe_rejection_preview(request, self.guard())
+        };
+        self.host().on_acp_rejection(reason, preview)
+    }
+
     pub(in crate::live::native) async fn permit_with_risk(
         &mut self,
         id: &Value,
@@ -848,10 +926,12 @@ impl<H: NativeHost> Run<'_, H> {
         let result = self.permit_checked(id, request, floor, &mut reason).await?;
         *rejected_tool = reason.is_some();
         if result.is_none() {
-            self.host()
-                .on_acp_rejection(&reason.unwrap_or(AcpRejectionReason::PolicyDenied {
+            self.reject(
+                &reason.unwrap_or(AcpRejectionReason::PolicyDenied {
                     reason: "Unverified native action",
-                }))?;
+                }),
+                request,
+            )?;
         }
         Ok(result)
     }
@@ -1036,11 +1116,11 @@ impl CodexRetry {
     }
 }
 
-fn protected_segment(part: &str) -> bool {
+pub(super) fn protected_segment(part: &str) -> bool {
     hex_core::is_builtin_high_risk_segment(part)
         || matches!(
             part.to_ascii_lowercase().as_str(),
-            ".git" | ".hexagon" | ".mcp.json" | ".ssh"
+            ".git" | ".hexagon" | ".mcp.json" | ".ssh" | ".hexignore" | "hooks.json"
         )
         || part
             .get(..4)
@@ -1048,6 +1128,47 @@ fn protected_segment(part: &str) -> bool {
 }
 
 // Diagnostics only, after the host has denied the parsed command. Never echo a shell word.
+pub(super) fn command_preview(request: &Value, red: &SecretRedactor) -> Option<String> {
+    // A command alone cannot describe a rejected multi-target ACP request.
+    if let Some(input) = request.get("rawInput")
+        && (request.get("content").is_some()
+            || request.get("locations").is_some()
+            || input.as_object()?.keys().any(|k| {
+                k != "cwd"
+                    && !NativeBinding::COMMAND_KEYS
+                        .split_ascii_whitespace()
+                        .any(|name| k == name)
+            }))
+    {
+        return None;
+    }
+    let command = [
+        &request["request"]["params"],
+        &request["item"],
+        &request["rawInput"],
+        request,
+    ]
+    .into_iter()
+    .find_map(|input| {
+        NativeBinding::COMMAND_KEYS
+            .split_ascii_whitespace()
+            .find_map(|k| input[k].as_str())
+    })?;
+    red.inspect_workspace_source(command).ok()?;
+    let mut words = command.split_whitespace();
+    let bin = words.next()?.rsplit('/').next()?;
+    if !"python python3 node curl wget nc sudo ls cat rg grep find tree sort sed file du sh bash zsh".split_ascii_whitespace().any(|name|name==bin) {
+        return None;
+    }
+    let preview = match words.next() {
+        Some(flag @ ("-c" | "-lc" | "-e" | "--eval" | "-i" | "-L" | "-H" | "--pre" | "-o")) => {
+            format!("{bin} {flag}")
+        }
+        _ => bin.to_owned(),
+    };
+    Some(preview)
+}
+
 fn command_rejection(input: &Value) -> AcpRejectionReason {
     let protected = NativeBinding::COMMAND_KEYS
         .split_ascii_whitespace()
