@@ -2799,7 +2799,7 @@ impl Host {
             backend,
             run: self.issuer.mint_run_ref(self.run, host),
             credential_ref: (!native).then(|| self.issuer.mint_secret_handle(&route.pool)),
-            deadline_ms: 0, // Armed only after acquiring the workspace write guard.
+            deadline_ms: open_deadline(self.now().as_u64(), regular),
             prompt,
         };
         let attr = agent::Attribution {

@@ -363,6 +363,26 @@ fn proposal() -> Value {
     json!({"members":[{"name":"Pilot","soul":"Plan my trip"}],"rationale":"Itinerary ready"})
 }
 #[test]
+fn background_draft_opens_before_deadline_on_loopback() -> Test {
+    let home = tempfile::tempdir()?;
+    let server = TcpListener::bind("127.0.0.1:0")?;
+    let route = direct(&server)?;
+    let daemon = boot(home.path(), json!([route]))?;
+    let mut client = daemon.client()?;
+    let goal = "Plan a walking tour";
+    let A::ComposeDraftStarted { draft_id } = client.cmd(compose_request(goal))? else {
+        return Err("draft".into());
+    };
+    // An expired OpenSpec stops compose_blocking before the first HTTP request.
+    let (mut io, body) = accept_body(&server)?;
+    let request: Value = serde_json::from_str(&body)?;
+    assert_eq!(request["model"], route["model"]);
+    assert!(request["messages"].to_string().contains(goal));
+    client.cmd(C::CancelComposerDraft { draft_id })?;
+    closed(&mut io)?;
+    daemon.stop()
+}
+#[test]
 fn model_draft_stream_source_and_accounting() -> Test {
     let h = tempfile::tempdir()?;
     let l = TcpListener::bind("127.0.0.1:0")?;
