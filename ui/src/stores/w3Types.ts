@@ -156,6 +156,8 @@ export interface SteerOutcomeRecord {
   preview: string
   reason: string | null
   updatedAtMs: number
+  steerSeq?: SafeU64 | null
+  pendingConfirmation?: boolean
 }
 
 export interface PendingDiffAnnotation {

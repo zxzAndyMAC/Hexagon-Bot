@@ -8,7 +8,7 @@
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { AgentBackendStatus, SessionSummary, TimelineEntry } from '@hexagon/protocol-ts'
+import type { AgentBackendStatus, CommandResponse, SessionSummary, TimelineEntry } from '@hexagon/protocol-ts'
 import i18n from '@/i18n'
 import enLocale from '@/i18n/locales/en.json'
 import esLocale from '@/i18n/locales/es.json'
@@ -26,6 +26,7 @@ import { findLastUserIndexInActiveEpoch } from '@/stores/sessionEpochSlice'
 import { ChatMessageItem } from '@/components/chat/ChatMessageItem'
 import { ChatView } from '@/components/views/ChatView'
 import { ChatComposer } from '@/components/chat/ChatComposer'
+import { ComposerQueueBar } from '@/components/chat/ComposerQueueBar'
 import { ShadowPrecompactBadge } from '@/components/chat/ShadowPrecompactBadge'
 import { RouteTargetCascader } from '@/components/ui/RouteTargetCascader'
 import { SidebarProjectRow } from '@/components/shell/SidebarProjectRow'
@@ -351,6 +352,265 @@ describe('V415 Group 5 (V414 §6): Stopped Partial Content + Steered Bubble + Re
     })
     const chatEl = await mountNode(<ChatView macOverride={false} />)
     expect(chatEl.querySelector('[data-slot="retry-last-turn-bar"]')).not.toBeNull()
+  })
+
+  it('INV-V415-SEC6-DIRECT-STEER: handles DirectLlm Unknown(steer_seq, pending reason) -> Injected, multi-steer, out-of-order race, and turn settlement with 0 auto-resend & 0 error toast', async () => {
+    const bot = useAppStore.getState().bots[0]!
+    const sid = useAppStore.getState().sessions[0]!.session_id
+    const origRefreshSnap = useAppStore.getState().refreshSessionSnapshot
+    const refreshSpy = vi.fn(async () => null)
+    const pushToastSpy = vi.spyOn(useAppStore.getState(), 'pushToast')
+    const origCmd = demo.command.bind(demo)
+    const sentMessages: string[] = []
+    let nextSteerSeq = 0
+    let deferredSteerResolve: ((res: CommandResponse) => void) | null = null
+
+    const cmdSpy = vi.spyOn(demo, 'command').mockImplementation((req) => {
+      if (req.op === 'steer_turn') {
+        nextSteerSeq += 1
+        const seq = nextSteerSeq
+        const reply: CommandResponse = {
+          op: 'turn_steered',
+          session_id: req.session_id,
+          turn_id: req.turn_id,
+          disposition: 'unknown',
+          steer_seq: seq,
+          reason: 'Queued for tool boundary, awaiting upstream acceptance',
+        }
+        if (seq === 4) {
+          return new Promise<CommandResponse>((resolve) => {
+            deferredSteerResolve = resolve
+          })
+        }
+        return Promise.resolve(reply)
+      }
+      if (req.op === 'send_message') {
+        sentMessages.push(req.text)
+      }
+      return origCmd(req)
+    })
+
+    const emptyQueue: ReturnType<typeof useAppStore.getState>['queuedMessagesBySession'][string] = []
+    function QueueBarHarness() {
+      const items = useAppStore((s) => s.queuedMessagesBySession[sid]) ?? emptyQueue
+      const outcome = useAppStore((s) => s.lastSteerOutcomeBySession[sid] ?? null)
+      const inFlight = useAppStore((s) => Boolean(s.steeringInFlightBySession[sid]))
+      return (
+        <ComposerQueueBar
+          items={items}
+          isStreaming
+          steerCapability="active_tool_boundary"
+          steerInFlight={inFlight}
+          lastSteerOutcome={outcome}
+          hasDraft={false}
+          hasStashedDraft={false}
+          onEdit={() => {}}
+          onRemove={() => {}}
+          onLiveSteer={() => {}}
+          onInterruptAndRequeue={() => {}}
+          onInterrupt={() => {}}
+          onDismissSteerOutcome={() => useAppStore.getState().dismissSteerOutcome(sid)}
+          onToggleStash={() => {}}
+        />
+      )
+    }
+
+    useAppStore.setState({ refreshSessionSnapshot: refreshSpy })
+    try {
+      const barEl = await mountNode(<QueueBarHarness />)
+
+      // 1. Single DirectLlm steer: Unknown(steer_seq=1, pending reason) -> 0 toast, 0 queued, calm pending status
+      await act(async () => {
+        useAppStore.getState().applyStreamDelta({
+          kind: 'turn_started',
+          session_id: sid,
+          turn_id: 'turn-direct-1',
+          bot_id: bot.bot_id,
+          attempt_epoch: 1,
+          backend_id: 'anthropic-api',
+          model_id: 'claude-sonnet-4-5',
+          seq: 10,
+          timestamp_ms: 1765700010000,
+        })
+      })
+      let q1!: NonNullable<ReturnType<ReturnType<typeof useAppStore.getState>['enqueueComposerMessage']>>
+      await act(async () => {
+        q1 = useAppStore.getState().enqueueComposerMessage(sid, 'Check edge cases')!
+      })
+      await act(async () => {
+        const disp = await useAppStore
+          .getState()
+          .steerActiveTurn(sid, 'turn-direct-1', q1.text, { queueItemId: q1.id })
+        expect(disp).toBe('unknown')
+      })
+
+      expect(pushToastSpy).not.toHaveBeenCalled()
+      expect(useAppStore.getState().queuedMessagesBySession[sid] ?? []).toHaveLength(0)
+      expect(useAppStore.getState().lastSteerOutcomeBySession[sid]).toMatchObject({
+        turnId: 'turn-direct-1',
+        disposition: 'unknown',
+        steerSeq: 1,
+        pendingConfirmation: true,
+      })
+      const pendingBar = barEl.querySelector<HTMLElement>('[data-steer-outcome="unknown"]')!
+      expect(pendingBar).not.toBeNull()
+      expect(pendingBar.getAttribute('role')).toBe('status')
+      expect(pendingBar.getAttribute('data-steer-pending')).toBe('true')
+      expect(pendingBar.querySelector('[data-slot="dot"]')?.getAttribute('data-tone')).toBe('info')
+
+      // Async StreamDeltaEvent::TurnSteered(injected) -> transitions unknown -> injected, clears reason, refreshes snapshot
+      refreshSpy.mockClear()
+      await act(async () => {
+        useAppStore.getState().applyStreamDelta({
+          kind: 'turn_steered',
+          session_id: sid,
+          turn_id: 'turn-direct-1',
+          bot_id: bot.bot_id,
+          attempt_epoch: 1,
+          seq: 11,
+          disposition: 'injected',
+          preview: 'Check edge cases',
+          timestamp_ms: 1765700011000,
+        })
+      })
+      expect(refreshSpy).toHaveBeenCalledWith(sid)
+      expect(useAppStore.getState().lastSteerOutcomeBySession[sid]).toMatchObject({
+        turnId: 'turn-direct-1',
+        disposition: 'injected',
+        reason: null,
+        steerSeq: 1,
+        pendingConfirmation: false,
+      })
+      const injectedBar = barEl.querySelector<HTMLElement>('[data-steer-outcome="injected"]')!
+      expect(injectedBar).not.toBeNull()
+      expect(injectedBar.getAttribute('data-steer-pending')).toBeNull()
+      expect(injectedBar.querySelector('[data-slot="dot"]')?.getAttribute('data-tone')).toBe('on')
+
+      // 2. Multiple in-flight steers (seq=2 & seq=3): 1st confirms while 2nd stays pending; turn finishes without 2nd -> settles to non-pending unknown, 0 auto-resend
+      await act(async () => {
+        useAppStore.getState().applyStreamDelta({
+          kind: 'turn_started',
+          session_id: sid,
+          turn_id: 'turn-direct-2',
+          bot_id: bot.bot_id,
+          attempt_epoch: 1,
+          backend_id: 'anthropic-api',
+          model_id: 'claude-sonnet-4-5',
+          seq: 20,
+          timestamp_ms: 1765700020000,
+        })
+      })
+      let q2a!: NonNullable<ReturnType<ReturnType<typeof useAppStore.getState>['enqueueComposerMessage']>>
+      let q2b!: NonNullable<ReturnType<ReturnType<typeof useAppStore.getState>['enqueueComposerMessage']>>
+      await act(async () => {
+        q2a = useAppStore.getState().enqueueComposerMessage(sid, 'First steer')!
+        q2b = useAppStore.getState().enqueueComposerMessage(sid, 'Second steer')!
+      })
+      await act(async () => {
+        await useAppStore.getState().steerActiveTurn(sid, 'turn-direct-2', q2a.text, { queueItemId: q2a.id })
+        await useAppStore.getState().steerActiveTurn(sid, 'turn-direct-2', q2b.text, { queueItemId: q2b.id })
+      })
+      expect(useAppStore.getState().queuedMessagesBySession[sid] ?? []).toHaveLength(0)
+
+      refreshSpy.mockClear()
+      await act(async () => {
+        useAppStore.getState().applyStreamDelta({
+          kind: 'turn_steered',
+          session_id: sid,
+          turn_id: 'turn-direct-2',
+          bot_id: bot.bot_id,
+          attempt_epoch: 1,
+          seq: 21,
+          disposition: 'injected',
+          preview: 'First steer',
+          timestamp_ms: 1765700021000,
+        })
+      })
+      expect(refreshSpy).toHaveBeenCalledWith(sid)
+      expect(useAppStore.getState().lastSteerOutcomeBySession[sid]).toMatchObject({
+        turnId: 'turn-direct-2',
+        disposition: 'unknown',
+        steerSeq: 3,
+        pendingConfirmation: true,
+      })
+
+      // Turn finishes without 2nd steer confirmation -> settles to terminal unknown (no pending pulse), 0 auto-resend
+      await act(async () => {
+        useAppStore.getState().noteWaveTurnSettled(sid, 'turn-direct-2', 'completed')
+      })
+      expect(sentMessages).toEqual([])
+      expect(useAppStore.getState().lastSteerOutcomeBySession[sid]).toMatchObject({
+        turnId: 'turn-direct-2',
+        disposition: 'unknown',
+        steerSeq: 3,
+        pendingConfirmation: false,
+      })
+      const settledUnknownBar = barEl.querySelector<HTMLElement>('[data-steer-outcome="unknown"]')!
+      expect(settledUnknownBar.getAttribute('data-steer-pending')).toBeNull()
+      expect(settledUnknownBar.querySelector('[data-slot="dot"]')?.getAttribute('data-tone')).toBe('warn')
+
+      // 3. Out-of-order race: StreamDeltaEvent::TurnSteered(injected) arrives BEFORE CommandAck(unknown) resolves -> stays injected
+      await act(async () => {
+        useAppStore.getState().applyStreamDelta({
+          kind: 'turn_started',
+          session_id: sid,
+          turn_id: 'turn-direct-3',
+          bot_id: bot.bot_id,
+          attempt_epoch: 1,
+          backend_id: 'anthropic-api',
+          model_id: 'claude-sonnet-4-5',
+          seq: 30,
+          timestamp_ms: 1765700030000,
+        })
+      })
+      let q3!: NonNullable<ReturnType<ReturnType<typeof useAppStore.getState>['enqueueComposerMessage']>>
+      await act(async () => {
+        q3 = useAppStore.getState().enqueueComposerMessage(sid, 'Fast confirm steer')!
+      })
+      let steerRacePromise!: Promise<unknown>
+      await act(async () => {
+        steerRacePromise = useAppStore
+          .getState()
+          .steerActiveTurn(sid, 'turn-direct-3', q3.text, { queueItemId: q3.id })
+      })
+      await act(async () => {
+        useAppStore.getState().applyStreamDelta({
+          kind: 'turn_steered',
+          session_id: sid,
+          turn_id: 'turn-direct-3',
+          bot_id: bot.bot_id,
+          attempt_epoch: 1,
+          seq: 31,
+          disposition: 'injected',
+          preview: 'Fast confirm steer',
+          timestamp_ms: 1765700031000,
+        })
+      })
+      await act(async () => {
+        deferredSteerResolve?.({
+          op: 'turn_steered',
+          session_id: sid,
+          turn_id: 'turn-direct-3',
+          disposition: 'unknown',
+          steer_seq: 4,
+          reason: 'Queued for tool boundary, awaiting upstream acceptance',
+        })
+        await steerRacePromise
+      })
+      expect(useAppStore.getState().queuedMessagesBySession[sid] ?? []).toHaveLength(0)
+      expect(useAppStore.getState().lastSteerOutcomeBySession[sid]).toMatchObject({
+        turnId: 'turn-direct-3',
+        disposition: 'injected',
+        reason: null,
+        steerSeq: 4,
+        pendingConfirmation: false,
+      })
+      expect(sentMessages).toEqual([])
+      expect(pushToastSpy).not.toHaveBeenCalled()
+    } finally {
+      cmdSpy.mockRestore()
+      useAppStore.setState({ refreshSessionSnapshot: origRefreshSnap })
+    }
   })
 })
 
