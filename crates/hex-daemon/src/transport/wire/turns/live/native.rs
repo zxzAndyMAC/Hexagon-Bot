@@ -98,21 +98,6 @@ impl NativePlan {
 use hex_telemetry::timing::{Phase, Wait};
 use std::sync::mpsc::Sender;
 
-impl steer::SteerMailbox {
-    fn receive_native(
-        &self,
-        tx: &Sender<NativeBridgeEvent>,
-        guard: &core::SecretRedactor,
-        secret: &[u8],
-        id: String,
-        d: agent::live::SteerDisposition,
-    ) {
-        if d == agent::live::SteerDisposition::Injected {
-            self.confirm(&id, guard, secret);
-        }
-        let _ = tx.send(NativeBridgeEvent::SteerSettled(id, d));
-    }
-}
 enum NativeBridgeEvent {
     SteerSettled(String, agent::live::SteerDisposition),
     Delta(String),
@@ -147,19 +132,6 @@ impl Drop for MeterWaitGuard {
             .tx
             .send(NativeBridgeEvent::MeterPhase(Phase::End(self.wait)));
     }
-}
-
-#[cfg(test)]
-pub(super) fn held_ack(mb: &steer::SteerMailbox, id: String) -> impl Sized {
-    let (tx, rx) = std::sync::mpsc::channel();
-    mb.receive_native(
-        &tx,
-        &core::SecretRedactor::new(),
-        &[],
-        id,
-        agent::live::SteerDisposition::Injected,
-    );
-    rx
 }
 
 #[test]

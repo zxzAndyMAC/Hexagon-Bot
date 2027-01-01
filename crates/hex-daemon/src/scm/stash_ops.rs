@@ -11,7 +11,7 @@ use nix::{
 use std::{
     collections::BTreeMap,
     fs::{File, Metadata},
-    os::unix::fs::{MetadataExt, PermissionsExt},
+    os::unix::fs::{FileExt, MetadataExt, PermissionsExt},
     path::Path,
     time::{Duration, Instant},
 };
@@ -29,6 +29,15 @@ impl Repo<'_> {
         data: Option<&[u8]>,
         file: Option<File>,
     ) -> Result<String> {
+        String::from_utf8(self.bytes(args, idx, data, file)?).map_err(|_| Error::Denied)
+    }
+    fn bytes(
+        &self,
+        args: &[&str],
+        idx: Option<&Path>,
+        data: Option<&[u8]>,
+        file: Option<File>,
+    ) -> Result<Vec<u8>> {
         let left = Duration::from_secs(15)
             .checked_sub(self.start.elapsed())
             .ok_or(Error::Stale)?;
@@ -36,7 +45,7 @@ impl Repo<'_> {
         if !out.success || out.stdout_truncated {
             return Err(Error::Stale);
         }
-        String::from_utf8(out.stdout).map_err(|_| Error::Denied)
+        Ok(out.stdout)
     }
     fn git(&self, args: &[&str]) -> Result<String> {
         Ok(self
@@ -44,23 +53,42 @@ impl Repo<'_> {
             .trim_end_matches('\n')
             .into())
     }
-    fn snapshot(&self, rel: &str, data: &mut String) -> Result<(String, Metadata)> {
+    fn blob(&self, rel: &str) -> Result<(String, Metadata)> {
         let (file, meta) = open_rel_file_nofollow_with_stat(self.root, rel)?;
+        let path = format!("--path={rel}");
         let blob = self.run(
-            &["hash-object", "-w", "--stdin"],
+            &["hash-object", "-w", &path, "--stdin"],
             None,
             None,
             Some(file.try_clone()?),
         )?;
+        let oid = blob.trim();
+        // The audited Git runner forbids external filters. Prove that checkout
+        // reverses built-in conversion byte for byte on the same pinned file.
+        let restored = self.bytes(&["cat-file", "--filters", &path, oid], None, None, None)?;
+        if restored.len() as u64 != meta.len() {
+            return Err(blocked());
+        }
+        let mut buf = [0; 8192];
+        for (i, chunk) in restored.chunks(buf.len()).enumerate() {
+            let offset = (i * buf.len()) as u64;
+            file.read_exact_at(&mut buf[..chunk.len()], offset)?;
+            if chunk != &buf[..chunk.len()] {
+                return Err(blocked());
+            }
+        }
         if !same(&meta, &file.metadata()?) {
             return Err(Error::Stale);
         }
+        Ok((oid.into(), meta))
+    }
+    fn snapshot(&self, rel: &str, data: &mut String) -> Result<(String, Metadata)> {
+        let (oid, meta) = self.blob(rel)?;
         let mode = if meta.mode() & 0o100 == 0 {
             "100644"
         } else {
             "100755"
         };
-        let oid = blob.trim();
         data.push_str(&format!("{mode} {oid}\t{rel}\0"));
         Ok((format!("{mode} blob {oid}"), meta))
     }
@@ -194,17 +222,20 @@ pub(super) fn push(
         };
         // A staged-only path may have changed between status and our first stat.
         if let (b'.', Some(before)) = (xy[1], &meta) {
-            let (file, opened) = open_rel_file_nofollow_with_stat(root, rel)?;
-            if !same(before, &opened)
-                || repo
-                    .run(&["hash-object", "--stdin"], None, None, Some(file))?
-                    .trim()
-                    != indexed
-            {
+            let (oid, opened) = repo.blob(rel)?;
+            if !same(before, &opened) || oid != indexed {
                 return Err(Error::Stale);
             }
         }
         tracked.insert(rel, (xy[1], meta));
+    }
+    // Restoring attribute rules could change the checkout conversion itself.
+    if tracked
+        .keys()
+        .chain(&candidates)
+        .any(|rel| Path::new(rel).ends_with(".gitattributes"))
+    {
+        return Err(blocked());
     }
     if tracked.is_empty() && candidates.is_empty() {
         if include && status.split_terminator('\0').any(|s| s.starts_with("? ")) {

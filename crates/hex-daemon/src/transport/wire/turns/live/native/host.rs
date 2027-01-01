@@ -586,14 +586,12 @@ impl NativeHost for NativeRun {
                 }
                 return;
             }
-            SteerSettled(id, d) => {
-                return self.steer.receive_native(
-                    &self.event_tx,
-                    &self.redactor,
-                    &self.secret,
-                    id,
-                    d,
-                );
+            SteerSettled(id, agent::live::SteerDisposition::Injected) => {
+                return self.steer.confirm(&id, &self.redactor, &self.secret);
+            }
+            SteerSettled(id, d) => NativeBridgeEvent::SteerSettled(id, d),
+            SteerBoundary(id) => {
+                NativeBridgeEvent::SteerSettled(id, agent::live::SteerDisposition::Injected)
             }
             ContextUsed(n) => NativeBridgeEvent::ContextUsed(n),
             RateLimits {

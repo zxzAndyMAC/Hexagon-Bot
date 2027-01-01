@@ -1157,7 +1157,12 @@ impl action_intent::ParseCtx<'_> {
                                 || (!exclude && tools::is_protected_workspace_metadata_path(part))
                         }))?;
                     }
+                    let git_sub = (bin == "git")
+                        .then(|| seg.args.iter().find(|a| *a != "--no-pager"))
+                        .flatten()
+                        .map(String::as_str);
                     let Some(args) = inspection else {
+                        require(!matches!(git_sub, Some("diff" | "show" | "log")))?;
                         require(!search && !tools::unsafe_inspection_options(seg))?;
                         readonly = false;
                         operands.push(vec![]);
@@ -1170,6 +1175,32 @@ impl action_intent::ParseCtx<'_> {
                         .iter()
                         .map(|arg| shell_operand(&base, arg, root, links))
                         .collect::<Result<Vec<_>>>()?;
+                    if git_sub == Some("diff") {
+                        for (arg, path) in args.iter().zip(&paths) {
+                            // A single working file must not select a subtree in the index.
+                            let out = crate::scm::run_git_bounded(
+                                &base,
+                                &["ls-files", "-z", "--", arg],
+                                None,
+                                Duration::from_secs(2),
+                            )?;
+                            require(
+                                out.success
+                                    && !out.stdout_truncated
+                                    && out.stdout == format!("{arg}\0").as_bytes(),
+                            )?;
+                            walk.content(path, false, root, links)?;
+                        }
+                    }
+                    if git_sub == Some("show") {
+                        let out = crate::scm::run_git_bounded(
+                            &base,
+                            &["cat-file", "-t", "HEAD"],
+                            None,
+                            Duration::from_secs(2),
+                        )?;
+                        require(out.success && out.stdout == b"commit\n")?;
+                    }
                     if search && !skill_discovery {
                         walk.check(seg, &paths, root, links, find.as_ref())?;
                     }
@@ -1677,9 +1708,9 @@ impl Walk {
                 }
                 if prune && name == ".git" {
                     let meta = child.symlink_metadata().map_err(|_| Error::Denied)?;
+                    require(meta.is_dir())?;
                     self.record(&child, &meta)?;
                     if rg_tree {
-                        require(meta.is_dir())?;
                         self.check_ignore(&child, "info/exclude")?;
                     }
                     continue;

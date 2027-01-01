@@ -2748,3 +2748,74 @@ fn v415_committed_patch_cancel_retry() -> Test {
     }
     Ok(())
 }
+
+#[test]
+fn fix15_direct_rejected_tail_keeps_both_accepted_steers() -> Test {
+    let tmp = TempDir::new_in("/tmp")?;
+    let home = private_dir(tmp.path(), "home")?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let backend = BackendId::new(fresh_id());
+    let daemon = LiveDaemon::boot(&home, &backend, &listener)?;
+    let mut c = daemon.connect()?;
+    let bot_id = configure_live_bot(&mut c, &backend)?;
+    let ServerFrame::CommandAck {
+        result: A::SessionCreated { session },
+        ..
+    } = c.ping(cmd_frame(C::CreateSession {
+        target: SessionTarget::DirectBot { bot_id },
+        workspace: WorkspaceScope::Unbound,
+        title: None,
+        is_instant: false,
+    }))?
+    else {
+        return Err("session".into());
+    };
+    let sid = session.session_id;
+    let turn = send_msg(&mut c, &sid, "check")?;
+    let db = rusqlite::Connection::open(daemon.v2_root.join("db/main.sqlite"))?;
+    let (mut io, _) = accept_http_json(&listener)?;
+    for (i, text) in ["abcdefghijklmnop", "QRSTUVWXYZ012345"].iter().enumerate() {
+        let marker = format!("steermarker {i}");
+        assert!(matches!(
+            c.ping(cmd_frame(C::SteerTurn {
+                session_id: sid.clone(),
+                turn_id: turn.clone(),
+                text: marker.clone(),
+                attachment_tokens: vec![],
+            }))?,
+            ServerFrame::CommandAck {
+                result: A::TurnSteered {
+                    steer_seq: Some(_),
+                    ..
+                },
+                ..
+            }
+        ));
+        send_sse_text(&mut io, text, 10)?;
+        drop(io);
+        let (next, body) = accept_http_json(&listener)?;
+        assert!(body["messages"].to_string().contains(&marker));
+        assert_eq!(steer_counts(&db)?, [i as i64; 3]);
+        io = next;
+    }
+    io.write_all(
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 0\r\n\r\n",
+    )?;
+    drop(io);
+    wait_idle(&mut c, &sid)?;
+    assert_eq!(steer_counts(&db)?, [2; 3]);
+    let texts = db
+        .prepare("SELECT json_extract(body,'$.kind.text') FROM wire_timeline ORDER BY rowid")?
+        .query_map([], |r| r.get::<_, Option<String>>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(
+        texts.into_iter().flatten().collect::<Vec<_>>(),
+        [
+            "check",
+            "abcdefghijklmnop",
+            "steermarker 0",
+            "steermarker 1"
+        ]
+    );
+    daemon.shutdown()
+}

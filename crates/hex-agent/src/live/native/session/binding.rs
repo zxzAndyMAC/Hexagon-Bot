@@ -487,10 +487,10 @@ impl NativeBinding {
         let args: Vec<_> = cmd.split_ascii_whitespace().collect();
         matches!(
             args.as_slice(),
-            ["git" | "/usr/bin/git", "status" | "diff"]
+            ["git" | "/usr/bin/git", "status"]
                 | ["git" | "/usr/bin/git", "status", "--short" | "-s"]
                 | ["git" | "/usr/bin/git", "diff", "--stat"]
-                | ["git" | "/usr/bin/git", "-C", _, "status" | "diff"]
+                | ["git" | "/usr/bin/git", "-C", _, "status"]
                 | ["git" | "/usr/bin/git", "-C", _, "status", "--short" | "-s"]
         ) && cmd
             .bytes()

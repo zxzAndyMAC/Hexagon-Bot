@@ -1348,7 +1348,9 @@ fn r2_p0_readonly_bypasses_and_l3_sensitive_evasions_denied() -> Test {
       ask_cmd p1 '"rg --files"' '[{"type":"listFiles","path":"."}]'; a1="$res"
       cd .. || exit 99
       ask_cmd p2 '"git status --short"' '[{"type":"listFiles","path":"."}]'; a2="$res"
-      ask_cmd p3 '"git diff HEAD"' '[{"type":"read","path":"."}]'; a3="$res"
+      ask_cmd patch '"git diff HEAD"' '[{"type":"read","path":"."}]'
+      test "$res" = dec || exit 97
+      ask_cmd p3 '"git diff --stat HEAD"' '[{"type":"read","path":"."}]'; a3="$res"
       emit '{"method":"item/agentMessage/delta","params":{"threadId":"bound1","turnId":"'"$tid"'","delta":"'"$a1,$a2,$a3"'"}}'
       ;;
     *"SED_L0"*)
@@ -1515,6 +1517,7 @@ fn v414_fix1_approval_rechecks_search_identity() -> Test {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     command_swaps(&[
+        "gitfile",
         "directory",
         "ignored",
         "soft",
@@ -1531,12 +1534,17 @@ fn command_swaps(modes: &[&str]) -> Test {
     for &mode in modes {
         let cmd = if matches!(mode, "symlink_swap" | "hexignore_block") {
             "echo hi >> target.txt"
+        } else if mode == "gitfile" {
+            "rg match tree > out"
         } else {
             "grep -R match note > out"
         };
         let (_tmp, home, repo) = temp_root()?;
         fs::write(repo.join("target.txt"), "safe\n")?;
         let note = repo.join("note");
+        if mode == "gitfile" {
+            fs::create_dir_all(repo.join("tree/.git"))?;
+        }
         fs::write(&note, "match")?;
         let (agent, bin, script) = match mode {
             "claude" => (Agent::Claude, "claude", claude_stub(r#"
@@ -1585,6 +1593,10 @@ fn command_swaps(modes: &[&str]) -> Test {
             }
             "hexignore_block" => {
                 fs::write(repo.join(".hexignore"), "target.txt\n")?;
+            }
+            "gitfile" => {
+                fs::remove_dir(repo.join("tree/.git"))?;
+                fs::write(repo.join("tree/.git"), "gitdir: /private/mock")?;
             }
             "unchanged" => (),
             "output" => fs::write(repo.join("out"), "pre-existing")?,

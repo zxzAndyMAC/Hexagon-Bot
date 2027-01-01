@@ -2472,3 +2472,105 @@ fn inv_v415_sec5_01_to_06_stash_dirty_only() -> Test {
     );
     Ok(())
 }
+
+#[test]
+fn fix15_stash_encoding() -> Test {
+    use std::os::unix::fs::MetadataExt;
+    let fx = Fixture::start()?;
+    let r = &fx.repo;
+    let path = r.join("wide.txt");
+    let protected = r.join(".env.example");
+    fs::write(&protected, "example")?;
+    let inode = protected.metadata()?.ino();
+    fs::write(
+        r.join(".gitattributes"),
+        "wide.txt working-tree-encoding=UTF-16LE\nlossy text eol=lf\n",
+    )?;
+    fs::write(&path, b"A\0")?;
+    git_cmd(
+        r,
+        &["add", "-f", ".gitattributes", "wide.txt", ".env.example"],
+    )?;
+    git_cmd(r, &["commit", "-m", "encoded"])?;
+    git_cmd(r, &["branch", "encoded"])?;
+    let mut c = fx.client()?;
+    let (session_id, scope, _) = fx.bind_repo(&mut c)?;
+    let op = |stash_op| C::RunGitStashOp {
+        workspace_scope_id: scope.clone(),
+        stash_op,
+    };
+    for case in ["modified", "staged", "mixed", "switch"] {
+        if case != "modified" {
+            fs::write(&path, b"B\0")?;
+            git_cmd(r, &["add", "wide.txt"])?;
+        }
+        if case != "staged" {
+            fs::write(&path, b"C\0")?;
+        }
+        let original = fs::read(&path)?;
+        if case == "switch" {
+            command(
+                &mut c,
+                C::SwitchGitBranch {
+                    session_id: session_id.clone(),
+                    workspace_scope_id: scope.clone(),
+                    branch_name: "encoded".into(),
+                    stash_dirty: true,
+                },
+            )?;
+        } else {
+            command(
+                &mut c,
+                op(GitStashOp::Push {
+                    message: None,
+                    include_untracked: true,
+                }),
+            )?;
+        }
+        assert_eq!(fs::read(&path)?, b"A\0");
+        assert_eq!(
+            git_cmd(r, &["show", "stash@{0}:wide.txt"])?,
+            if case == "staged" { "B" } else { "C" }
+        );
+        assert_eq!(
+            git_cmd(r, &["show", "stash@{0}^2:wide.txt"])?,
+            if case == "modified" { "A" } else { "B" }
+        );
+        for action in [GitStashOp::Apply { index: 0 }, GitStashOp::Pop { index: 0 }] {
+            command(&mut c, op(action))?;
+            assert_eq!(fs::read(&path)?, original);
+            assert_eq!(protected.metadata()?.ino(), inode);
+            assert_eq!(fs::read(&protected)?, b"example");
+            git_cmd(
+                r,
+                &[
+                    "restore",
+                    "--source=HEAD",
+                    "--staged",
+                    "--worktree",
+                    "--",
+                    "wide.txt",
+                ],
+            )?;
+        }
+    }
+    let lossy = r.join("lossy");
+    fs::write(&lossy, b"base\n")?;
+    git_cmd(r, &["add", "lossy"])?;
+    git_cmd(r, &["commit", "-m", "base"])?;
+    fs::write(&lossy, b"modified\r\n")?;
+    fs::write(&path, b"D\0")?;
+    let before = lossy.metadata()?.ino();
+    command_err(
+        &mut c,
+        op(GitStashOp::Push {
+            message: None,
+            include_untracked: true,
+        }),
+    )?;
+    assert_eq!(lossy.metadata()?.ino(), before);
+    assert_eq!(fs::read(lossy)?, b"modified\r\n");
+    assert_eq!(fs::read(path)?, b"D\0");
+    assert!(git_cmd(r, &["stash", "list"])?.is_empty());
+    Ok(())
+}

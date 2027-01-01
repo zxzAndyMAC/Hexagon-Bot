@@ -1399,19 +1399,22 @@ impl LiveHost for Host {
                 .drain_all(None, None, MeasurementSource::Estimated)
                 .map_err(|_| Denied)?;
             if !self.pending_text.is_empty() {
-                let tail = self
-                    .publishable("", true)
-                    .map_err(|_| {
-                        self.mark_redaction_blocked();
-                        Denied
-                    })?
-                    .ok_or(Denied)?;
-                let text = batch.text.get_or_insert_with(String::new);
-                text.push_str(&tail);
-                project::guard_visible(&self.redactor, &self.secret, text).map_err(|_| {
+                let tail = self.publishable("", true).and_then(|tail| {
+                    let tail = tail.ok_or(Error::Denied)?;
+                    let text = batch.text.get_or_insert_with(String::new);
+                    text.push_str(&tail);
+                    project::guard_visible(&self.redactor, &self.secret, text)?;
+                    Ok(tail)
+                });
+                let Ok(tail) = tail else {
                     self.mark_redaction_blocked();
-                    Denied
-                })?;
+                    // Revalidate and commit the accepted user input without this batch.
+                    self.control
+                        .steer
+                        .flush_confirmed(&self.rt, &self.lane.active, &self.control, None)
+                        .map_err(|_| Denied)?;
+                    return Err(Denied);
+                };
                 self.record_partial(&tail).map_err(|_| Denied)?;
             }
             return self

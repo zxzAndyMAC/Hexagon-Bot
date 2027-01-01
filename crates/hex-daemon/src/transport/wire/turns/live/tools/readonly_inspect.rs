@@ -21,13 +21,13 @@ pub(super) fn extract_git_ro(seg: &StaticBucketCommand) -> Option<Vec<String>> {
 }
 
 pub(super) fn git_args(sub: &str, args: &[String], paths: &mut Vec<String>) -> Option<()> {
+    let mut metadata = sub == "log";
+    let mut index_diff = sub == "diff";
     let flags = match sub {
         "status" => {
             "-s -b -sb -bs --short --branch --porcelain --porcelain=v1 --porcelain=v2 --untracked-files=no"
         }
-        "diff" | "log" | "show" => {
-            "--stat --shortstat --numstat --oneline --name-only --name-status --check --summary --no-patch --no-color --no-ext-diff --no-textconv -p -s"
-        }
+        "diff" | "log" | "show" => "--oneline --no-color --no-ext-diff --no-textconv",
         "rev-parse" => "--short --verify --abbrev-ref --show-toplevel --is-inside-work-tree",
         "branch" => {
             "--list --show-current --all --remotes --verbose --no-color -a -r -v -vv -av -avv"
@@ -36,7 +36,20 @@ pub(super) fn git_args(sub: &str, args: &[String], paths: &mut Vec<String>) -> O
     };
     let mut it = args.iter().map(String::as_str);
     while let Some(a) = it.next() {
-        if has_word(flags, a) || sub == "diff" && matches!(a, "--cached" | "--staged") {
+        if matches!(sub, "show" | "log" | "diff")
+            && has_word(
+                "--stat --shortstat --numstat --name-only --name-status --no-patch -s",
+                a,
+            )
+        {
+            metadata = true;
+            continue;
+        }
+        if sub == "diff" && matches!(a, "--cached" | "--staged") {
+            index_diff = false;
+            continue;
+        }
+        if has_word(flags, a) {
             continue;
         }
         if sub == "log" && matches!(a, "-n" | "--max-count") {
@@ -60,11 +73,14 @@ pub(super) fn git_args(sub: &str, args: &[String], paths: &mut Vec<String>) -> O
         if matches!(sub, "log" | "show" | "rev-parse" | "diff")
             && (a == "HEAD"
                 || a.strip_prefix("HEAD~").is_some_and(digits)
-                || (7..=64).contains(&a.len()) && a.bytes().all(|b| b.is_ascii_hexdigit()))
+                || sub == "rev-parse"
+                    && (7..=64).contains(&a.len())
+                    && a.bytes().all(|b| b.is_ascii_hexdigit()))
         {
+            index_diff = false;
             continue;
         }
-        if matches!(sub, "diff" | "status")
+        if sub == "status"
             && !a.is_empty()
             && !a.starts_with('-')
             && !a.contains([':', '*', '?', '['])
@@ -74,7 +90,9 @@ pub(super) fn git_args(sub: &str, args: &[String], paths: &mut Vec<String>) -> O
         }
         return None;
     }
-    Some(())
+    // A pathspec can name a directory in history even when it is a file today.
+    // Only an explicit working file against the index can carry patch text.
+    (!matches!(sub, "show" | "diff") || metadata || index_diff && !paths.is_empty()).then_some(())
 }
 
 pub(in crate::transport::wire::turns::live) fn stdin_search(seg: &StaticBucketCommand) -> bool {

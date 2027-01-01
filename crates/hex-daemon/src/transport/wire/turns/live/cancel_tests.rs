@@ -241,28 +241,47 @@ fn v415_revoke_before_commit() -> Result<()> {
 
 #[test]
 fn v415_ack_before_consumer_cancel() -> Result<()> {
-    for order in ["first", "late", "none", "eof"] {
+    for order in ["first", "late", "none", "eof", "blocked"] {
         let tmp = tempfile::tempdir()?;
         let (rt, mut workers, turns) = fixture(tmp.path(), false)?;
         let a = &turns[0];
         let control = &workers.entries[&a.turn_id].control;
         let mb = control.steer();
         let text = format!("ackmarker {}", "word ".repeat(100));
-        mb.enqueue(text.clone(), "ackmarker".into(), true)?;
+        let (_, waiter) = mb.enqueue(text.clone(), "ackmarker".into(), true)?;
         let id = mb.pop_next().ok_or(Error::Invalid)?.steer_id;
         if order == "late" {
             control.cancel();
         }
-        let _held = (order != "none").then(|| native::held_ack(&mb, id.clone()));
+        if order != "none" {
+            let secret: &[u8] = if order == "blocked" {
+                b"ackmarker"
+            } else {
+                &[]
+            };
+            mb.confirm(&id, &core::SecretRedactor::new(), secret);
+        }
         if order == "eof" {
-            drop(_held);
             mb.flush_confirmed(&rt, a, control, None)?;
-            let _duplicate = native::held_ack(&mb, id);
+            mb.confirm(&id, &core::SecretRedactor::new(), &[]);
             mb.flush_confirmed(&rt, a, control, None)?;
         }
         workers.cancel(&rt, &a.session_id, &a.turn_id)?;
-        let db = Connection::open(rt.store.db.db_path())?;
         let expected = i64::from(matches!(order, "first" | "eof"));
+        let waiter = waiter.ok_or(Error::Stopped)?;
+        assert_eq!(
+            waiter.try_recv().ok(),
+            Some(match order {
+                "first" | "eof" => SteerDisposition::Injected,
+                "blocked" => SteerDisposition::Unknown,
+                _ => SteerDisposition::InterruptedForRequeue,
+            })
+        );
+        assert!(waiter.try_recv().is_err());
+        drop(workers);
+        drop(rt);
+        let reopened = Store::open(tmp.path())?;
+        let db = Connection::open(reopened.db.db_path())?;
         assert_eq!(
             db.query_row(
                 "SELECT count(*) FROM wire_timeline WHERE json_extract(body,'$.kind.text')=?",
@@ -375,7 +394,7 @@ fn inv_v415_sec4_01_04_06_two_boundaries_and_cancel() -> Result<()> {
             ));
             mb.enqueue(command.into(), command.into(), true)?;
             let id = mb.pop_next().ok_or(Error::Invalid)?.steer_id;
-            let _held = native::held_ack(&mb, id);
+            mb.confirm(&id, &core::SecretRedactor::new(), &[]);
             if command == "steer one" {
                 mb.flush_confirmed(&rt, a, c, None)?;
             }

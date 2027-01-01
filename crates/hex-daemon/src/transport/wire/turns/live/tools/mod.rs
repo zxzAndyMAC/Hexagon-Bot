@@ -934,8 +934,11 @@ fn is_safe_git_bucket_args(mut args: &[String]) -> bool {
     };
     // Never upgrade a failed read proof to an automatic grant via a looser option parser.
     match sub.as_str() {
-        "status" | "diff" | "log" | "show" | "branch" | "rev-parse" => {
-            readonly_inspect::git_args(sub, rest, &mut Vec::new()).is_some()
+        "show" => false, // Only the native read proof checks the object type.
+        "status" | "diff" | "log" | "branch" | "rev-parse" => {
+            let mut paths = Vec::new();
+            readonly_inspect::git_args(sub, rest, &mut paths).is_some()
+                && (sub != "diff" || paths.is_empty())
         }
         "ls-files" if overrides => rest.iter().all(|arg| {
             shell_risk::has_word(
@@ -943,7 +946,7 @@ fn is_safe_git_bucket_args(mut args: &[String]) -> bool {
                 arg,
             ) || !arg.is_empty() && !arg.starts_with('-')
         }),
-        _ => !overrides,
+        _ => !overrides && !sub.starts_with('-'),
     }
 }
 

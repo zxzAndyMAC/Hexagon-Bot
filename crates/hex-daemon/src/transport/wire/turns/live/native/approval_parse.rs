@@ -1541,6 +1541,9 @@ printf 'bytes=%s\n' "$(wc -c < i7.html)" && test -s i7.html"#;
             "node --import x",
             "npx -y pkg",
             "git --no-pager log --output=x",
+            "git show HEAD",
+            "git -c color.ui=false log -p -1",
+            "git show --stat deadbeef",
             "git show --ext-diff",
             "git branch topic",
         ] {
@@ -1550,23 +1553,58 @@ printf 'bytes=%s\n' "$(wc -c < i7.html)" && test -s i7.html"#;
     }
 
     #[test]
+    fn fix15_grep_gitfiles() -> Result<()> {
+        unknown_in_pair(|a, _, parse| {
+            for dir in [a.to_owned(), a.join("module")] {
+                let git = dir.join(".git");
+                std::fs::create_dir_all(&git)?;
+                for flag in ["-r", "-R"] {
+                    let cmd = format!("grep {flag} --exclude-dir=.git gitdir .");
+                    assert!(matches!(parse(&cmd), Ok(Operation::Read(_))));
+                    std::fs::remove_dir(&git)?;
+                    std::fs::write(&git, "gitdir: /private/mock")?;
+                    assert!(parse(&cmd).is_err(), "{cmd}");
+                    std::fs::remove_file(&git)?;
+                    std::fs::create_dir(&git)?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
     fn inv_v415_sec3_01_to_08_read_only_commands() -> Result<()> {
         unknown_in_pair(|a, _, parse| {
-            let ok = std::process::Command::new("/usr/bin/git")
-                .env_clear()
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .current_dir(a)
-                .args(["init", "-q"])
-                .status()?;
-            assert!(ok.success());
+            let git = |args: &[&str]| -> Result<()> {
+                let status = std::process::Command::new("/usr/bin/git")
+                    .env_clear()
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .current_dir(a)
+                    .args([
+                        "-c",
+                        "user.name=Fixture",
+                        "-c",
+                        "user.email=fixture@example.invalid",
+                    ])
+                    .args(args)
+                    .status()?;
+                assert!(status.success());
+                Ok(())
+            };
+            git(&["init", "-q"])?;
+            std::fs::write(a.join(".env.example"), "private")?;
             std::fs::write(a.join("note"), "text")?;
+            git(&["add", "-f", ".env.example", "note"])?;
+            git(&["commit", "-qm", "baseline"])?;
+            std::fs::remove_file(a.join(".env.example"))?;
             let read = |cmd: &str| matches!(parse(cmd), Ok(Operation::Read(_)));
             for cmd in [
                 "git status -sb",
                 "git --no-pager log --oneline -5",
                 "git diff -- note",
                 "git show --stat HEAD",
+                "git show --no-patch HEAD",
                 "git rev-parse --short HEAD",
                 "git branch --show-current",
                 "rg word",
@@ -1580,7 +1618,36 @@ printf 'bytes=%s\n' "$(wc -c < i7.html)" && test -s i7.html"#;
             ] {
                 assert!(read(cmd), "{cmd}");
             }
+            let mut runner = TestRunner::new(ProptestConfig {
+                cases: 64,
+                rng_seed: RngSeed::Fixed(0x41615),
+                failure_persistence: None,
+                ..Default::default()
+            });
+            runner
+                .run(
+                    &(any::<bool>(), any::<bool>(), 1..100u8),
+                    |(pager, first, n)| {
+                        let prefix = if pager { "git --no-pager" } else { "git" };
+                        let args = if first {
+                            format!("-p -{n}")
+                        } else {
+                            format!("-{n} -p")
+                        };
+                        let cmd = format!("{prefix} log {args}");
+                        prop_assert!(parse(&cmd).is_err());
+                        Ok(())
+                    },
+                )
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
             for cmd in [
+                "git show HEAD",
+                "git show --oneline HEAD",
+                "git diff",
+                "git diff -- .",
+                "git log -p -1",
+                "git show --no-patch deadbeef",
+                "git diff HEAD",
                 "git -c color.ui=false log",
                 "git diff --output=x",
                 "git show HEAD:.env",
