@@ -43,19 +43,20 @@ pub(super) fn turn_belongs_to_session(
     session_id: &SessionId,
     turn_id: &TurnId,
 ) -> Result<bool> {
-    let mut stmt =
-        db.prepare("SELECT body FROM wire_timeline WHERE session=? ORDER BY seq DESC")?;
-    for row in stmt.query_map([session_id.as_str()], |r| r.get::<_, String>(0))? {
-        let entry: TimelineEntry = decode(row?)?;
-        match entry.kind {
-            TimelineEntryKind::WorkspaceChanged { .. } => break,
-            TimelineEntryKind::AssistantMessage {
-                turn_id: ref tid, ..
-            } if tid == turn_id => return Ok(true),
-            _ => {}
-        }
-    }
-    Ok(false)
+    Ok(db
+        .prepare(
+            "WITH owners(pos) AS (
+            SELECT seq FROM wire_timeline WHERE session=?1
+             AND json_extract(body,'$.kind.kind')='assistant_message'
+             AND json_extract(body,'$.kind.turn_id')=?2
+            UNION ALL
+            SELECT json_extract(body,'$.seq') FROM wire_records WHERE kind='ToolReceipt'
+             AND json_extract(body,'$.session_id')=?1 AND json_extract(body,'$.turn_id')=?2
+             AND json_extract(body,'$.receipt.status')='committed')
+         SELECT 1 FROM owners WHERE pos>(SELECT coalesce(max(seq),0) FROM wire_timeline
+            WHERE session=?1 AND json_extract(body,'$.kind.kind')='workspace_changed')",
+        )?
+        .exists([session_id.as_str(), turn_id.as_str()])?)
 }
 
 pub(super) fn shadow_diff(

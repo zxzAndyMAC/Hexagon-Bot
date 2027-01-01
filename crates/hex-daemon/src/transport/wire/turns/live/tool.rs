@@ -306,23 +306,39 @@ impl Active {
         db: &Connection,
         receipt: ToolReceiptSummary,
     ) -> Result<()> {
-        // Projected call IDs are turn-local. Terminal recovery subtracts committed IDs.
-        if db
-            .prepare_cached(
-                "SELECT 1 FROM wire_timeline t, json_each(t.body,'$.kind.tool_receipts') r
-             WHERE t.session=? AND json_extract(t.body,'$.kind.turn_id')=?
-             AND json_extract(r.value,'$.call_id')=? LIMIT 1",
-            )?
-            .exists([
-                self.session_id.as_str(),
-                self.turn_id.as_str(),
-                receipt.call_id.as_str(),
-            ])?
+        // Anchor the effect to this wave without spending a timeline sequence.
+        let session = SessionSummary::get(db, &self.session_id)?;
+        let id = format!(
+            "{}/{}/{}/{}",
+            self.session_id, self.turn_id, self.summary.bot_id, receipt.call_id
+        );
+        let body = json(&serde_json::json!({
+            "session_id": self.session_id, "turn_id": self.turn_id, "bot_id": self.summary.bot_id,
+            "seq": session.last_seq, "receipt": receipt,
+        }))?;
+        if db.execute(
+            "INSERT INTO wire_records(kind,id,body) VALUES('ToolReceipt',?,?)
+             ON CONFLICT(kind,id) DO NOTHING",
+            [id, body],
+        )? == 1
         {
-            return Ok(());
+            self.publish_tool(db, receipt, None)?;
         }
-        self.publish_tool(db, receipt, Some(String::new()))?;
         Ok(())
+    }
+
+    pub(super) fn effects(&self, db: &Connection) -> Result<Vec<ToolReceiptSummary>> {
+        let pattern = format!(
+            "{}/{}/{}/*",
+            self.session_id, self.turn_id, self.summary.bot_id
+        );
+        let mut stmt = db.prepare_cached(
+            "SELECT json_extract(body,'$.receipt') FROM wire_records
+             WHERE kind='ToolReceipt' AND id GLOB ? ORDER BY rowid",
+        )?;
+        stmt.query_map([pattern], |row| row.get::<_, String>(0))?
+            .map(|row| decode(row?))
+            .collect()
     }
 
     pub(in crate::transport::wire::turns) fn publish_tool(

@@ -1811,6 +1811,27 @@ fn process_fixture(
     Ok((daemon, c, listener, sid, sc))
 }
 
+fn durable_receipts(
+    daemon: &LiveDaemon,
+    sid: &SessionId,
+    turn: &TurnId,
+    call: &str,
+) -> Test<Vec<hex_protocol::ToolReceiptSummary>> {
+    let db = rusqlite::Connection::open(daemon.v2_root.join("db/main.sqlite"))?;
+    let mut stmt = db.prepare(
+        "SELECT json_extract(body,'$.receipt') FROM wire_records WHERE kind='ToolReceipt'
+         AND json_extract(body,'$.session_id')=? AND json_extract(body,'$.turn_id')=?
+         AND json_extract(body,'$.receipt.call_id')=?",
+    )?;
+    let mut receipts = vec![];
+    for row in stmt.query_map([sid.as_str(), turn.as_str(), call], |r| {
+        r.get::<_, String>(0)
+    })? {
+        receipts.push(serde_json::from_str(&row?)?);
+    }
+    Ok(receipts)
+}
+
 #[test]
 fn sec2_proc_start_stays_a_writer_until_the_group_quiesces() -> Test {
     use std::os::unix::fs::MetadataExt;
@@ -2019,6 +2040,8 @@ fn sec2_proc_start_stays_a_writer_until_the_group_quiesces() -> Test {
             .flatten()
             .filter(|receipt| receipt.call_id == "pstart")
             .collect::<Vec<_>>();
+        assert_eq!(starts.len(), usize::from(!cancel));
+        let starts = durable_receipts(&daemon, &sid, &turn, "pstart")?;
         assert_eq!(starts.len(), 1);
         assert_eq!(
             starts[0].status,
@@ -2238,7 +2261,7 @@ fn sec2_proc_start_receipt_survives_immediate_cancel_and_failure_once() -> Test 
             assert!(matches!(
                 c.ping(cmd_frame(C::CancelTurn {
                     session_id: sid.clone(),
-                    turn_id: turn
+                    turn_id: turn.clone()
                 }))?,
                 ServerFrame::CommandAck { .. }
             ));
@@ -2270,6 +2293,15 @@ fn sec2_proc_start_receipt_survives_immediate_cancel_and_failure_once() -> Test 
                 .flatten()
                 .filter(|r| r.call_id == "proc")
                 .map(|r| r.status)
+                .collect::<Vec<_>>();
+            if started {
+                assert!(results.is_empty());
+            }
+            let durable = durable_receipts(&daemon, &sid, &turn, "proc")?;
+            assert_eq!(durable.len(), usize::from(started));
+            let results = results
+                .into_iter()
+                .chain(durable.iter().map(|r| r.status))
                 .collect::<Vec<_>>();
             assert_eq!(
                 results,
@@ -2399,6 +2431,12 @@ fn sec2_written_before_ready_cancel_owns_one_reversible_launch() -> Test {
             .flatten()
             .filter(|r| r.call_id == "first")
             .collect::<Vec<_>>();
+        assert!(receipts.is_empty());
+        assert!(
+            !snapshot.entries.iter().any(|e| matches!(&e.kind,
+            hex_protocol::TimelineEntryKind::AssistantMessage { turn_id, .. } if turn_id == &turn))
+        );
+        let receipts = durable_receipts(&daemon, &sid, &turn, "first")?;
         assert_eq!(receipts.len(), 1);
         assert_eq!(receipts[0].tool_name, "proc_start");
         assert_eq!(
@@ -2623,6 +2661,7 @@ fn v415_committed_patch_cancel_retry() -> Test {
         )?;
         let (mut io, _) = accept_http_json(&listener)?;
         assert_eq!(fs::read_to_string(&file)?, "after\n");
+        assert_eq!(durable_receipts(&daemon, &sid, &turn, "patch415")?.len(), 1);
         if partial {
             io.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partialmarker more \"}}]}\n\n")?;
             let db = rusqlite::Connection::open(daemon.v2_root.join("db/main.sqlite"))?;
@@ -2639,7 +2678,7 @@ fn v415_committed_patch_cancel_retry() -> Test {
         assert!(matches!(
             c.ping(cmd_frame(C::CancelTurn {
                 session_id: sid.clone(),
-                turn_id: turn
+                turn_id: turn.clone()
             }))?,
             ServerFrame::CommandAck { .. }
         ));
@@ -2674,6 +2713,17 @@ fn v415_committed_patch_cancel_retry() -> Test {
                 })
                 .flatten()
                 .filter(|r| r.call_id == "patch415")
+                .map(|r| r.status)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                receipts,
+                vec![hex_protocol::ToolExecutionStatus::Committed; usize::from(partial)]
+            );
+            let replies = snapshot.entries.iter().filter(|e| matches!(&e.kind,
+                hex_protocol::TimelineEntryKind::AssistantMessage { turn_id, .. } if turn_id == &turn)).count();
+            assert_eq!(replies, usize::from(partial));
+            let receipts = durable_receipts(&daemon, &sid, &turn, "patch415")?
+                .into_iter()
                 .map(|r| r.status)
                 .collect::<Vec<_>>();
             assert_eq!(receipts, [hex_protocol::ToolExecutionStatus::Committed]);

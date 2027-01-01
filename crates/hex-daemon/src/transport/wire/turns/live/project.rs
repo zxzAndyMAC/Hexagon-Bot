@@ -143,7 +143,9 @@ impl SafePartialState {
         {
             return Ok(None);
         }
-        let (_, _, suffix) = pending_projection(db, active, *through, vec![], None, visible, None)?;
+        let effects = active.effects(db)?;
+        let (content, _, suffix) =
+            pending_projection(db, active, *through, effects.clone(), None, visible, None)?;
         if suffix.trim().is_empty() || w3_work::inspect(suffix).is_err() {
             return Ok(None);
         }
@@ -163,7 +165,11 @@ impl SafePartialState {
                 full_text_bytes: None,
                 full_text_sha256: None,
                 reasoning_summary: None,
-                tool_receipts: vec![],
+                tool_receipts: content
+                    .receipts
+                    .into_iter()
+                    .filter(|r| effects.iter().any(|e| e.call_id == r.call_id))
+                    .collect(),
                 routing_rationale: None,
             },
         )?;

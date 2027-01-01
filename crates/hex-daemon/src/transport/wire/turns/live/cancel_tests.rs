@@ -327,6 +327,7 @@ fn v415_group_retry_skips_interrupted_effect_owner() -> Result<()> {
         }
         workers.cancel(&rt, &sid, &a.turn_id)?;
         let owner = a.turn_id.clone();
+        let active = a.clone();
         let bots = rt.store.db.write(move |db| {
             // A reloaded interrupted entry may itself carry the irreversible receipt.
             let receipt = ToolReceiptSummary {
@@ -340,7 +341,16 @@ fn v415_group_retry_skips_interrupted_effect_owner() -> Result<()> {
                 [json(&receipt)?, owner.to_string()],
             )?;
             assert_eq!(changed, 1);
-            Ok(plan_retry(db,&sid)?.retry_bots)
+            let legacy = plan_retry(db,&sid)?.retry_bots;
+            // No assistant projection or stream replay is required for a durable effect.
+            db.execute("UPDATE wire_timeline SET body=json_remove(body,'$.kind.tool_receipts[0]')
+                WHERE json_extract(body,'$.kind.turn_id')=?", [owner.as_str()])?;
+            active.publish_effect(db, receipt.clone())?;
+            active.publish_effect(db, receipt)?;
+            assert_eq!(active.effects(db)?.len(), 1);
+            db.execute("DELETE FROM wire_log WHERE json_extract(body,'$.delta.kind')='tool_event'", [])?;
+            assert_eq!(plan_retry(db,&sid)?.retry_bots, legacy);
+            Ok(legacy)
         })?;
         assert_eq!(bots, [turns[1].summary.bot_id.clone()]);
     }

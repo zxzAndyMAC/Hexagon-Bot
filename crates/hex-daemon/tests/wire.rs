@@ -2216,11 +2216,20 @@ fn export_checks_valid_raw_line_before_uuid_normalization() -> Test {
     let file = h.path().join(".hexagon/v2/logs/global/current.jsonl");
     let lines = std::fs::read_to_string(&file)?;
     let mut line: serde_json::Value = serde_json::from_str(lines.lines().next().ok_or("log")?)?;
-    let id = "01234567-89ab-7cde-8FAB-CDEF01234569";
-    assert!(uuid::Uuid::try_parse(id).is_ok());
-    line["session_id"] = id.into();
+    let redactor = hex_core::SecretRedactor::new();
+    line["session_id"] = "01234567-89ab-7cde-8FAB-CDEF01234569".into();
+    assert_eq!(redactor.inspect(&format!("{line}\n")), Ok(()));
+    // Valid UUIDv8 has the same shape but does not qualify for the v7 exemption.
+    line["session_id"] = "01234567-89ab-8cde-8FAB-CDEF01234569".into();
     let raw = format!("{line}\n");
-    assert!(hex_core::SecretRedactor::new().inspect(&raw).is_err());
+    assert_eq!(
+        redactor.inspect(&raw),
+        Err(hex_core::SecretFinding::HighEntropyToken)
+    );
+    let id: uuid::Uuid = serde_json::from_value(line["session_id"].clone())?;
+    line["session_id"] = serde_json::to_value(id)?;
+    assert_eq!(line["session_id"], "01234567-89ab-8cde-8fab-cdef01234569");
+    assert_eq!(redactor.inspect(&format!("{line}\n")), Ok(()));
     std::fs::write(&file, raw)?;
     assert_eq!(
         c.call(C::ExportDebugBundle {

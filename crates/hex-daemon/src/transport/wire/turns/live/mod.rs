@@ -3450,6 +3450,13 @@ fn pending_projection<'a>(
             }
         }
     }
+    if output.trim().is_empty() || (output.len() != visible.text.len() && !validate(output)?) {
+        output = "";
+    }
+    // An effect already has durable evidence. Only project its card alongside real text.
+    if output.is_empty() {
+        written.extend(active.effects(db)?.into_iter().map(|r| r.call_id));
+    }
     let mut settled =
         tools::approval_broker::settled_receipts_for_turn(db, &active.session_id, &active.turn_id)?;
     let pending = |r: &ToolReceiptSummary| !written.contains(&r.call_id);
@@ -3458,9 +3465,6 @@ fn pending_projection<'a>(
     let remaining = MAX_TERMINAL_RECEIPTS.saturating_sub(written.len());
     let lane = lane.filter(|r| pending(r));
     let merged = merge_receipts(emitted, settled, lane.cloned(), remaining);
-    if output.trim().is_empty() || (output.len() != visible.text.len() && !validate(output)?) {
-        output = "";
-    }
     let mut content = bound_content(
         active,
         merged,

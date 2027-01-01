@@ -126,7 +126,10 @@ pub(super) fn finish(
                 sessions::complete_approval(db, &s.session_id, seq, t, fold)?;
             }
             (seq, true)
-        } else if confirmed || matches!(lane.tool_progress, ToolProgress::Question) {
+        } else if confirmed
+            || matches!(lane.tool_progress, ToolProgress::Question)
+            || !a.effects(db)?.is_empty()
+        {
             (s.last_seq, false)
         } else {
             return Err(Error::Invalid);

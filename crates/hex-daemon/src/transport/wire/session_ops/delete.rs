@@ -32,7 +32,7 @@ pub(super) fn delete_session(k: &Kernel, session_id: SessionId) -> Result<A> {
             [id_str],
         )?;
         db.execute(
-            "DELETE FROM wire_records WHERE kind IN ('AssistantFullText','ApprovalFold','GroupDelivery','Choice')
+            "DELETE FROM wire_records WHERE kind IN ('AssistantFullText','ApprovalFold','GroupDelivery','Choice','ToolReceipt')
              AND substr(id, 1, length(?1) + 1) = ?1 || '/'",
             [id_str],
         )?;
