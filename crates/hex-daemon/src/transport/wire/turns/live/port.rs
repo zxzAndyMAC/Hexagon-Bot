@@ -1377,16 +1377,19 @@ impl LiveHost for Host {
         if self.bound.as_ref() != Some(f) || self.token.is_cancelled() {
             return Ok(());
         }
-        let Some(entry) = self.control.steer().settle(steer_id) else {
-            return Ok(());
-        };
         let wire_disp = steer::to_wire_disposition(disposition);
-        let confirmed = if wire_disp == SteerDisposition::Injected {
-            project::guard_visible(&self.redactor, &self.secret, &entry.full_text)
-                .map_err(|_| Denied)?;
-            Some(entry.full_text)
-        } else {
-            None
+        if wire_disp == SteerDisposition::Injected {
+            self.control
+                .steer
+                .confirm(steer_id, &self.redactor, &self.secret);
+            return self
+                .control
+                .steer
+                .flush_confirmed(&self.rt, &self.lane.active)
+                .map_err(|_| Denied);
+        }
+        let Some(entry) = self.control.steer.settle(steer_id) else {
+            return Ok(());
         };
         steer::emit_steer_event(
             &self.rt.store,
@@ -1395,7 +1398,6 @@ impl LiveHost for Host {
             &self.lane.active.turn_id,
             wire_disp,
             steer::format_steer_preview(&entry.preview, &self.secret),
-            confirmed,
         )
         .map_err(|_| Denied)?;
         if let Some(tx) = entry.responder {

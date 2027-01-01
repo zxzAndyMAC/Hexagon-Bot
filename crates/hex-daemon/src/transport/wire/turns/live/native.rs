@@ -98,6 +98,21 @@ impl NativePlan {
 use hex_telemetry::timing::{Phase, Wait};
 use std::sync::mpsc::Sender;
 
+impl steer::SteerMailbox {
+    fn receive_native(
+        &self,
+        tx: &Sender<NativeBridgeEvent>,
+        guard: &core::SecretRedactor,
+        secret: &[u8],
+        id: String,
+        d: agent::live::SteerDisposition,
+    ) {
+        if d == agent::live::SteerDisposition::Injected {
+            self.confirm(&id, guard, secret);
+        }
+        let _ = tx.send(NativeBridgeEvent::SteerSettled(id, d));
+    }
+}
 enum NativeBridgeEvent {
     SteerSettled(String, agent::live::SteerDisposition),
     Delta(String),
@@ -132,6 +147,19 @@ impl Drop for MeterWaitGuard {
             .tx
             .send(NativeBridgeEvent::MeterPhase(Phase::End(self.wait)));
     }
+}
+
+#[cfg(test)]
+pub(super) fn held_ack(mb: &steer::SteerMailbox, id: String) -> impl Sized {
+    let (tx, rx) = std::sync::mpsc::channel();
+    mb.receive_native(
+        &tx,
+        &core::SecretRedactor::new(),
+        &[],
+        id,
+        agent::live::SteerDisposition::Injected,
+    );
+    rx
 }
 
 #[test]
@@ -172,6 +200,7 @@ struct NativeRun {
     checkpoint: Checkpoint,
     acp: Mutex<Option<(agent::Session, agent::Outbound)>>,
     redactor: core::SecretRedactor,
+    secret: zeroize::Zeroizing<Vec<u8>>,
     generation: u128,
     registered: AtomicBool,
     active: Arc<AtomicBool>,
@@ -732,6 +761,7 @@ impl Host {
             checkpoint,
             acp: Mutex::new(acp_mode.then_some((session, first))),
             redactor: tools::redactor_with_canary(&self.secret),
+            secret: self.secret.clone(),
             generation: u128::from_be_bytes(*self.run.as_bytes()),
             tools_confirmed: AtomicBool::new(false),
             driver_error: std::sync::OnceLock::new(),
@@ -886,6 +916,11 @@ impl Host {
                 record_drain_err(err, &mut host_stream, &mut host_stream_redaction)
             })
         });
+        // A terminal error can skip every remaining tick. Flush only ACKs,
+        // never pending output, after the driver has stopped producing events.
+        self.control
+            .steer
+            .flush_confirmed(&self.rt, &self.lane.active)?;
         self.native_spawn_attempted = bridge.registered.load(Ordering::Acquire);
         let mcp_seen = launcher.as_ref().map(|g| g.tool_observed());
         drop(launcher);

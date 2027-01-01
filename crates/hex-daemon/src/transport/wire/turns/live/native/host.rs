@@ -578,7 +578,15 @@ impl NativeHost for NativeRun {
                 }
                 return;
             }
-            SteerSettled(id, d) => NativeBridgeEvent::SteerSettled(id, d),
+            SteerSettled(id, d) => {
+                return self.steer.receive_native(
+                    &self.event_tx,
+                    &self.redactor,
+                    &self.secret,
+                    id,
+                    d,
+                );
+            }
             ContextUsed(n) => NativeBridgeEvent::ContextUsed(n),
             RateLimits {
                 source: "codex_app_server",

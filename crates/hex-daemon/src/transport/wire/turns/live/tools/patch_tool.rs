@@ -512,11 +512,11 @@ fn apply_patch_inner(
         }),
     };
     let active = ctx.active.clone();
-    let _ = ctx
-        .rt
+    ctx.rt
         .store
         .db
-        .write(move |db| active.publish_tool(db, receipt, None));
+        .write(move |db| active.publish_effect(db, receipt))
+        .map_err(|_| "Patch committed but receipt persistence failed".to_owned())?;
     ctx.rt.changes.notify();
 
     // 4. Run debounced post-edit diagnostics (timeout NEVER fails apply_patch).

@@ -89,6 +89,9 @@ impl InferenceLease {
     pub(crate) fn direct_home(&self) -> Option<&std::path::Path> {
         self.host_home.as_ref().map(|home| home.0.as_path())
     }
+    pub(crate) fn revocation(&self) -> &hex_agent::live::TurnCancel {
+        &self.revoked
+    }
     pub(crate) fn direct_revocation(&self) -> Option<&hex_agent::live::TurnCancel> {
         self.direct_home().map(|_| &self.revoked)
     }

@@ -140,7 +140,6 @@ pub(in crate::transport::wire) fn handle_steer_turn(
                 &turn_id,
                 SteerDisposition::QueuedAfterActive,
                 preview,
-                None,
             )?;
             Ok(A::TurnSteered {
                 session_id,
@@ -166,9 +165,11 @@ pub(in crate::transport::wire) fn handle_steer_turn(
             Ok(A::TurnSteered {
                 session_id,
                 turn_id,
-                disposition: SteerDisposition::Injected,
+                // The sequence acknowledges mailbox admission. Only the HTTP
+                // response can confirm delivery. QueuedAfterActive would resend.
+                disposition: SteerDisposition::Unknown,
                 steer_seq: Some(safe(seq)?),
-                reason: None,
+                reason: Some("Queued for tool boundary, awaiting upstream acceptance".into()),
             })
         }
         SteerAction::InjectOverlappingPrompt => {
@@ -214,7 +215,6 @@ pub(in crate::transport::wire) fn handle_steer_turn(
                 &turn_id,
                 SteerDisposition::Unknown,
                 preview,
-                None,
             )?;
             Ok(A::TurnSteered {
                 session_id,
@@ -310,42 +310,93 @@ pub(super) fn emit_steer_event(
     turn_id: &TurnId,
     disposition: SteerDisposition,
     preview: String,
-    confirmed: Option<String>,
 ) -> Result<()> {
     let sid = session_id.clone();
     let tid = turn_id.clone();
     store.db.write(move |db| {
         let Some(active) = Active::find(db, &tid)? else {
-            return require(confirmed.is_none());
+            return Ok(());
         };
         require(active.session_id == sid)?;
-        if let Some(text) = confirmed {
-            let mut session = SessionSummary::get(db, &sid)?;
+        emit(db, &active, disposition, preview)
+    })?;
+    changes.notify();
+    Ok(())
+}
+
+fn emit(
+    db: &Connection,
+    active: &Active,
+    disposition: SteerDisposition,
+    preview: String,
+) -> Result<()> {
+    let ts = now()?;
+    active.emit(db, |seq| StreamDeltaEvent::TurnSteered {
+        session_id: active.session_id.clone(),
+        turn_id: active.turn_id.clone(),
+        bot_id: active.summary.bot_id.clone(),
+        attempt_epoch: active.summary.attempt_epoch,
+        seq,
+        disposition,
+        preview,
+        timestamp_ms: ts,
+    })
+}
+
+impl SteerMailbox {
+    pub(super) fn stage_confirmed(
+        &self,
+        db: &Connection,
+        active: &Active,
+    ) -> Result<Vec<SteerDisposition>> {
+        let confirmed = self.confirmed()?;
+        let mut outcomes = Vec::with_capacity(confirmed.len());
+        for ack in &confirmed {
+            let entry = &ack.entry;
+            if project::guard_visible(&ack.redactor, &ack.secret, &entry.full_text).is_err() {
+                outcomes.push(SteerDisposition::Unknown);
+                continue;
+            }
+            outcomes.push(SteerDisposition::Injected);
+            let mut session = SessionSummary::get(db, &active.session_id)?;
             let seq = sessions::append(
                 db,
                 &mut session,
                 TimelineEntryKind::UserMessage {
-                    text,
+                    text: entry.full_text.clone(),
                     attachments: vec![],
                     mentions: vec![],
                     reply_to: None,
-                    steered_turn_id: Some(tid),
+                    steered_turn_id: Some(active.turn_id.clone()),
                 },
             )?;
             context::routing::admit_at(db, &session, &active.summary.bot_id, seq)?;
+            emit(
+                db,
+                active,
+                SteerDisposition::Injected,
+                format_steer_preview(&entry.preview, &ack.secret),
+            )?;
         }
-        let ts = now()?;
-        active.emit(db, |seq| StreamDeltaEvent::TurnSteered {
-            session_id: active.session_id.clone(),
-            turn_id: active.turn_id.clone(),
-            bot_id: active.summary.bot_id.clone(),
-            attempt_epoch: active.summary.attempt_epoch,
-            seq,
-            disposition,
-            preview,
-            timestamp_ms: ts,
-        })
-    })?;
-    changes.notify();
-    Ok(())
+        Ok(outcomes)
+    }
+
+    pub(super) fn flush_confirmed(&self, rt: &Runtime, active: &Active) -> Result<()> {
+        if self.confirmed()?.is_empty() {
+            return Ok(());
+        }
+        let mailbox = self.clone();
+        let turn = active.turn_id.clone();
+        rt.store.db.write_transaction(move |tx| {
+            let Some(active) = Active::find(&tx, &turn)? else {
+                return require(mailbox.confirmed()?.is_empty());
+            };
+            let outcomes = mailbox.stage_confirmed(&tx, &active)?;
+            tx.commit()?;
+            mailbox.committed(outcomes);
+            Ok(())
+        })?;
+        rt.changes.notify();
+        Ok(())
+    }
 }

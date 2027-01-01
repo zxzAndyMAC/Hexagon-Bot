@@ -15,6 +15,8 @@ use uuid::Uuid;
 mod background;
 use background::background_host;
 pub(in crate::transport::wire) use background::generate;
+#[cfg(test)]
+mod cancel_tests;
 mod coalesce;
 mod grant;
 #[path = "../guardian.rs"]
@@ -58,6 +60,8 @@ pub(in crate::transport::wire::turns) struct LiveServices {
 struct Control {
     token: std::sync::Arc<std::sync::Mutex<TurnCancel>>,
     manual: manual::Mailbox,
+    #[cfg(test)]
+    staged: Option<cancel_tests::Staged>,
     partial: std::sync::Arc<std::sync::Mutex<project::SafePartialState>>,
     steer: steer::SteerMailbox,
 }
@@ -251,7 +255,10 @@ impl Workers {
         // Step 2: authoritative DB commit preserving terminal state and UnknownSideEffect fencing.
         let session_id = session.clone();
         let turn_id = id.clone();
-        let ack = rt.store.db.write(move |db| {
+        let ack = rt.store.db.write_transaction(move |tx| {
+            let db = &tx;
+            let mut partials = Vec::new();
+            let mut confirmed = Vec::new();
             let mut active = Active::get(db, &turn_id)?;
             require(
                 active.online
@@ -259,6 +266,7 @@ impl Workers {
                     && active.summary.state != TurnState::PausedUnknownSideEffect,
             )?;
             if active.preserve_terminal(db)? {
+                tx.commit()?;
                 return Ok(None);
             }
             let mut siblings = Vec::new();
@@ -277,7 +285,9 @@ impl Workers {
                     {
                         if let Some(control) = controls.get(&id) {
                             control.cancel();
-                            control.persist_partial(db, &a)?;
+                            confirmed
+                                .push((&control.steer, control.steer.stage_confirmed(db, &a)?));
+                            partials.push((a.clone(), control.take_partial()?));
                         }
                         a.cancelled(db)?;
                         siblings.push(id);
@@ -285,9 +295,19 @@ impl Workers {
                 }
             }
             if let Some(control) = controls.get(&turn_id) {
-                control.persist_partial(db, &active)?;
+                confirmed.push((&control.steer, control.steer.stage_confirmed(db, &active)?));
+                partials.push((active.clone(), control.take_partial()?));
             }
             active.cancelled(db)?;
+            project::commit_cancel(
+                tx,
+                &partials,
+                #[cfg(test)]
+                controls.get(&turn_id),
+            )?;
+            for (mailbox, outcomes) in confirmed {
+                mailbox.committed(outcomes);
+            }
             Ok(Some((
                 siblings,
                 A::TurnCancelAck {

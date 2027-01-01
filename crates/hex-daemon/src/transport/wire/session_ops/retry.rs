@@ -146,16 +146,19 @@ pub(in crate::transport::wire) fn plan_retry(
                 break;
             }
             TimelineEntryKind::AssistantMessage {
-                interrupted: false,
+                interrupted,
                 bot_id,
                 text,
                 tool_receipts,
                 ..
             } => {
-                let has_committed = !text.trim().is_empty()
-                    || tool_receipts
-                        .iter()
-                        .any(|r| r.status == ToolExecutionStatus::Committed);
+                let has_committed = (!interrupted && !text.trim().is_empty())
+                    || tool_receipts.iter().any(|r| {
+                        matches!(
+                            r.status,
+                            ToolExecutionStatus::Committed | ToolExecutionStatus::OutcomeUnknown
+                        )
+                    });
                 if has_committed {
                     committed_bots.insert(bot_id);
                 }

@@ -85,11 +85,6 @@ impl<H: LiveHost> LiveTurn<'_, H> {
         loop {
             let request = post(&b, &req, limit).await?;
             self.check()?;
-            if let Some(sid) = pending_injected_steer.take() {
-                let fence = self.session.dispatch().clone();
-                self.host
-                    .resolve_steer(&fence, &sid, SteerDisposition::Injected)?;
-            }
             if round_index == 0 {
                 observed.effort = Some(audit);
             }
@@ -98,6 +93,15 @@ impl<H: LiveHost> LiveTurn<'_, H> {
             let mut response = request.send().await.map_err(|_| Unavailable)?;
             let status = response.status().as_u16();
             observed.status = Some(status);
+            if response.status().is_success()
+                && let Some(sid) = pending_injected_steer.take()
+            {
+                self.host.resolve_steer(
+                    self.session.dispatch(),
+                    &sid,
+                    SteerDisposition::Injected,
+                )?;
+            }
             let rl_headers = extract_rate_limit_headers(response.headers());
             let observation = b
                 .on_response

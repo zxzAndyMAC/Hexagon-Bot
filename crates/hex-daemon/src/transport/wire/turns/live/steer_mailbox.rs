@@ -27,7 +27,14 @@ pub(super) struct InFlightSteer {
     pub(super) responder: Option<mpsc::SyncSender<SteerDisposition>>,
 }
 
+pub(super) struct Confirmed {
+    pub entry: InFlightSteer,
+    pub redactor: core::SecretRedactor,
+    pub secret: zeroize::Zeroizing<Vec<u8>>,
+}
+
 struct MailboxInner {
+    confirmed: VecDeque<Arc<Confirmed>>,
     queue: VecDeque<SteerEnvelope>,
     in_flight: HashMap<String, InFlightSteer>,
     reserved: usize,
@@ -108,6 +115,7 @@ impl SteerMailbox {
     ) -> Self {
         Self {
             inner: Arc::new(Mutex::new(MailboxInner {
+                confirmed: VecDeque::new(),
                 queue: VecDeque::new(),
                 in_flight: HashMap::new(),
                 reserved: 0,
@@ -194,6 +202,34 @@ impl SteerMailbox {
 
     pub(super) fn settle(&self, steer_id: &str) -> Option<InFlightSteer> {
         self.inner.lock().ok()?.in_flight.remove(steer_id)
+    }
+
+    // ACK and preemption compete for the same in-flight entry. The writer
+    // alone consumes the confirmed prefix, and only after SQLite commits it.
+    pub(super) fn confirm(&self, id: &str, redactor: &core::SecretRedactor, secret: &[u8]) {
+        if let Ok(mut inner) = self.inner.lock()
+            && let Some(entry) = inner.in_flight.remove(id)
+        {
+            inner.confirmed.push_back(Arc::new(Confirmed {
+                entry,
+                redactor: redactor.clone(),
+                secret: secret.to_vec().into(),
+            }));
+        }
+    }
+
+    pub(super) fn confirmed(&self) -> Result<Vec<Arc<Confirmed>>> {
+        let inner = self.inner.lock().map_err(|_| Error::Stopped)?;
+        Ok(inner.confirmed.iter().cloned().collect())
+    }
+
+    pub(super) fn committed(&self, outcomes: Vec<SteerDisposition>) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for (ack, outcome) in inner.confirmed.drain(..outcomes.len()).zip(outcomes) {
+            if let Some(tx) = &ack.entry.responder {
+                let _ = tx.try_send(outcome);
+            }
+        }
     }
 
     /// Immediately preempts and drains every queued/in-flight steer (`CancelTurn` / `ManualSwitch`).

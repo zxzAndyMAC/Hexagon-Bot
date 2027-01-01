@@ -3470,16 +3470,24 @@ fn inv_v414_sec6_interrupted_full_text_pending_and_retry() -> Test {
 
 #[test]
 fn inv_v414_sec6_acp_without_overlap_cannot_inject() -> Test {
-    acp_steering(false)
+    acp_steering(false, false)
 }
 
 #[test]
 fn inv_v414_sec6_acp_negotiated_ack_advances_cursor() -> Test {
-    acp_steering(true)
+    acp_steering(true, false)
 }
 
-fn acp_steering(overlap: bool) -> Test {
+#[test]
+fn v415_acp_ack_then_abnormal_eof() -> Test {
+    acp_steering(true, true)
+}
+
+fn acp_steering(overlap: bool, eof: bool) -> Test {
     let h = tempfile::tempdir()?;
+    if eof {
+        std::fs::write(h.path().join("eof-after-ack"), [])?;
+    }
     for marker in [
         "observe-native",
         if overlap {
@@ -3518,6 +3526,32 @@ fn acp_steering(overlap: bool) -> Test {
             "{out:?}"
         );
         let events = sub.turn("acp", 3)?;
+        if eof {
+            assert!(
+                matches!(events.last(), Some(StreamDeltaEvent::TurnFailed { .. })),
+                "{events:?}"
+            );
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|e| matches!(
+                        e,
+                        StreamDeltaEvent::TurnSteered {
+                            disposition: SteerDisposition::Injected,
+                            ..
+                        }
+                    ))
+                    .count(),
+                1
+            );
+            daemon.stop()?;
+            let restarted = Daemon::launch(h.path(), false)?;
+            let snapshot = restarted.client()?.load(&id)?;
+            assert_eq!(snapshot.entries.iter().filter(|e|matches!(&e.kind,TimelineEntryKind::UserMessage{steered_turn_id:Some(tid),text,..} if tid==&turn_id && text=="check comments")).count(),1);
+            let db = rusqlite::Connection::open(h.path().join(".hexagon/v2/db/main.sqlite"))?;
+            assert_eq!(db.query_row("SELECT count(*) FROM session_history_fts WHERE session_history_fts MATCH 'comments'",[],|r| r.get::<_,i64>(0))?,1);
+            return restarted.stop();
+        }
         assert!(
             matches!(events.last(), Some(StreamDeltaEvent::TurnCompleted { .. })),
             "{events:?}"

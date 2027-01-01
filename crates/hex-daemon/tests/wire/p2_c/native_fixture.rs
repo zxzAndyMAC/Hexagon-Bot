@@ -44,6 +44,9 @@ fn main() -> io::Result<()> {
                 r#"{"jsonrpc":"2.0","id":4,"result":{"accepted":true}}"#
             )?;
             out.flush()?;
+            if home.join("eof-after-ack").exists() {
+                return Ok(());
+            }
         } else if home.join("wait-after-message").exists() {
             std::thread::sleep(std::time::Duration::from_secs(10));
         }

@@ -51,6 +51,7 @@ pub struct TurnCancel(Arc<CancelState>);
 struct CancelState {
     started: AtomicBool,
     stopped: AtomicBool,
+    lease_gate: std::sync::Mutex<()>,
     output_revoked: std::sync::Mutex<bool>,
     wake: Notify,
     exit: OnceLock<GroupExit>,
@@ -77,8 +78,37 @@ impl TurnCancel {
         (!*revoked).then(publish)
     }
 
+    /// Only lease cancellation and output revocation fence publication. User stop
+    /// never takes an output lock. Several members may share the same lease.
+    pub fn publication_guards<'a>(
+        outputs: &mut Vec<&'a Self>,
+        leases: &mut Vec<&'a Self>,
+    ) -> Option<impl Sized + use<'a>> {
+        for tokens in [&mut *outputs, &mut *leases] {
+            tokens.sort_unstable_by_key(|t| Arc::as_ptr(&t.0));
+            tokens.dedup_by_key(|t| Arc::as_ptr(&t.0));
+        }
+        let mut guards = Vec::new();
+        for &t in outputs.iter() {
+            let guard = t.0.output_revoked.lock().ok()?;
+            if *guard {
+                return None;
+            }
+            guards.push(guard);
+        }
+        let mut channels = Vec::new();
+        for &t in leases.iter() {
+            channels.push(t.0.lease_gate.lock().ok()?);
+            if t.is_cancelled() {
+                return None;
+            }
+        }
+        Some((guards, channels))
+    }
+
     /// One token per request. Callable from another thread during connect, read or write.
     pub fn cancel(&self) {
+        let _lease = self.0.lease_gate.lock().unwrap_or_else(|e| e.into_inner());
         self.0.stopped.store(true, Ordering::Release);
         self.0.wake.notify_waiters();
     }

@@ -1,0 +1,348 @@
+use super::*;
+use crate::platform::{
+    Agent,
+    probe_cache::{InferenceLease, InferenceTarget},
+};
+use std::sync::{Arc, mpsc};
+
+pub(super) type Staged = Arc<dyn Fn(&Connection) -> Result<()> + Send + Sync>;
+
+fn fixture(root: &std::path::Path, group: bool) -> Result<(Runtime, Workers, Vec<Active>)> {
+    let rt = Runtime {
+        store: Store::open(root)?,
+        ledger: crate::telemetry_store::Telemetry::open(root)?,
+        providers: Default::default(),
+        changes: Default::default(),
+        spool: None,
+    };
+    let turns = rt.store.db.write(move |db| {
+        let mut bot = Bot::all(db)?.remove(0);
+        let lead = bot.bot_id.clone();
+        let mut ids = vec![lead.clone()];
+        let group_id = GroupId::new(fresh());
+        let target = if group {
+            bot.bot_id = BotId::new(fresh());
+            bot.save(db)?;
+            ids.push(bot.bot_id.clone());
+            Group {
+                group_id: group_id.clone(),
+                display_name: "wave".into(),
+                color_token: "teal".into(),
+                member_bot_ids: ids.clone(),
+                policy: GroupPolicy {
+                    routing_mode: GroupRoutingMode::SmartRoute { max_active_bots: 2 },
+                    max_bot_hops: 2,
+                },
+                avatar: None,
+                created_at_ms: now()?,
+                updated_at_ms: now()?,
+            }
+            .save(db)?;
+            SessionTarget::GroupChat {
+                group_id: group_id.clone(),
+            }
+        } else {
+            SessionTarget::DirectBot {
+                bot_id: lead.clone(),
+            }
+        };
+        let s = sessions::create(db, target, WorkspaceScope::Unbound, None)?;
+        let sid: Uuid = parse(s.session_id.as_str())?;
+        let chain: Uuid = parse(bot.fallback_chain_id.as_str())?;
+        db.execute("INSERT OR IGNORE INTO fallback_chains VALUES(?)", [chain])?;
+        let mut turns = vec![];
+        for id in ids {
+            let bid: Uuid = parse(id.as_str())?;
+            db.execute("INSERT OR IGNORE INTO bots VALUES(?,?)", [bid, chain])?;
+            db.execute(
+                "INSERT OR IGNORE INTO sessions VALUES(?, 'bot', ?, NULL)",
+                [sid, bid],
+            )?;
+            let tid = Uuid::now_v7();
+            db.execute("INSERT INTO turns VALUES(?,?,?,1,'live')", [tid, sid, bid])?;
+            let turn_id = TurnId::new(tid.to_string());
+            let a = Active {
+                session_id: s.session_id.clone(),
+                turn_id: turn_id.clone(),
+                sent_effort: None,
+                online: true,
+                summary: TurnSummary {
+                    turn_id,
+                    bot_id: id,
+                    attempt_epoch: safe(1)?,
+                    backend_id: BackendId::new(fresh()),
+                    model_id: "fixture".into(),
+                    state: TurnState::Streaming,
+                    started_at_ms: now()?,
+                    finished_at_ms: None,
+                },
+            };
+            a.save(db)?;
+            turns.push(a);
+        }
+        if group {
+            let tid = turns[0].turn_id.clone();
+            CoordinatorWaveState {
+                session: s.session_id,
+                group: group_id,
+                lead,
+                generation: None,
+                wave_id: tid.clone(),
+                lead_turn: tid,
+                source: None,
+                round: 1,
+                delegated: 1,
+                batch: vec![group_tasks::PendingDelegation {
+                    bot: turns[1].summary.bot_id.clone(),
+                    bot_rev: safe(1)?,
+                    task: GroupTaskId::new(fresh()),
+                    instruction: "check".into(),
+                    turn: Some(turns[1].turn_id.clone()),
+                    result: None,
+                }],
+                interrupted: vec![],
+                job: None,
+                halted: false,
+            }
+            .save(db)?;
+        }
+        Ok(turns)
+    })?;
+    let mut workers = Workers::default();
+    for a in &turns {
+        workers.entries.insert(
+            a.turn_id.clone(),
+            WorkerEntry {
+                control: Control::default(),
+                session_id: a.session_id.clone(),
+                unknown_side_effect: Default::default(),
+                handle: thread::spawn(|| {}),
+            },
+        );
+    }
+    Ok((rt, workers, turns))
+}
+
+fn count(db: &Connection, sql: &str) -> Result<i64> {
+    Ok(db.query_row(sql, [], |r| r.get(0))?)
+}
+fn sensitive(db: &Connection) -> Result<[i64; 3]> {
+    Ok([
+        count(
+            db,
+            "SELECT count(*) FROM wire_timeline WHERE body LIKE '%revokemarker%'",
+        )?,
+        count(
+            db,
+            "SELECT count(*) FROM wire_records WHERE kind='AssistantFullText'",
+        )?,
+        count(
+            db,
+            "SELECT count(*) FROM session_history_fts WHERE session_history_fts MATCH 'revokemarker'",
+        )?,
+    ])
+}
+
+#[test]
+fn v415_revoke_before_commit() -> Result<()> {
+    for group in [false, true] {
+        for reason in ["token", "channel", "redaction"] {
+            let tmp = tempfile::tempdir()?;
+            let (rt, mut workers, turns) = fixture(tmp.path(), group)?;
+            let channel = TurnCancel::default();
+            let control = workers.entries[&turns.last().ok_or(Error::Invalid)?.turn_id]
+                .control
+                .clone();
+            let token = control.token.lock().map_err(|_| Error::Stopped)?.clone();
+            let target = InferenceTarget {
+                agent: Agent::Codex,
+                backend: fresh(),
+                model: fresh(),
+                session: fresh(),
+                subject: fresh(),
+                request: fresh(),
+                protocol: agent::live::NativeProtocol::CodexAppServer,
+                mode: core::SessionPermissionMode::ReadOnlyPlan,
+                binary: core::sha256(b"fixture"),
+                installation: fresh(),
+                root: (1, 1),
+            };
+            control.bind_channel(InferenceLease::new(
+                &target,
+                Instant::now() + Duration::from_secs(60),
+                channel.clone(),
+            ))?;
+            for a in &turns {
+                let c = &workers.entries[&a.turn_id].control;
+                let text = if group && a.turn_id == turns[0].turn_id {
+                    "valid reply".into()
+                } else {
+                    format!("revokemarker {}", "word ".repeat(8500))
+                };
+                c.partial.lock().map_err(|_| Error::Stopped)?.visible = Some((
+                    project::VisibleOutput::fixture(&text, b""),
+                    SafeU64::ZERO,
+                    safe(1)?,
+                    c.token.lock().map_err(|_| Error::Stopped)?.clone(),
+                ));
+            }
+            let (ready, rx) = mpsc::sync_channel(1);
+            let (done, resume) = mpsc::sync_channel(1);
+            let resume = std::sync::Mutex::new(resume);
+            let a = &turns[0];
+            workers
+                .entries
+                .get_mut(&a.turn_id)
+                .ok_or(Error::Invalid)?
+                .control
+                .staged = Some(Arc::new(move |db| {
+                if sensitive(db)? == [1; 3] {
+                    ready.send(()).map_err(|_| Error::Stopped)?;
+                    resume
+                        .lock()
+                        .map_err(|_| Error::Stopped)?
+                        .recv_timeout(Duration::from_secs(5))
+                        .map_err(|_| Error::Stopped)?;
+                }
+                Ok(())
+            }));
+            let revoke = thread::spawn(move || -> Result<()> {
+                rx.recv_timeout(Duration::from_secs(5))
+                    .map_err(|_| Error::Stopped)?;
+                match reason {
+                    "token" => token.revoke_output(),
+                    "channel" => channel.cancel(),
+                    _ => control.block_partial(&token),
+                }
+                done.send(()).map_err(|_| Error::Stopped)
+            });
+            workers.cancel(&rt, &a.session_id, &a.turn_id)?;
+            revoke.join().map_err(|_| Error::Stopped)??;
+            let db = Connection::open(rt.store.db.db_path())?;
+            assert_eq!(sensitive(&db)?, [0; 3], "{group} {reason}");
+            assert_eq!(
+                count(
+                    &db,
+                    "SELECT count(*) FROM wire_timeline WHERE body LIKE '%valid reply%'"
+                )?,
+                i64::from(group)
+            );
+            assert_eq!(
+                count(
+                    &db,
+                    "SELECT count(*) FROM wire_log WHERE json_extract(body,'$.delta.kind')='turn_cancelled'"
+                )?,
+                1 + i64::from(group)
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn v415_ack_before_consumer_cancel() -> Result<()> {
+    for order in ["first", "late", "none", "eof"] {
+        let tmp = tempfile::tempdir()?;
+        let (rt, mut workers, turns) = fixture(tmp.path(), false)?;
+        let a = &turns[0];
+        let control = &workers.entries[&a.turn_id].control;
+        let mb = control.steer();
+        let text = format!("ackmarker {}", "word ".repeat(100));
+        mb.enqueue(text.clone(), "ackmarker".into(), true)?;
+        let id = mb.pop_next().ok_or(Error::Invalid)?.steer_id;
+        if order == "late" {
+            control.cancel();
+        }
+        let _held = (order != "none").then(|| native::held_ack(&mb, id.clone()));
+        if order == "eof" {
+            drop(_held);
+            mb.flush_confirmed(&rt, a)?;
+            let _duplicate = native::held_ack(&mb, id);
+            mb.flush_confirmed(&rt, a)?;
+        }
+        workers.cancel(&rt, &a.session_id, &a.turn_id)?;
+        let db = Connection::open(rt.store.db.db_path())?;
+        let expected = i64::from(matches!(order, "first" | "eof"));
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM wire_timeline WHERE json_extract(body,'$.kind.text')=?",
+                [&text],
+                |r| r.get::<_, i64>(0)
+            )?,
+            expected
+        );
+        assert_eq!(
+            count(
+                &db,
+                "SELECT count(*) FROM session_history_fts WHERE session_history_fts MATCH 'ackmarker'"
+            )?,
+            expected
+        );
+        assert_eq!(
+            count(
+                &db,
+                "SELECT count(*) FROM wire_log WHERE json_extract(body,'$.delta.kind')='turn_steered'"
+            )?,
+            expected
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn v415_group_retry_skips_interrupted_effect_owner() -> Result<()> {
+    use crate::transport::wire::session_ops::retry::plan_retry;
+    for status in [
+        ToolExecutionStatus::Committed,
+        ToolExecutionStatus::OutcomeUnknown,
+    ] {
+        let tmp = tempfile::tempdir()?;
+        let (rt, mut workers, turns) = fixture(tmp.path(), true)?;
+        let a = &turns[0];
+        let sid = a.session_id.clone();
+        let root = sid.clone();
+        rt.store.db.write(move |db| {
+            let mut s = SessionSummary::get(db, &root)?;
+            sessions::append(
+                db,
+                &mut s,
+                TimelineEntryKind::UserMessage {
+                    text: "edit".into(),
+                    attachments: vec![],
+                    mentions: vec![],
+                    reply_to: None,
+                    steered_turn_id: None,
+                },
+            )?;
+            Ok(())
+        })?;
+        for t in &turns {
+            let c = &workers.entries[&t.turn_id].control;
+            c.partial.lock().map_err(|_| Error::Stopped)?.visible = Some((
+                project::VisibleOutput::fixture("partial", b""),
+                safe(1)?,
+                safe(1)?,
+                c.token.lock().map_err(|_| Error::Stopped)?.clone(),
+            ));
+        }
+        workers.cancel(&rt, &sid, &a.turn_id)?;
+        let owner = a.turn_id.clone();
+        let bots = rt.store.db.write(move |db| {
+            // A reloaded interrupted entry may itself carry the irreversible receipt.
+            let receipt = ToolReceiptSummary {
+                call_id: "patch".into(), tool_name: "apply_patch".into(), status,
+                tier: ToolExecutionTier::WriteOrCommandCard, summary: "patch".into(),
+                digest: None, affected_target: None, payload: None,
+            };
+            let changed = db.execute(
+                "UPDATE wire_timeline SET body=json_insert(body,'$.kind.tool_receipts[0]',json(?))
+                 WHERE json_extract(body,'$.kind.turn_id')=? AND json_extract(body,'$.kind.interrupted')=1",
+                [json(&receipt)?, owner.to_string()],
+            )?;
+            assert_eq!(changed, 1);
+            Ok(plan_retry(db,&sid)?.retry_bots)
+        })?;
+        assert_eq!(bots, [turns[1].summary.bot_id.clone()]);
+    }
+    Ok(())
+}

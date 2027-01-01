@@ -1241,7 +1241,7 @@ fn steer_turn_tool_boundary_and_diff_annotations_preserve_l0_l1_l2_prefix() -> T
     else {
         return Err("SteerTurn failed".into());
     };
-    assert_eq!(disposition, SteerDisposition::Injected);
+    assert_eq!(disposition, SteerDisposition::Unknown);
     assert_eq!(steer_seq, Some(1.into()));
 
     // Approve tool -> round 2 HTTP request MUST receive <steering_instruction> & keep messages[0] identical!
@@ -1282,7 +1282,11 @@ fn steer_turn_tool_boundary_and_diff_annotations_preserve_l0_l1_l2_prefix() -> T
         else {
             return Err("snapshot".into());
         };
-        assert_eq!(snapshot.entries.iter().filter(|e|matches!(&e.kind,hex_protocol::TimelineEntryKind::UserMessage {steered_turn_id:Some(id),text,..} if id==&active_turn && text=="Also verify return type is i32")).count(),1);
+        let delivered = snapshot.entries.iter().filter(|e| matches!(
+            &e.kind, hex_protocol::TimelineEntryKind::UserMessage { steered_turn_id:Some(id),text,.. }
+                if id==&active_turn && text=="Also verify return type is i32"
+        )).count();
+        assert_eq!(delivered, usize::from(completed));
     }
 
     // 3. SteerTurn on completed/idle turn returns QueuedAfterActive!
@@ -1708,7 +1712,7 @@ fn steer_turn_non_destructive_attachments_and_image_fail_closed() -> Test {
         else {
             return Err("fill SteerTurn failed".into());
         };
-        assert_eq!(disposition, SteerDisposition::Injected);
+        assert_eq!(disposition, SteerDisposition::Unknown);
     }
     let full_err = c.ping(cmd_frame(C::SteerTurn {
         session_id: session.session_id.clone(),
@@ -2438,4 +2442,259 @@ fn sec2_written_before_ready_cancel_owns_one_reversible_launch() -> Test {
     assert_eq!(fs::read(&human)?, b"human note\n");
     assert_eq!(human.metadata()?.ino(), inode);
     daemon.shutdown()
+}
+
+fn steer_counts(db: &rusqlite::Connection) -> Test<[i64; 3]> {
+    let count = |sql| db.query_row(sql, [], |r| r.get(0));
+    Ok([
+        count("SELECT count(*) FROM wire_timeline WHERE body LIKE '%steermarker%'")?,
+        count(
+            "SELECT count(*) FROM session_history_fts WHERE session_history_fts MATCH 'steermarker'",
+        )?,
+        count(
+            "SELECT count(*) FROM wire_log WHERE json_extract(body,'$.delta.kind')='turn_steered'",
+        )?,
+    ])
+}
+
+#[test]
+fn v415_direct_steer_requires_round_acceptance() -> Test {
+    for outcome in ["reject", "disconnect", "cancel", "unsent", "success"] {
+        let tmp = TempDir::new()?;
+        let home = private_dir(tmp.path(), "h")?;
+        let ws = private_dir(tmp.path(), "w")?;
+        let (daemon, mut c, listener, sid, _) = process_fixture(&home, &ws)?;
+        let turn = send_msg(&mut c, &sid, "check")?;
+        let (mut first, _) = accept_http_json(&listener)?;
+        let db = rusqlite::Connection::open(daemon.v2_root.join("db/main.sqlite"))?;
+        let ack = c.ping(cmd_frame(C::SteerTurn {
+            session_id: sid.clone(),
+            turn_id: turn.clone(),
+            text: "steermarker".into(),
+            attachment_tokens: vec![],
+        }))?;
+        assert!(matches!(
+            ack,
+            ServerFrame::CommandAck {
+                result: A::TurnSteered {
+                    steer_seq: Some(_),
+                    disposition: SteerDisposition::Unknown,
+                    reason: Some(_),
+                    ..
+                },
+                ..
+            }
+        ));
+        assert_eq!(steer_counts(&db)?, [0; 3]);
+        if outcome == "cancel" {
+            assert!(matches!(
+                c.ping(cmd_frame(C::CancelTurn {
+                    session_id: sid.clone(),
+                    turn_id: turn
+                }))?,
+                ServerFrame::CommandAck { .. }
+            ));
+            assert_eq!(
+                listener.accept().err().ok_or("unexpected request")?.kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        } else if outcome == "unsent" {
+            drop(listener);
+            send_sse_text(&mut first, "round one", 10)?;
+        } else {
+            send_sse_text(&mut first, "round one", 10)?;
+            let (mut io, body) = accept_http_json(&listener)?;
+            assert!(body["messages"].to_string().contains("steermarker"));
+            assert_eq!(steer_counts(&db)?, [0; 3], "request pending");
+            match outcome {
+                "reject" => io.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")?,
+                "success" => send_sse_text(&mut io, "accepted", 20)?,
+                _ => drop(io),
+            }
+        }
+        drop(first);
+        wait_idle(&mut c, &sid)?;
+        assert_eq!(
+            steer_counts(&db)?,
+            [i64::from(outcome == "success"); 3],
+            "{outcome}"
+        );
+        daemon.shutdown()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn v415_committed_patch_cancel_retry() -> Test {
+    for (group, partial) in [(false, false), (false, true), (true, false), (true, true)] {
+        let tmp = TempDir::new()?;
+        let home = private_dir(tmp.path(), "h")?;
+        let ws = private_dir(tmp.path(), "w")?;
+        let file = ws.join("note.txt");
+        fs::write(&file, "before\n")?;
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let backend = BackendId::new(fresh_id());
+        let mut daemon = LiveDaemon::boot(&home, &backend, &listener)?;
+        let mut c = daemon.connect()?;
+        let bot_id = configure_live_bot(&mut c, &backend)?;
+        let target = if group {
+            let ServerFrame::QueryResult {
+                result: R::BotList { bots },
+                ..
+            } = c.ping(query_frame(Q::ListBots))?
+            else {
+                return Err("bots".into());
+            };
+            let ServerFrame::CommandAck {
+                result: A::BotSaved { bot },
+                ..
+            } = c.ping(cmd_frame(C::UpsertBot {
+                bot_id: None,
+                display_name: "helper".into(),
+                color_token: "teal".into(),
+                soul_markdown: "Assist cleanly".into(),
+                fallback_chain_id: bots[0].fallback_chain_id.clone(),
+                tool_permissions: ToolPermissionProfile::ReadOnly,
+                default_workspace_id: None,
+                capability_overrides: None,
+                look_around: None,
+            }))?
+            else {
+                return Err("helper".into());
+            };
+            let ServerFrame::CommandAck {
+                result: A::GroupSaved { group },
+                ..
+            } = c.ping(cmd_frame(C::UpsertGroup {
+                group_id: None,
+                display_name: "Editors".into(),
+                color_token: "indigo".into(),
+                member_bot_ids: vec![bot_id, bot.bot_id],
+                policy: hex_protocol::GroupPolicy {
+                    routing_mode: hex_protocol::GroupRoutingMode::SmartRoute { max_active_bots: 1 },
+                    max_bot_hops: 2,
+                },
+            }))?
+            else {
+                return Err("group".into());
+            };
+            SessionTarget::GroupChat {
+                group_id: group.group_id,
+            }
+        } else {
+            SessionTarget::DirectBot { bot_id }
+        };
+        let ServerFrame::CommandAck {
+            result: A::WorkspaceBound { scope },
+            ..
+        } = c.ping(cmd_frame(C::BindWorkspacePath {
+            raw_path: ws.to_str().ok_or("ws")?.into(),
+        }))?
+        else {
+            return Err("workspace".into());
+        };
+        let ServerFrame::CommandAck {
+            result: A::SessionCreated { session },
+            ..
+        } = c.ping(cmd_frame(C::CreateSession {
+            target,
+            workspace: scope,
+            title: None,
+            is_instant: false,
+        }))?
+        else {
+            return Err("session".into());
+        };
+        let sid = session.session_id;
+        raise_autonomy_and_mode(
+            &mut c,
+            &sid,
+            AutonomyTier::L2,
+            SessionPermissionMode::WorkspaceAuto,
+        )?;
+        let turn = send_msg(&mut c, &sid, "edit")?;
+        let (mut first, _) = accept_http_json(&listener)?;
+        send_sse_tool_call(
+            &mut first,
+            "patch415",
+            "apply_patch",
+            &json!({"rel_path":"note.txt","hunks":[{"old_lines":["before"],"new_lines":["after"]}]}),
+            10,
+        )?;
+        let (mut io, _) = accept_http_json(&listener)?;
+        assert_eq!(fs::read_to_string(&file)?, "after\n");
+        if partial {
+            io.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partialmarker more \"}}]}\n\n")?;
+            let db = rusqlite::Connection::open(daemon.v2_root.join("db/main.sqlite"))?;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM wire_log WHERE body LIKE '%partialmarker%')",
+                [],
+                |r| r.get::<_, bool>(0),
+            )? {
+                assert!(Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+        }
+        assert!(matches!(
+            c.ping(cmd_frame(C::CancelTurn {
+                session_id: sid.clone(),
+                turn_id: turn
+            }))?,
+            ServerFrame::CommandAck { .. }
+        ));
+        drop(io);
+        wait_idle(&mut c, &sid)?;
+        for restart in [false, true] {
+            if restart {
+                drop(c);
+                daemon.shutdown()?;
+                daemon = LiveDaemon::boot(&home, &backend, &listener)?;
+                c = daemon.connect()?;
+            }
+            let ServerFrame::QueryResult {
+                result: R::SessionLoaded { snapshot },
+                ..
+            } = c.ping(query_frame(Q::LoadSession {
+                session_id: sid.clone(),
+                since_seq: None,
+                limit: None,
+            }))?
+            else {
+                return Err("snapshot".into());
+            };
+            let receipts = snapshot
+                .entries
+                .iter()
+                .filter_map(|e| match &e.kind {
+                    hex_protocol::TimelineEntryKind::AssistantMessage { tool_receipts, .. } => {
+                        Some(tool_receipts)
+                    }
+                    _ => None,
+                })
+                .flatten()
+                .filter(|r| r.call_id == "patch415")
+                .map(|r| r.status)
+                .collect::<Vec<_>>();
+            assert_eq!(receipts, [hex_protocol::ToolExecutionStatus::Committed]);
+            let has_partial = snapshot.entries.iter().any(|e| matches!(
+                &e.kind, hex_protocol::TimelineEntryKind::AssistantMessage { interrupted:true,text,.. }
+                if text.contains("partialmarker")
+            ));
+            assert_eq!(has_partial, partial);
+        }
+        assert!(matches!(
+            c.ping(cmd_frame(C::RetryLastTurn {
+                session_id: sid.clone(),
+                command_id: fresh_id().into()
+            }))?,
+            ServerFrame::Error { error, .. } if error.code == ErrorCode::Conflict
+        ));
+        assert_eq!(
+            listener.accept().err().ok_or("unexpected request")?.kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        daemon.shutdown()?;
+    }
+    Ok(())
 }

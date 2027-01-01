@@ -93,7 +93,7 @@ pub(super) struct VisibleOutput {
 
 #[derive(Default)]
 pub(super) struct SafePartialState {
-    visible: Option<(VisibleOutput, SafeU64, SafeU64, TurnCancel)>,
+    pub(super) visible: Option<(VisibleOutput, SafeU64, SafeU64, TurnCancel)>,
     channel: Option<crate::platform::probe_cache::InferenceLease>,
     redaction_blocked: bool,
 }
@@ -121,55 +121,87 @@ impl Control {
         *partial = SafePartialState::default();
         partial.redaction_blocked = true;
     }
-    pub(super) fn persist_partial(&self, db: &Connection, active: &Active) -> Result<()> {
+    pub(super) fn take_partial(&self) -> Result<SafePartialState> {
         let mut partial = self.partial.lock().map_err(|_| Error::Stopped)?;
         let saved = std::mem::take(&mut *partial);
         partial.redaction_blocked = true;
-        let Some((visible, through, epoch, token)) = &saved.visible else {
-            return Ok(());
+        Ok(saved)
+    }
+}
+
+impl SafePartialState {
+    fn append(&self, db: &Connection, active: &Active) -> Result<Option<&TurnCancel>> {
+        let Some((visible, through, epoch, token)) = &self.visible else {
+            return Ok(None);
         };
-        if saved.redaction_blocked
+        if self.redaction_blocked
             || *epoch != active.summary.attempt_epoch
             || token.output_revoked()
-            || saved.channel.as_ref().is_some_and(|c| !c.current())
+            || self.channel.as_ref().is_some_and(|c| !c.current())
             || visible.check(&visible.text).is_err()
             || w3_work::inspect(&visible.text).is_err()
         {
-            return Ok(());
+            return Ok(None);
         }
         let (_, _, suffix) = pending_projection(db, active, *through, vec![], None, visible, None)?;
         if suffix.trim().is_empty() || w3_work::inspect(suffix).is_err() {
-            return Ok(());
+            return Ok(None);
         }
         let t = &active.summary;
-        token
-            .publish_if_current(|| {
-                if saved.channel.as_ref().is_some_and(|c| !c.current()) {
-                    return Ok(());
-                }
-                let mut s = SessionSummary::get(db, &active.session_id)?;
-                sessions::append(
-                    db,
-                    &mut s,
-                    TimelineEntryKind::AssistantMessage {
-                        interrupted: true,
-                        bot_id: t.bot_id.clone(),
-                        turn_id: t.turn_id.clone(),
-                        attempt_epoch: *epoch,
-                        backend_id: t.backend_id.clone(),
-                        model_id: t.model_id.clone(),
-                        text: suffix.to_owned(),
-                        full_text_bytes: None,
-                        full_text_sha256: None,
-                        reasoning_summary: None,
-                        tool_receipts: vec![],
-                        routing_rationale: None,
-                    },
-                )?;
-                Ok(())
-            })
-            .unwrap_or(Ok(()))
+        let mut s = SessionSummary::get(db, &active.session_id)?;
+        sessions::append(
+            db,
+            &mut s,
+            TimelineEntryKind::AssistantMessage {
+                interrupted: true,
+                bot_id: t.bot_id.clone(),
+                turn_id: t.turn_id.clone(),
+                attempt_epoch: *epoch,
+                backend_id: t.backend_id.clone(),
+                model_id: t.model_id.clone(),
+                text: suffix.to_owned(),
+                full_text_bytes: None,
+                full_text_sha256: None,
+                reasoning_summary: None,
+                tool_receipts: vec![],
+                routing_rationale: None,
+            },
+        )?;
+        Ok(Some(token))
     }
+}
+
+// Only the partial projections are speculative. A lost fence rewinds their
+// timeline, overflow and FTS writes together, keeping the cancellation terminal.
+pub(super) fn commit_cancel(
+    tx: rusqlite::Transaction<'_>,
+    partials: &[(Active, SafePartialState)],
+    #[cfg(test)] control: Option<&Control>,
+) -> Result<()> {
+    tx.execute_batch("SAVEPOINT partials")?;
+    for _ in 0..=partials.len() {
+        let mut outputs = Vec::new();
+        let mut channels = Vec::new();
+        for (active, partial) in partials {
+            if let Some(token) = partial.append(&tx, active)? {
+                outputs.push(token);
+                channels.extend(partial.channel.as_ref());
+            }
+        }
+        #[cfg(test)]
+        if let Some(hook) = control.and_then(|c| c.staged.as_ref()) {
+            hook(&tx)?;
+        }
+        let mut leases = channels.iter().map(|c| c.revocation()).collect();
+        if let Some(_guards) = TurnCancel::publication_guards(&mut outputs, &mut leases)
+            && channels.iter().all(|c| c.current())
+        {
+            tx.commit()?;
+            return Ok(());
+        }
+        tx.execute_batch("ROLLBACK TO partials")?;
+    }
+    Err(Error::Stopped)
 }
 
 impl VisibleOutput {
@@ -1257,7 +1289,7 @@ fn inv_v414_sec6_revoked_or_blocked_partial_never_reaches_timeline() -> Result<(
                 }
             }
             control.cancel();
-            control.persist_partial(db, &active)?;
+            control.take_partial()?.append(db, &active)?;
             assert_eq!(SessionSummary::get(db, &s.session_id)?.last_seq, s.last_seq);
             assert!(
                 control

@@ -301,6 +301,30 @@ impl Active {
         .ok_or(Error::Invalid)
     }
 
+    pub(super) fn publish_effect(
+        &self,
+        db: &Connection,
+        receipt: ToolReceiptSummary,
+    ) -> Result<()> {
+        // Projected call IDs are turn-local. Terminal recovery subtracts committed IDs.
+        if db
+            .prepare_cached(
+                "SELECT 1 FROM wire_timeline t, json_each(t.body,'$.kind.tool_receipts') r
+             WHERE t.session=? AND json_extract(t.body,'$.kind.turn_id')=?
+             AND json_extract(r.value,'$.call_id')=? LIMIT 1",
+            )?
+            .exists([
+                self.session_id.as_str(),
+                self.turn_id.as_str(),
+                receipt.call_id.as_str(),
+            ])?
+        {
+            return Ok(());
+        }
+        self.publish_tool(db, receipt, Some(String::new()))?;
+        Ok(())
+    }
+
     pub(in crate::transport::wire::turns) fn publish_tool(
         &self,
         db: &Connection,
