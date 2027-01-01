@@ -73,11 +73,7 @@ pub(super) struct Root {
 
 impl Root {
     pub(super) fn restore(db: &Connection, scope: &WorkspaceScopeId) -> Result<Self> {
-        let r = workspace::persisted_roots(db, scope)?
-            .into_iter()
-            .next()
-            .ok_or(Error::Denied)?;
-        require(workspace::fingerprint(&r.canonical_path)? == r.directory)?;
+        let r = resources::active_root(db, scope, &workspace::generation(db, scope)?)?;
         Ok(Self {
             scope: scope.clone(),
             generation: r.generation,
@@ -92,18 +88,11 @@ impl Root {
         scope: &WorkspaceScopeId,
     ) -> Result<Self> {
         let owner = k.owner(s, Some(id.clone()), Some(scope.clone()))?;
-        let generation = owner.generation.ok_or(Error::Denied)?;
-        let path = k.directory(scope)?;
-        let fingerprint = workspace::fingerprint(&path)?;
-        let (sc, gen_chk, fp_chk) = (scope.clone(), generation.clone(), fingerprint.clone());
-        k.store
-            .db
-            .call(move |db| require(workspace::selected(db, &sc, &gen_chk, &fp_chk)?))?;
-        Ok(Self {
-            scope: scope.clone(),
-            path,
-            generation,
-            fingerprint,
+        let scope = scope.clone();
+        k.store.db.call(move |db| {
+            let root = Self::restore(db, &scope)?;
+            require(owner.generation.as_deref() == Some(&root.generation))?;
+            Ok(root)
         })
     }
     pub(super) fn to_work_root(&self, session: SessionId) -> Result<w3_work::files::Root> {
@@ -116,12 +105,11 @@ impl Root {
         )
     }
     pub fn check(&self, db: &Connection, scope: &WorkspaceScopeId) -> Result<()> {
-        require(workspace::selected(
-            db,
-            scope,
-            &self.generation,
-            &self.fingerprint,
-        )?)
+        require(
+            &self.scope == scope
+                && resources::active_root(db, scope, &self.generation)?.directory
+                    == self.fingerprint,
+        )
     }
     pub fn prepare(&self, store: &Store, session: &SessionId) -> Result<CheckedRoot> {
         require(self.path.canonicalize()? == self.path)?;

@@ -77,6 +77,16 @@ pub(super) fn resolve_bound_skills_for_turn(
     Ok(skills)
 }
 
+pub(super) fn check_name(name: &str) -> Result<()> {
+    valid(
+        hex_core::privacy_shield::is_safe_workspace_skill_dir_name(name)
+            || settings::manifests::created_name(name),
+    )?;
+    hex_core::SecretRedactor::new()
+        .inspect(name)
+        .map_err(|_| Error::Rpc(ErrorCode::SecretRedactionBlocked))
+}
+
 impl Binding {
     fn resolve(
         &self,
@@ -88,11 +98,16 @@ impl Binding {
     ) -> Result<(hex_core::ContentDigest, String)> {
         use rusqlite::OptionalExtension;
         let name = &self.binding.skill_name;
-        clean_identifier_token(name, 64)?;
+        check_name(name)?;
+        let label = if clean_service_name(name, 128).is_ok() {
+            name.as_str()
+        } else {
+            "[redacted]"
+        };
         let refused = |reason: &str| {
             Error::Protocol(Box::new(ProtocolError::new(
                 ErrorCode::PolicyHardRefusal,
-                format!("{reason}:{name}"),
+                format!("{reason}:{label}"),
             )))
         };
         let changed = || refused("SkillDigestChanged");
@@ -113,6 +128,18 @@ impl Binding {
             "SELECT json_extract(body,'$.body') FROM wire_records WHERE kind='CreatedSkill' AND id=?",
             [id], |r| r.get(0)).optional()?;
         if let Some(body) = created {
+            if let SkillScope::Workspace {
+                workspace_scope_id: scope,
+            } = &self.scope
+            {
+                let picked = resources::active_root(db, scope, generation.ok_or(Error::Denied)?)?;
+                if root.is_some_and(|r| {
+                    r.directory != picked.directory || r.path() != picked.canonical_path
+                }) || disk_entry(&picked.canonical_path, name)?
+                {
+                    return Err(refused("SkillWorktreeDivergence"));
+                }
+            }
             let digest = hex_core::sha256(body.as_bytes());
             if !(self.created || self.had_lifecycle_hook.is_none())
                 || digest.to_hex() != self.binding.content_digest.as_str()
@@ -151,11 +178,7 @@ impl Binding {
             raw.parse().map_err(|_| Error::Denied)?,
         ));
         let rel = format!(".hexagon/skills/{name}/SKILL.md");
-        let picked = resources::active_skill_root(
-            scope,
-            generation.ok_or(Error::Denied)?,
-            workspace::persisted_roots(db, scope)?,
-        )?;
+        let picked = resources::active_root(db, scope, generation.ok_or(Error::Denied)?)?;
         if let Some(root) = root {
             require(
                 root.session == session.session_id
@@ -319,6 +342,12 @@ impl View<'_> {
         }
         Ok(())
     }
+    fn conflict(&self, entry: &SkillManifestSummary) -> Result<bool> {
+        if matches!(entry.scope, SkillScope::Workspace { .. }) {
+            return disk_entry(self.pick.as_deref().ok_or(Error::Denied)?, &entry.name);
+        }
+        Ok(false)
+    }
     fn discover_named(&self, name: &str) -> Result<Vec<SkillManifestSummary>> {
         let mut found = self
             .catalog
@@ -329,6 +358,9 @@ impl View<'_> {
         for entry in &self.created {
             if entry.name != name {
                 continue;
+            }
+            if self.conflict(entry)? {
+                return Err(Error::Denied);
             }
             require(
                 !found
@@ -351,6 +383,10 @@ impl View<'_> {
         .map(|s| self.project(s))
         .collect::<Result<Vec<_>>>()?;
         for entry in &self.created {
+            if self.conflict(entry)? {
+                found.retain(|m| m.name != entry.name || m.scope != entry.scope);
+                continue;
+            }
             require(
                 !found
                     .iter()
@@ -370,6 +406,33 @@ fn current(db: &Connection, owner: &Owner, bot: Option<&BotId>) -> Result<()> {
     }
     Ok(())
 }
+// Check ownership without following a symlink or reading a conflicting document.
+fn disk_entry(root: &std::path::Path, name: &str) -> Result<bool> {
+    use nix::{
+        errno::Errno,
+        fcntl::{AtFlags, OFlag, openat},
+        sys::stat::{Mode, fstatat},
+    };
+    let mut dir = crate::scm::open_dir_nofollow(root)?;
+    for part in [".hexagon", "skills"] {
+        dir = match openat(
+            &dir,
+            part,
+            OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd.into(),
+            Err(Errno::ENOENT) => return Ok(false),
+            Err(_) => return Err(Error::Denied),
+        };
+    }
+    match fstatat(&dir, name, AtFlags::AT_SYMLINK_NOFOLLOW) {
+        Ok(_) => Ok(true),
+        Err(Errno::ENOENT) => Ok(false),
+        Err(_) => Err(Error::Denied),
+    }
+}
+
 fn mount_workspace(
     catalog: &mut Catalog<'_>,
     w: hex_core::WorkspaceScopeId,
@@ -543,6 +606,7 @@ impl Kernel {
                     let w = local.context.workspace_scope_id.ok_or(Error::Denied)?;
                     let path = self.active_skill_path(&local.owner)?;
                     mount_workspace(&mut local.catalog, w, &path)?;
+                    local.pick = Some(path.clone());
                     let items = local.manifests(scan_mode)?;
                     Ok((local, path, items))
                 };
@@ -602,7 +666,11 @@ impl Kernel {
                 if let Some((index, m)) = manifest {
                     binding_for[index] = Some(bindings.len());
                     let hook = m.lifecycle_hook.is_some();
-                    if !entry.accepts(&m.content_digest, hook) {
+                    if entry.had_lifecycle_hook.is_some()
+                        && entry.created != view.created.contains(m)
+                    {
+                        b.enabled = false;
+                    } else if !entry.accepts(&m.content_digest, hook) {
                         b.enabled = false;
                         if entry.binding.enabled {
                             let old = json(&entry)?;
@@ -695,7 +763,7 @@ impl Kernel {
             } => (bot_id, workspace_scope_id, skill_name, None),
             _ => return Err(Error::Denied),
         };
-        clean(&name)?;
+        check_name(&name)?;
         let mut view = self.skill_view(s, scope, Some(bot.clone()), digest.is_some())?;
         let id = view.key(&name)?;
         let k = id.clone();

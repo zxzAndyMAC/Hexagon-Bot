@@ -1320,6 +1320,8 @@ fn r2_p0_readonly_bypasses_and_l3_sensitive_evasions_denied() -> Test {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (_tmp, home, repo) = temp_root()?;
     init_status_repository(&repo)?;
+    fs::create_dir(repo.join("clean"))?;
+    fs::write(repo.join("clean/note"), "ordinary")?;
     fs::write(repo.join("id_rsa"), "PRIVATE-KEY\n")?;
     fs::write(repo.join("credentials.json"), "{}\n")?;
     symlink(home.join("outside"), repo.join("link_out"))?;
@@ -1340,7 +1342,11 @@ fn r2_p0_readonly_bypasses_and_l3_sensitive_evasions_denied() -> Test {
   }
   case "$line" in
     *"POS_RO"*)
+      ask_cmd dirty '"rg --files"' '[{"type":"listFiles","path":"."}]'
+      test "$res" = dec || exit 98
+      cd clean || exit 99
       ask_cmd p1 '"rg --files"' '[{"type":"listFiles","path":"."}]'; a1="$res"
+      cd .. || exit 99
       ask_cmd p2 '"git status --short"' '[{"type":"listFiles","path":"."}]'; a2="$res"
       ask_cmd p3 '"git diff HEAD"' '[{"type":"read","path":"."}]'; a3="$res"
       emit '{"method":"item/agentMessage/delta","params":{"threadId":"bound1","turnId":"'"$tid"'","delta":"'"$a1,$a2,$a3"'"}}'
@@ -1390,7 +1396,7 @@ fn r2_p0_readonly_bypasses_and_l3_sensitive_evasions_denied() -> Test {
     let mut c = d.client()?;
     let (bot, _, scope) = setup_bot_and_workspace(&mut c, Agent::Codex, &repo)?;
 
-    // 1. Bare `rg --files`, `git status --short`, and `git diff HEAD` still fast-path at L0 & L1.
+    // Bare file enumeration must reject the unsafe tree, and still work in the verified clean subtree.
     for (tier, mode) in [
         (AutonomyTier::L0, SessionPermissionMode::ReadOnlyPlan),
         (AutonomyTier::L1, SessionPermissionMode::ControlledApproval),

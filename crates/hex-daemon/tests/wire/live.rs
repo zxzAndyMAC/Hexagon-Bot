@@ -169,6 +169,102 @@ pub(super) fn totals(c: &mut Peer) -> Test<UsageKpiSummary> {
     Ok(report.kpi)
 }
 #[test]
+fn v414_sec5_direct_llm_unconfirmed_suffix_stays_private() -> Test {
+    for (first, last) in [
+        ("fixture-only-", "canary"),
+        ("password=fix", "turecredential"),
+        ("aB3dE9fG2hJ5kL8mN1pQ4rS7tU0v", "W3xY"),
+        ("Hexagon-v2.0.1-darwin-arm64.t", ""),
+    ] {
+        let h = tempfile::tempdir()?;
+        let l = TcpListener::bind("127.0.0.1:0")?;
+        let list = vec![direct(&l)?];
+        let d = boot(h.path(), json!(list))?;
+        let mut c = d.client()?;
+        let id = configure(&mut c, &list)?;
+        let mut p = d.client()?;
+        p.sub("guard", timeline(&id), None)?;
+        c.chat(&id, "Check synthetic response")?;
+        let mut io = accept(&l)?;
+        headers(&mut io)?;
+        delta(&mut io, json!({"content":first}))?;
+        std::thread::sleep(Duration::from_millis(100));
+        if !last.is_empty() {
+            let _ = delta(&mut io, json!({"content":last}));
+        }
+        let _ = done(&mut io);
+        let events = p.turn("guard", 1)?;
+        assert!(
+            matches!(events.last(), Some(StreamDeltaEvent::TurnFailed { .. })),
+            "{events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, StreamDeltaEvent::TextDelta { .. })),
+            "{events:?}"
+        );
+        d.stop()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn v414_sec5_direct_llm_every_filename_cut() -> Test {
+    let h = tempfile::tempdir()?;
+    let l = TcpListener::bind("127.0.0.1:0")?;
+    let list = vec![direct(&l)?];
+    let d = boot(h.path(), json!(list))?;
+    let mut c = d.client()?;
+    let id = configure(&mut c, &list)?;
+    let mut p = d.client()?;
+    p.sub("cuts", timeline(&id), None)?;
+    let mut seq = 1;
+    for value in [
+        "Hexagon-v2.0.1-darwin-arm64.tar.gz",
+        "QA413-red-blue-check-1798701560167",
+    ] {
+        c.chat(&id, "Show release files")?;
+        let mut io = accept(&l)?;
+        headers(&mut io)?;
+        for cut in 1..value.len() {
+            for part in [&value[..cut], &value[cut..], " "] {
+                delta(&mut io, json!({"content":part}))?;
+            }
+        }
+        done(&mut io)?;
+        let mut events = vec![];
+        for _ in 0..3 * value.len() + 2 {
+            let StreamPayload::SessionDelta { delta } = p.event("cuts", seq)? else {
+                return Err("topic".into());
+            };
+            seq += 1;
+            let end = matches!(
+                delta,
+                StreamDeltaEvent::TurnCompleted { .. } | StreamDeltaEvent::TurnFailed { .. }
+            );
+            events.push(delta);
+            if end {
+                break;
+            }
+        }
+        let text: String = events
+            .iter()
+            .filter_map(|e| match e {
+                StreamDeltaEvent::TextDelta { delta, .. } => Some(delta.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, format!("{value} ").repeat(value.len() - 1));
+        assert!(matches!(
+            events.last(),
+            Some(StreamDeltaEvent::TurnCompleted { .. })
+        ));
+    }
+    d.stop()
+}
+
+#[test]
 fn authenticated_live_incremental_before_terminal_and_usage() -> Test {
     let h = tempfile::tempdir()?;
     let l = TcpListener::bind("127.0.0.1:0")?;

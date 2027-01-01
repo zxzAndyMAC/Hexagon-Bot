@@ -3014,7 +3014,8 @@ fn r6_cumulative_denial_cannot_recover_a_published_prefix() -> Test {
                 json!({"type":"response.output_text.done","item_id":"same","text":"fixture-only-canary"}),
             ],
             approval,
-            "fixture-only",
+            // A registered credential prefix must never reach a subscriber.
+            "",
         )?;
     }
     Ok(())

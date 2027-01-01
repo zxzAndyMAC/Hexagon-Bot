@@ -329,20 +329,57 @@ fn effective_mode(global: AutonomyTier, mode: SessionPermissionMode) -> Mode {
     core::SessionPermissionPolicy::new(level(global), None).effective_mode(to_core_mode(mode))
 }
 
-fn tier(mode: Mode) -> AutonomyTier {
+pub(in crate::transport::wire) fn capability(
+    bot: &ToolPermissionProfile,
+    profile: Option<&str>,
+) -> (Mode, bool) {
+    let (write, shell) = match bot {
+        ToolPermissionProfile::StandardWorkspace => (true, true),
+        ToolPermissionProfile::Custom {
+            allow_write,
+            allow_shell,
+            ..
+        } => (*allow_write, *allow_shell),
+        ToolPermissionProfile::ReadOnly => (false, false),
+    };
+    let mode = match profile {
+        _ if !write => Mode::ReadOnlyPlan,
+        None | Some("full_autonomy") if shell => Mode::FullAutonomy,
+        None | Some("full_autonomy" | "workspace_auto" | "standard_workspace") => {
+            Mode::WorkspaceAuto
+        }
+        Some("controlled_approval") => Mode::ControlledApproval,
+        _ => Mode::ReadOnlyPlan,
+    };
+    (mode, shell && mode != Mode::ReadOnlyPlan)
+}
+
+pub(in crate::transport::wire) fn turn_mode(
+    db: &Connection,
+    sid: &SessionId,
+    bot: &Bot,
+    route: Option<(&BackendId, &str)>,
+) -> Result<Mode> {
+    let mut mode =
+        effective_session_permission(db, sid)?.min(capability(&bot.tool_permissions, None).0);
+    if let Some((backend, model)) = route {
+        for slot in FallbackChain::get(db, &bot.fallback_chain_id)?.slots {
+            if &slot.backend_id == backend && slot.model_id == model {
+                mode = mode
+                    .min(capability(&bot.tool_permissions, slot.permission_profile.as_deref()).0);
+            }
+        }
+    }
+    Ok(mode)
+}
+
+pub(in crate::transport::wire) fn tier(mode: Mode) -> AutonomyTier {
     match mode {
         Mode::ReadOnlyPlan => AutonomyTier::L0,
         Mode::ControlledApproval => AutonomyTier::L1,
         Mode::WorkspaceAuto => AutonomyTier::L2,
         Mode::FullAutonomy => AutonomyTier::L3,
     }
-}
-
-pub(in crate::transport::wire) fn effective(
-    db: &Connection,
-    s: &SessionSummary,
-) -> Result<AutonomyTier> {
-    Ok(tier(effective_session_permission(db, &s.session_id)?))
 }
 
 pub(super) fn decision_for_session(

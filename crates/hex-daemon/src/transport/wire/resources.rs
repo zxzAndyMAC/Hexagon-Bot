@@ -317,11 +317,12 @@ pub(super) struct Owner {
 }
 // persisted_roots joins the selected fingerprints and orders newest first.
 // Only a deleted checkout can be skipped. A substituted directory is never a fallback.
-pub(super) fn active_skill_root(
+pub(super) fn active_root(
+    db: &Connection,
     scope: &WorkspaceScopeId,
     generation: &str,
-    rows: Vec<workspace::PersistedRoot>,
 ) -> Result<workspace::PersistedRoot> {
+    let rows = workspace::persisted_roots(db, scope)?;
     let authorized = |ok: bool| ok.then_some(()).ok_or(Error::Denied);
     for row in rows {
         let path = &row.canonical_path;
@@ -332,7 +333,12 @@ pub(super) fn active_skill_root(
                 && !path.iter().any(|part| part.eq_ignore_ascii_case(".git")),
         )?;
         let meta = match path.symlink_metadata() {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // A missing ancestor or dangling link cannot attest checkout deletion.
+                let parent = path.parent().ok_or(Error::Denied)?;
+                crate::scm::open_dir_nofollow(parent).map_err(|_| Error::Denied)?;
+                continue;
+            }
             result => result?,
         };
         authorized(
@@ -359,7 +365,7 @@ pub(super) fn confirm_skill_path(
 ) -> Result<()> {
     let scope = owner.scope.as_ref().ok_or(Error::Denied)?;
     let generation = owner.generation.as_deref().ok_or(Error::Denied)?;
-    let active = active_skill_root(scope, generation, workspace::persisted_roots(db, scope)?)?;
+    let active = active_root(db, scope, generation)?;
     require(active.canonical_path == path)
 }
 
@@ -488,85 +494,41 @@ impl Kernel {
     pub(super) fn active_skill_path(&self, owner: &Owner) -> Result<PathBuf> {
         let scope = owner.scope.clone().ok_or(Error::Denied)?;
         let generation = owner.generation.clone().ok_or(Error::Denied)?;
-        let cached = self
-            .resources
-            .paths
-            .lock()
-            .map_err(|_| Error::Stopped)?
-            .get(&scope)
-            .filter(|p| p.generation == generation)
-            .map(|p| p.directories.clone())
-            .unwrap_or_default();
-        let id = scope.clone();
-        let rows = self
-            .store
+        self.store
             .db
-            .call(move |db| workspace::persisted_roots(db, &id))?;
-        // Only persisted picks for this generation can participate, even on a cache hit.
-        let mut rows = rows;
-        rows.sort_by_key(|row| {
-            cached
-                .iter()
-                .rev()
-                .position(|p| p == &row.canonical_path)
-                .unwrap_or(usize::MAX)
-        });
-        let active = active_skill_root(&scope, &generation, rows)?;
-        let path = active.canonical_path;
-        let fp = active.directory;
-        require(
-            self.store
-                .db
-                .call(move |db| workspace::selected(db, &scope, &generation, &fp))?,
-        )?;
-        Ok(path)
+            .call(move |db| Ok(active_root(db, &scope, &generation)?.canonical_path))
     }
     pub(crate) fn directory(&self, id: &WorkspaceScopeId) -> Result<PathBuf> {
-        let cached = self
-            .resources
-            .paths
-            .lock()
-            .map_err(|_| Error::Stopped)?
-            .get(id)
-            .map(|p| (p.directories.clone(), p.generation.clone()));
-        let scope = id.clone();
-        let current_gen = self
-            .store
-            .db
-            .call(move |db| workspace::generation(db, &scope))?;
-        if let Some((dirs, expected)) = cached
-            && current_gen == expected
-        {
-            for path in dirs.into_iter().rev() {
-                let Ok(fingerprint) = workspace::fingerprint(&path) else {
-                    continue;
-                };
-                let (sc, gen_chk) = (id.clone(), expected.clone());
+        // A bound plain directory may acquire a .git directory while the editor
+        // is open. Only that exact live pick retains its original directory grant.
+        if id.as_str().starts_with("dir-") {
+            let pick = self
+                .resources
+                .paths
+                .lock()
+                .map_err(|_| Error::Stopped)?
+                .get(id)
+                .and_then(|p| Some((p.directories.last()?.clone(), p.generation.clone())));
+            if let Some((path, generation)) = pick {
+                let scope = id.clone();
+                let fp = workspace::fingerprint(&path).map_err(|_| Error::Denied)?;
                 if self
                     .store
                     .db
-                    .call(move |db| workspace::selected(db, &sc, &gen_chk, &fingerprint))?
+                    .call(move |db| workspace::selected(db, &scope, &generation, &fp))?
                 {
                     return Ok(path);
                 }
             }
         }
         let scope = id.clone();
-        let roots = self
+        let row = self
             .store
             .db
-            .call(move |db| workspace::persisted_roots(db, &scope))?;
-        for row in &roots {
-            if row.generation != current_gen {
-                continue;
-            }
-            if let Ok(path) = verify_rehydrated_root(id, row) {
-                self.resources
-                    .remember(id, path.clone(), row.generation.clone())?;
-                return Ok(path);
-            }
-        }
-        Err(Error::Denied)
+            .call(move |db| active_root(db, &scope, &workspace::generation(db, &scope)?))?;
+        self.resources
+            .remember(id, row.canonical_path.clone(), row.generation)?;
+        Ok(row.canonical_path)
     }
 }
 

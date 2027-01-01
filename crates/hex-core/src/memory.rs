@@ -351,6 +351,14 @@ impl SecretRedactor {
         Ok(())
     }
 
+    /// Whether the final word could be a split credential introducer or canary.
+    #[must_use]
+    pub fn pending_secret_prefix(&self, word: &str) -> bool {
+        !word.is_empty()
+            && (word.len() > 1 && KEY_PREFIXES.iter().any(|p| p.starts_with(word))
+                || self.canaries.iter().any(|c| c.starts_with(word.as_bytes())))
+    }
+
     /// Inspects UTF-8 text and returns `Err(SecretFinding)` if any secret pattern or canary is detected.
     pub fn inspect(&self, text: &str) -> Result<(), SecretFinding> {
         self.inspect_canaries(text)?;
@@ -478,30 +486,31 @@ fn contains_pem_private_key(text: &str) -> bool {
     lower.contains("-----begin ") && lower.contains("private key-----")
 }
 
+const KEY_PREFIXES: &[&str] = &[
+    "sk-ant-",
+    "sk-proj-",
+    "sk-",
+    "AIza",
+    "github_pat_",
+    "ghp_",
+    "gho_",
+    "ghs_",
+    "ghu_",
+    "ghr_",
+    "xoxb-",
+    "xoxp-",
+    "xoxa-",
+    "xoxr-",
+    "xoxs-",
+    "xoxe-",
+    "xoxc-",
+    "glpat-",
+    "AKIA",
+    "ASIA",
+];
+
 fn detect_known_key_prefix(text: &str) -> Option<&'static str> {
-    const PREFIXES: &[&str] = &[
-        "sk-ant-",
-        "sk-proj-",
-        "sk-",
-        "AIza",
-        "github_pat_",
-        "ghp_",
-        "gho_",
-        "ghs_",
-        "ghu_",
-        "ghr_",
-        "xoxb-",
-        "xoxp-",
-        "xoxa-",
-        "xoxr-",
-        "xoxs-",
-        "xoxe-",
-        "xoxc-",
-        "glpat-",
-        "AKIA",
-        "ASIA",
-    ];
-    for &prefix in PREFIXES {
+    for &prefix in KEY_PREFIXES {
         let mut start = 0usize;
         while let Some(rel) = text[start..].find(prefix) {
             let pos = start + rel;

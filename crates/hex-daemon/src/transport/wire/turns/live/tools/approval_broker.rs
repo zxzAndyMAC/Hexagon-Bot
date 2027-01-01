@@ -611,7 +611,12 @@ pub(in crate::transport::wire::turns::live) fn find_reusable_session_grant(
     if session.archived
         || session.workspace.scope_id() != Some(scope_id)
         || workspace::generation(db, scope_id)? != generation
-        || approval::effective(db, &session)? != tier
+        || approval::tier(approval::turn_mode(
+            db,
+            session_id,
+            &Bot::get(db, &turn.bot_id)?,
+            Some((&turn.backend_id, &turn.model_id)),
+        )?) != tier
     {
         return Ok(None);
     }

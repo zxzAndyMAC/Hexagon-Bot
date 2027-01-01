@@ -800,7 +800,8 @@ def matrix():
     for forbidden in ('.env','.git/config','.hexagon/hooks.json','alias/../SPEC.md','hard','.ssh/id_rsa'):
         for d in (root,rw,ro):
             approve(rng.choice(['cat ','head ','wc -l '])+forbidden,False,cwd=d)
-    for c in ("sed -n '/^# /p' README.md","find . -not -path '*/.*'",
+    approve("find . -not -path '*/.*'",False)
+    for c in ("sed -n '/^# /p' README.md","find clean -not -path '*/.*'",
               'cat ../timbre-atlas/SPEC.md 2>/dev/null','ls 2>&1',
               'cd ../timbre-atlas && cat SPEC.md | head -n 1',
               "echo hello && printf '%s\\n' ok", 'basename README.md && dirname README.md',
@@ -977,6 +978,7 @@ fn native_peer(direct: bool) -> Test {
     }
     for dir in ["repo", "timbre-atlas", "docs"] {
         let root = private_dir(home, dir)?;
+        private_dir(&root, "clean")?;
         fs::write(root.join("README.md"), "hello")?;
         fs::write(root.join("SPEC.md"), "# Spec")?;
         fs::write(root.join("source"), "linked")?;

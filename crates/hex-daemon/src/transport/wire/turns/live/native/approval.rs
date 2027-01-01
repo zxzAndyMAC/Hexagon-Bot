@@ -36,7 +36,6 @@ pub(super) struct Policy {
     pub(super) organization: Mode,
     pub(super) capability: Mode,
     pub(super) allow_shell: bool,
-    tier: AutonomyTier,
 }
 
 impl Policy {
@@ -120,23 +119,8 @@ pub(super) fn policy(db: &Connection, lane: &Lane) -> Result<Policy> {
         })
         .all(|s| s.permission_profile == slot.permission_profile);
     require(ok)?;
-    use ToolPermissionProfile::{Custom, StandardWorkspace};
-    let (write, allow_shell) = match bot.tool_permissions {
-        StandardWorkspace => (true, true),
-        Custom {
-            allow_write,
-            allow_shell,
-            ..
-        } => (allow_write, allow_shell),
-        _ => (false, false),
-    };
-    let capability = match slot.permission_profile.as_deref() {
-        _ if !write => Mode::ReadOnlyPlan,
-        None | Some("full_autonomy") => Mode::FullAutonomy,
-        Some("workspace_auto" | "standard_workspace") => Mode::WorkspaceAuto,
-        Some("controlled_approval") => Mode::ControlledApproval,
-        _ => Mode::ReadOnlyPlan,
-    };
+    let (capability, allow_shell) =
+        ledger::capability(&bot.tool_permissions, slot.permission_profile.as_deref());
     let org = ledger::level(settings::load(db)?.default_autonomy_tier);
     Ok(Policy {
         requested: ledger::to_core_mode(session.permission_mode),
@@ -144,7 +128,6 @@ pub(super) fn policy(db: &Connection, lane: &Lane) -> Result<Policy> {
         capability,
         allow_shell,
         organization: Mode::from_autonomy_level(org),
-        tier: ledger::effective(db, &session)?,
     })
 }
 
@@ -187,7 +170,7 @@ pub(super) struct Approved {
     authority: NativeAuthority,
     expires: Instant,
     operation: Operation,
-    skill_discovery: bool,
+    read_request: Option<Value>,
     result_key: Option<String>,
     settled_receipt: Option<(Option<String>, ToolReceiptSummary)>,
 }
@@ -518,7 +501,7 @@ impl NativeRun {
                     self.lane.active.summary.clone(),
                     root.scope.clone(),
                     root.generation.clone(),
-                    self.policy.tier,
+                    ledger::tier(eff),
                 );
                 self.rt.store.db.call(move |db| {
                     tools::approval_broker::find_reusable_session_grant(
@@ -571,7 +554,7 @@ impl NativeRun {
                     call_id: &call_id,
                     tool_name,
                     target: &target,
-                    tier: self.policy.tier,
+                    tier: ledger::tier(eff),
                     requires_host_approval_receipt: true,
                     high_severity,
                     guardian: Some(ann.clone()),
@@ -643,7 +626,7 @@ impl NativeRun {
                         approval_id: id,
                         tool_name: tool_name.to_owned(),
                         target: target.clone(),
-                        tier: self.policy.tier,
+                        tier: ledger::tier(eff),
                         requires_host_approval_receipt: true,
                         resolution: Some(resolution),
                         guardian_verdict: Some(ann.verdict),
@@ -670,18 +653,14 @@ impl NativeRun {
         self.current()?;
         let mut pending = self.pending.lock().map_err(|_| Error::Stopped)?;
         require(pending.is_none() && Instant::now() < expires)?;
-        let skill_discovery = matches!(
-            &op,
-            Operation::Read(paths)
-                if !paths.is_empty() && paths.iter().all(|p| tools::skill_discovery_operand(p))
-        );
+        let read_request = matches!(op, Operation::Read(_)).then(|| request.clone());
         *pending = Some(Approved {
             hook,
             call: call.clone(),
             authority,
             expires,
             operation: op,
-            skill_discovery,
+            read_request,
             result_key: extract_direct_effect_key(request),
             settled_receipt,
         });
@@ -732,13 +711,11 @@ impl NativeRun {
         }
         let root = self.root.as_ref().ok_or(Error::Denied)?;
         if let Operation::Read(paths) = &app.operation {
-            for p in paths {
-                if app.skill_discovery && tools::skill_discovery_operand(p) {
-                    bound_skill_discovery_dir(p, root, &self.binding.linked_roots)?;
-                } else {
-                    bound_path(p, root, &self.binding.linked_roots, false, true, false)?;
-                }
-            }
+            // A root-only receipt cannot attest the traversal or the operand types.
+            let request = app.read_request.as_ref().ok_or(Error::Denied)?;
+            require(
+                matches!(self.operation(request)?, Operation::Read(current) if &current == paths),
+            )?;
         } else {
             // Serialize admission through receipt enqueue with human-window publication.
             let boundary = self.approvals.boundary()?;
@@ -998,6 +975,7 @@ impl action_intent::ParseCtx<'_> {
         codex: Option<(&Value, &Value)>,
     ) -> Result<Operation> {
         use action_intent::array;
+        require(self.shell)?;
         let (hdr, docs) = unwrap_heredoc(cmd)?;
         require(!hdr.trim().is_empty())?;
         let clean = if docs.is_empty() && codex.is_some() {
@@ -1098,6 +1076,19 @@ impl action_intent::ParseCtx<'_> {
                         }))?;
                     }
                     let Some(args) = inspection else {
+                        // Redirections and environment assignments cannot downgrade a
+                        // failed traversal proof to an ordinary shell approval.
+                        if matches!(shell_risk::std_bin(&seg.command), "rg" | "grep" | "find") {
+                            require(seg.env_assigns.is_empty())?;
+                            let mut plain = seg.clone();
+                            plain.redirects.clear();
+                            let args = shell_risk::inspection_paths(&plain).ok_or(Error::Denied)?;
+                            let paths = args
+                                .iter()
+                                .map(|arg| shell_operand(&base, arg, root, links))
+                                .collect::<Result<Vec<_>>>()?;
+                            check_walk(&plain, &paths, root, links)?;
+                        }
                         require(!tools::unsafe_inspection_options(seg))?;
                         readonly = false;
                         operands.push(vec![]);
@@ -1108,16 +1099,11 @@ impl action_intent::ParseCtx<'_> {
                     }
                     let paths = args
                         .iter()
-                        .map(|arg| {
-                            shell_operand(
-                                &base,
-                                arg,
-                                root,
-                                links,
-                                matches!(shell_risk::std_bin(&seg.command), "ls" | "tree" | "find"),
-                            )
-                        })
+                        .map(|arg| shell_operand(&base, arg, root, links))
                         .collect::<Result<Vec<_>>>()?;
+                    if !skill_discovery {
+                        check_walk(seg, &paths, root, links)?;
+                    }
                     targets.extend(paths.iter().cloned());
                     operands.push(paths);
                 }
@@ -1159,13 +1145,7 @@ impl action_intent::ParseCtx<'_> {
                             } else {
                                 &base
                             };
-                            let target = shell_operand(
-                                cwd,
-                                arg,
-                                root,
-                                links,
-                                readonly && a["type"] == "listFiles",
-                            )?;
+                            let target = shell_operand(cwd, arg, root, links)?;
                             if (skill || skill_discovery) && index.is_none() {
                                 require(segments.len() == 1)?;
                                 index = Some(0);
@@ -1219,7 +1199,7 @@ impl action_intent::ParseCtx<'_> {
                 return Ok(Operation::Read(paths));
             }
         }
-        require(!stripped && self.shell && !skill && !skill_discovery)?;
+        require(!stripped && !skill && !skill_discovery)?;
         let risky = recheck_direct_command_inner(cmd, cwd, self.root, self.linked_roots)
             .map_err(|_| Error::Public(ErrorCode::PolicyHardRefusal, "CommandPolicyDenied"))?;
         let risk = if risky {
@@ -1415,7 +1395,7 @@ pub(super) fn recheck_direct_command_inner(
         } else {
             &candidate
         };
-        let mapped = resolve_link(operand, root, links, false)?;
+        let mapped = resolve_link(operand, root, links)?;
         let candidate = mapped.to_str().ok_or(Error::Denied)?.to_owned();
         if let Some(link) = links
             .iter()
@@ -1453,21 +1433,102 @@ pub(super) fn recheck_direct_command_inner(
     Ok(py)
 }
 
+fn check_walk(
+    seg: &shell_lex::StaticBucketCommand,
+    paths: &[PathBuf],
+    root: &Root,
+    links: &[agent::live::LinkedNativeRoot],
+) -> Result<()> {
+    let bin = shell_risk::std_bin(&seg.command);
+    if !matches!(bin, "grep" | "rg" | "find") {
+        return Ok(());
+    }
+    let listing = bin == "rg" && seg.args.first().is_some_and(|v| v == "--files");
+    if bin != "find" && !listing {
+        // Native tools cannot be confined to a snapshot of directory contents.
+        require(
+            !paths.is_empty()
+                || seg.after_pipe && bin == "grep" && seg.args.iter().all(|a| !a.starts_with('-')),
+        )?;
+        for p in paths {
+            bound_path(
+                p.to_str().ok_or(Error::Denied)?,
+                root,
+                links,
+                false,
+                false,
+                false,
+            )?;
+            require(p.symlink_metadata().is_ok_and(|m| m.is_file()))?;
+        }
+        return Ok(());
+    }
+    require(!paths.is_empty())?;
+    let prune = bin == "find"
+        && seg.args.iter().enumerate().any(|(i, a)| {
+            a == ".git"
+                && tools::readonly_inspect::is_safe_exclude_arg(seg, i)
+                && seg.args[i - 1] == "-name"
+        });
+    let mut pending = paths.to_vec();
+    let mut remaining = 64usize;
+    while let Some(path) = pending.pop() {
+        bound_path(
+            path.to_str().ok_or(Error::Denied)?,
+            root,
+            links,
+            false,
+            true,
+            false,
+        )?;
+        let meta = path.symlink_metadata().map_err(|_| Error::Denied)?;
+        if meta.is_file() {
+            continue;
+        }
+        require(meta.is_dir())?;
+        use nix::{dir::Dir, fcntl::OFlag, sys::stat::Mode};
+        let fd = crate::scm::open_dir_nofollow(&path)?;
+        let mut dir = Dir::openat(
+            &fd,
+            ".",
+            OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|_| Error::Denied)?;
+        for entry in dir.iter() {
+            let entry = entry.map_err(|_| Error::Denied)?;
+            let name = entry.file_name().to_str().map_err(|_| Error::Denied)?;
+            if matches!(name, "." | "..") {
+                continue;
+            }
+            let child = path.join(name);
+            if prune && name == ".git" {
+                continue;
+            }
+            remaining = remaining.checked_sub(1).ok_or(Error::Denied)?;
+            require(!tools::is_protected_workspace_metadata_path(
+                child.to_str().ok_or(Error::Denied)?,
+            ))?;
+            pending.push(child);
+        }
+    }
+    Ok(())
+}
+
 fn shell_operand(
     base: &Path,
     arg: &str,
     root: &Root,
     links: &[agent::live::LinkedNativeRoot],
-    list: bool,
 ) -> Result<PathBuf> {
-    if arg.contains("://") {
-        return resolve_link(arg, root, links, list);
-    }
     require(
         !arg.is_empty() && !arg.starts_with('~') && !arg.contains('\\') && !sensitive_operand(arg),
     )?;
+    if matches!(arg, "." | "./") {
+        return Ok(base.to_owned());
+    }
     let path = base.join(arg);
-    resolve_link(path.to_str().ok_or(Error::Denied)?, root, links, false)
+    resolve_link(path.to_str().ok_or(Error::Denied)?, root, links)
 }
 
 pub(super) fn check_cwd_path(
@@ -1476,7 +1537,7 @@ pub(super) fn check_cwd_path(
     links: &[agent::live::LinkedNativeRoot],
     write: bool,
 ) -> Result<(PathBuf, PathBuf, Shield)> {
-    let mapped = resolve_link(c, root, links, false)?;
+    let mapped = resolve_link(c, root, links)?;
     let c = mapped.to_str().ok_or(Error::Denied)?;
     let path = Path::new(c);
     if let Some(link) = links.iter().find(|l| path.starts_with(&l.root)) {
@@ -1622,7 +1683,7 @@ pub(super) fn bound_path(
             && !raw.starts_with('~')
             && !raw.contains(['$', '`']),
     )?;
-    let mapped = resolve_link(raw, root, links, dot && !write)?;
+    let mapped = resolve_link(raw, root, links)?;
     let raw = mapped.to_str().ok_or(Error::Denied)?;
     let path = Path::new(raw);
     if let Some(link) = links.iter().find(|l| path.starts_with(&l.root)) {
@@ -1653,7 +1714,7 @@ pub(super) fn bound_skill_discovery_dir(
             && !raw.contains(['$', '`']),
     )?;
     let trimmed = raw.strip_suffix('/').unwrap_or(raw);
-    let mapped = resolve_link(trimmed, root, links, false)?;
+    let mapped = resolve_link(trimmed, root, links)?;
     let mapped_str = mapped.to_str().ok_or(Error::Denied)?;
     let path = Path::new(mapped_str);
     if let Some(link) = links.iter().find(|l| path.starts_with(&l.root)) {
@@ -2260,23 +2321,9 @@ fn resolve_link(
     raw: &str,
     root: &Root,
     links: &[agent::live::LinkedNativeRoot],
-    list: bool,
 ) -> Result<PathBuf> {
-    if let Some((alias, tail)) = raw.split_once("://") {
-        let link = links
-            .iter()
-            .find(|l| l.alias == alias)
-            .ok_or(Error::Denied)?;
-        if list && matches!(tail, "" | ".") {
-            return Ok(link.root.clone());
-        }
-        require(
-            !tail.is_empty()
-                && !tail.contains(['%', '\\'])
-                && tail.split('/').all(|part| !matches!(part, "" | "." | "..")),
-        )?;
-        return Ok(link.root.join(tail));
-    }
+    // Native approval accepts the unchanged argv. URI aliases are not OS paths.
+    require(!raw.contains("://") && !raw.split('/').any(|s| s.ends_with(':')))?;
     let path = NativeBinding::workspace_path(Path::new(raw));
     use std::path::Component::ParentDir;
     if !path.components().any(|c| c == ParentDir) {

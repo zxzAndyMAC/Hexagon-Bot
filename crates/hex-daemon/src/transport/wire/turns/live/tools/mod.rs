@@ -411,6 +411,10 @@ fn evaluate_policy(
 ) -> Result<(AutonomyTier, SessionPermissionMode, CoreMode, Verdict, bool)> {
     let sid = active.session_id.clone();
     let bid = active.summary.bot_id.clone();
+    let route = (
+        active.summary.backend_id.clone(),
+        active.summary.model_id.clone(),
+    );
     let tid = active.turn_id.clone();
     rt.store.db.call(move |db| {
         let bot = Bot::get(db, &bid)?;
@@ -419,14 +423,9 @@ fn evaluate_policy(
         {
             require(p.bot == bid && p.bot_rev == bot.soul.soul_rev)?;
         }
-        let mode = approval::effective_session_permission(db, &sid)?;
+        let mode = approval::turn_mode(db, &sid, &bot, Some((&route.0, &route.1)))?;
         let effective_mode = approval::from_core_mode(mode);
-        let tier = match mode {
-            CoreMode::ReadOnlyPlan => AutonomyTier::L0,
-            CoreMode::ControlledApproval => AutonomyTier::L1,
-            CoreMode::WorkspaceAuto => AutonomyTier::L2,
-            CoreMode::FullAutonomy => AutonomyTier::L3,
-        };
+        let tier = approval::tier(mode);
         let bot_allows = matches!(
             (tool_name, bot.tool_permissions),
             (
@@ -3025,6 +3024,12 @@ mod ade_p0_tools_tests {
                         serde_json::to_string(&summary_c).map_err(|_| Error::Invalid)?
                     ],
                 )?;
+                FallbackChain {
+                    chain_id: bot_c.fallback_chain_id.clone(),
+                    name:"Plan".into(),shared:false,
+                    slots:vec![FallbackSlot{backend_id:backend_c.clone(),model_id:"gpt-4o".into(),effort:None,permission_profile:Some("controlled_approval".into()),health:FallbackSlotHealth::Ready}],
+                    updated_at_ms:ts1,
+                }.save(db)?;
                 for i in 0..6u64 {
                     let u_seq = SafeU64::new(i * 2 + 1).map_err(|_| Error::Invalid)?;
                     let a_seq = SafeU64::new(i * 2 + 2).map_err(|_| Error::Invalid)?;

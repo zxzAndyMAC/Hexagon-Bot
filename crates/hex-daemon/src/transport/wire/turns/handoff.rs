@@ -126,12 +126,13 @@ pub(in crate::transport::wire) fn instruction(
     db: &Connection,
     s: &SessionSummary,
     bot: &Bot,
+    route: Option<(&BackendId, &str)>,
 ) -> Result<&'static str> {
     if matches!(s.workspace, WorkspaceScope::Unbound) {
         return Ok("");
     }
     Ok(permission_instruction(
-        approval::effective(db, s)?,
+        approval::tier(approval::turn_mode(db, &s.session_id, bot, route)?),
         &bot.tool_permissions,
     ))
 }
@@ -144,6 +145,23 @@ fn permission_instruction(session: AutonomyTier, profile: &ToolPermissionProfile
         } => AutonomyTier::L0,
         _ => session,
     };
+    if matches!(
+        profile,
+        ToolPermissionProfile::Custom {
+            allow_shell: false,
+            ..
+        }
+    ) {
+        match tier {
+            AutonomyTier::L1 => {
+                return "Hexagon ControlledApproval (L1). Shell execution is disabled. Request approval through the edit tool before writing. Use native apply_patch for .hexagon/skills/<name>/SKILL.md.";
+            }
+            AutonomyTier::L2 => {
+                return "Hexagon WorkspaceAuto (L2). Shell execution is disabled. Safe workspace edits are automatic. Destructive or external actions require approval. Use native apply_patch for one-time approval of .hexagon/skills/<name>/SKILL.md.";
+            }
+            _ => {}
+        }
+    }
     match tier {
         AutonomyTier::L0 => {
             "Hexagon ReadOnlyPlan (L0). Only read-only inspection and planning are allowed. Use ask_question for structured user choices."
@@ -217,6 +235,7 @@ impl Transfer {
                         db,
                         &SessionSummary::get(db, &t.session_id)?,
                         &Bot::get(db, &t.bot_id)?,
+                        t.to_backend_id.as_ref().zip(t.to_model_id.as_deref()),
                     )?;
                     if instr.is_empty() {
                         vec![]

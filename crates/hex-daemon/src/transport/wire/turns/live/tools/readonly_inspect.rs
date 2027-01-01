@@ -82,7 +82,7 @@ pub(super) fn extract_tool(bin: &str, args: &[String], paths: &mut Vec<String>) 
                 pat = true;
             } else if bin == "rg" && a == "--files" {
                 pat = true;
-            } else if search && a == "--color" {
+            } else if bin == "rg" && a == "--color" {
                 (it.next()? == "never").then_some(())?;
             } else if has_word(vals, a) {
                 it.next()?;
@@ -101,6 +101,9 @@ pub(super) fn extract_tool(bin: &str, args: &[String], paths: &mut Vec<String>) 
         } else {
             paths.push(a.to_owned());
         }
+    }
+    if bin == "rg" && paths.is_empty() && args.first().is_some_and(|a| a == "--files") {
+        paths.push(".".into());
     }
     pat.then_some(())
 }
@@ -217,22 +220,25 @@ pub(in crate::transport::wire::turns::live) fn is_safe_exclude_arg(
     }
     let prev = before.last().map(String::as_str);
     match std_bin(&seg.command) {
-        "find" => {
-            if before.windows(2).any(|w| {
-                matches!(w[0].as_str(), "!" | "-not")
-                    && matches!(w[1].as_str(), "(" | "-name" | "!" | "-not")
-            }) {
-                return false;
+        "find" if a.contains(".git") => {
+            // Only complete expressions can prove the exclusion governs every output.
+            let args = seg.args.iter().map(String::as_str);
+            let expr: Vec<_> = args
+                .skip_while(|s| !s.starts_with('-') && !matches!(*s, "!" | "("))
+                .collect();
+            let at = i.checked_sub(seg.args.len() - expr.len());
+            match expr.as_slice() {
+                ["-name", ".git", "-prune", "-o" | "-or", out] => {
+                    at == Some(1) && has_word("-print -print0 -ls", out)
+                }
+                [
+                    "-not" | "!",
+                    "-path",
+                    "*/.git/*" | "*/.git" | ".git" | "./.git/*",
+                    tail @ ..,
+                ] => at == Some(2) && matches!(tail, [] | ["-print" | "-print0" | "-ls"]),
+                _ => false,
             }
-            (prev == Some("-path")
-                && matches!(
-                    before.iter().rev().nth(1).map(String::as_str),
-                    Some("-not" | "!")
-                )
-                && matches!(a, "*/.git/*" | "*/.git" | ".git" | "./.git/*"))
-                || (prev == Some("-name")
-                    && a == ".git"
-                    && rest.get(1).is_some_and(|s| s == "-prune"))
         }
         "rg" => {
             matches!(prev, Some("-g" | "--glob"))

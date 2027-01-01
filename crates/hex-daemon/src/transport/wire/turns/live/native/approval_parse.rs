@@ -530,7 +530,6 @@ mod d84_tests {
         let dot = Path::new(".");
         for dir in [root.path(), rw.path(), ro.path()] {
             std::fs::create_dir(dir.join("src"))?;
-            symlink(other.path(), dir.join("escape"))?;
             for cmd in [
                 "ls",
                 "/bin/ls -la",
@@ -553,6 +552,7 @@ mod d84_tests {
                     "{cmd}"
                 );
             }
+            symlink(other.path(), dir.join("escape"))?;
             std::fs::write(dir.join("data"), "value")?;
             std::fs::hard_link(dir.join("data"), dir.join("hardlink"))?;
             for path in [
@@ -1260,6 +1260,7 @@ printf 'bytes=%s\n' "$(wc -c < i7.html)" && test -s i7.html"#;
         ] {
             assert_eq!(parse(cmd)?.risk(), Risk::CommandExec, "{cmd}");
         }
+        std::fs::write(root.path().join("index.html"), "test")?;
         assert_eq!(
             parse("rg -q 'http://www.w3.org/2000/svg' index.html")?.risk(),
             Risk::ReadOnlyProbe
@@ -1445,6 +1446,156 @@ printf 'bytes=%s\n' "$(wc -c < i7.html)" && test -s i7.html"#;
         Ok(())
     }
 
+    fn unknown_in_pair(
+        test: impl FnOnce(&Path, &Path, &dyn Fn(&str) -> Result<Operation>) -> Result<()>,
+    ) -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let (_one, root) = fixture()?;
+        let (_two, other) = fixture()?;
+        let meta = other.path().metadata()?;
+        let links = [agent::live::LinkedNativeRoot {
+            root: other.path().into(),
+            alias: "atlas".into(),
+            read_only: true,
+            identity: (meta.dev(), meta.ino()),
+        }];
+        let ctx = ParseCtx {
+            root: &root,
+            linked_roots: &links,
+            red: &Red::new(),
+            shell: true,
+            skill: false,
+        };
+        test(root.path(), other.path(), &|cmd| {
+            let item = json!({"command":cmd,"cwd":root.path(),"commandActions":[{"type":"unknown","command":cmd}]});
+            ctx.parse_codex("commandExecution", &item, &item)
+        })
+    }
+
+    #[test]
+    fn v414_sec2_search_color_consumption() -> Result<()> {
+        unknown_in_pair(|a, b, parse| {
+            for dir in [a, b] {
+                std::fs::write(dir.join("note"), "never")?;
+                std::fs::write(dir.join(".hexignore"), "masked\n")?;
+                std::fs::write(dir.join("masked"), "never")?;
+                for head in ["grep --color=never", "rg --color never", "rg --color=never"] {
+                    assert!(
+                        matches!(parse(&format!("{head} never {}/note",dir.display())),Ok(Operation::Read(ps)) if ps.len()==1 && ps[0].ends_with("note"))
+                    );
+                }
+                for head in [
+                    "grep --color never",
+                    "grep -n --color never",
+                    "grep --color=never never",
+                    "rg --color never never",
+                ] {
+                    let cmd = format!("{head} {}/masked {}/note", dir.display(), dir.display());
+                    assert!(parse(&cmd).is_err(), "{cmd}");
+                }
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn v414_sec3_native_paths_are_literal() -> Result<()> {
+        unknown_in_pair(|a, b, parse| {
+            std::fs::write(b.join("README.md"), "linked")?;
+            let local = a.join("atlas:");
+            let check = || -> Result<()> {
+                for cmd in [
+                    "cat atlas://README.md",
+                    "ls atlas://",
+                    "ls atlas://.",
+                    "cat atlas:/README.md",
+                ] {
+                    assert!(parse(cmd).is_err(), "{cmd}");
+                }
+                let path = b.join("README.md").display().to_string();
+                assert!(
+                    matches!(parse(&format!("cat {path}")),Ok(Operation::Read(ps)) if ps==[path])
+                );
+                Ok(())
+            };
+            std::fs::create_dir(&local)?;
+            std::fs::write(local.join("README.md"), "local")?;
+            std::fs::write(a.join(".hexignore"), "atlas:/README.md\n")?;
+            check()?;
+            std::fs::remove_dir_all(&local)?;
+            std::os::unix::fs::symlink(b, &local)?;
+            check()
+        })
+    }
+
+    #[test]
+    fn v414_sec4_find_output_proof() -> Result<()> {
+        unknown_in_pair(|a, b, parse| {
+            for dir in [a, b] {
+                std::fs::write(dir.join("note"), "ordinary")?;
+                for expr in [
+                    "! -path '*/.git/*'",
+                    "-not -path '*/.git' -print",
+                    "-name .git -prune -o -print",
+                ] {
+                    let cmd = format!("find {} {expr}", dir.display());
+                    assert!(matches!(parse(&cmd), Ok(Operation::Read(_))), "{cmd}");
+                }
+                std::fs::create_dir(dir.join(".git"))?;
+                std::fs::write(dir.join(".git/marker"), "synthetic")?;
+                let mut seed = 414u32;
+                for i in 0..64 {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let action = ["-print", "-ls", "-print0"][(seed as usize) % 3];
+                    let expr = match i % 4 {
+                        0 => format!("! -path '*/.git/*' -o {action}"),
+                        1 => format!("-name .git -prune {action}"),
+                        2 => format!("-not -path '*/.git' -or -name .git -prune -a {action}"),
+                        _ => format!("{action} -a ! -path '*/.git/*'"),
+                    };
+                    let cmd = format!("find {} {expr}", dir.display());
+                    assert!(parse(&cmd).is_err(), "{cmd}");
+                }
+                let cmd = format!("find {} -name .git -prune -o -print", dir.display());
+                assert!(matches!(parse(&cmd), Ok(Operation::Read(_))), "{cmd}");
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn v414_sec1_only_explicit_search_files() -> Result<()> {
+        unknown_in_pair(|a, b, parse| {
+            for dir in [a, b] {
+                std::fs::write(dir.join("README.md"), "ordinary match")?;
+                std::fs::write(dir.join(".hexignore"), "masked\n")?;
+                for name in [".env", "masked", "hooks.json"] {
+                    std::fs::write(dir.join(name), "synthetic match")?;
+                }
+                std::fs::hard_link(dir.join("masked"), dir.join("hard"))?;
+                std::os::unix::fs::symlink(if dir == a { b } else { a }, dir.join("escape"))?;
+                for head in [
+                    "rg match",
+                    "rg --hidden --no-ignore match",
+                    "grep -r match",
+                    "grep -R match",
+                    "grep --directories=recurse match",
+                ] {
+                    let file = dir.join("README.md");
+                    assert!(
+                        matches!(parse(&format!("{head} {}",file.display())),Ok(Operation::Read(ps)) if ps.len()==1 && ps[0].ends_with("README.md"))
+                    );
+                    for arg in ["", "README.md/..", "masked", "hard", "escape/README.md"] {
+                        let cmd = format!("{head} {}", dir.join(arg).display());
+                        assert!(parse(&cmd).is_err(), "{cmd}");
+                    }
+                    assert!(parse(head).is_err(), "{head}");
+                }
+            }
+            Ok(())
+        })
+    }
+
     #[test]
     fn inv_v412_sec1_01_to_06_rw_ro_static_reads_for_loop_printf_and_negatives() -> Result<()> {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -1501,17 +1652,18 @@ printf 'bytes=%s\n' "$(wc -c < i7.html)" && test -s i7.html"#;
         };
         let unknown = |cmd: &str| json!([{"type": "unknown", "command": cmd}]);
 
+        std::fs::create_dir(rw_dir.join("docs"))?;
         // INV-V413-SEC1: the same physically read-only linked checkout as the five-member group.
         for cmd in [
-            "find . @ -maxdepth 3 2>/dev/null",
+            "find ./docs @ -maxdepth 3 2>/dev/null",
             "ls -la @ 2>&1",
             "for f in @/README.md @/media.json; do cat \"$f\" 2>/dev/null; done",
-            "find . -not -path '*/.git/*'",
-            "find . -name .git -prune -o -print",
-            "rg -g '!.git/**' 声学 .",
-            "grep --exclude-dir=.git -rnE 声学 .",
-            "rg -S --smart-case --files-with-matches --color never 声学 -n @",
-            r"find -maxdepth 3 \( -type f -o -type d \) -ls",
+            "find ./docs -not -path '*/.git/*'",
+            "find ./docs -name .git -prune -o -print",
+            "rg -g '!.git/**' 声学 需求.md",
+            "grep --exclude-dir=.git -rnE 声学 需求.md",
+            "rg -S --smart-case --files-with-matches --color never 声学 -n @/README.md",
+            r"find ./docs -maxdepth 3 \( -type f -o -type d \) -ls",
             "sort -k1,1n --unique @/README.md",
             "tree --noreport --dirsfirst -I .git @",
             "file --mime-type @/README.md",
@@ -1520,8 +1672,6 @@ printf 'bytes=%s\n' "$(wc -c < i7.html)" && test -s i7.html"#;
             "cd @ && ls -la; head -n 40 README.md",
             "cd @\nls -la",
             "# top level\nls -la @",
-            "ls -la atlas://",
-            "ls atlas://.",
         ] {
             let cmd = cmd.replace('@', &atlas.to_string());
             assert!(
@@ -1564,6 +1714,8 @@ printf 'bytes=%s\n' "$(wc -c < i7.html)" && test -s i7.html"#;
             "ls @ >|out",
             "ls @ 2>/dev/null >out",
             "ls @ 2>&1 <input",
+            "ls -la atlas://",
+            "ls atlas://.",
             "cat atlas://",
             "cat @/.env",
             "python3 -c 'print(1)' @",

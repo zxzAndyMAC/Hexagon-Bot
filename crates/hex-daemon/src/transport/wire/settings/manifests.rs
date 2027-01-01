@@ -34,18 +34,21 @@ fn validate_slash(s: &SlashCommandSummary) -> Result<()> {
     Ok(())
 }
 
-fn identity(db: &Connection, name: &str, scope: &SkillScope) -> Result<(String, Option<String>)> {
-    if !((1..=128).contains(&name.len())
+pub(in crate::transport::wire) fn created_name(name: &str) -> bool {
+    (1..=128).contains(&name.len())
         && name
             .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-".contains(&b)))
-    {
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-".contains(&b))
+}
+
+fn identity(db: &Connection, name: &str, scope: &SkillScope) -> Result<(String, Option<String>)> {
+    if !created_name(name) {
         return Err(Error::Public(
             ErrorCode::ValidationFailed,
             "Skill name must be 1-128 lowercase ASCII letters, digits, underscores, or hyphens",
         ));
     }
-    clean(name)?;
+    skills::check_name(name)?;
     let generation = match scope {
         SkillScope::Workspace { workspace_scope_id } => {
             Some(workspace::generation(db, workspace_scope_id)?)

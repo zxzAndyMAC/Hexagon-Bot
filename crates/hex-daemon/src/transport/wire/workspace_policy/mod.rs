@@ -91,8 +91,8 @@ fn open_scope_root_meta(
         Err(Error::Denied | Error::Stale) => return Err(Error::Denied),
         Err(err) => return Err(err),
     };
+    let path = k.active_skill_path(&owner)?;
     let generation = owner.generation.ok_or(Error::Denied)?;
-    let path = k.directory(scope)?;
     if path.iter().any(|part| part.eq_ignore_ascii_case(".git"))
         || path.canonicalize().map_err(|_| Error::Denied)? != path
         || !workspace::allowed(&path)?
@@ -112,14 +112,7 @@ fn open_scope_root_meta(
     k.store.db.call(move |db| {
         workspace::check_session(db, sid.as_str(), &scope_id)?;
         turns::admission::open(db, &gen_check)?;
-        if !workspace::selected(db, &scope_id, &gen_check, &fp_check)?
-            || !db.query_row(
-                "SELECT (SELECT directory FROM workspace_path_roots WHERE generation=?1
-                    ORDER BY selected_at_ms DESC,rowid DESC LIMIT 1) IS ?2",
-                [&gen_check, &fp_check],
-                |row| row.get::<_, bool>(0),
-            )?
-        {
+        if resources::active_root(db, &scope_id, &gen_check)?.directory != fp_check {
             return Err(Error::Denied);
         }
         Ok(())
@@ -162,7 +155,6 @@ pub(in crate::transport::wire) fn confirm_session_db(
                    WHERE id=?1 AND scope=?2 AND generation=?3),
             NOT EXISTS(SELECT 1 FROM wire_records WHERE kind='Closing' AND id=?3),
             EXISTS(SELECT 1 FROM workspace_paths WHERE generation=?3 AND directory=?4),
-            (SELECT directory FROM workspace_path_roots WHERE generation=?3 ORDER BY selected_at_ms DESC,rowid DESC LIMIT 1) IS ?4,
             s.body
          FROM wire_records s WHERE s.kind='SessionSummary' AND s.id=?1",
     )?;
@@ -178,17 +170,20 @@ pub(in crate::transport::wire) fn confirm_session_db(
                     r.get::<_, bool>(4)?,
                     r.get::<_, bool>(5)?,
                     r.get::<_, bool>(6)?,
-                    r.get::<_, bool>(7)?,
-                    r.get::<_, String>(8)?,
+                    r.get::<_, String>(7)?,
                 ))
             },
         )
         .optional()?;
-    let Some((scope_ok, running, archived, last_seq, bound, open, selected, active, body)) = row
-    else {
+    let Some((scope_ok, running, archived, last_seq, bound, open, selected, body)) = row else {
         return Ok(FastDbCheck::Drift);
     };
-    if scope_ok != Some(true) || !bound || !open || !selected || !active {
+    if scope_ok != Some(true)
+        || !bound
+        || !open
+        || !selected
+        || !resources::active_root(db, scope, generation).is_ok_and(|r| r.directory == dir_fp)
+    {
         return Ok(FastDbCheck::Drift);
     }
     if running || archived || last_seq <= 0 {

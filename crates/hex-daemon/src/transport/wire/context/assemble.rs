@@ -110,7 +110,12 @@ pub(in crate::transport::wire) fn assemble(
     inp: AssembleInput<'_>,
 ) -> Result<AssembledPrompt> {
     let (sid, bid) = (&inp.session.session_id, &inp.bot.bot_id);
-    let instr = turns::handoff::instruction(db, inp.session, inp.bot)?;
+    let instr = turns::handoff::instruction(
+        db,
+        inp.session,
+        inp.bot,
+        Some((inp.backend_id, inp.model_id)),
+    )?;
     let coordination = group_tasks::coordinator_prompt::render(db, inp.session, bid)?;
     let constitution = constitution(instr, inp.bot, &coordination);
     let tool_digests: Vec<_> = inp

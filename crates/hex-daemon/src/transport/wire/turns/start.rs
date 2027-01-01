@@ -438,7 +438,15 @@ impl Lane {
             let prompt = self.prompt(
                 s.last_seq.get(),
                 history,
-                handoff::instruction(db, s, &Bot::get(db, &self.active.summary.bot_id)?)?,
+                handoff::instruction(
+                    db,
+                    s,
+                    &Bot::get(db, &self.active.summary.bot_id)?,
+                    Some((
+                        &self.active.summary.backend_id,
+                        &self.active.summary.model_id,
+                    )),
+                )?,
             );
             self.rendered_len(&prompt, &redactor)?
         };
