@@ -467,7 +467,7 @@ impl Team {
             "group_create_task",
             &json!({
                 "title":format!("Job {n}"),"done_means":"Evidence supplied","owner_bot_id":self.bots[n],
-                "instruction":format!("Perform step {n}"),"delegate":true
+                "instruction":format!("Perform step {n}"),"delegate":true,"linked_rel_paths":null
             }),
             60,
         )?;
@@ -761,6 +761,39 @@ fn inv01_03_ade_scope_identity_revocation_and_seeded_denials() -> Test {
         5
     );
     let call = json!({"name":"group_create_task","arguments":{"title":"Scope","owner_bot_id":team.bots[1],"instruction":"Research"}});
+    for args in [
+        json!({"title":null}),
+        json!({"title":"Test","extra":null}),
+        json!({"title":"测".repeat(67)}),
+        json!({"title":"Test","done_means":"测".repeat(342)}),
+        json!({"title":"Test","owner_bot_id":"private-value"}),
+        json!({"title":"Test","linked_rel_paths":["/private-value"]}),
+        json!({"title":"Test","linked_rel_paths":[null]}),
+        json!({"title":"Test","delegate":true}),
+        json!({"title":"Test","owner_bot_id":team.bots[1],"instruction":"测".repeat(1366)}),
+    ] {
+        let reply = rpc(
+            "tools/call",
+            json!({"name":"group_create_task","arguments":args}),
+        )?;
+        assert_eq!(reply["error"]["code"], -32003);
+        let msg = reply["error"]["message"].as_str().ok_or("message")?;
+        assert!(
+            msg.starts_with("Invalid")
+                && msg.contains("4096")
+                && msg.contains("linked_rel_paths")
+                && !msg.contains("private-value"),
+            "{msg}"
+        );
+    }
+    let secret = rpc(
+        "tools/call",
+        json!({"name":"group_create_task","arguments":{"title":"Bearer sk-123456789012345678901234567890"}}),
+    )?;
+    assert_eq!(secret["error"]["code"], -32003);
+    assert!(
+        !secret.to_string().contains("123456789") && !secret.to_string().contains("Invalid group")
+    );
     let mut seed = 0x42_c0de_u32;
     for _ in 0..32 {
         seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -789,7 +822,10 @@ fn inv01_03_ade_scope_identity_revocation_and_seeded_denials() -> Test {
             .get::<_, i64>(0))?,
         0
     );
-    let result = rpc("tools/call", call.clone())?;
+    let mut normalized = call.clone();
+    normalized["arguments"]["done_means"] = Value::Null;
+    normalized["arguments"]["linked_rel_paths"] = Value::Null;
+    let result = rpc("tools/call", normalized)?;
     assert_eq!(result["result"]["isError"], false, "{result}");
     assert!(rpc("tools/call", call.clone())?["error"].is_object());
     send_sse_text(&mut io, "Assigned", 64)?;
@@ -1863,4 +1899,38 @@ fn v43_heavy_chat_idle_ten_seconds_with_read_heartbeats() -> Test {
 fn thread_sleep_until(start: Instant, second: u64) {
     let (_tx, rx) = mpsc::channel::<()>();
     let _ = rx.recv_timeout(Duration::from_secs(second).saturating_sub(start.elapsed()));
+}
+
+#[test]
+fn inv_v414_sec2_direct_invalid_then_one_correction() -> Test {
+    let mut team = Team::new()?;
+    let mut io = team.start()?;
+    let name = "group_create_task";
+    send_sse_tool_call(
+        &mut io,
+        "bad-format",
+        name,
+        &json!({"title":"Job","linked_rel_paths":["/private-value"]}),
+        60,
+    )?;
+    let (mut io, body) = accept_http_json(&team.peer)?;
+    let result = last_tool_result(&body);
+    assert!(
+        result.contains("Invalid group")
+            && result.contains("linked_rel_paths")
+            && !result.contains("private-value"),
+        "{result}"
+    );
+    send_sse_tool_call(
+        &mut io,
+        "corrected",
+        name,
+        &json!({"title":"Job","delegate":false,"linked_rel_paths":null,"owner_bot_id":null}),
+        60,
+    )?;
+    let (mut io, body) = accept_http_json(&team.peer)?;
+    assert!(last_tool_result(&body).contains("task_id"));
+    send_sse_text(&mut io, "Created", 70)?;
+    wait_idle(&mut team.c, &team.sid)?;
+    team.daemon.shutdown()
 }

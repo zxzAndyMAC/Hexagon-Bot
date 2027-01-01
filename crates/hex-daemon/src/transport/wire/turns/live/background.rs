@@ -155,10 +155,10 @@ pub(super) fn background_host(
     Ok(Host::new(
         rt,
         lane,
-        Control(
-            std::sync::Arc::new(std::sync::Mutex::new(token)),
-            Default::default(),
-        ),
+        Control {
+            token: std::sync::Arc::new(std::sync::Mutex::new(token)),
+            ..Default::default()
+        },
         std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
     ))
 }

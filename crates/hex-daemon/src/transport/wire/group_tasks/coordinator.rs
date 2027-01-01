@@ -22,6 +22,12 @@ pub(in crate::transport::wire) fn group(
 impl Binding {
     pub(crate) fn tool_error(name: &str, error: Error) -> (i32, String) {
         use GroupTaskCloseBlockReason::*;
+        if matches!(
+            error,
+            Error::Invalid | Error::Rpc(ErrorCode::ValidationFailed)
+        ) {
+            return (-32003, "Invalid group arguments. Use only schema fields and omit unused optional keys. UTF-8 limits in bytes: title 200 (single line), done_means 1024, instruction 4096, comment 2048. linked_rel_paths accepts at most 16 unique primary workspace relative paths (256 bytes each), no absolute paths, alias://, dot segments or trailing slash. Put read-only references in instruction. owner_bot_id or target_bot_id must be a non-lead member UUID. delegate=true requires owner_bot_id and nonempty instruction.".into());
+        }
         if matches!(error, Error::Stale) {
             return (
                 -32003,
@@ -133,17 +139,18 @@ impl Binding {
         &self,
         store: &Store,
         name: &str,
-        args: Value,
+        mut args: Value,
         revoked: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<String> {
         let spec = schema::group_tools()
             .into_iter()
             .find(|t| t.name == name)
             .ok_or(Error::Denied)?;
-        valid(schema::matches_schema(&spec.schema, &args))?;
         hex_core::SecretRedactor::new()
-            .inspect(&args.to_string())
+            .inspect_workspace_source(&args.to_string())
             .map_err(|_| Error::Denied)?;
+        hex_agent::normalize_group_arguments(&spec.schema, &mut args);
+        valid(schema::matches_schema(&spec.schema, &args))?;
         let pinned = self.clone();
         store.db.write(move |db| {
             require(
@@ -185,7 +192,7 @@ impl Binding {
             )?
             .shield()?,
             _ => {
-                require(args.get("linked_rel_paths").is_none())?;
+                valid(args.get("linked_rel_paths").is_none())?;
                 hex_core::PrivacyShield::absent()
             }
         };
@@ -195,7 +202,8 @@ impl Binding {
             || (create && args.delegate.unwrap_or(args.owner_bot_id.is_some()));
         let owner = args.target_bot_id.or(args.owner_bot_id);
         if let Some(id) = &owner {
-            require(is_lead && id != &self.lead && g.member_bot_ids.contains(id))?;
+            require(is_lead)?;
+            valid(id != &self.lead && g.member_bot_ids.contains(id))?;
             w3_bots::check_turn(db, &s, &Bot::get(db, id)?)?;
         }
         let mut wave = CoordinatorWaveState::find(db, &self.session)?;

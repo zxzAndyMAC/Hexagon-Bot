@@ -730,7 +730,7 @@ fn scan(c: &Checkout, action: &Action) -> Result<(HookInventory, Invocation)> {
             c.spec.worktree_id().to_string(),
             &c.generation,
             format!("{action:?}"),
-            git(root, &["rev-parse", "HEAD"])?,
+            super::head_commit(root)?.unwrap_or_default(),
             git(root, &["symbolic-ref", "HEAD"])?,
             sha256(data.as_bytes()).to_hex(),
             cfg_digest,

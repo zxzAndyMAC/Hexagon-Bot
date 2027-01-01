@@ -4,6 +4,7 @@
 #import "permission_wait.h"
 #include <os/lock.h>
 #include <sys/stat.h>
+#include <sys/mount.h>
 #include <sys/wait.h>
 #include <signal.h>
 #include <fcntl.h>
@@ -17,7 +18,7 @@ static NSString *string(const Buffer *bytes) {
     return [[NSString alloc] initWithBytes:bytes length:n encoding:NSUTF8StringEncoding];
 }
 
-enum { Unavailable, Available, Installed, Blocked };
+enum { Unavailable, Available, Installed, Blocked, CurrentLink = 4, ReadOnlyVolume = 8 };
 
 static BOOL owned(int fd, BOOL directory) {
     struct stat s;
@@ -51,7 +52,20 @@ static BOOL pinned(int source, NSString *pin, int destination) {
 
 // Keep the destination relative to checked directory descriptors. A racing
 // name, including a broken symlink, must win over our attempted install.
-static int place(int source, NSString *pin, NSString *home, BOOL install) {
+static int inspect_installed_target(int dir, int source, NSString *path) {
+    struct stat link, current, pinned;
+    char target[PATH_MAX];
+    if (fstatat(dir, "hex", &link, AT_SYMLINK_NOFOLLOW) || !S_ISLNK(link.st_mode)
+        || link.st_uid != geteuid() || link.st_nlink != 1) return Blocked;
+    ssize_t n = readlinkat(dir, "hex", target, sizeof(target));
+    const char *verified = path.fileSystemRepresentation;
+    if (n <= 0 || (size_t)n != strlen(verified) || memcmp(target, verified, n)
+        || fstat(source, &pinned) || fstatat(dir, "hex", &current, 0)
+        || pinned.st_dev != current.st_dev || pinned.st_ino != current.st_ino) return Blocked;
+    return Blocked | CurrentLink;
+}
+
+static int place(int source, NSString *pin, NSString *home, NSString *path, BOOL install) {
     int flags = O_CLOEXEC | O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY;
     int dir = open(home.fileSystemRepresentation, flags);
     if (dir < 0) return Blocked;
@@ -73,6 +87,8 @@ static int place(int source, NSString *pin, NSString *home, BOOL install) {
     if (existing >= 0) {
         if (owned(existing, NO) && pinned(existing, pin, -1)) result = Installed;
         close(existing);
+    } else if (errno == ELOOP) {
+        result = inspect_installed_target(dir, source, path);
     } else if (errno == ENOENT) {
         if (!install) { result = Available; goto finish; }
         char tmp[64];
@@ -217,7 +233,12 @@ static void notificationClick(NSString *action, NSString *key, NSDictionary *tar
         if (!path.isAbsolutePath || !root.isAbsolutePath || hash.length != 64) return Unavailable;
         int fd = open(path.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW_ANY | O_NONBLOCK | O_CLOEXEC);
         if (fd < 0) return Unavailable;
-        int result = pinned(fd,hash,-1) ? place(fd,hash,root,install) : Unavailable;
+        struct statfs volume;
+        int result = Unavailable;
+        if (pinned(fd,hash,-1) && !fstatfs(fd, &volume)) {
+            result = place(fd,hash,root,path,install);
+            if (volume.f_flags & MNT_RDONLY) result |= ReadOnlyVolume;
+        }
         close(fd);
         return result;
     }

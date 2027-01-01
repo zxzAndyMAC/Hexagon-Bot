@@ -136,6 +136,7 @@ pub(super) fn finish(
             db,
             &mut s,
             TimelineEntryKind::AssistantMessage {
+                interrupted: false,
                 full_text_bytes: None,
                 full_text_sha256: None,
                 bot_id: t.bot_id.clone(),
@@ -155,11 +156,15 @@ pub(super) fn finish(
     // turn, confirm the rebuilt history only with the committed response.
     // Do not claim a concurrent group member's intervening entries.
     if lane.state.epoch() == core::ExecutionEpoch::initial() {
-        let synced = if owns_entry && committed_seq.get() == through.get() + 1 {
-            committed_seq
-        } else {
-            through
-        };
+        let steered_count: i64 = db.query_row(
+            "SELECT count(*) FROM wire_timeline WHERE session=? AND seq>? AND seq<? AND json_extract(body,'$.kind.steered_turn_id')=?",
+            rusqlite::params![a.session_id.as_str(),through.get() as i64,committed_seq.get() as i64,a.turn_id.as_str()],|row|row.get(0))?;
+        let synced =
+            if owns_entry && committed_seq.get() == through.get() + 1 + steered_count as u64 {
+                committed_seq
+            } else {
+                through
+            };
         journal::synced(db, lane, synced)?;
     }
     if !lane.online || lane.resources.host.is_none() {

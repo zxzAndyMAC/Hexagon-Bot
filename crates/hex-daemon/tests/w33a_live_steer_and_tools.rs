@@ -1214,6 +1214,15 @@ fn steer_turn_tool_boundary_and_diff_annotations_preserve_l0_l1_l2_prefix() -> T
         ServerFrame::Error { error, .. } if error.code == ErrorCode::ValidationFailed
     ));
 
+    let secret = c.ping(cmd_frame(C::SteerTurn {
+        session_id: session.session_id.clone(),
+        turn_id: active_turn.clone(),
+        text: "Bearer sk-123456789012345678901234567890123".into(),
+        attachment_tokens: vec![],
+    }))?;
+    assert!(
+        matches!(secret, ServerFrame::Error {error,..} if error.code == ErrorCode::SecretRedactionBlocked)
+    );
     // Real live SteerTurn enqueues cleanly while awaiting tool approval!
     let ServerFrame::CommandAck {
         result:
@@ -1257,8 +1266,24 @@ fn steer_turn_tool_boundary_and_diff_annotations_preserve_l0_l1_l2_prefix() -> T
             && wire_str.contains("verify return type is i32"),
         "missing steering instruction in round 2: {wire_str}"
     );
-    send_sse_text(&mut io, "steered completion", 30)?;
-    wait_idle(&mut c, &session.session_id)?;
+    for completed in [false, true] {
+        if completed {
+            send_sse_text(&mut io, "steered completion", 30)?;
+            wait_idle(&mut c, &session.session_id)?;
+        }
+        let ServerFrame::QueryResult {
+            result: R::SessionLoaded { snapshot },
+            ..
+        } = c.ping(query_frame(Q::LoadSession {
+            session_id: session.session_id.clone(),
+            since_seq: None,
+            limit: None,
+        }))?
+        else {
+            return Err("snapshot".into());
+        };
+        assert_eq!(snapshot.entries.iter().filter(|e|matches!(&e.kind,hex_protocol::TimelineEntryKind::UserMessage {steered_turn_id:Some(id),text,..} if id==&active_turn && text=="Also verify return type is i32")).count(),1);
+    }
 
     // 3. SteerTurn on completed/idle turn returns QueuedAfterActive!
     let ServerFrame::CommandAck {

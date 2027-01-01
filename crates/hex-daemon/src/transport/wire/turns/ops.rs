@@ -180,6 +180,7 @@ pub(super) fn dispatch_edit_and_regenerate(
         db,
         &mut branch,
         TimelineEntryKind::UserMessage {
+            steered_turn_id: None,
             text: new_text.clone(),
             attachments: data.redeemed_attachments,
             mentions,

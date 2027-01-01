@@ -9,6 +9,8 @@ use std::{
     time::Duration,
 };
 use tokio::sync::Notify;
+/// Wake primitive shared with hosts that don't own an async runtime.
+pub type SteerNotify = Notify;
 use zeroize::Zeroizing;
 pub(crate) mod acp_steer;
 mod composer;

@@ -91,6 +91,87 @@ pub(super) struct VisibleOutput {
     secret: zeroize::Zeroizing<Vec<u8>>,
 }
 
+#[derive(Default)]
+pub(super) struct SafePartialState {
+    visible: Option<(VisibleOutput, SafeU64, SafeU64, TurnCancel)>,
+    channel: Option<crate::platform::probe_cache::InferenceLease>,
+    redaction_blocked: bool,
+}
+
+impl Drop for SafePartialState {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        if let Some((output, ..)) = &mut self.visible {
+            output.text.zeroize();
+        }
+    }
+}
+
+impl Control {
+    pub(super) fn bind_channel(
+        &self,
+        channel: crate::platform::probe_cache::InferenceLease,
+    ) -> Result<()> {
+        self.partial.lock().map_err(|_| Error::Stopped)?.channel = Some(channel);
+        Ok(())
+    }
+    pub(super) fn block_partial(&self, token: &TurnCancel) {
+        let mut partial = self.partial.lock().unwrap_or_else(|e| e.into_inner());
+        token.revoke_output();
+        *partial = SafePartialState::default();
+        partial.redaction_blocked = true;
+    }
+    pub(super) fn persist_partial(&self, db: &Connection, active: &Active) -> Result<()> {
+        let mut partial = self.partial.lock().map_err(|_| Error::Stopped)?;
+        let saved = std::mem::take(&mut *partial);
+        partial.redaction_blocked = true;
+        let Some((visible, through, epoch, token)) = &saved.visible else {
+            return Ok(());
+        };
+        if saved.redaction_blocked
+            || *epoch != active.summary.attempt_epoch
+            || token.output_revoked()
+            || saved.channel.as_ref().is_some_and(|c| !c.current())
+            || visible.check(&visible.text).is_err()
+            || w3_work::inspect(&visible.text).is_err()
+        {
+            return Ok(());
+        }
+        let (_, _, suffix) = pending_projection(db, active, *through, vec![], None, visible, None)?;
+        if suffix.trim().is_empty() || w3_work::inspect(suffix).is_err() {
+            return Ok(());
+        }
+        let t = &active.summary;
+        token
+            .publish_if_current(|| {
+                if saved.channel.as_ref().is_some_and(|c| !c.current()) {
+                    return Ok(());
+                }
+                let mut s = SessionSummary::get(db, &active.session_id)?;
+                sessions::append(
+                    db,
+                    &mut s,
+                    TimelineEntryKind::AssistantMessage {
+                        interrupted: true,
+                        bot_id: t.bot_id.clone(),
+                        turn_id: t.turn_id.clone(),
+                        attempt_epoch: *epoch,
+                        backend_id: t.backend_id.clone(),
+                        model_id: t.model_id.clone(),
+                        text: suffix.to_owned(),
+                        full_text_bytes: None,
+                        full_text_sha256: None,
+                        reasoning_summary: None,
+                        tool_receipts: vec![],
+                        routing_rationale: None,
+                    },
+                )?;
+                Ok(())
+            })
+            .unwrap_or(Ok(()))
+    }
+}
+
 impl VisibleOutput {
     pub(super) fn check(&self, text: &str) -> Result<()> {
         guard_visible(&self.redactor, &self.secret, text)
@@ -109,7 +190,11 @@ fn guard_secret_bytes(secret: &[u8], text: &str) -> Result<()> {
     require(secret.is_empty() || !text.as_bytes().windows(secret.len()).any(|v| v == secret))
 }
 
-fn guard_visible(redactor: &core::SecretRedactor, secret: &[u8], text: &str) -> Result<()> {
+pub(super) fn guard_visible(
+    redactor: &core::SecretRedactor,
+    secret: &[u8],
+    text: &str,
+) -> Result<()> {
     require(
         text.len() as u64 <= MAX_ASSISTANT_FULL_TEXT_BYTES
             && !text
@@ -339,7 +424,7 @@ impl Host {
 
     fn discard_output(&mut self) {
         use zeroize::Zeroize;
-        self.token.revoke_output();
+        self.control.block_partial(&self.token);
         self.pending_text.zeroize();
         self.frame_starts.clear();
         self.output.zeroize();
@@ -496,7 +581,7 @@ impl Host {
         effects: &[Effect],
         event: Option<&agent::Event>,
     ) -> Result<()> {
-        let mailbox = self.control.1.clone();
+        let mailbox = self.control.manual.clone();
         let mut owner = mailbox.lock().map_err(|_| Error::Stopped)?;
         if self.token.output_revoked() {
             self.discard_output();
@@ -717,6 +802,27 @@ impl Host {
             // Do not join a flusher waiting for the emission gate held here.
             self.coalescer.drain_all(None, rate, rate_source)?;
             return Err(err);
+        }
+        if regular && let Some(next) = delta.as_deref() {
+            let mut state = self.control.partial.lock().map_err(|_| Error::Stopped)?;
+            if !state.redaction_blocked
+                && !self.token.is_cancelled()
+                && !self.token.output_revoked()
+            {
+                let (visible, ..) = state.visible.get_or_insert_with(|| {
+                    (
+                        VisibleOutput {
+                            text: String::new(),
+                            redactor: self.redactor.clone(),
+                            secret: self.secret.clone(),
+                        },
+                        self.through,
+                        lane.active.summary.attempt_epoch,
+                        self.token.clone(),
+                    )
+                });
+                visible.text.push_str(next);
+            }
         }
         let mut flush = if !non_delta && delta.is_some() && thinking.is_none() {
             let f = self.coalescer.buffer_text(
@@ -1075,4 +1181,93 @@ mod visible_output_tests {
             Err(Error::Rpc(ErrorCode::SecretRedactionBlocked))
         ));
     }
+}
+
+#[test]
+fn inv_v414_sec6_revoked_or_blocked_partial_never_reaches_timeline() -> Result<()> {
+    use crate::platform::{
+        Agent,
+        probe_cache::{InferenceLease, InferenceTarget},
+    };
+    let home = tempfile::tempdir()?;
+    let store = Store::open(home.path())?;
+    store.db.write(|db| {
+        let bot = Bot::all(db)?
+            .into_iter()
+            .next()
+            .ok_or(Error::Invalid)?
+            .bot_id;
+        let s = sessions::create(
+            db,
+            SessionTarget::DirectBot {
+                bot_id: bot.clone(),
+            },
+            WorkspaceScope::Unbound,
+            None,
+        )?;
+        let tid = TurnId::new(fresh());
+        let active = Active {
+            sent_effort: None,
+            online: true,
+            turn_id: tid.clone(),
+            session_id: s.session_id.clone(),
+            summary: TurnSummary {
+                turn_id: tid,
+                bot_id: bot,
+                attempt_epoch: SafeU64::ZERO,
+                backend_id: BackendId::new(fresh()),
+                model_id: "fixture".into(),
+                state: TurnState::Streaming,
+                started_at_ms: now()?,
+                finished_at_ms: None,
+            },
+        };
+        for case in 0..4 {
+            let control = Control::default();
+            let token = TurnCancel::default();
+            let visible =
+                VisibleOutput::fixture("visible reply", if case == 0 { b"reply" } else { b"" });
+            control.partial.lock().map_err(|_| Error::Stopped)?.visible =
+                Some((visible, s.last_seq, SafeU64::ZERO, token.clone()));
+            match case {
+                0 => (),
+                1 => control.block_partial(&token),
+                2 => token.revoke_output(),
+                _ => {
+                    let revoke = TurnCancel::default();
+                    let target = InferenceTarget {
+                        agent: Agent::Codex,
+                        backend: fresh(),
+                        model: fresh(),
+                        session: fresh(),
+                        subject: fresh(),
+                        request: fresh(),
+                        protocol: agent::live::NativeProtocol::CodexAppServer,
+                        mode: core::SessionPermissionMode::ReadOnlyPlan,
+                        binary: core::sha256(b"fixture"),
+                        installation: fresh(),
+                        root: (1, 1),
+                    };
+                    control.bind_channel(InferenceLease::new(
+                        &target,
+                        std::time::Instant::now() + std::time::Duration::from_secs(60),
+                        revoke.clone(),
+                    ))?;
+                    revoke.cancel();
+                }
+            }
+            control.cancel();
+            control.persist_partial(db, &active)?;
+            assert_eq!(SessionSummary::get(db, &s.session_id)?.last_seq, s.last_seq);
+            assert!(
+                control
+                    .partial
+                    .lock()
+                    .map_err(|_| Error::Stopped)?
+                    .visible
+                    .is_none()
+            );
+        }
+        Ok(())
+    })
 }

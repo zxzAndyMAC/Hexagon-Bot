@@ -1554,6 +1554,7 @@ fn inv_v411_sec9_old_prompts_and_out_of_scope_answers_stay_out_of_history() -> R
         let mut s = sessions::create(db, SessionTarget::DirectBot { bot_id: bot.clone() },
             WorkspaceScope::Unbound, None)?;
         let user = |text| TimelineEntryKind::UserMessage {
+            steered_turn_id: None,
             text, mentions: vec![], attachments: vec![], reply_to: None,
         };
         sessions::append(db, &mut s, user("G".into()))?;

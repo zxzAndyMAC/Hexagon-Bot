@@ -564,6 +564,13 @@ impl Engine {
             _ => None,
         }
     }
+    pub(super) fn pin_cancel(
+        &self,
+        session: &SessionId,
+        turn: &TurnId,
+    ) -> Option<impl Clone + use<>> {
+        self.cancel_table.pin_cancel(session, turn)
+    }
     pub(super) fn preempt_turn(&self, session: &SessionId, turn: &TurnId) {
         if let Ok(mut guards) = self.session_guards.lock()
             && let Some(tree) = guards.get_mut(session)

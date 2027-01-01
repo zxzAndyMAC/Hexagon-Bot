@@ -40,7 +40,7 @@ pub(super) struct GroupDelivery {
 }
 record!(GroupDelivery, String, id);
 
-pub(super) fn admit_at(
+pub(in crate::transport::wire) fn admit_at(
     db: &Connection,
     s: &SessionSummary,
     bot: &BotId,

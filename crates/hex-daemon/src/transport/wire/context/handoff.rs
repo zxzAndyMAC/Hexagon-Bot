@@ -311,7 +311,11 @@ fn question_goal(
         };
         match entry.kind {
             TimelineEntryKind::WorkspaceChanged { .. } => break,
-            TimelineEntryKind::UserMessage { text, .. } => {
+            TimelineEntryKind::UserMessage {
+                text,
+                steered_turn_id: None,
+                ..
+            } => {
                 let direct =
                     matches!(&s.target, SessionTarget::DirectBot { bot_id } if bot_id == bot);
                 return Ok((direct || delivered()?).then_some(text));
@@ -428,4 +432,82 @@ pub(in crate::transport::wire) fn seal(
     core::verify_capsule(Some(&capsule), &guard)
         .map_err(|_| Error::Rpc(ErrorCode::SecretRedactionBlocked))?;
     Ok(capsule)
+}
+
+#[test]
+fn inv_v414_sec6_steer_preserves_goal_in_history() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let store = Store::open(home.path())?;
+    store.db.write(|db| {
+        let bot = Bot::all(db)?
+            .into_iter()
+            .next()
+            .ok_or(Error::Invalid)?
+            .bot_id;
+        let mut s = sessions::create(
+            db,
+            SessionTarget::DirectBot {
+                bot_id: bot.clone(),
+            },
+            WorkspaceScope::Unbound,
+            None,
+        )?;
+        let turn = TurnId::new(fresh());
+        for (text, steered_turn_id) in [
+            ("root goal", None),
+            ("steered instruction", Some(turn.clone())),
+        ] {
+            sessions::append(
+                db,
+                &mut s,
+                TimelineEntryKind::UserMessage {
+                    text: text.into(),
+                    steered_turn_id,
+                    attachments: vec![],
+                    mentions: vec![],
+                    reply_to: None,
+                },
+            )?;
+        }
+        sessions::append(
+            db,
+            &mut s,
+            TimelineEntryKind::AssistantMessage {
+                bot_id: bot.clone(),
+                turn_id: turn,
+                attempt_epoch: SafeU64::ZERO,
+                backend_id: BackendId::new(fresh()),
+                model_id: "fixture".into(),
+                text: "visible reply".into(),
+                interrupted: true,
+                reasoning_summary: None,
+                full_text_bytes: None,
+                full_text_sha256: None,
+                tool_receipts: vec![],
+                routing_rationale: None,
+            },
+        )?;
+        assert_eq!(
+            question_goal(db, &s, &bot, s.last_seq)?.as_deref(),
+            Some("root goal")
+        );
+        let rows = cache::read_visible_l2(db, &s, &bot, 0, s.last_seq.get())?;
+        assert_eq!(rows.len(), 3);
+        let l2 = rows
+            .iter()
+            .map(|r| r.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        for history in [l2, compact::history(db, &s, &bot)?] {
+            for expected in [
+                "root goal",
+                "steered instruction",
+                "visible reply",
+                "[Response stopped by user before completion]",
+            ] {
+                assert!(history.contains(expected), "{history}");
+            }
+        }
+        Ok(())
+    })
 }

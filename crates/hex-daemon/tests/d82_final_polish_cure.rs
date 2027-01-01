@@ -422,6 +422,7 @@ fn make_exact_32k_seq18(
         session_id: session_id.clone(),
         timestamp_ms: ts,
         kind: TimelineEntryKind::AssistantMessage {
+            interrupted: false,
             full_text_bytes: None,
             full_text_sha256: None,
             bot_id: bot_id.clone(),
@@ -499,6 +500,7 @@ fn p0_1_load_session_exact_replay_32k_entry_full_plans_and_gaps() -> Test {
                 timestamp_ms: ts,
                 kind: if seq % 2 == 1 {
                     TimelineEntryKind::UserMessage {
+                        steered_turn_id: None,
                         text: format!("user turn #{seq}: {}", "u".repeat(1620)),
                         mentions: vec![],
                         reply_to: None,
@@ -506,6 +508,7 @@ fn p0_1_load_session_exact_replay_32k_entry_full_plans_and_gaps() -> Test {
                     }
                 } else {
                     TimelineEntryKind::AssistantMessage {
+                        interrupted: false,
                         full_text_bytes: None,
                         full_text_sha256: None,
                         bot_id: bot_id.clone(),
@@ -535,6 +538,7 @@ fn p0_1_load_session_exact_replay_32k_entry_full_plans_and_gaps() -> Test {
             session_id: sid.clone(),
             timestamp_ms: ts,
             kind: TimelineEntryKind::UserMessage {
+                steered_turn_id: None,
                 text: "Verify Bailian follow-up after seq 18".into(),
                 mentions: vec![],
                 reply_to: None,
@@ -546,6 +550,7 @@ fn p0_1_load_session_exact_replay_32k_entry_full_plans_and_gaps() -> Test {
             session_id: sid.clone(),
             timestamp_ms: ts,
             kind: TimelineEntryKind::AssistantMessage {
+                interrupted: false,
                 full_text_bytes: None,
                 full_text_sha256: None,
                 bot_id: bot_id.clone(),
@@ -741,6 +746,7 @@ fn p0_1_load_session_exact_replay_32k_entry_full_plans_and_gaps() -> Test {
                 session_id: gap_session.session_id.clone(),
                 timestamp_ms: ts,
                 kind: TimelineEntryKind::UserMessage {
+                    steered_turn_id: None,
                     text: format!("gap msg {seq}"),
                     mentions: vec![],
                     reply_to: None,

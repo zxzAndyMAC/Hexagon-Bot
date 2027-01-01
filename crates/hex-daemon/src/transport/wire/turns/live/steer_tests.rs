@@ -254,3 +254,24 @@ fn steer_reservation_rollback_and_non_destructive_asset_kind_peek() -> Test {
     assert_eq!(bytes, b"steer note");
     Ok(())
 }
+
+#[test]
+fn inv_v414_sec6_inflight_full_text_ack_once() -> Test {
+    for cap in [CoreCap::ActiveToolBoundary, CoreCap::OverlappingPrompt] {
+        let mb = SteerMailbox::new(cap, false);
+        let text = "正文 ".repeat(500);
+        for preempt in [false, true] {
+            mb.enqueue(text.clone(), format_steer_preview(&text, &[]), false)?;
+            let payload = mb.pop_next().ok_or("steer")?;
+            if preempt {
+                mb.drain_preempted();
+            } else {
+                let entry = mb.settle(&payload.steer_id).ok_or("confirmed")?;
+                assert_eq!(entry.full_text, text);
+                assert!(entry.preview.len() <= 256);
+            }
+            assert!(mb.settle(&payload.steer_id).is_none());
+        }
+    }
+    Ok(())
+}

@@ -136,7 +136,7 @@ impl<H: NativeHost> Run<'_, H> {
         self.send(prompt).await?;
         let mut harness = crate::harness::Harness::default();
         let mut usage = super::super::telemetry::AcpUsage::default();
-        let mut listen = wire.steer.capability() == SteerCapability::OverlappingPrompt;
+        let mut listen = self.acp_steering(wire.steer.capability());
         let mut deadline = None;
         let mut separate = false;
         let mut rejected_tool = None;
@@ -157,7 +157,7 @@ impl<H: NativeHost> Run<'_, H> {
                     }
                 }, if deadline.is_some() => {
                     wire.steer.expire_pending_into_settled();
-                    self.steering.extend(wire.steer.drain_settled());
+                    self.record_steer(wire.steer.drain_settled());
                     deadline = None;
                     continue;
                 }
@@ -237,7 +237,7 @@ impl<H: NativeHost> Run<'_, H> {
                     }
                     v["id"] = json!(3);
                 } else if wire.steer.handle_response(&v) {
-                    self.steering.extend(wire.steer.drain_settled());
+                    self.record_steer(wire.steer.drain_settled());
                     if !wire.steer.has_pending() {
                         deadline = None;
                     }
@@ -286,7 +286,7 @@ impl<H: NativeHost> Run<'_, H> {
                     }
                     Payload::Terminal(Stop::Failed(signal)) => return self.failed_signal(&signal),
                     Payload::Terminal(stop) => {
-                        self.steering.extend(wire.steer.drain_settled());
+                        self.record_steer(wire.steer.drain_settled());
                         if stop == Stop::Completed {
                             return Ok(None);
                         }
@@ -308,7 +308,7 @@ impl<H: NativeHost> Run<'_, H> {
             self.push_delta(&Value::String(message), &mut separate)?;
         }
         wire.steer.expire_pending_into_settled();
-        self.steering.extend(wire.steer.drain_settled());
+        self.record_steer(wire.steer.drain_settled());
         Ok(None)
     }
 }

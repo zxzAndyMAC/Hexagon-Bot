@@ -126,6 +126,7 @@ pub(in crate::transport::wire) fn plan_retry(
                 return Err(Error::Stale);
             }
             TimelineEntryKind::UserMessage {
+                steered_turn_id: None,
                 text,
                 attachments,
                 mentions,
@@ -145,6 +146,7 @@ pub(in crate::transport::wire) fn plan_retry(
                 break;
             }
             TimelineEntryKind::AssistantMessage {
+                interrupted: false,
                 bot_id,
                 text,
                 tool_receipts,

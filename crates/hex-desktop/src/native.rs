@@ -326,18 +326,55 @@ pub enum Status {
     Installed,
     Blocked,
 }
+#[derive(Debug, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum CliDriftStatus {
+    NotInstalled,
+    Current,
+    StaleTarget,
+    MissingBundledBinary,
+}
+
 #[derive(serde::Serialize)]
 pub struct Cli {
     status: Status,
+    drift_status: CliDriftStatus,
+    bundled_path: Option<String>,
+    installed_target: Option<String>,
+    manual_command: Option<String>,
+    ephemeral_bundle: Option<bool>,
+    on_path: Option<bool>,
+}
+
+impl Cli {
+    fn missing() -> Self {
+        Self {
+            status: Status::Unavailable,
+            drift_status: CliDriftStatus::MissingBundledBinary,
+            bundled_path: None,
+            installed_target: None,
+            manual_command: None,
+            ephemeral_bundle: None,
+            on_path: None,
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
-fn cli(
+fn posix_shell_quote_path(path: &std::path::Path) -> Option<String> {
+    let value = path.to_str()?;
+    if value.is_empty() || value.chars().any(|c|c.is_control() || matches!(c,'\u{061c}'|'\u{200e}'|'\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{206f}')) {return None}
+    Some(format!("'{}'", value.replace('\'', "'\\''")))
+}
+
+#[cfg(target_os = "macos")]
+fn inspect_cli(
     source: &std::path::Path,
     home: &std::path::Path,
     pin: Option<&str>,
     install: bool,
-) -> Status {
+) -> Cli {
+    use std::os::unix::fs::PermissionsExt;
     let check = || {
         if !source.ends_with("Contents/MacOS/hex")
             || source.ancestors().nth(3)?.extension()? != "app"
@@ -347,21 +384,79 @@ fn cli(
         {
             return None;
         }
-        Some(
-            match Native::cli(
-                &buffer(source.to_str()?)?,
-                &buffer(home.to_str()?)?,
-                &buffer(pin?)?,
-                i32::from(install),
-            ) {
-                1 => Status::Available,
-                2 => Status::Installed,
-                3 => Status::Blocked,
-                _ => Status::Unavailable,
+        let quoted = posix_shell_quote_path(source)?;
+        let path = source.to_str()?;
+        let flags = Native::cli(
+            &buffer(path)?,
+            &buffer(home.to_str()?)?,
+            &buffer(pin?)?,
+            i32::from(install),
+        );
+        // Low bits preserve the native install decision, even for a verified manual link.
+        let status = match flags & 3 {
+            1 => Status::Available,
+            2 => Status::Installed,
+            3 => Status::Blocked,
+            _ => return None,
+        };
+        let link = flags & 4 != 0;
+        let ephemeral = flags & 8 != 0 || path.contains("/AppTranslocation/");
+        let action = if ephemeral {
+            "install -m 0700"
+        } else {
+            "ln -sf"
+        };
+        let drift_status = match status {
+            Status::Available => CliDriftStatus::NotInstalled,
+            Status::Blocked if !link => CliDriftStatus::StaleTarget,
+            _ => CliDriftStatus::Current,
+        };
+        let bin = home.join(".local/bin");
+        let on_path = std::env::var_os("PATH").map(|paths| {
+            for dir in std::env::split_paths(&paths) {
+                if dir == bin {
+                    return true;
+                }
+                if !dir.is_absolute()
+                    || dir
+                        .join("hex")
+                        .metadata()
+                        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+                {
+                    return false;
+                }
+            }
+            false
+        });
+        Some(Cli {
+            status,
+            drift_status,
+            bundled_path: Some(path.into()),
+            installed_target: if link {
+                Some(path.into())
+            } else if status == Status::Installed {
+                Some("~/.local/bin/hex".into())
+            } else {
+                None
             },
-        )
+            manual_command: Some(format!(
+                r#"mkdir -p "$HOME/.local/bin" && {action} {quoted} "$HOME/.local/bin/hex""#
+            )),
+            ephemeral_bundle: Some(ephemeral),
+            on_path,
+        })
     };
-    check().unwrap_or(Status::Unavailable)
+    check().unwrap_or_else(Cli::missing)
+}
+
+#[cfg(all(test, target_os = "macos"))]
+fn cli(
+    source: &std::path::Path,
+    home: &std::path::Path,
+    pin: Option<&str>,
+    install: bool,
+) -> Status {
+    inspect_cli(source, home, pin, install).status
 }
 
 #[cfg(target_os = "macos")]
@@ -393,23 +488,19 @@ async fn inspect(view: &WebviewWindow, page: u64, install: bool, hold: Hold) -> 
             if !workspace::valid_document(&window, &window.state::<Desktop>(), page) {
                 return Err(denied());
             }
-            Ok(Cli {
-                status: cli(
-                    &source,
-                    &home,
-                    option_env!("HEX_BUNDLED_CLI_SHA256"),
-                    install,
-                ),
-            })
+            Ok(inspect_cli(
+                &source,
+                &home,
+                option_env!("HEX_BUNDLED_CLI_SHA256"),
+                install,
+            ))
         })
         .await
     }
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (view, page, install, hold);
-        Ok(Cli {
-            status: Status::Unavailable,
-        })
+        Ok(Cli::missing())
     }
 }
 
@@ -447,6 +538,52 @@ mod tests {
         fs,
         os::unix::fs::{PermissionsExt, symlink},
     };
+    #[test]
+    fn inv_v414_sec4_cli_drift() -> std::io::Result<()> {
+        use std::{os::unix::ffi::OsStrExt, path::Path};
+        for bad in [
+            "", "x\n", "\r", "\0", "\x1b", "\u{061c}", "\u{202e}", "\u{2069}",
+        ] {
+            assert!(posix_shell_quote_path(Path::new(bad)).is_none());
+        }
+        assert!(posix_shell_quote_path(Path::new(std::ffi::OsStr::from_bytes(&[255]))).is_none());
+        let temp = tempfile::tempdir()?;
+        let home = temp.path().canonicalize()?;
+        let src = home.join("It's $(cmd) `id` \"\\!.app/Contents/MacOS/hex");
+        fs::create_dir_all(src.parent().ok_or(std::io::ErrorKind::InvalidInput)?)?;
+        fs::write(&src, b"abc")?;
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o700))?;
+        let pin = Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        let bad = inspect_cli(&src, &home, None, false);
+        assert!(bad.manual_command.is_none() && bad.bundled_path.is_none());
+        let ok = inspect_cli(&src, &home, pin, false);
+        assert_eq!(ok.drift_status, CliDriftStatus::NotInstalled);
+        assert!(ok.manual_command.is_some_and(|cmd| {
+            cmd.starts_with("mkdir -p \"$HOME/.local/bin\" && ln -sf '") && cmd.contains("It'\\''s")
+        }));
+        let target = home.join(".local/bin/hex");
+        fs::create_dir_all(home.join(".local/bin"))?;
+        symlink(&src, &target)?;
+        assert_eq!(
+            inspect_cli(&src, &home, pin, false).drift_status,
+            CliDriftStatus::Current
+        );
+        fs::remove_file(&target)?;
+        symlink("/no-such-foreign-path", &target)?;
+        let stale = inspect_cli(&src, &home, pin, false);
+        assert_eq!(stale.drift_status, CliDriftStatus::StaleTarget);
+        assert!(!serde_json::to_string(&stale)?.contains("foreign-path"));
+        let moved = home.join("AppTranslocation/T.app/Contents/MacOS/hex");
+        fs::create_dir_all(moved.parent().ok_or(std::io::ErrorKind::InvalidInput)?)?;
+        fs::rename(&src, &moved)?;
+        assert!(
+            inspect_cli(&moved, &home, pin, false)
+                .manual_command
+                .is_some_and(|cmd| cmd.contains("install -m 0700"))
+        );
+        Ok(())
+    }
+
     #[test]
     fn cli_pins_source_and_never_replaces_a_conflict() -> std::io::Result<()> {
         use Status::*;

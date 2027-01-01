@@ -243,7 +243,7 @@ impl<H: NativeHost> Run<'_, H> {
                 if v["id"] != id || v["result"]["turnId"] != active || v.get("error").is_some() {
                     return Err(Stale);
                 }
-                self.steering.push((name, SteerDisposition::Injected));
+                self.record_steer([(name, SteerDisposition::Injected)]);
                 continue;
             };
             self.observe_codex_telemetry(&v, active, &mut usage);
@@ -401,7 +401,7 @@ impl<H: NativeHost> Run<'_, H> {
                     _ => return self.transport_failure(AgentError::Incompatible),
                 }
                 if let Some((_, id)) = pending {
-                    self.steering.push((id, SteerDisposition::Unknown));
+                    self.record_steer([(id, SteerDisposition::Unknown)]);
                 }
                 return Ok(());
             } else if method == "error" {

@@ -125,6 +125,27 @@ fn git(path: &Path, args: &[&str]) -> Result<String> {
         .trim_end_matches('\n')
         .to_owned())
 }
+fn head_commit(path: &Path) -> Result<Option<String>> {
+    let out = command(path)
+        .args(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
+        .output()?;
+    if out.status.success() {
+        return Ok(Some(
+            String::from_utf8(out.stdout)
+                .map_err(|_| Error::Invalid)?
+                .trim()
+                .into(),
+        ));
+    }
+    let head = git(path, &["symbolic-ref", "HEAD"])?;
+    if out.status.code() == Some(1)
+        && git(path, &["for-each-ref", "--format=%(refname)", "--", &head])?.is_empty()
+    {
+        return Ok(None);
+    }
+    Err(Error::Denied)
+}
+
 fn git_run(path: &Path, args: &[&str]) -> Result<()> {
     let mut cmd = command(path);
     if matches!(args.first(), Some(&"switch" | &"worktree" | &"status"))
@@ -840,6 +861,9 @@ impl<'a> Worktrees<'a> {
                 }
                 oid
             } else {
+                if !exists && head_commit(&source.path)?.is_none() {
+                    return Err(Error::Invalid);
+                }
                 "HEAD".into()
             };
             let args = if exists {
@@ -897,6 +921,7 @@ pub use shadow_diff::ParsedFileDiff;
 pub mod branch_ops;
 pub mod cat_file_pool;
 pub mod lease_order;
+mod stash_ops;
 pub mod working_tree;
 pub(crate) mod wt_guard;
 pub(crate) use hooks::audit_wt_git_config;
@@ -994,6 +1019,17 @@ pub(crate) fn run_git_bounded(
     stdin: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<GitOut> {
+    run_git_index(repo, args, stdin, timeout, None, None)
+}
+
+fn run_git_index(
+    repo: &Path,
+    args: &[&str],
+    stdin: Option<&[u8]>,
+    timeout: Duration,
+    index: Option<&Path>,
+    file: Option<fs::File>,
+) -> Result<GitOut> {
     hooks::audit_wt_git_config(repo)?;
     let cfg: Vec<String> = WT_HARDENED_ARGS
         .as_chunks::<2>()
@@ -1004,17 +1040,23 @@ pub(crate) fn run_git_bounded(
     let mut env = std::collections::BTreeMap::new();
     env.insert("PATH".to_owned(), "/usr/bin:/bin".to_owned());
     env.insert("LC_ALL".to_owned(), "C".to_owned());
-    let fallback_identity = matches!(args.first(), Some(&"commit" | &"stash"));
-    run_git_exec(&GitExecSpec {
-        repo,
-        cfg: &cfg,
-        env: &env,
-        home: None,
-        args,
-        stdin_payload: stdin,
-        timeout,
-        fallback_identity,
-    })
+    let fallback_identity = matches!(args.first(), Some(&"commit" | &"stash" | &"commit-tree"));
+    if let Some(path) = index {
+        env.insert("GIT_INDEX_FILE".into(), text(path)?.to_owned());
+    }
+    run_git_with_file(
+        &GitExecSpec {
+            repo,
+            cfg: &cfg,
+            env: &env,
+            home: None,
+            args,
+            stdin_payload: stdin,
+            timeout,
+            fallback_identity,
+        },
+        file,
+    )
 }
 
 pub(crate) fn run_git_env_bounded(
@@ -1027,7 +1069,7 @@ pub(crate) fn run_git_env_bounded(
     timeout: Duration,
 ) -> Result<GitOut> {
     hooks::audit_wt_git_config(repo)?;
-    let fallback_identity = matches!(args.first(), Some(&"commit" | &"stash"));
+    let fallback_identity = matches!(args.first(), Some(&"commit" | &"stash" | &"commit-tree"));
     run_git_exec(&GitExecSpec {
         repo,
         cfg,
@@ -1041,6 +1083,10 @@ pub(crate) fn run_git_env_bounded(
 }
 
 pub(crate) fn run_git_exec(spec: &GitExecSpec<'_>) -> Result<GitOut> {
+    run_git_with_file(spec, None)
+}
+
+fn run_git_with_file(spec: &GitExecSpec<'_>, file: Option<fs::File>) -> Result<GitOut> {
     let GitExecSpec {
         repo,
         cfg,
@@ -1097,7 +1143,9 @@ pub(crate) fn run_git_exec(spec: &GitExecSpec<'_>) -> Result<GitOut> {
         cmd.arg("-c").arg(kv);
     }
     cmd.args(args)
-        .stdin(if stdin_payload.is_some() {
+        .stdin(if let Some(file) = file {
+            Stdio::from(file)
+        } else if stdin_payload.is_some() {
             Stdio::piped()
         } else {
             Stdio::null()
@@ -1856,7 +1904,7 @@ pub(crate) fn exec_git_mutation(
             commit: working_tree::create_commit(repo, &message, amend, skip_hooks, hooks, shield)?,
         },
         C::RunGitStashOp { stash_op, .. } => {
-            let (stash_ref, remaining_count) = branch_ops::run_stash_op(repo, &stash_op)?;
+            let (stash_ref, remaining_count) = branch_ops::run_stash_op(repo, &stash_op, shield)?;
             A::GitStashOpCompleted {
                 workspace_scope_id: scope_id,
                 stash_ref,
@@ -1879,6 +1927,7 @@ pub(crate) fn exec_git_mutation(
                 scope_id,
                 &branch_name,
                 stash_dirty,
+                shield,
                 busy,
                 false,
             )?,

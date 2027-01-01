@@ -55,34 +55,39 @@ pub(in crate::transport::wire::turns) struct LiveServices {
     pub diagnostics: tools::diagnostics::DiagnosticsCoordinator,
 }
 #[derive(Clone, Default)]
-struct Control(
-    std::sync::Arc<std::sync::Mutex<TurnCancel>>,
-    manual::Mailbox,
-);
+struct Control {
+    token: std::sync::Arc<std::sync::Mutex<TurnCancel>>,
+    manual: manual::Mailbox,
+    partial: std::sync::Arc<std::sync::Mutex<project::SafePartialState>>,
+    steer: steer::SteerMailbox,
+}
 impl Control {
     fn with_steer(steer: steer::SteerMailbox) -> Self {
-        let mailbox: manual::Mailbox = Default::default();
-        if let Ok(mut pending) = mailbox.lock() {
-            pending.steer = steer;
+        Self {
+            steer,
+            ..Self::default()
         }
-        Self(Default::default(), mailbox)
     }
     fn steer(&self) -> steer::SteerMailbox {
-        self.1.lock().map(|p| p.steer.clone()).unwrap_or_default()
+        self.steer.clone()
     }
     fn cancel(&self) {
         // Preemption iron law: CancelTurn always drains SteerMailbox first.
         self.steer().drain_preempted();
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).cancel()
+        self.token
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cancel()
     }
     fn manual_pending(&self) -> bool {
-        self.1.lock().is_ok_and(|m| m.request.is_some())
+        self.manual.lock().is_ok_and(|m| m.request.is_some())
     }
     fn renew(&self) -> Result<TurnCancel> {
-        let mut token = self.0.lock().map_err(|_| Error::Stopped)?;
+        let mut token = self.token.lock().map_err(|_| Error::Stopped)?;
         if token.is_cancelled() {
             return Err(Error::Stale);
         }
+        *self.partial.lock().map_err(|_| Error::Stopped)? = Default::default();
         *token = TurnCancel::default();
         Ok(token.clone())
     }
@@ -148,6 +153,16 @@ impl CancelTable {
             steer: slot.control.steer(),
         })
     }
+    // Keep validated output alive across the socket abort, provider drain and scheduler collect.
+    pub(super) fn pin_cancel(
+        &self,
+        session: &SessionId,
+        id: &TurnId,
+    ) -> Option<impl Clone + use<>> {
+        let map = self.0.lock().ok()?;
+        let slot = &map.get(id)?.slot;
+        (slot.session_id == *session).then(|| slot.control.partial.clone())
+    }
     pub(super) fn signal_cancel(&self, session: &SessionId, id: &TurnId) {
         let control = {
             let Ok(mut map) = self.0.lock() else { return };
@@ -209,7 +224,8 @@ impl Workers {
     pub(super) fn collect(&mut self) {
         let cancels = &self.cancels;
         self.entries.retain(|id, entry| {
-            let alive = !entry.handle.is_finished();
+            let alive = !entry.handle.is_finished()
+                || std::sync::Arc::strong_count(&entry.control.partial) > 1;
             if !alive {
                 cancels.remove(id);
             }
@@ -226,6 +242,12 @@ impl Workers {
         {
             entry.control.cancel();
         }
+        let controls: HashMap<_, _> = self
+            .entries
+            .iter()
+            .filter(|(_, w)| w.session_id == *session)
+            .map(|(id, w)| (id.clone(), w.control.clone()))
+            .collect();
         // Step 2: authoritative DB commit preserving terminal state and UnknownSideEffect fencing.
         let session_id = session.clone();
         let turn_id = id.clone();
@@ -253,10 +275,17 @@ impl Workers {
                         && a.summary.state != TurnState::PausedUnknownSideEffect
                         && !a.preserve_terminal(db)?
                     {
+                        if let Some(control) = controls.get(&id) {
+                            control.cancel();
+                            control.persist_partial(db, &a)?;
+                        }
                         a.cancelled(db)?;
                         siblings.push(id);
                     }
                 }
+            }
+            if let Some(control) = controls.get(&turn_id) {
+                control.persist_partial(db, &active)?;
             }
             active.cancelled(db)?;
             Ok(Some((
@@ -291,7 +320,7 @@ impl Workers {
         let is_maint = lane.draft.is_some() || lane.utility.is_some();
         let token = Control::with_steer(steer::SteerMailbox::new(init_cap, is_maint));
         if lane.draft.is_none()
-            && let Ok(mut pending) = token.1.lock()
+            && let Ok(mut pending) = token.manual.lock()
         {
             pending.lane = Some(lane.clone());
         }
@@ -341,7 +370,11 @@ impl Workers {
             services.approvals.cancel_turn(&done_id);
             host.control.steer().drain_preempted();
             let orphan = {
-                let mut pending = host.control.1.lock().unwrap_or_else(|e| e.into_inner());
+                let mut pending = host
+                    .control
+                    .manual
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 pending.lane = None;
                 pending.request.take()
             };
@@ -570,6 +603,44 @@ impl WorktreeWriteGuard {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn inv_v414_sec2_writer_queue_cancel_releases_slot() -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let root = tempfile::tempdir()?;
+    let meta = root.path().metadata()?;
+    let key = (meta.dev(), meta.ino());
+    let registry = WorktreeWriteRegistry::global();
+    let first = registry.acquire(key, &TurnCancel::default())?;
+    let ready = std::sync::Barrier::new(4);
+    let cancelled = TurnCancel::default();
+    std::thread::scope(|scope| -> Result<()> {
+        let mut jobs = Vec::new();
+        for token in [
+            cancelled.clone(),
+            TurnCancel::default(),
+            TurnCancel::default(),
+        ] {
+            let ready = &ready;
+            jobs.push(scope.spawn(move || {
+                ready.wait();
+                registry.acquire(key, &token).map(drop)
+            }));
+        }
+        ready.wait();
+        cancelled.cancel();
+        assert!(jobs.remove(0).join().is_ok_and(|v| v.is_err()));
+        assert!(jobs.iter().all(|j| !j.is_finished()));
+        drop(first);
+        for job in jobs {
+            job.join().map_err(|_| Error::Stopped)??;
+        }
+        Ok(())
+    })?;
+    drop(registry.acquire(key, &TurnCancel::default())?);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2065,7 +2136,11 @@ impl Host {
         unknown_side_effect: std::sync::Arc<std::sync::atomic::AtomicBool>,
         services: LiveServices,
     ) -> Self {
-        let token = control.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let token = control
+            .token
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         use ring::rand::SecureRandom;
         let mut seed = Entropy([0; 32]);
         if ring::rand::SystemRandom::new().fill(&mut seed.0).is_err() {
@@ -3040,7 +3115,9 @@ impl Host {
             Ok(None)
         };
         // A failed plan still needs the serialized pre-launch abort checkpoint.
-        if !matches!(&plan, Ok(Some(p)) if p.sandboxed_read_only()) {
+        if self.shadow_boundary.is_none()
+            && !matches!(&plan, Ok(Some(p)) if p.sandboxed_read_only())
+        {
             self.begin_turn_shadow_checkpoint(native)?;
         }
         if let Some(plan) = plan? {
@@ -3079,7 +3156,7 @@ impl Host {
             self.native_spawn_attempted = true;
         }
         if observed.redaction_blocked {
-            self.token.revoke_output();
+            self.mark_redaction_blocked();
         }
         self.coalescer.close();
         self.lease.take();
@@ -3181,6 +3258,7 @@ impl Host {
     }
 
     pub(super) fn mark_redaction_blocked(&self) {
+        self.control.block_partial(&self.token);
         self.redaction_blocked.set(true);
         self.last_guard_error
             .set(Some(ErrorCode::SecretRedactionBlocked));
@@ -3195,6 +3273,11 @@ impl Host {
     /// BEFORE `fail_with_message` appends the error `SystemNotice` (`INV-D81-06`).
     fn preserve_direct_failure_receipts(&mut self) {
         if !self.dispatched
+            || self.token.is_cancelled()
+                && !self
+                    .services
+                    .shutting_down
+                    .load(std::sync::atomic::Ordering::Acquire)
             || self.cwd.is_some()
             || self.lane.draft.is_some()
             || self.lane.utility.is_some()
@@ -3269,6 +3352,7 @@ fn recover_failure_projection(
         db,
         &mut session,
         TimelineEntryKind::AssistantMessage {
+            interrupted: false,
             full_text_bytes: None,
             full_text_sha256: None,
             bot_id: t.bot_id.clone(),
@@ -3704,6 +3788,7 @@ fn bound_content(
             session_id: active.session_id.clone(),
             timestamp_ms: SafeU64::MAX,
             kind: TimelineEntryKind::AssistantMessage {
+                interrupted: false,
                 full_text_bytes: None,
                 full_text_sha256: None,
                 bot_id: t.bot_id.clone(),
@@ -4955,6 +5040,7 @@ mod shadow_publish_recheck_tests {
                 session_id: s.session_id,
                 timestamp_ms: s.updated_at_ms,
                 kind: TimelineEntryKind::AssistantMessage {
+                    interrupted: false,
                     full_text_bytes: None,
                     full_text_sha256: None,
                     bot_id: active.summary.bot_id,

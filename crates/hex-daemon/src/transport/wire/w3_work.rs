@@ -1015,6 +1015,7 @@ mod ade_p0_plan_tests {
                 session_id: session.session_id.clone(),
                 timestamp_ms: now()?,
                 kind: TimelineEntryKind::AssistantMessage {
+                    interrupted: false,
                     full_text_bytes: None,
                     full_text_sha256: None,
                     bot_id: BotId::new(fresh()),
@@ -1129,6 +1130,7 @@ mod ade_p0_plan_tests {
             session_id: session.session_id.clone(),
             timestamp_ms: ts,
             kind: TimelineEntryKind::UserMessage {
+                steered_turn_id: None,
                 text: "请看 **方案** `[implementation_plan.md](file:///tmp/demo/implementation_plan.md)`".into(),
                 mentions: Vec::new(),
                 attachments: Vec::new(),
@@ -1140,6 +1142,7 @@ mod ade_p0_plan_tests {
             session_id: session.session_id.clone(),
             timestamp_ms: ts,
             kind: TimelineEntryKind::AssistantMessage {
+                interrupted: false,
                 full_text_bytes: None,
                 full_text_sha256: None,
                 bot_id: bot_id.clone(),

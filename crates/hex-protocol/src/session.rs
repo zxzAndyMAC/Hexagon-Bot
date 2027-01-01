@@ -692,6 +692,8 @@ pub struct ContextUsage {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TimelineEntryKind {
     UserMessage {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        steered_turn_id: Option<TurnId>,
         text: String,
         attachments: Vec<MessageAttachment>,
         mentions: Vec<BotId>,
@@ -699,6 +701,8 @@ pub enum TimelineEntryKind {
         reply_to: Option<ReplyReference>,
     },
     AssistantMessage {
+        #[serde(default, skip_serializing_if = "is_false")]
+        interrupted: bool,
         bot_id: BotId,
         turn_id: TurnId,
         attempt_epoch: SafeU64,

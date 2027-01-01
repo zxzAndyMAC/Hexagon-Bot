@@ -1578,7 +1578,7 @@ fn v48_reopens_v47_schema_and_rejects_downgrade() -> Test {
     let upgraded = upgrade::open(&run, &System)?;
     assert_eq!(
         upgrade::status(&upgraded)?.current_version,
-        option_env!("HEX_APP_VERSION").unwrap_or("4.14.0")
+        option_env!("HEX_APP_VERSION").unwrap_or("4.15.0")
     );
     drop(upgraded);
     assert!(before == schema()?);

@@ -773,6 +773,7 @@ fn inv_v411_sec8_full_answer_boundary_and_corruption_guards() -> Result<()> {
         };
         at_head(&s)?;
         let answer = |text: String| TimelineEntryKind::AssistantMessage {
+            interrupted: false,
             bot_id: bot.bot_id.clone(), turn_id: TurnId::new(fresh()), backend_id: BackendId::new(fresh()),
             attempt_epoch: 1.into(), model_id: "mock".into(), text, reasoning_summary: None,
             tool_receipts: vec![], routing_rationale: None, full_text_bytes: None, full_text_sha256: None,

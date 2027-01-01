@@ -8,7 +8,7 @@ use hex_core::{
 };
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{Arc, Condvar, Mutex, mpsc},
+    sync::{Arc, Mutex, mpsc},
 };
 
 pub const MAX_STEER_QUEUE_DEPTH: usize = 8;
@@ -21,9 +21,10 @@ struct SteerEnvelope {
     responder: Option<mpsc::SyncSender<SteerDisposition>>,
 }
 
-struct InFlightSteer {
-    preview: String,
-    responder: Option<mpsc::SyncSender<SteerDisposition>>,
+pub(super) struct InFlightSteer {
+    pub(super) full_text: String,
+    pub(super) preview: String,
+    pub(super) responder: Option<mpsc::SyncSender<SteerDisposition>>,
 }
 
 struct MailboxInner {
@@ -82,7 +83,7 @@ impl SteerReservation {
             responder: tx,
         });
         drop(inner);
-        self.mailbox.wake.notify_all();
+        self.mailbox.wake.notify_one();
         Ok((seq, rx))
     }
 }
@@ -91,7 +92,7 @@ impl SteerReservation {
 #[derive(Clone)]
 pub(in crate::transport::wire::turns) struct SteerMailbox {
     inner: Arc<Mutex<MailboxInner>>,
-    wake: Arc<Condvar>,
+    pub(super) wake: Arc<agent::live::SteerNotify>,
 }
 
 impl Default for SteerMailbox {
@@ -116,7 +117,7 @@ impl SteerMailbox {
                 preempted: false,
                 next_seq: 1,
             })),
-            wake: Arc::new(Condvar::new()),
+            wake: Default::default(),
         }
     }
 
@@ -180,6 +181,7 @@ impl SteerMailbox {
         inner.in_flight.insert(
             env.steer_id.clone(),
             InFlightSteer {
+                full_text: env.text.clone(),
                 preview: env.preview,
                 responder: env.responder,
             },
@@ -190,17 +192,8 @@ impl SteerMailbox {
         })
     }
 
-    pub(in crate::transport::wire::turns) fn settle(
-        &self,
-        steer_id: &str,
-        disposition: SteerDisposition,
-    ) -> Option<String> {
-        let mut inner = self.inner.lock().ok()?;
-        let entry = inner.in_flight.remove(steer_id)?;
-        if let Some(tx) = entry.responder {
-            let _ = tx.send(disposition);
-        }
-        Some(entry.preview)
+    pub(super) fn settle(&self, steer_id: &str) -> Option<InFlightSteer> {
+        self.inner.lock().ok()?.in_flight.remove(steer_id)
     }
 
     /// Immediately preempts and drains every queued/in-flight steer (`CancelTurn` / `ManualSwitch`).
@@ -221,7 +214,7 @@ impl SteerMailbox {
                 count += 1;
             }
         }
-        self.wake.notify_all();
+        self.wake.notify_one();
         count
     }
 

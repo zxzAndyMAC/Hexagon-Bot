@@ -15,14 +15,21 @@ const GUARD_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Validates a working-tree relative path against pathspec magic/globs, traversal, and `PrivacyShield`.
 pub fn validate_wt_rel_path(rel: &str, shield: &PrivacyShield) -> Result<()> {
+    if rel.starts_with('-') || rel.contains(['*', '?', '[']) {
+        return Err(Error::Invalid);
+    }
+    validate_literal_rel_path(rel, shield)
+}
+
+pub(super) fn validate_literal_rel_path(rel: &str, shield: &PrivacyShield) -> Result<()> {
     if matches!(shield.state(), HexignoreState::Error { .. }) {
         return Err(Error::Denied);
     }
     let bad = rel.is_empty()
         || rel.len() > 1024
-        || rel.starts_with(['-', '/', ':'])
+        || rel.starts_with(['/', ':'])
         || rel.ends_with('/')
-        || rel.contains(['\\', '\0', '*', '?', '['])
+        || rel.contains(['\\', '\0'])
         || rel.bytes().any(|b| b < 0x20 || b == 0x7f);
     if bad {
         return Err(Error::Invalid);
@@ -41,7 +48,7 @@ pub fn validate_wt_rel_path(rel: &str, shield: &PrivacyShield) -> Result<()> {
     Ok(())
 }
 
-fn walk_parent_dirs_nofollow(
+pub(super) fn walk_parent_dirs_nofollow(
     repo: &Path,
     rel_path: &str,
     allow_missing: bool,
@@ -96,6 +103,21 @@ pub(crate) fn read_rel_file_nofollow_bounded(
     rel_path: &str,
     max_bytes: usize,
 ) -> Result<Vec<u8>> {
+    let (file, _) = open_rel_file_nofollow_with_stat(repo, rel_path)?;
+    let mut bytes = Vec::new();
+    (&file)
+        .take((max_bytes + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes || file.metadata()?.nlink() != 1 {
+        return Err(Error::Denied);
+    }
+    Ok(bytes)
+}
+
+pub(super) fn open_rel_file_nofollow_with_stat(
+    repo: &Path,
+    rel_path: &str,
+) -> Result<(fs::File, fs::Metadata)> {
     let Some((dir, leaf)) = walk_parent_dirs_nofollow(repo, rel_path, false)? else {
         return Err(Error::Rpc(ErrorCode::NotFound));
     };
@@ -104,7 +126,7 @@ pub(crate) fn read_rel_file_nofollow_bounded(
         Err(Errno::ENOENT) => return Err(Error::Rpc(ErrorCode::NotFound)),
         Err(_) => return Err(Error::Denied),
     };
-    if (st.st_mode & nix::libc::S_IFMT) != nix::libc::S_IFREG {
+    if (st.st_mode & nix::libc::S_IFMT) != nix::libc::S_IFREG || st.st_nlink != 1 {
         return Err(Error::Denied);
     }
     let fl = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
@@ -118,14 +140,7 @@ pub(crate) fn read_rel_file_nofollow_bounded(
     {
         return Err(Error::Denied);
     }
-    let mut bytes = Vec::new();
-    (&file)
-        .take((max_bytes + 1) as u64)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > max_bytes || file.metadata()?.nlink() != 1 {
-        return Err(Error::Denied);
-    }
-    Ok(bytes)
+    Ok((file, opened))
 }
 
 pub(crate) fn live_file_sha256(repo: &Path, rel_path: &str) -> Result<Option<Sha256Hex>> {

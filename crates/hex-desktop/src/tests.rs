@@ -1592,6 +1592,7 @@ async fn load_session_checks_every_entry_and_nested_trace() -> Test {
                 session_id: summary.session_id.clone(),
                 timestamp_ms: SafeU64::ZERO,
                 kind: TimelineEntryKind::UserMessage {
+                    steered_turn_id: None,
                     text: String::new(),
                     attachments: vec![],
                     mentions: vec![],

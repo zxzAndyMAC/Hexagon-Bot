@@ -7,7 +7,29 @@ use hex_core::{
 };
 use serde_json::Value;
 
+use crate::live::SteerDisposition;
+
+impl<H: NativeHost> Run<'_, H> {
+    pub(super) fn acp_steering(&self, capability: hex_core::SteerCapability) -> bool {
+        self.host().on_telemetry(SteerNegotiated(capability));
+        capability == hex_core::SteerCapability::OverlappingPrompt
+    }
+
+    pub(super) fn record_steer(
+        &mut self,
+        settled: impl IntoIterator<Item = (String, SteerDisposition)>,
+    ) {
+        for (id, disposition) in settled {
+            self.host()
+                .on_telemetry(SteerSettled(id.clone(), disposition));
+            self.steering.push((id, disposition));
+        }
+    }
+}
+
 pub enum NativeTelemetryEvent {
+    SteerNegotiated(hex_core::SteerCapability),
+    SteerSettled(String, SteerDisposition),
     Usage {
         counts: TokenCounts,
         basis: CounterBasis,

@@ -36,6 +36,9 @@ pub(in crate::transport::wire) fn handle_steer_turn(
             && attachment_tokens.len() <= MAX_STEER_ATTACHMENT_TOKENS,
     )?;
 
+    core::SecretRedactor::new()
+        .inspect(&text)
+        .map_err(|_| Error::Rpc(ErrorCode::SecretRedactionBlocked))?;
     let live_slot = k.turns.lookup_steer_slot(&session_id, &turn_id);
     let sid = session_id.clone();
     let tid = turn_id.clone();
@@ -137,7 +140,8 @@ pub(in crate::transport::wire) fn handle_steer_turn(
                 &turn_id,
                 SteerDisposition::QueuedAfterActive,
                 preview,
-            );
+                None,
+            )?;
             Ok(A::TurnSteered {
                 session_id,
                 turn_id,
@@ -210,7 +214,8 @@ pub(in crate::transport::wire) fn handle_steer_turn(
                 &turn_id,
                 SteerDisposition::Unknown,
                 preview,
-            );
+                None,
+            )?;
             Ok(A::TurnSteered {
                 session_id,
                 turn_id,
@@ -271,6 +276,9 @@ pub(super) fn redeem_steer_attachments(
         }
     }
     valid(full_text.len() <= MAX_STEER_TEXT_BYTES * 2)?;
+    core::SecretRedactor::new()
+        .inspect(&full_text)
+        .map_err(|_| Error::Rpc(ErrorCode::SecretRedactionBlocked))?;
     Ok(full_text)
 }
 
@@ -302,15 +310,29 @@ pub(super) fn emit_steer_event(
     turn_id: &TurnId,
     disposition: SteerDisposition,
     preview: String,
-) {
+    confirmed: Option<String>,
+) -> Result<()> {
     let sid = session_id.clone();
     let tid = turn_id.clone();
-    let _ = store.db.write(move |db| {
-        let Ok(Some(active)) = Active::find(db, &tid) else {
-            return Ok(());
+    store.db.write(move |db| {
+        let Some(active) = Active::find(db, &tid)? else {
+            return require(confirmed.is_none());
         };
-        if active.session_id != sid {
-            return Ok(());
+        require(active.session_id == sid)?;
+        if let Some(text) = confirmed {
+            let mut session = SessionSummary::get(db, &sid)?;
+            let seq = sessions::append(
+                db,
+                &mut session,
+                TimelineEntryKind::UserMessage {
+                    text,
+                    attachments: vec![],
+                    mentions: vec![],
+                    reply_to: None,
+                    steered_turn_id: Some(tid),
+                },
+            )?;
+            context::routing::admit_at(db, &session, &active.summary.bot_id, seq)?;
         }
         let ts = now()?;
         active.emit(db, |seq| StreamDeltaEvent::TurnSteered {
@@ -323,6 +345,7 @@ pub(super) fn emit_steer_event(
             preview,
             timestamp_ms: ts,
         })
-    });
+    })?;
     changes.notify();
+    Ok(())
 }

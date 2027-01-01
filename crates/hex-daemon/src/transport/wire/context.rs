@@ -18,6 +18,13 @@ mod handoff;
 mod host;
 pub(in crate::transport) use host::TurnHost;
 pub(super) mod routing;
+
+fn response_text(mut text: String, interrupted: bool) -> String {
+    if interrupted {
+        text.push_str("\n[Response stopped by user before completion]");
+    }
+    text
+}
 pub mod speculative;
 pub(super) use compact::history;
 pub(super) use handoff::seal;
