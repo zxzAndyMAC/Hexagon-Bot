@@ -70,11 +70,16 @@ export function ComposerQueueBar({
 
   if (!showQueue && !showStash && !showOutcome) return null
 
+  const isPendingSteer =
+    lastSteerOutcome?.disposition === 'unknown' && Boolean(lastSteerOutcome.pendingConfirmation)
+
   const outcomeDotTone =
     lastSteerOutcome?.disposition === 'injected'
       ? 'on'
       : lastSteerOutcome?.disposition === 'unknown'
-        ? 'warn'
+        ? isPendingSteer
+          ? 'info'
+          : 'warn'
         : 'neutral'
 
   const outcomeLabel = lastSteerOutcome
@@ -97,14 +102,15 @@ export function ComposerQueueBar({
         <div
           role="status"
           data-steer-outcome={lastSteerOutcome.disposition}
+          data-steer-pending={isPendingSteer ? 'true' : undefined}
           className={
-            lastSteerOutcome.disposition === 'unknown'
+            lastSteerOutcome.disposition === 'unknown' && !isPendingSteer
               ? 'flex items-center justify-between gap-2 rounded-[var(--r-sm)] border-l-2 border-l-[var(--orange)] bg-inset px-2.5 py-1.5 text-[11.5px] text-ink ring-1 ring-line-soft'
               : 'flex items-center justify-between gap-2 rounded-[var(--r-sm)] bg-inset px-2.5 py-1 text-[11.5px] text-ink-2 ring-1 ring-line'
           }
         >
           <span className="flex min-w-0 items-center gap-2">
-            <Dot tone={outcomeDotTone} />
+            <Dot tone={outcomeDotTone} pulse={isPendingSteer} />
             <span className="truncate">{outcomeLabel}</span>
           </span>
           <button

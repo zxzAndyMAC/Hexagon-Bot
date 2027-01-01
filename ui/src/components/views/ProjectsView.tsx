@@ -22,6 +22,7 @@ import {
 } from 'lucide-react'
 import type { ProjectEntry } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
+import { pickPreferredDefaultBot } from '@/stores/streamDeltaCoalescer'
 import type { ProjectsActiveTab, ProjectsSortMode } from '@/stores/w3Types'
 import { detectRecognizedLinkedWorktree } from '@/stores/ideWorkspaceSlice'
 import { EMPTY_WORKSPACE_SETS } from '@/stores/workspaceWorkbenchSlice'
@@ -112,6 +113,8 @@ export function ProjectsView() {
   const refreshProjects = useAppStore((s) => s.refreshProjects)
   const refreshWorkspaceSets = useAppStore((s) => s.refreshWorkspaceSets)
   const bots = useAppStore((s) => s.bots)
+  const fallbackChains = useAppStore((s) => s.fallbackChains)
+  const backends = useAppStore((s) => s.backends)
   const sessions = useAppStore((s) => s.sessions)
   const worktreesByScope = useAppStore((s) => s.worktreesByScope)
   const editingProjectId = useAppStore((s) => s.editingProjectId)
@@ -415,7 +418,7 @@ export function ProjectsView() {
         } else {
           await addProject(pickedScope, {
             display_name: readableWorkspaceName(pickedScope, t('chat.workspaceBoundLabel')),
-            default_bot_id: bots[0]?.bot_id ?? null,
+            default_bot_id: null,
             pinned: false,
           })
         }
@@ -426,7 +429,10 @@ export function ProjectsView() {
   }
 
   const openChatForWorkspace = async (ws: BoundWorkspaceScope) => {
-    const botId = bots[0]?.bot_id ?? 'bot-architect'
+    const botId =
+      pickPreferredDefaultBot(bots, fallbackChains, backends)?.bot_id ??
+      bots[0]?.bot_id ??
+      'bot-architect'
     await createNewSession({ kind: 'direct_bot', bot_id: botId }, ws)
     setActiveView('chat')
   }
@@ -434,7 +440,7 @@ export function ProjectsView() {
   const saveWorkspaceAsProject = async (ws: BoundWorkspaceScope) => {
     await addProject(ws, {
       display_name: readableWorkspaceName(ws, t('chat.workspaceBoundLabel')),
-      default_bot_id: bots[0]?.bot_id ?? null,
+      default_bot_id: null,
       pinned: false,
     })
   }
@@ -463,7 +469,11 @@ export function ProjectsView() {
   }
 
   const openChatForProject = async (proj: ProjectEntry) => {
-    const botId = proj.default_bot_id ?? bots[0]?.bot_id ?? 'bot-architect'
+    const botId =
+      proj.default_bot_id ??
+      pickPreferredDefaultBot(bots, fallbackChains, backends)?.bot_id ??
+      bots[0]?.bot_id ??
+      'bot-architect'
     const liveWs =
       proj.workspace.kind !== 'unbound'
         ? (boundByScope.get(proj.workspace.scope_id) ?? proj.workspace)
@@ -741,7 +751,7 @@ export function ProjectsView() {
         data-project-card={proj.project_id}
         className="group/proj flex min-h-[52px] flex-col justify-center rounded-[var(--r-card)] border border-line-soft bg-surface px-3.5 py-2.5 transition-colors hover:border-line"
       >
-        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 sm:flex-nowrap">
+        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 @[560px]:flex-nowrap">
           <div className="flex min-w-0 flex-1 items-center gap-2.5">
             <span className="grid size-7 shrink-0 place-items-center rounded-[var(--r-sm)] bg-inset text-ink-2 ring-1 ring-line-soft">
               <Icon name={liveKind === 'git_repo' ? 'branch' : 'folder'} size={14} />
@@ -773,7 +783,7 @@ export function ProjectsView() {
                     {t('projects.kindFolder')}
                   </Badge>
                 ) : (
-                  <Badge variant="neutral" className="hidden shrink-0 sm:inline-flex">
+                  <Badge variant="neutral" className="hidden shrink-0 @[560px]:inline-flex">
                     {t('projects.kindGit')}
                   </Badge>
                 )}
@@ -792,7 +802,7 @@ export function ProjectsView() {
                     · {t('projects.dirtyCount', { count: dirtyCount })}
                   </span>
                 )}
-                <span className="hidden truncate md:inline">
+                <span className="hidden truncate @[680px]:inline">
                   {branch || showOriginalWsName || isDuplicate ? '· ' : ''}
                   {botName ? t('projects.defaultBotLabel', { name: botName }) : t('projects.defaultBotNone')}
                 </span>
@@ -804,13 +814,13 @@ export function ProjectsView() {
                 </span>
                 {worktreeCount > 0 && (
                   <span
-                    className="hidden shrink-0 font-mono tabular-nums sm:inline"
+                    className="hidden shrink-0 font-mono tabular-nums @[560px]:inline"
                     data-project-worktree-count={worktreeCount}
                   >
                     · {t('projects.worktreesCount', { count: worktreeCount })}
                   </span>
                 )}
-                {relTime && <span className="hidden shrink-0 tabular-nums lg:inline">· {relTime}</span>}
+                {relTime && <span className="hidden shrink-0 tabular-nums @[820px]:inline">· {relTime}</span>}
               </div>
               {!isEditing && proj.rules_markdown.trim() && (
                 <p
@@ -975,7 +985,7 @@ export function ProjectsView() {
       <div
         key={ws.scope_id}
         data-bound-workspace-row={ws.scope_id}
-        className="flex min-h-[52px] flex-wrap items-center justify-between gap-x-3 gap-y-2 rounded-[var(--r-card)] border border-line-soft bg-surface px-3.5 py-2.5 transition-colors hover:border-line sm:flex-nowrap"
+        className="flex min-h-[52px] flex-wrap items-center justify-between gap-x-3 gap-y-2 rounded-[var(--r-card)] border border-line-soft bg-surface px-3.5 py-2.5 transition-colors hover:border-line @[560px]:flex-nowrap"
       >
         <div className="flex min-w-0 flex-1 items-center gap-2.5">
           <span className="grid size-7 shrink-0 place-items-center rounded-[var(--r-sm)] bg-inset text-ink-2 ring-1 ring-line-soft">
@@ -1005,7 +1015,7 @@ export function ProjectsView() {
                   {t('projects.kindFolder')}
                 </Badge>
               ) : (
-                <Badge variant="neutral" className="hidden shrink-0 sm:inline-flex">
+                <Badge variant="neutral" className="hidden shrink-0 @[560px]:inline-flex">
                   {t('projects.kindGit')}
                 </Badge>
               )}
@@ -1025,15 +1035,15 @@ export function ProjectsView() {
                 · {t('projects.sessionsCount', { count: stats.activeSessionCount })}
               </span>
               {worktreeCount > 0 && (
-                <span className="hidden shrink-0 font-mono tabular-nums sm:inline" data-project-worktree-count={worktreeCount}>
+                <span className="hidden shrink-0 font-mono tabular-nums @[560px]:inline" data-project-worktree-count={worktreeCount}>
                   · {t('projects.worktreesCount', { count: worktreeCount })}
                 </span>
               )}
-              {relTime && <span className="hidden shrink-0 tabular-nums lg:inline">· {relTime}</span>}
+              {relTime && <span className="hidden shrink-0 tabular-nums @[820px]:inline">· {relTime}</span>}
             </div>
           </div>
         </div>
-        <div className="flex w-full shrink-0 justify-end sm:w-auto">{boundActions}</div>
+        <div className="flex w-full shrink-0 justify-end @[560px]:w-auto">{boundActions}</div>
       </div>
     )
   }
@@ -1341,7 +1351,7 @@ export function ProjectsView() {
   return (
     <div
       data-slot="projects-view"
-      className="flex h-full min-w-0 flex-1 flex-col overflow-hidden bg-[var(--app-main)]"
+      className="@container flex h-full min-w-0 flex-1 flex-col overflow-hidden bg-[var(--app-main)]"
     >
       <header className="shrink-0 border-b border-line-soft bg-[var(--app-main)] px-6 py-4 sm:px-8">
         <div className="mx-auto flex w-full max-w-[1040px] flex-col gap-3">

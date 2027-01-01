@@ -334,7 +334,9 @@
     "systemNoticeAskWizardAnswered": "已提交問卷回答，繼續目前任務。",
     "toolOutcomeUnknownHintUnbound": "原生引擎行程群組清理未確認，已阻斷自動重放，請確認無殘留行程後再決定。",
     "systemNoticeAssignmentChanged": "任務分配已變更，請在繼續前檢查群組任務。",
-    "headerMoreActions": "更多操作"
+    "headerMoreActions": "更多操作",
+    "steeredBadge": "熱糾偏",
+    "stoppedBadge": "已停止"
   },
   "bots": {
     "composePlaceholder": "用一句話描述想要的 Bot 或協作群組…",
@@ -483,7 +485,16 @@
     "permissionSaved": "權限模式已儲存。",
     "permissionSaveFailed": "儲存權限模式失敗，請稍後再試。",
     "defaultWorkspaceSaved": "預設工作區已儲存。",
-    "defaultWorkspaceSaveFailed": "儲存預設工作區失敗。"
+    "defaultWorkspaceSaveFailed": "儲存預設工作區失敗。",
+    "createManualGroupTitle": "手動建群",
+    "createManualGroupDesc": "請先選擇成員與路由策略，確認後再儲存群組。",
+    "createManualGroupNamePlaceholder": "例如：架構評審小組",
+    "createManualGroupMembersLabel": "選擇成員（已選 {{count}} 位）",
+    "createManualGroupSearchPlaceholder": "搜尋 Bot…",
+    "createManualGroupNoBots": "尚無可用 Bot，請先建立或招聘 Bot 後再建群。",
+    "createManualGroupNoMatches": "沒有符合的 Bot",
+    "createManualGroupLeadPlaceholder": "從已選成員中選擇主控 Bot",
+    "createManualGroupConfirm": "確認建群"
   },
   "engines": {
     "sectionBackends": "統一引擎探活與引導",
@@ -924,15 +935,15 @@
     "branchCreatedToast": "已建立分支 {{branch}}",
     "branchDirtyDiscardGuidance": "若要捨棄本機變更，請前往原始碼控制執行。",
     "branchDirtyPromptTitle": "切換至 {{branch}} 前有未提交的變更",
-    "branchDirtyStashAndSwitch": "先暫存 (Stash) 並切換",
+    "branchDirtyStashAndSwitch": "先儲藏 (Stash) 並切換",
     "branchDirtyTryDirect": "嘗試直接切換（帶走無衝突變更，有衝突則中止）",
     "branchSaveDraftsContinue": "儲存並繼續",
     "branchSearchPlaceholder": "搜尋 Worktree 與分支…",
     "branchSwitchConflictAborted": "因未提交變更會產生衝突，已安全中止切換並保留本機檔案。",
     "branchSwitchDisabledActiveTurn": "請等待目前任務結束後再切換分支。",
-    "branchSwitchFailedStashKept": "暫存後切換分支失敗，本機變更已安全保留於 {{stashRef}}。",
+    "branchSwitchFailedStashKept": "儲藏後切換分支失敗，本機變更已安全保留於 {{stashRef}}。",
     "branchSwitchedToast": "已切換至分支 {{branch}}",
-    "branchSwitchedWithStashToast": "已切換至 {{branch}}（變更已暫存至 {{stashRef}}）",
+    "branchSwitchedWithStashToast": "已切換至 {{branch}}（變更已儲藏至 {{stashRef}}）",
     "branchUnsavedDraftsTitle": "切換至 {{branch}} 前是否儲存未儲存的編輯草稿？",
     "dirtyIndicator": "有未提交變更",
     "newBranchPlaceholder": "新分支名稱…",
@@ -962,13 +973,13 @@
     "scStagedBadge": "已暫存",
     "scStagedChanges": "已暫存變更",
     "scStashApply": "套用",
-    "scStashDoneToast": "暫存操作已完成",
+    "scStashDoneToast": "儲藏操作已完成",
     "scStashDrop": "移除",
-    "scStashPlaceholder": "選填暫存說明…",
+    "scStashPlaceholder": "選填儲藏說明…",
     "scStashPop": "彈出",
-    "scStashPush": "暫存",
-    "scStashes": "暫存清單",
-    "scStashesEmpty": "尚無已儲存的暫存",
+    "scStashPush": "儲藏",
+    "scStashes": "儲藏清單",
+    "scStashesEmpty": "尚無已儲存的儲藏",
     "scStatusTruncated": "僅顯示前 2,000 個變更路徑",
     "scSyncDoneToast": "儲存庫同步已完成",
     "scUnstageAll": "全部取消暫存",
@@ -995,7 +1006,9 @@
     "branchSwitchAlreadyInWorktreeNamed": "分支「{{branch}}」已在其他工作樹中檢出，請改選其他分支或先切換對應工作樹。",
     "switchWorktree": "切換",
     "worktreeActiveSwitchedToast": "已切換使用中的工作樹至 {{branch}}",
-    "worktreeSwitchDisabledActiveTurn": "等待目前任務結束後再切換工作樹。"
+    "worktreeSwitchDisabledActiveTurn": "等待目前任務結束後再切換工作樹。",
+    "scStashPartialCleanupNotice": "已儲存儲藏 {{stashRef}}，但仍有 {{count}} 個未追蹤檔案無法從工作區清除。",
+    "scStashPartialCleanupGeneric": "已儲存儲藏 {{stashRef}}，但工作區仍有部分未追蹤檔案殘留。"
   },
   "mcp": {
     "sectionTitle": "集中式 MCP 多工器",
@@ -2019,7 +2032,9 @@
     "failedPausedBadge": "上輪失敗 · 已暫停",
     "pausedBadge": "已暫停 · 待傳送",
     "continueSending": "繼續傳送",
-    "userStoppedPausedBadge": "已手動停止 · 待傳送"
+    "userStoppedPausedBadge": "已手動停止 · 待傳送",
+    "queueAction": "排隊",
+    "directSteerTooltip": "立即熱糾偏（{{shortcut}}）"
   },
   "permissions": {
     "kind": {
@@ -2220,7 +2235,10 @@
     "copyExample": "複製使用範例",
     "copyManualCmd": "複製手動安裝指令",
     "exampleCopied": "已複製使用範例",
-    "manualCmdCopied": "已複製手動安裝指令"
+    "manualCmdCopied": "已複製手動安裝指令",
+    "manualCmdUnavailable": "目前執行版本未偵測到內建 hex CLI，暫無法產生手動安裝指令。",
+    "ephemeralBundleHint": "目前執行於唯讀或暫時磁碟區，此指令將複製獨立執行檔至使用者目錄。",
+    "notOnPathHint": "~/.local/bin 尚未加入登入 PATH，請將其加入 Shell 設定後直接執行 hex。"
   },
   "storage": {
     "diskTitle": "本機儲存空間",
@@ -2384,7 +2402,8 @@
     "tiersCount_other": "{{count}} 檔",
     "unsupportedShort": "固定",
     "applyModelBtn": "套用此模型",
-    "sectionDemo": "離線示範（Offline demo）"
+    "sectionDemo": "離線示範（Offline demo）",
+    "quickSwitchLabel": "快速切換"
   },
   "activeRuns": {
     "cancelRun": "取消執行",

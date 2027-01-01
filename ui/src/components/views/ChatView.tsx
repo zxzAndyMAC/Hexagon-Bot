@@ -22,6 +22,7 @@ import { getBotReasoningPref, resolveEffectiveBotRoute } from '@/lib/botReasonin
 import { rollbackBotChainMutation, saveBotFallbackSlots } from '@/lib/botRoutePersistence'
 import { dedupeFallbackSlots } from '@/lib/fallbackSlotHelpers'
 import { resolveEffectivePermissionMode } from '@/lib/effectivePermission'
+import { isInterruptedAssistant } from '@/lib/timelineEntryFlags'
 import {
   hasModifiedWorkspaceFailure,
   isInlineSessionErrorVisibleInChat,
@@ -351,7 +352,9 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
     }
     const lastUserIdx = findLastUserIndexInActiveEpoch(entries)
     if (lastUserIdx < 0) return false
-    return !entries.slice(lastUserIdx + 1).some((e) => e.kind.kind === 'assistant_message')
+    return !entries
+      .slice(lastUserIdx + 1)
+      .some((e) => e.kind.kind === 'assistant_message' && !isInterruptedAssistant(e.kind))
   }, [entries, snapshot])
   const hasUnresolvedRecoveryForSession = Boolean(
     activeSessionId &&
@@ -455,6 +458,7 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
     pinToBottom,
     cancelPin,
     detachForProgrammaticJump,
+    syncSettledAnchor,
   } = useStickToBottom(
     [
       activeSessionId,
@@ -1122,6 +1126,7 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
                   hostIsAtBottom={isAtBottom}
                   onProgrammaticJumpStart={detachForProgrammaticJump}
                   onJumpSettled={startHighlightPulse}
+                  onSyncSettledAnchor={syncSettledAnchor}
                 />
               )}
 
@@ -1269,7 +1274,7 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
             </div>
           </div>
 
-          <div className="relative shrink-0 px-6 pb-4">
+          <div className="@container relative shrink-0 px-3 pb-3 @[420px]:px-6 @[420px]:pb-4">
             <div className="mx-auto mb-2 max-w-[var(--col-w)]">
               <VerifyPulseCard sessionId={activeSessionId} />
             </div>

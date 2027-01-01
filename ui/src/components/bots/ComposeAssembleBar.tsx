@@ -19,6 +19,7 @@ import { ShortcutKbd } from '@/components/ui/kbd'
 import { InlineError } from '@/components/ui/inline-error'
 import { RouteTargetCascader } from '@/components/ui/RouteTargetCascader'
 import { VoiceDictationControl } from '@/components/voice/VoiceDictationControl'
+import { CreateManualGroupDialog } from './CreateManualGroupDialog'
 
 const MAX_COMPOSE_DRAFT_BOTS = 16
 const OFFLINE_TEMPLATE_RATIONALE_RE = /^offline\s+template\s*[·•-]\s*no\s+model\s+connected\.?$/i
@@ -38,8 +39,8 @@ export function ComposeAssembleBar() {
   const confirmComposeDraft = useAppStore((s) => s.confirmComposeDraft)
   const cancelComposeDraft = useAppStore((s) => s.cancelComposeDraft)
   const createManualBot = useAppStore((s) => s.createManualBot)
-  const createManualGroup = useAppStore((s) => s.createManualGroup)
 
+  const [manualGroupOpen, setManualGroupOpen] = useState(false)
   const [composePrompt, setComposePrompt] = useState('')
   const [composeMode, setComposeMode] = useState<'auto' | ComposeDraftKind>('auto')
   const [composeGroupSize, setComposeGroupSize] = useState<2 | 3>(2)
@@ -255,11 +256,18 @@ export function ComposeAssembleBar() {
           <Icon name="plus" size={13} />
           {t('bots.newBot')}
         </Button>
-        <Button size="sm" variant="ghost" onClick={() => void createManualGroup(t('bots.newGroup'))}>
+        <Button
+          type="button"
+          size="sm"
+          variant="ghost"
+          data-new-manual-group-btn
+          onClick={() => setManualGroupOpen(true)}
+        >
           <Icon name="users" size={13} />
           {t('bots.newGroup')}
         </Button>
       </form>
+      <CreateManualGroupDialog open={manualGroupOpen} onOpenChange={setManualGroupOpen} />
 
       {composeError && (() => {
         const title = formatProtocolErrorMessage(composeError)

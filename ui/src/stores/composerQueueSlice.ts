@@ -142,6 +142,42 @@ function utf8ByteLength(text: string): number {
   return utf8Encoder.encode(text).length
 }
 
+function isPendingSteerUnknown(
+  steerSeq: SafeU64 | null | undefined,
+  reason: string | null | undefined,
+): boolean {
+  if (steerSeq == null) return false
+  const normalized = (reason ?? '').trim().toLowerCase()
+  if (!normalized) return false
+  return (
+    normalized.includes('awaiting') ||
+    normalized.includes('pending') ||
+    normalized.includes('tool boundary')
+  )
+}
+
+function steerPreviewMatches(localPreview: string, deltaPreview: string): boolean {
+  const a = localPreview.trim()
+  const b = deltaPreview.trim()
+  if (!a || !b) return false
+  return a === b || a.startsWith(b) || b.startsWith(a)
+}
+
+interface PendingSteerEntry {
+  steerSeq: SafeU64
+  turnId: TurnId
+  queueItemId: string | null
+  preview: string
+  reason: string | null
+  registeredAtMs: number
+}
+
+interface EarlyConfirmedSteerEvent {
+  turnId: TurnId
+  preview: string
+  timestampMs: SafeU64
+}
+
 export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
   set: (partial: Partial<T> | ((state: T) => Partial<T>)) => void,
   get: () => T,
@@ -164,6 +200,80 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
   const initialSnapshotBaselineBySession = new Map<SessionId, SessionSnapshotBaseline>()
   const dispatchedTurnIdsBySession = new Map<SessionId, Set<TurnId>>()
   const observedTtftByTurn = new Map<string, number>()
+  const pendingSteersBySession = new Map<SessionId, PendingSteerEntry[]>()
+  const earlyInjectedDuringSteerRpcBySession = new Map<SessionId, EarlyConfirmedSteerEvent[]>()
+
+  const isStreamingTurnActive = (sessionId: SessionId, turnId: TurnId): boolean => {
+    const ext = getExt()
+    const slot =
+      ext.liveTurnsBySession?.[sessionId]?.[turnId] ??
+      ((ext.liveTurns[sessionId] as LiveTurnSlot | undefined)?.turn_id === turnId
+        ? (ext.liveTurns[sessionId] as LiveTurnSlot)
+        : undefined)
+    return Boolean(slot && slot.status === 'streaming')
+  }
+
+  const settlePendingSteersForSession = (sessionId: SessionId, turnId?: TurnId) => {
+    const earlyList = earlyInjectedDuringSteerRpcBySession.get(sessionId)
+    if (earlyList) {
+      if (turnId === undefined) {
+        earlyInjectedDuringSteerRpcBySession.delete(sessionId)
+      } else {
+        const remainingEarly = earlyList.filter((e) => e.turnId !== turnId)
+        if (remainingEarly.length === 0) earlyInjectedDuringSteerRpcBySession.delete(sessionId)
+        else earlyInjectedDuringSteerRpcBySession.set(sessionId, remainingEarly)
+      }
+    }
+    const list = pendingSteersBySession.get(sessionId)
+    if (!list || list.length === 0) return
+    const settled: PendingSteerEntry[] = []
+    const remaining: PendingSteerEntry[] = []
+    for (const entry of list) {
+      if (turnId === undefined || entry.turnId === turnId) settled.push(entry)
+      else remaining.push(entry)
+    }
+    if (settled.length === 0) return
+    if (remaining.length === 0) pendingSteersBySession.delete(sessionId)
+    else pendingSteersBySession.set(sessionId, remaining)
+    const lastUnconfirmed = settled[settled.length - 1]
+    set((s) => {
+      const prev = s.lastSteerOutcomeBySession[sessionId]
+      // Only update the status banner when it still belongs to this settled turn (or is empty),
+      // turning an active pending-confirmation state into an honest terminal `unknown` notice without auto-resend.
+      if (prev && prev.turnId !== lastUnconfirmed.turnId) return {} as Partial<T>
+      return {
+        lastSteerOutcomeBySession: {
+          ...s.lastSteerOutcomeBySession,
+          [sessionId]: {
+            turnId: lastUnconfirmed.turnId,
+            disposition: 'unknown',
+            preview: lastUnconfirmed.preview,
+            reason: lastUnconfirmed.reason,
+            updatedAtMs: Date.now(),
+            steerSeq: lastUnconfirmed.steerSeq,
+            pendingConfirmation: false,
+          },
+        },
+      } as Partial<T>
+    })
+  }
+
+  const findPendingSteerIndex = (
+    list: readonly PendingSteerEntry[],
+    turnId: TurnId,
+    deltaSteerSeq: SafeU64 | null,
+    deltaPreview: string,
+  ): number => {
+    if (deltaSteerSeq != null) {
+      const bySeq = list.findIndex((e) => e.turnId === turnId && e.steerSeq === deltaSteerSeq)
+      if (bySeq >= 0) return bySeq
+    }
+    const byPreview = list.findIndex(
+      (e) => e.turnId === turnId && steerPreviewMatches(e.preview, deltaPreview),
+    )
+    if (byPreview >= 0) return byPreview
+    return list.findIndex((e) => e.turnId === turnId)
+  }
 
   const ttftCacheKey = (turnId: TurnId, attemptEpoch: SafeU64) => `${turnId}:${attemptEpoch}`
 
@@ -250,6 +360,11 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
     lastSteerOutcomeBySession: {},
     steeringInFlightBySession: {},
     ...draftHandlers,
+    clearSessionDraftPersistence: (sessionId: SessionId) => {
+      pendingSteersBySession.delete(sessionId)
+      earlyInjectedDuringSteerRpcBySession.delete(sessionId)
+      draftHandlers.clearSessionDraftPersistence(sessionId)
+    },
 
     setQueuePausedReason: setPaused,
 
@@ -439,6 +554,7 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
       outcome: 'completed' | 'failed' | 'cancelled',
       opts?: { errorCode?: string | null },
     ) => {
+      settlePendingSteersForSession(sessionId, turnId)
       const ext = getExt()
       const hasActiveTurn = Boolean(
         ext.liveTurnsBySession?.[sessionId]?.[turnId] ||
@@ -509,6 +625,7 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
       })
       if (outcome === 'cancelled') {
         void get().refreshNeedsYou(null).catch(() => {})
+        void get().refreshSessionSnapshot(sessionId).catch(() => {})
       }
       const waveHadFailure = Boolean(waveHadFailureBySession.get(sessionId))
       const waveWasCancelled = Boolean(waveWasCancelledBySession.get(sessionId))
@@ -538,7 +655,8 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
       if (!snapshot) return
       const daemonIdle = !snapshot.summary.is_running && (snapshot.active_turns?.length ?? 0) === 0
       if (!daemonIdle) return
-      // Reconcile stale local live turns, dispatched IDs, and stale session running flags against authoritative idle daemon snapshot.
+      // Reconcile stale local live turns, dispatched IDs, pending steers, and stale session running flags against authoritative idle daemon snapshot.
+      settlePendingSteersForSession(sessionId)
       dispatchedTurnIdsBySession.delete(sessionId)
       const ext = getExt()
       const hasLive = Boolean(ext.liveTurns[sessionId] || ext.liveTurnsBySession?.[sessionId])
@@ -644,6 +762,8 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
       initialSnapshotBaselineBySession.clear()
       dispatchedTurnIdsBySession.clear()
       observedTtftByTurn.clear()
+      pendingSteersBySession.clear()
+      earlyInjectedDuringSteerRpcBySession.clear()
       draftHandlers.resetDraftPersistenceTransient()
       set({
         queuePausedReasonBySession: {},
@@ -968,14 +1088,83 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
         if (res.op !== 'turn_steered') return null
 
         resolvedDisposition = res.disposition
-        const outcome: SteerOutcomeRecord = {
-          turnId: res.turn_id,
-          disposition: res.disposition,
-          preview: trimmed.slice(0, 120),
-          reason: res.reason ?? null,
-          updatedAtMs: Date.now(),
-        }
+        const preview = trimmed.slice(0, 120)
+        const steerSeq = res.steer_seq ?? null
         const queueItemId = opts?.queueItemId
+        // Check if an async `StreamDeltaEvent::TurnSteered(injected)` already arrived while this RPC was in flight.
+        let earlyConfirmed: EarlyConfirmedSteerEvent | null = null
+        if (res.disposition === 'unknown' || res.disposition === 'injected') {
+          const earlyBucket = earlyInjectedDuringSteerRpcBySession.get(sessionId)
+          if (earlyBucket && earlyBucket.length > 0) {
+            const previewMatchIdx = earlyBucket.findIndex(
+              (e) => e.turnId === res.turn_id && steerPreviewMatches(preview, e.preview),
+            )
+            const matchIdx =
+              previewMatchIdx >= 0
+                ? previewMatchIdx
+                : earlyBucket.findIndex((e) => e.turnId === res.turn_id)
+            if (matchIdx >= 0) {
+              earlyConfirmed = earlyBucket[matchIdx]
+              earlyBucket.splice(matchIdx, 1)
+              if (earlyBucket.length === 0) earlyInjectedDuringSteerRpcBySession.delete(sessionId)
+            }
+          }
+        }
+
+        const effectiveDisposition: SteerDisposition =
+          res.disposition === 'unknown' && earlyConfirmed ? 'injected' : res.disposition
+        const pendingConfirmation =
+          effectiveDisposition === 'unknown' &&
+          isPendingSteerUnknown(steerSeq, res.reason) &&
+          !completedTurnWhileSteeringBySession.has(sessionId) &&
+          isStreamingTurnActive(sessionId, res.turn_id)
+
+        if (pendingConfirmation && steerSeq != null) {
+          const bucket = pendingSteersBySession.get(sessionId) ?? []
+          const existingIdx = bucket.findIndex(
+            (e) => e.turnId === res.turn_id && e.steerSeq === steerSeq,
+          )
+          const entry: PendingSteerEntry = {
+            steerSeq,
+            turnId: res.turn_id,
+            queueItemId: queueItemId ?? null,
+            preview,
+            reason: res.reason ?? null,
+            registeredAtMs: Date.now(),
+          }
+          if (existingIdx >= 0) bucket[existingIdx] = entry
+          else bucket.push(entry)
+          pendingSteersBySession.set(sessionId, bucket)
+        }
+
+        const remainingPendingForTurn = (pendingSteersBySession.get(sessionId) ?? []).filter(
+          (e) => e.turnId === res.turn_id,
+        )
+        const activePending =
+          remainingPendingForTurn.length > 0
+            ? remainingPendingForTurn[remainingPendingForTurn.length - 1]
+            : null
+
+        const outcome: SteerOutcomeRecord =
+          effectiveDisposition === 'injected' && activePending
+            ? {
+                turnId: activePending.turnId,
+                disposition: 'unknown',
+                preview: activePending.preview,
+                reason: activePending.reason,
+                updatedAtMs: earlyConfirmed?.timestampMs ?? Date.now(),
+                steerSeq: activePending.steerSeq,
+                pendingConfirmation: true,
+              }
+            : {
+                turnId: res.turn_id,
+                disposition: effectiveDisposition,
+                preview: earlyConfirmed?.preview ?? preview,
+                reason: effectiveDisposition === 'injected' ? null : (res.reason ?? null),
+                updatedAtMs: earlyConfirmed?.timestampMs ?? Date.now(),
+                steerSeq,
+                pendingConfirmation,
+              }
         // Honest disposition routing:
         // - `injected` / `interrupted_for_requeue`: remove from queue (delivered or superseded).
         // - `queued_after_active`: keep in queue so normal turn-completion drain sends it once.
@@ -1012,6 +1201,12 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
         }
       } finally {
         inFlightQueueDispatch.delete(sessionId)
+        const earlyBucket = earlyInjectedDuringSteerRpcBySession.get(sessionId)
+        if (earlyBucket) {
+          const remaining = earlyBucket.filter((e) => e.turnId !== turnId)
+          if (remaining.length === 0) earlyInjectedDuringSteerRpcBySession.delete(sessionId)
+          else earlyInjectedDuringSteerRpcBySession.set(sessionId, remaining)
+        }
         if (get().client === client) {
           set((s) => ({
             steeringInFlightBySession: { ...s.steeringInFlightBySession, [sessionId]: false },
@@ -1095,21 +1290,99 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
     },
 
     recordTurnSteeredEvent: (delta: Extract<StreamDeltaEvent, { kind: 'turn_steered' }>) => {
+      const sessionId = delta.session_id
+      const deltaSteerSeq = (delta as { steer_seq?: SafeU64 | null }).steer_seq ?? null
+      const pendingList = pendingSteersBySession.get(sessionId)
+      let matched: PendingSteerEntry | null = null
+      if (pendingList && pendingList.length > 0) {
+        if (delta.disposition === 'interrupted_for_requeue') {
+          const remaining = pendingList.filter((e) => e.turnId !== delta.turn_id)
+          if (remaining.length === 0) pendingSteersBySession.delete(sessionId)
+          else pendingSteersBySession.set(sessionId, remaining)
+        } else {
+          const idx = findPendingSteerIndex(pendingList, delta.turn_id, deltaSteerSeq, delta.preview)
+          if (idx >= 0) {
+            matched = pendingList[idx]
+            pendingList.splice(idx, 1)
+            if (pendingList.length === 0) pendingSteersBySession.delete(sessionId)
+          }
+        }
+      }
+
+      if (
+        !matched &&
+        delta.disposition === 'injected' &&
+        get().steeringInFlightBySession[sessionId]
+      ) {
+        const earlyBucket = earlyInjectedDuringSteerRpcBySession.get(sessionId) ?? []
+        earlyBucket.push({
+          turnId: delta.turn_id,
+          preview: delta.preview,
+          timestampMs: delta.timestamp_ms,
+        })
+        earlyInjectedDuringSteerRpcBySession.set(sessionId, earlyBucket)
+      }
+
+      const remainingForTurn = (pendingSteersBySession.get(sessionId) ?? []).filter(
+        (e) => e.turnId === delta.turn_id,
+      )
+      const nextPending =
+        remainingForTurn.length > 0 ? remainingForTurn[remainingForTurn.length - 1] : null
+      let removedResidualQueueItem = false
+
       set((s) => {
-        const prev = s.lastSteerOutcomeBySession[delta.session_id]
-        return {
-          lastSteerOutcomeBySession: {
-            ...s.lastSteerOutcomeBySession,
-            [delta.session_id]: {
+        const prev = s.lastSteerOutcomeBySession[sessionId]
+        const curQueue = s.queuedMessagesBySession[sessionId] ?? []
+        const filteredQueue =
+          matched?.queueItemId && curQueue.some((m) => m.id === matched.queueItemId)
+            ? curQueue.filter((m) => m.id !== matched.queueItemId)
+            : null
+        if (filteredQueue) removedResidualQueueItem = true
+
+        const nextOutcome: SteerOutcomeRecord = nextPending
+          ? {
+              turnId: nextPending.turnId,
+              disposition: 'unknown',
+              preview: nextPending.preview,
+              reason: nextPending.reason,
+              updatedAtMs: delta.timestamp_ms,
+              steerSeq: nextPending.steerSeq,
+              pendingConfirmation: true,
+            }
+          : {
               turnId: delta.turn_id,
               disposition: delta.disposition,
               preview: delta.preview,
-              reason: prev && prev.turnId === delta.turn_id ? prev.reason : null,
+              reason:
+                delta.disposition === 'unknown'
+                  ? (matched?.reason ?? (prev && prev.turnId === delta.turn_id ? prev.reason : null))
+                  : null,
               updatedAtMs: delta.timestamp_ms,
-            },
+              steerSeq: matched?.steerSeq ?? deltaSteerSeq ?? null,
+              pendingConfirmation: false,
+            }
+
+        return {
+          lastSteerOutcomeBySession: {
+            ...s.lastSteerOutcomeBySession,
+            [sessionId]: nextOutcome,
           },
+          ...(filteredQueue
+            ? {
+                queuedMessagesBySession: {
+                  ...s.queuedMessagesBySession,
+                  [sessionId]: filteredQueue,
+                },
+              }
+            : {}),
         } as Partial<T>
       })
+      if (removedResidualQueueItem) {
+        draftHandlers.onSessionQueueMutated(sessionId)
+      }
+      if (delta.disposition === 'injected') {
+        void get().refreshSessionSnapshot(sessionId).catch(() => {})
+      }
     },
 
     dismissSteerOutcome: (sessionId: SessionId) => {

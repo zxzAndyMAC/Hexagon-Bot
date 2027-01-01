@@ -227,15 +227,42 @@ export function createHistorySearchSlice<T extends W3Slice & W3SliceHost>(
       clearDebounce()
       clearHighlightTimer()
       const client = get().client
-      set({ searchModalOpen: false } as Partial<T>)
+      const target = hit.seq > 0 ? { sessionId: hit.session_id, seq: hit.seq } : null
+      set({
+        searchModalOpen: false,
+        ...(target ? { highlightedMessageSeq: target } : {}),
+      } as Partial<T>)
       get().setActiveView('chat')
       const state = get()
       if (state.activeSessionId !== hit.session_id || !state.snapshots[hit.session_id]) {
-        await state.selectSession(hit.session_id)
+        try {
+          await state.selectSession(hit.session_id)
+        } catch (err) {
+          if (target) {
+            set((cur) =>
+              cur.highlightedMessageSeq &&
+              cur.highlightedMessageSeq.sessionId === target.sessionId &&
+              cur.highlightedMessageSeq.seq === target.seq
+                ? ({ highlightedMessageSeq: null } as Partial<T>)
+                : ({} as Partial<T>),
+            )
+          }
+          throw err
+        }
       }
-      if (get().client !== client || get().activeSessionId !== hit.session_id) return
-      if (hit.seq > 0) {
-        const target = { sessionId: hit.session_id, seq: hit.seq }
+      if (get().client !== client || get().activeSessionId !== hit.session_id) {
+        if (target) {
+          set((cur) =>
+            cur.highlightedMessageSeq &&
+            cur.highlightedMessageSeq.sessionId === target.sessionId &&
+            cur.highlightedMessageSeq.seq === target.seq
+              ? ({ highlightedMessageSeq: null } as Partial<T>)
+              : ({} as Partial<T>),
+          )
+        }
+        return
+      }
+      if (target) {
         set({ highlightedMessageSeq: target } as Partial<T>)
         // Fallback safety timer in case the list is unmounted; restarted via startHighlightPulse once settled.
         highlightTimer = setTimeout(() => {

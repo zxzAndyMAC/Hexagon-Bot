@@ -22,6 +22,7 @@ import {
   type BackendLoginExitReason,
   type BackendLoginOutputEvent,
   type BackendLoginSession,
+  type CliDriftStatus,
   type CliInstallStatus,
   type CliStatusResult,
   type DesktopAttachmentBatch,
@@ -58,6 +59,38 @@ import {
 import type { TauriBridge, TauriUnlistenFn } from './tauriTransport'
 
 const VALID_CLI_STATUSES = new Set<CliInstallStatus>(['installed', 'available', 'blocked', 'unavailable'])
+const VALID_CLI_DRIFT_STATUSES = new Set<CliDriftStatus>([
+  'not_installed',
+  'current',
+  'stale_target',
+  'missing_bundled_binary',
+])
+
+function parseCliStatusResult(res: unknown): CliStatusResult {
+  if (!isRecord(res) || typeof res.status !== 'string' || !VALID_CLI_STATUSES.has(res.status as CliInstallStatus)) {
+    return { status: 'unavailable' }
+  }
+  const out: CliStatusResult = { status: res.status as CliInstallStatus }
+  if (typeof res.drift_status === 'string' && VALID_CLI_DRIFT_STATUSES.has(res.drift_status as CliDriftStatus)) {
+    out.drift_status = res.drift_status as CliDriftStatus
+  }
+  if (typeof res.bundled_path === 'string' || res.bundled_path === null) {
+    out.bundled_path = res.bundled_path
+  }
+  if (typeof res.installed_target === 'string' || res.installed_target === null) {
+    out.installed_target = res.installed_target
+  }
+  if (typeof res.manual_command === 'string' || res.manual_command === null) {
+    out.manual_command = res.manual_command
+  }
+  if (typeof res.ephemeral_bundle === 'boolean' || res.ephemeral_bundle === null) {
+    out.ephemeral_bundle = res.ephemeral_bundle
+  }
+  if (typeof res.on_path === 'boolean' || res.on_path === null) {
+    out.on_path = res.on_path
+  }
+  return out
+}
 const VALID_LOGIN_EXIT_REASONS = new Set<BackendLoginExitReason>(['eof', 'closed', 'timeout', 'error'])
 const VALID_STT_ENGINES = new Set<SttEngineId>([
   'sense_voice_small_local',
@@ -366,11 +399,8 @@ export class TauriDesktopBridge {
   async cliStatus(): Promise<CliStatusResult> {
     const bridge = await this.getBridge()
     try {
-      const res = await bridge.invoke<{ status?: unknown }>('hex_cli_status', {})
-      if (isRecord(res) && typeof res.status === 'string' && VALID_CLI_STATUSES.has(res.status as CliInstallStatus)) {
-        return { status: res.status as CliInstallStatus }
-      }
-      return { status: 'unavailable' }
+      const res = await bridge.invoke<unknown>('hex_cli_status', {})
+      return parseCliStatusResult(res)
     } catch (err) {
       throw new ProtocolErrorException(normalizeProtocolError(err))
     }
@@ -379,11 +409,8 @@ export class TauriDesktopBridge {
   async installCli(): Promise<CliStatusResult> {
     const bridge = await this.getBridge()
     try {
-      const res = await bridge.invoke<{ status?: unknown }>('hex_install_cli', {})
-      if (isRecord(res) && typeof res.status === 'string' && VALID_CLI_STATUSES.has(res.status as CliInstallStatus)) {
-        return { status: res.status as CliInstallStatus }
-      }
-      return { status: 'unavailable' }
+      const res = await bridge.invoke<unknown>('hex_install_cli', {})
+      return parseCliStatusResult(res)
     } catch (err) {
       throw new ProtocolErrorException(normalizeProtocolError(err))
     }

@@ -30,6 +30,8 @@ import {
   isBackendReady,
   isDemoBackend,
   normalizeBackendModels,
+  resolveQuickSwitchModelItem,
+  writeLastUsedModelForEngine,
   type CascaderAgentGroup,
   type CascaderModelItem,
 } from './routeCascaderHelpers'
@@ -130,6 +132,9 @@ export function RouteTargetCascader({
     [unavailableBackends],
   )
   const demoGroups = useMemo(() => groupCascaderAgents(demoBackends), [demoBackends])
+  const quickSwitchGroups = useMemo(() => [...cliGroups, ...directGroups], [cliGroups, directGroups])
+  const showQuickSwitch = quickSwitchGroups.length >= 2 && !liveTurnActive
+  const popoverHeight = showQuickSwitch ? 396 : 360
   const orderedGroups = useMemo(() => {
     const primary = [...cliGroups, ...directGroups, ...demoGroups]
     return primary.length > 0 ? primary : unavailableGroups
@@ -273,6 +278,9 @@ export function RouteTargetCascader({
         : strictAppliedEffort && chosenEffort == null
           ? null
           : normalizeReasoningEffort(spec, chosenEffort)
+      if (!isDemoBackend(agent)) {
+        writeLastUsedModelForEngine(agent.backend_id, mod.id)
+      }
       onChange({
         backendId: agent.backend_id,
         modelId: mod.id,
@@ -286,8 +294,8 @@ export function RouteTargetCascader({
 
   useLayoutEffect(() => {
     if (!open) return
-    setPortalStyle(computeCascaderPortalStyle(triggerRef.current, 600, 360, align))
-  }, [open, align])
+    setPortalStyle(computeCascaderPortalStyle(triggerRef.current, 600, popoverHeight, align))
+  }, [open, align, popoverHeight])
 
   useEffect(() => {
     if (!open) return
@@ -353,7 +361,7 @@ export function RouteTargetCascader({
     }
     const onScrollOrResize = (e: Event) => {
       if (e.type === 'scroll' && portalRef.current?.contains(e.target as Node)) return
-      setPortalStyle(computeCascaderPortalStyle(triggerRef.current, 600, 360, align))
+      setPortalStyle(computeCascaderPortalStyle(triggerRef.current, 600, popoverHeight, align))
     }
     document.addEventListener('pointerdown', onPointerDown)
     document.addEventListener('mousedown', onPointerDown)
@@ -370,6 +378,7 @@ export function RouteTargetCascader({
   }, [
     open,
     align,
+    popoverHeight,
     focusCol,
     focusedEffortIdx,
     liveTurnActive,
@@ -437,7 +446,7 @@ export function RouteTargetCascader({
           className ?? '',
         ].join(' ')}
       >
-        <span className="flex min-w-0 items-center gap-1.5">
+        <span className="flex min-w-0 flex-1 items-center gap-1.5">
           <ProviderIcon iconKey={iconKeyForBackendStatus(activeBackend)} size={14} />
           {variant === 'field' && (
             <>
@@ -447,9 +456,27 @@ export function RouteTargetCascader({
               <span className="text-ink-3" aria-hidden="true">·</span>
             </>
           )}
-          <span className="min-w-0 truncate font-medium text-ink" data-cascader-trigger-model>{modelLabel}</span>
+          <span
+            className={
+              variant === 'capsule'
+                ? 'min-w-[44px] flex-1 truncate font-medium text-ink'
+                : 'min-w-0 truncate font-medium text-ink'
+            }
+            data-cascader-trigger-model
+          >
+            {modelLabel}
+          </span>
           {activeReasoningSpec.supported && activeEffortLabel && (
-            <span className="shrink-0 text-[11px] text-ink-3" data-cascader-trigger-effort>· {activeEffortLabel}</span>
+            <span
+              className={
+                variant === 'capsule'
+                  ? 'hidden shrink-0 text-[11px] text-ink-3 @[360px]:inline'
+                  : 'shrink-0 text-[11px] text-ink-3'
+              }
+              data-cascader-trigger-effort
+            >
+              · {activeEffortLabel}
+            </span>
           )}
         </span>
         <ChevronDown className="size-3 shrink-0 text-ink-3" aria-hidden="true" />
@@ -468,6 +495,50 @@ export function RouteTargetCascader({
             style={portalStyle}
             className="pointer-events-auto hx-reveal z-[100] flex flex-col overflow-hidden rounded-[var(--r-card)] bg-surface text-ink shadow-[var(--shadow-overlay)] ring-1 ring-line outline-none"
           >
+            {showQuickSwitch && (
+              <div
+                data-slot="cascader-quick-switch"
+                aria-label={t('cascader.quickSwitchLabel')}
+                className="flex h-[36px] shrink-0 items-center gap-1 overflow-x-auto border-b border-line-soft bg-page/80 px-2.5"
+              >
+                <span className="shrink-0 text-[10.5px] font-medium text-ink-3">
+                  {t('cascader.quickSwitchLabel')}
+                </span>
+                {quickSwitchGroups.map((group) => {
+                  const isCurrent = group.backends.some((b) => b.backend_id === backendId)
+                  const quickItem = resolveQuickSwitchModelItem(group)
+                  return (
+                    <button
+                      key={group.groupKey}
+                      type="button"
+                      data-cascader-quick-engine={group.primaryBackend.backend_id}
+                      data-active={isCurrent ? 'true' : 'false'}
+                      onMouseEnter={() => {
+                        selectPreviewGroup(group)
+                        if (quickItem) setPreviewItemKey(quickItem.key)
+                      }}
+                      onFocus={() => {
+                        selectPreviewGroup(group)
+                        if (quickItem) setPreviewItemKey(quickItem.key)
+                      }}
+                      onClick={() => {
+                        if (!quickItem) return
+                        commitSelection(quickItem, resolveEffortFor(quickItem.backend, quickItem.model))
+                      }}
+                      className={[
+                        'hx-focus inline-flex h-[24px] shrink-0 cursor-pointer items-center gap-1 rounded-full px-2 text-[11px] font-medium transition-colors',
+                        isCurrent
+                          ? 'bg-hover-2 text-ink ring-1 ring-line-strong'
+                          : 'bg-inset text-ink-2 ring-1 ring-line-soft hover:bg-hover hover:text-ink',
+                      ].join(' ')}
+                    >
+                      <ProviderIcon iconKey={iconKeyForBackendStatus(group.primaryBackend)} size={14} />
+                      <span className="max-w-[110px] truncate">{group.primaryBackend.display_name}</span>
+                    </button>
+                  )
+                })}
+              </div>
+            )}
             <div className="grid shrink-0 grid-cols-[minmax(150px,1.05fr)_minmax(180px,1.2fr)_minmax(150px,1fr)] border-b border-line-soft bg-page/70 text-[10.5px] font-semibold tracking-[0.02em] text-ink-3">
               <div className="truncate border-r border-line-soft px-3 py-1.5" title={t('cascader.colAgents')}>{t('cascader.colAgents')}</div>
               <div className="truncate border-r border-line-soft px-3 py-1.5" title={t('cascader.colModels')}>{t('cascader.colModels')}</div>

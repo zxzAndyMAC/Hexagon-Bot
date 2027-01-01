@@ -3,6 +3,7 @@ import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { ChevronDown, ChevronRight, Plus } from 'lucide-react'
 import { useAppStore } from '@/store'
+import { pickPreferredDefaultBot } from '@/stores/streamDeltaCoalescer'
 import { detectRecognizedLinkedWorktree } from '@/stores/ideWorkspaceSlice'
 import { buildUnifiedProjectItems, type UnifiedProjectItem } from '@/lib/projectsModel'
 import { formatPreferredEditorName } from '@/lib/projectIdeActions'
@@ -17,6 +18,8 @@ export function SidebarProjectsSection() {
   const sessions = useAppStore((s) => s.sessions)
   const worktreesByScope = useAppStore((s) => s.worktreesByScope)
   const bots = useAppStore((s) => s.bots)
+  const fallbackChains = useAppStore((s) => s.fallbackChains)
+  const backends = useAppStore((s) => s.backends)
   const preferredEditor = useAppStore((s) => s.appSettings.preferred_editor)
   const sidebarProjectFilterScopeId = useAppStore((s) => s.sidebarProjectFilterScopeId)
   const setSidebarProjectFilterScopeId = useAppStore((s) => s.setSidebarProjectFilterScopeId)
@@ -47,7 +50,10 @@ export function SidebarProjectsSection() {
     [projects, boundWorkspaces, sessions, worktreesByScope, t],
   )
 
-  const defaultBotId = bots[0]?.bot_id ?? 'bot-architect'
+  const defaultBotId =
+    pickPreferredDefaultBot(bots, fallbackChains, backends)?.bot_id ??
+    bots[0]?.bot_id ??
+    'bot-architect'
   const editorName = formatPreferredEditorName(preferredEditor)
   const externalEditorLabel = editorName
     ? t('projects.openInExternalEditorNamed', { editor: editorName })
@@ -85,7 +91,7 @@ export function SidebarProjectsSection() {
         } else {
           await addProject(pickedScope, {
             display_name: readableWorkspaceName(pickedScope, t('chat.workspaceBoundLabel')),
-            default_bot_id: bots[0]?.bot_id ?? null,
+            default_bot_id: null,
             pinned: false,
           })
         }
@@ -114,7 +120,7 @@ export function SidebarProjectsSection() {
   const handleSaveWorkspace = async (item: UnifiedProjectItem) => {
     await addProject(item.workspace, {
       display_name: item.displayName,
-      default_bot_id: bots[0]?.bot_id ?? null,
+      default_bot_id: null,
       pinned: false,
     })
   }

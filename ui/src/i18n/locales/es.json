@@ -334,7 +334,9 @@
     "systemNoticeAskWizardAnswered": "Preguntas respondidas. Continuando con la tarea.",
     "toolOutcomeUnknownHintUnbound": "No se pudo confirmar la limpieza del grupo de procesos nativos. Se bloqueó la repetición automática; verifica que no queden procesos activos antes de continuar.",
     "systemNoticeAssignmentChanged": "La asignación cambió. Revisa las tareas del grupo antes de continuar.",
-    "headerMoreActions": "Más acciones"
+    "headerMoreActions": "Más acciones",
+    "steeredBadge": "Ajustado",
+    "stoppedBadge": "Detenido"
   },
   "bots": {
     "composePlaceholder": "Describe en una frase el Bot o grupo que deseas crear…",
@@ -483,7 +485,16 @@
     "permissionSaved": "Perfil de permisos guardado.",
     "permissionSaveFailed": "No se pudo guardar el perfil de permisos.",
     "defaultWorkspaceSaved": "Espacio de trabajo predeterminado guardado.",
-    "defaultWorkspaceSaveFailed": "No se pudo guardar el espacio de trabajo predeterminado."
+    "defaultWorkspaceSaveFailed": "No se pudo guardar el espacio de trabajo predeterminado.",
+    "createManualGroupTitle": "Crear grupo",
+    "createManualGroupDesc": "Elige los miembros y la política de enrutamiento antes de guardar el grupo.",
+    "createManualGroupNamePlaceholder": "p. ej. Equipo de Revisión",
+    "createManualGroupMembersLabel": "Miembros ({{count}} seleccionados)",
+    "createManualGroupSearchPlaceholder": "Buscar Bots…",
+    "createManualGroupNoBots": "Aún no hay Bots disponibles. Crea o contrata un Bot antes de crear un grupo.",
+    "createManualGroupNoMatches": "No hay Bots coincidentes",
+    "createManualGroupLeadPlaceholder": "Elige un Bot líder entre los miembros seleccionados",
+    "createManualGroupConfirm": "Crear grupo"
   },
   "engines": {
     "sectionBackends": "Detección y configuración de motores",
@@ -995,7 +1006,9 @@
     "branchSwitchAlreadyInWorktreeNamed": "La rama \"{{branch}}\" ya está abierta en otro árbol de trabajo. Elige otra rama o cambia ese árbol primero.",
     "switchWorktree": "Cambiar",
     "worktreeActiveSwitchedToast": "Worktree activo cambiado a {{branch}}",
-    "worktreeSwitchDisabledActiveTurn": "Espera a que termine la tarea activa antes de cambiar de worktree."
+    "worktreeSwitchDisabledActiveTurn": "Espera a que termine la tarea activa antes de cambiar de worktree.",
+    "scStashPartialCleanupNotice": "Se guardó {{stashRef}}, pero no se pudieron quitar {{count}} archivo(s) sin seguimiento del árbol de trabajo.",
+    "scStashPartialCleanupGeneric": "Se guardó {{stashRef}}, pero quedan archivos sin seguimiento en el árbol de trabajo."
   },
   "mcp": {
     "sectionTitle": "Multiplexor MCP centralizado",
@@ -2019,7 +2032,9 @@
     "failedPausedBadge": "En pausa tras un error anterior",
     "pausedBadge": "En pausa · listo para enviar",
     "continueSending": "Seguir enviando",
-    "userStoppedPausedBadge": "Detenido manualmente · listo para enviar"
+    "userStoppedPausedBadge": "Detenido manualmente · listo para enviar",
+    "queueAction": "Encolar",
+    "directSteerTooltip": "Ajustar al instante ({{shortcut}})"
   },
   "permissions": {
     "kind": {
@@ -2220,7 +2235,10 @@
     "copyExample": "Copiar ejemplo",
     "copyManualCmd": "Copiar comando manual",
     "exampleCopied": "Ejemplo copiado",
-    "manualCmdCopied": "Comando manual copiado"
+    "manualCmdCopied": "Comando manual copiado",
+    "manualCmdUnavailable": "El binario integrado de hex CLI no está disponible en esta compilación.",
+    "ephemeralBundleHint": "Ejecutándose desde un volumen de solo lectura o temporal; este comando instala una copia independiente.",
+    "notOnPathHint": "~/.local/bin no está en tu PATH de inicio de sesión. Agrégalo a tu perfil de shell para ejecutar hex directamente."
   },
   "storage": {
     "diskTitle": "Almacenamiento local",
@@ -2384,7 +2402,8 @@
     "tiersCount_other": "{{count}} niveles",
     "unsupportedShort": "Fijo",
     "applyModelBtn": "Aplicar modelo",
-    "sectionDemo": "Demo sin conexión (Offline demo)"
+    "sectionDemo": "Demo sin conexión (Offline demo)",
+    "quickSwitchLabel": "Cambio rápido"
   },
   "activeRuns": {
     "cancelRun": "Cancelar ejecución",

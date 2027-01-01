@@ -776,7 +776,32 @@ export function createGitSearchSlice<T extends GitSearchSliceHost>(
           get().pushToast({ tone: 'ok', text: i18n.t('git.scStashDoneToast') })
           return true
         } catch (err) {
-          if (get().client === client) notifyErr(err)
+          if (get().client === client) {
+            const pe = normalizeProtocolError(err)
+            const stashRefMatch =
+              op.kind === 'push' && pe.code === 'conflict' && pe.details
+                ? pe.details.match(/\bstash_ref=([^\s;]+)/)
+                : null
+            if (stashRefMatch) {
+              const stashRef = stashRefMatch[1]
+              const remMatch = pe.details?.match(/\buntracked_remaining=(\d+)/)
+              const remaining = remMatch ? Number(remMatch[1]) : 0
+              await Promise.all([
+                get().refreshGitWorkingStatus(scopeId),
+                get().listGitStashes(scopeId),
+                refreshLoadedWorkingDiffs(scopeId),
+              ])
+              get().pushToast({
+                tone: 'info',
+                text:
+                  remaining > 0
+                    ? i18n.t('git.scStashPartialCleanupNotice', { stashRef, count: remaining })
+                    : i18n.t('git.scStashPartialCleanupGeneric', { stashRef }),
+              })
+            } else {
+              notifyErr(err)
+            }
+          }
           return false
         } finally {
           if (acquiredPrompt) get().endNativePrompt()

@@ -1,7 +1,7 @@
 // P0-2 + §3.3 Minimal Single-Row ChatComposer (<= 440 lines, atomic Zustand selectors, 32×32 inverted icon-only Send/Stop).
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { ArrowUp, Plus, Square } from 'lucide-react'
+import { ArrowUp, CornerDownLeft, Plus, Square, Zap } from 'lucide-react'
 import type { AgentBackendStatus, Bot, BotId, ContextUsage, EpochInheritMode, EpochRotationScope, Group, MidTurnSwitchPolicy, SessionId, SlashCommandEntry, WorkspaceScope } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
 import { isComposingEvent } from '@/keymap'
@@ -210,6 +210,7 @@ export function ChatComposer(props: ChatComposerProps) {
   const pasteNativeComposerImage = useAppStore((s) => s.pasteNativeComposerImage)
   const editQueuedMessage = useAppStore((s) => s.editQueuedMessage)
   const removeQueuedMessage = useAppStore((s) => s.removeQueuedMessage)
+  const enqueueComposerMessage = useAppStore((s) => s.enqueueComposerMessage)
   const steerActiveTurn = useAppStore((s) => s.steerActiveTurn)
   const interruptAndRequeueQueued = useAppStore((s) => s.interruptAndRequeueQueued)
   const dismissSteerOutcome = useAppStore((s) => s.dismissSteerOutcome)
@@ -280,6 +281,16 @@ export function ChatComposer(props: ChatComposerProps) {
     (backendOverride?.backend_id ? backends.find((b) => b.backend_id === backendOverride.backend_id) : null) ??
     activeBackend
   const steerCapability = effectiveSteerBackend?.steer_capability ?? 'unsupported'
+  const trimmedDraft = draft.trim()
+  const hasSteerablePlainDraft =
+    Boolean(sessionId) &&
+    liveTurnActive &&
+    trimmedDraft.length > 0 &&
+    !trimmedDraft.startsWith('/') &&
+    pastedSnippets.length === 0 &&
+    attachments.length === 0 &&
+    !hasSendableRichAttachments &&
+    !isOverMessageByteLimit
 
   useEffect(() => {
     savedSelRef.current = null
@@ -694,6 +705,39 @@ export function ChatComposer(props: ChatComposerProps) {
     await onSend(undefined, mentions)
   }
 
+  const handleDirectSteerOrQueue = async (
+    mode: 'live_steer' | 'cancel_and_requeue' | 'queue',
+  ) => {
+    if (!sessionId || !hasSteerablePlainDraft || steerInFlight) return
+    dismissVoicePolish()
+    const validBotById = new Map(mentionPool.map((b) => [b.bot_id, b]))
+    const parsedMentions = extractMentionedBotIds(trimmedDraft, mentionPool)
+    const retainedSelected = selectedMentions.filter((m) => {
+      const bot = validBotById.get(m)
+      return Boolean(bot && hasMentionToken(trimmedDraft, bot.display_name))
+    })
+    const mentions: BotId[] = []
+    for (const id of [...retainedSelected, ...parsedMentions]) {
+      if (!mentions.includes(id)) mentions.push(id)
+    }
+    setSelectedMentions([])
+    setMentionQuery(null)
+    setPathQuery(null)
+    setSlashQuery(null)
+    setPopoverIndexState({ key: '', index: 0 })
+    const item = enqueueComposerMessage(sessionId, trimmedDraft, mentions)
+    if (!item) return
+    if (mode === 'live_steer') {
+      const activeTurn = useAppStore.getState().liveTurns[sessionId] ?? liveTurn
+      if (activeTurn) {
+        await steerActiveTurn(sessionId, activeTurn.turn_id, item.text, { queueItemId: item.id })
+      }
+    } else if (mode === 'cancel_and_requeue') {
+      await interruptAndRequeueQueued(sessionId, item.id)
+    }
+    textareaRef.current?.focus()
+  }
+
   const activeMentionIdx = filteredMentions.length > 0 ? Math.min(popoverActiveIndex, filteredMentions.length - 1) : -1
   const activePathIdx = pathOptions.length > 0 ? Math.min(popoverActiveIndex, pathOptions.length - 1) : -1
   const activeSlashIdx = filteredSlashCommands.length > 0 ? Math.min(popoverActiveIndex, filteredSlashCommands.length - 1) : -1
@@ -782,7 +826,7 @@ export function ChatComposer(props: ChatComposerProps) {
         data-composer
         data-hex-drop="composer"
         data-hex-session-id={sessionId ?? ''}
-        className="composer-box relative mx-auto flex w-full flex-col gap-2 rounded-[18px] bg-surface p-3 shadow-[var(--shadow-raised)]"
+        className="@container composer-box relative mx-auto flex w-full flex-col gap-2 rounded-[18px] bg-surface p-2.5 @[380px]:p-3 shadow-[var(--shadow-raised)]"
         style={{ maxWidth: 'var(--col-w)' }}
       >
         {mentionQuery !== null && (
@@ -1087,6 +1131,18 @@ export function ChatComposer(props: ChatComposerProps) {
               if (fenceEdit) { e.preventDefault(); applyEdit(fenceEdit); return }
             }
             if (e.key === 'Enter') {
+              if (hasMod && !e.altKey && !e.shiftKey && sendShortcutMode === 'enter' && hasSteerablePlainDraft) {
+                if (steerCapability === 'active_tool_boundary' || steerCapability === 'overlapping_prompt') {
+                  e.preventDefault()
+                  void handleDirectSteerOrQueue('live_steer')
+                  return
+                }
+                if (steerCapability === 'cancel_and_requeue') {
+                  e.preventDefault()
+                  void handleDirectSteerOrQueue('cancel_and_requeue')
+                  return
+                }
+              }
               const shouldSubmit = sendShortcutMode === 'cmd_enter' ? Boolean(hasMod && !e.altKey && !e.shiftKey) : !e.shiftKey && !e.altKey
               if (shouldSubmit) { e.preventDefault(); void submitSend() }
             }
@@ -1119,7 +1175,7 @@ export function ChatComposer(props: ChatComposerProps) {
               title={t('attachments.directPickTooltip')}
               onClick={(e) => onOpenFilePicker(e.shiftKey)}
               onContextMenu={(e) => { e.preventDefault(); onOpenFilePicker(true) }}
-              className="hx-focus inline-flex size-[26px] cursor-pointer items-center justify-center rounded-[7px] bg-canvas/75 text-ink-2 transition-colors hover:bg-hover-2 hover:text-ink"
+              className="hx-focus inline-flex size-[26px] shrink-0 cursor-pointer items-center justify-center rounded-[7px] bg-canvas/75 text-ink-2 transition-colors hover:bg-hover-2 hover:text-ink"
             >
               <Plus className="size-3.5" />
             </button>
@@ -1187,16 +1243,76 @@ export function ChatComposer(props: ChatComposerProps) {
             />
 
             {liveTurnActive ? (
-              <button
-                type="button"
-                data-stop-btn
-                aria-label={t('chat.stop')}
-                title={t('chat.stop')}
-                onClick={() => sessionId && void cancelActiveTurn(sessionId)}
-                className="hx-focus hx-press ml-1 inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-full bg-ink text-page shadow-[var(--shadow-sm)] transition-opacity hover:opacity-90"
-              >
-                <Square className="size-3 fill-current" />
-              </button>
+              <div className="flex shrink-0 items-center gap-1">
+                {hasSteerablePlainDraft &&
+                  (steerCapability === 'active_tool_boundary' || steerCapability === 'overlapping_prompt') && (
+                    <button
+                      type="button"
+                      data-composer-live-steer-btn=""
+                      data-steer-action="live_steer"
+                      disabled={steerInFlight}
+                      aria-label={t('composerQueue.liveSteer')}
+                      title={
+                        sendShortcutMode === 'enter'
+                          ? t('composerQueue.directSteerTooltip', { shortcut: mac ? '⌘↩' : 'Ctrl+↩' })
+                          : t('composerQueue.liveSteer')
+                      }
+                      onClick={() => void handleDirectSteerOrQueue('live_steer')}
+                      className="hx-focus hx-press inline-flex size-8 shrink-0 cursor-pointer items-center justify-center gap-1 rounded-full bg-hover-2 text-[12px] font-medium text-ink ring-1 ring-line-strong transition-colors hover:bg-hover disabled:cursor-default disabled:opacity-45 @[380px]:w-auto @[380px]:px-2.5"
+                    >
+                      <Zap className="size-3.5 shrink-0" aria-hidden="true" />
+                      <span className="hidden whitespace-nowrap @[380px]:inline">
+                        {t('composerQueue.liveSteer')}
+                      </span>
+                    </button>
+                  )}
+                {hasSteerablePlainDraft && steerCapability === 'cancel_and_requeue' && (
+                  <button
+                    type="button"
+                    data-composer-interrupt-steer-btn=""
+                    data-steer-action="cancel_and_requeue"
+                    disabled={steerInFlight}
+                    aria-label={t('composerQueue.interruptAndSend')}
+                    title={
+                      sendShortcutMode === 'enter'
+                        ? t('composerQueue.directSteerTooltip', { shortcut: mac ? '⌘↩' : 'Ctrl+↩' })
+                        : t('composerQueue.interruptAndSend')
+                    }
+                    onClick={() => void handleDirectSteerOrQueue('cancel_and_requeue')}
+                    className="hx-focus hx-press inline-flex size-8 shrink-0 cursor-pointer items-center justify-center gap-1 rounded-full bg-hover-2 text-[12px] font-medium text-ink ring-1 ring-line-strong transition-colors hover:bg-hover disabled:cursor-default disabled:opacity-45 @[380px]:w-auto @[380px]:px-2.5"
+                  >
+                    <CornerDownLeft className="size-3.5 shrink-0" aria-hidden="true" />
+                    <span className="hidden whitespace-nowrap @[380px]:inline">
+                      {t('composerQueue.interruptAndSend')}
+                    </span>
+                  </button>
+                )}
+                {hasSteerablePlainDraft && steerCapability === 'unsupported' && (
+                  <button
+                    type="button"
+                    data-composer-queue-btn=""
+                    aria-label={t('composerQueue.queueAction')}
+                    title={t('composerQueue.queueAction')}
+                    onClick={() => void handleDirectSteerOrQueue('queue')}
+                    className="hx-focus hx-press inline-flex size-8 shrink-0 cursor-pointer items-center justify-center gap-1 rounded-full bg-inset text-[12px] font-medium text-ink-2 ring-1 ring-line-soft transition-colors hover:bg-hover hover:text-ink @[380px]:w-auto @[380px]:px-2.5"
+                  >
+                    <ArrowUp className="size-3.5 shrink-0" aria-hidden="true" />
+                    <span className="hidden whitespace-nowrap @[380px]:inline">
+                      {t('composerQueue.queueAction')}
+                    </span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  data-stop-btn
+                  aria-label={t('chat.stop')}
+                  title={t('chat.stop')}
+                  onClick={() => sessionId && void cancelActiveTurn(sessionId)}
+                  className="hx-focus hx-press ml-1 inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-full bg-ink text-page shadow-[var(--shadow-sm)] transition-opacity hover:opacity-90"
+                >
+                  <Square className="size-3 fill-current" />
+                </button>
+              </div>
             ) : (
               <button
                 type="button"

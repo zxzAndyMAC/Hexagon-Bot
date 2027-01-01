@@ -686,11 +686,11 @@ describe('INV-V49-SEC10-04: 7-locale (incl. pt.json) +12-key parity, 0 FORBIDDEN
     return [...s.matchAll(/\{\{\s*([\w.-]+)\s*\}\}/g)].map((m) => m[1]!).sort()
   }
 
-  it('verifies all +12 keys across all 7 locales (incl. pt.json) have parity, matching placeholders, 0 FORBIDDEN_RE, 0 Latin CJK leaks, and 4.14.0 version parity', () => {
+  it('verifies all +12 keys across all 7 locales (incl. pt.json) have parity, matching placeholders, 0 FORBIDDEN_RE, 0 Latin CJK leaks, and 4.15.0 version parity', () => {
     expect(NEW_12_KEYS).toHaveLength(12)
-    expect(DEFAULT_APP_VERSION).toBe('4.14.0')
-    expect(APP_VERSION).toBe('4.14.0')
-    expect(uiPackageJson.version).toBe('4.14.0')
+    expect(DEFAULT_APP_VERSION).toBe('4.15.0')
+    expect(APP_VERSION).toBe('4.15.0')
+    expect(uiPackageJson.version).toBe('4.15.0')
 
     for (const [ns, key] of NEW_12_KEYS) {
       const enVal = (enLocale[ns] as Record<string, string>)[key]

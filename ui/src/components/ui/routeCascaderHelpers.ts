@@ -222,6 +222,53 @@ export function formatContextShort(tokens: number | null | undefined): string | 
   return `${Math.round(tokens / 1000)}K`
 }
 
+const LAST_USED_MODEL_STORAGE_KEY = 'hexagon.cascader.lastModelByEngine.v1'
+
+function readLastUsedModelMap(): Record<string, string> {
+  if (typeof window === 'undefined') return {}
+  try {
+    const raw = window.localStorage.getItem(LAST_USED_MODEL_STORAGE_KEY)
+    if (!raw) return {}
+    const parsed: unknown = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+    const out: Record<string, string> = {}
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof v === 'string' && v.trim()) out[k] = v
+    }
+    return out
+  } catch {
+    return {}
+  }
+}
+
+export function readLastUsedModelForEngine(engineKey: string): string | null {
+  if (!engineKey) return null
+  return readLastUsedModelMap()[engineKey] ?? null
+}
+
+export function writeLastUsedModelForEngine(engineKey: string, modelId: string): void {
+  if (!engineKey || !modelId || typeof window === 'undefined') return
+  try {
+    const map = readLastUsedModelMap()
+    map[engineKey] = modelId
+    window.localStorage.setItem(LAST_USED_MODEL_STORAGE_KEY, JSON.stringify(map))
+  } catch {
+    // Ignore storage quota or private-mode restrictions.
+  }
+}
+
+export function resolveQuickSwitchModelItem(group: CascaderAgentGroup): CascaderModelItem | null {
+  if (group.models.length === 0) return null
+  const remembered =
+    readLastUsedModelForEngine(group.primaryBackend.backend_id) ??
+    readLastUsedModelForEngine(group.groupKey)
+  if (remembered) {
+    const match = group.models.find((it) => it.model.id === remembered)
+    if (match) return match
+  }
+  return group.models[0] ?? null
+}
+
 export function computeCascaderPortalStyle(
   triggerEl: HTMLElement | null,
   preferredWidth = 600,

@@ -6,6 +6,7 @@ import type {
 } from '@hexagon/protocol-ts'
 import i18n from '@/i18n'
 import { formatProtocolErrorMessage } from '@/lib/formatProtocolError'
+import { getSteeredTurnId } from '@/lib/timelineEntryFlags'
 import {
   getEpochCapsule, getEpochPolicy, listContextEpochs, manageContextEpoch, normalizeProtocolError,
   rotateContextEpoch, setEpochPolicy, undoEpochRotation, updateEpochCapsule, type HexClient,
@@ -130,7 +131,7 @@ export function findLastUserIndexInActiveEpoch(entries: readonly TimelineEntry[]
   for (let i = entries.length - 1; i >= 0; i -= 1) {
     const k = entries[i].kind
     if (k.kind === 'context_epoch_divider' && k.undo_state !== 'reverted') return -1
-    if (k.kind === 'user_message') return i
+    if (k.kind === 'user_message' && getSteeredTurnId(k) == null) return i
   }
   return -1
 }

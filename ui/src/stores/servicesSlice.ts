@@ -50,6 +50,7 @@ export function createServicesSlice<T extends W3Slice & W3SliceHost>(
     backendUpdateLogs: {},
     backendUpdatingId: null,
     cliStatus: 'unavailable',
+    cliStatusDetail: null,
     notificationsEnabled: false,
     agentOptionsByBot: {},
     activeModelSelectionBySession: {},
@@ -524,10 +525,10 @@ export function createServicesSlice<T extends W3Slice & W3SliceHost>(
       if (!client.cliStatus) return 'unavailable'
       try {
         const res = await client.cliStatus()
-        set({ cliStatus: res.status } as Partial<T>)
+        set({ cliStatus: res.status, cliStatusDetail: res } as Partial<T>)
         return res.status
       } catch {
-        set({ cliStatus: 'unavailable' } as Partial<T>)
+        set({ cliStatus: 'unavailable', cliStatusDetail: null } as Partial<T>)
         return 'unavailable'
       }
     },
@@ -537,7 +538,7 @@ export function createServicesSlice<T extends W3Slice & W3SliceHost>(
       if (!client.installCli) return 'unavailable'
       try {
         const res = await client.installCli()
-        set({ cliStatus: res.status } as Partial<T>)
+        set({ cliStatus: res.status, cliStatusDetail: res } as Partial<T>)
         if (res.status === 'installed') get().pushToast({ tone: 'ok', text: i18n.t('settings.cliInstalledToast') })
         return res.status
       } catch (err) {

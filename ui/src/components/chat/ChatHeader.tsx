@@ -298,7 +298,7 @@ export function ChatHeader({
       data-tauri-drag-region=""
       className={[
         '@container flex h-11 min-w-0 shrink-0 items-center justify-between gap-2 overflow-hidden border-b border-line bg-page select-none',
-        showCollapsedTitlebarControls ? 'pr-4 pl-0' : 'px-4',
+        showCollapsedTitlebarControls ? 'pr-2.5 @[420px]:pr-4 pl-0' : 'px-2.5 @[420px]:px-4',
       ].join(' ')}
     >
       <div
@@ -379,9 +379,9 @@ export function ChatHeader({
                 setTitleDraft(sessionTitle)
                 setRenaming(true)
               }}
-              className="group/title hx-focus inline-flex min-w-0 @[180px]:min-w-[72px] @[220px]:min-w-[88px] @[360px]:min-w-[112px] max-w-[140px] shrink cursor-pointer items-center gap-1 rounded-[6px] px-1.5 py-0.5 text-left text-[13px] font-medium text-ink transition-colors hover:bg-hover @lg:max-w-[200px]"
+              className="group/title hx-focus inline-flex flex-1 min-w-0 @[180px]:min-w-[72px] @[220px]:min-w-[88px] @[360px]:min-w-[112px] max-w-[160px] shrink cursor-pointer items-center gap-1 rounded-[6px] px-1.5 py-0.5 text-left text-[13px] font-medium text-ink transition-colors hover:bg-hover @lg:max-w-[200px]"
             >
-              <span className="min-w-0 truncate">{stripLeadingEmoji(sessionTitle)}</span>
+              <span className="block min-w-0 flex-1 truncate">{stripLeadingEmoji(sessionTitle)}</span>
               <Pencil className="hidden size-3 shrink-0 text-ink-3 group-hover/title:inline-block" />
             </button>
           ))}
@@ -494,7 +494,7 @@ export function ChatHeader({
             title={t('contextSegment.segmentN', { n: activeSegmentNo })}
             onClick={() => setContextEpochDrawerOpen(sessionId, !contextEpochBucket.drawerOpen)}
             className={[
-              'hx-focus inline-flex h-[26px] shrink-0 cursor-pointer items-center gap-1 rounded-full px-2 text-[12px] ring-1 transition-colors @md:px-2.5',
+              'hx-focus hidden h-[26px] shrink-0 cursor-pointer items-center gap-1 rounded-full px-2 text-[12px] ring-1 transition-colors @[380px]:inline-flex @md:px-2.5',
               contextEpochBucket.drawerOpen
                 ? 'bg-hover-2 text-ink ring-line-strong'
                 : 'bg-inset text-ink-2 ring-line-soft hover:bg-hover hover:text-ink',
@@ -643,6 +643,21 @@ export function ChatHeader({
             aria-label={t('chat.headerMoreActions')}
             className="hx-reveal z-[80] flex min-w-[190px] flex-col gap-0.5 rounded-[var(--r-card)] bg-surface p-1.5 shadow-[var(--shadow-overlay)] ring-1 ring-line"
           >
+            {showEpochHistoryPill && sessionId && (
+              <button
+                type="button"
+                role="menuitem"
+                data-overflow-epoch-history
+                onClick={() => {
+                  setOverflowMenuOpen(false)
+                  setContextEpochDrawerOpen(sessionId, !contextEpochBucket.drawerOpen)
+                }}
+                className="flex w-full cursor-pointer items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12px] text-ink-2 hover:bg-hover hover:text-ink"
+              >
+                <Layers className="size-3.5 shrink-0 text-ink-3" />
+                <span className="truncate">{t('contextSegment.segmentN', { n: activeSegmentNo })}</span>
+              </button>
+            )}
             {workspace.kind !== 'unbound' && (
               <>
                 <button

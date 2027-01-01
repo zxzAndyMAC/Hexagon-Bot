@@ -334,7 +334,9 @@
     "systemNoticeAskWizardAnswered": "質問に回答しました。作業を続けます。",
     "toolOutcomeUnknownHintUnbound": "ネイティブプロセスの終了が確認できないため自動再実行を遮断しました。残留プロセスがないことを確認してから続行してください。",
     "systemNoticeAssignmentChanged": "担当割り当てが変更されました。続行する前にグループタスクを確認してください。",
-    "headerMoreActions": "その他の操作"
+    "headerMoreActions": "その他の操作",
+    "steeredBadge": "割り込み調整",
+    "stoppedBadge": "停止済み"
   },
   "bots": {
     "composePlaceholder": "作りたい Bot やグループを一文で説明してください…",
@@ -483,7 +485,16 @@
     "permissionSaved": "権限プロファイルを保存しました。",
     "permissionSaveFailed": "権限プロファイルの保存に失敗しました。",
     "defaultWorkspaceSaved": "既定のワークスペースを保存しました。",
-    "defaultWorkspaceSaveFailed": "既定のワークスペースの保存に失敗しました。"
+    "defaultWorkspaceSaveFailed": "既定のワークスペースの保存に失敗しました。",
+    "createManualGroupTitle": "グループを作成",
+    "createManualGroupDesc": "メンバーとルーティング方針を選択してからグループを保存します。",
+    "createManualGroupNamePlaceholder": "例：設計レビューチーム",
+    "createManualGroupMembersLabel": "メンバー選択（{{count}} 件選択中）",
+    "createManualGroupSearchPlaceholder": "Bot を検索…",
+    "createManualGroupNoBots": "利用可能な Bot がありません。先に Bot を作成または採用してください。",
+    "createManualGroupNoMatches": "一致する Bot がありません",
+    "createManualGroupLeadPlaceholder": "選択したメンバーから主担当 Bot を選択",
+    "createManualGroupConfirm": "グループを作成"
   },
   "engines": {
     "sectionBackends": "エンジン検出とオンボーディング",
@@ -995,7 +1006,9 @@
     "branchSwitchAlreadyInWorktreeNamed": "ブランチ「{{branch}}」は別のワークツリーで既にチェックアウトされています。別のブランチを選ぶか、対象ワークツリーを切り替えてください。",
     "switchWorktree": "切替",
     "worktreeActiveSwitchedToast": "アクティブなワークツリーを {{branch}} に切り替えました",
-    "worktreeSwitchDisabledActiveTurn": "ワークツリーを切り替える前に、実行中のタスクが完了するまでお待ちください。"
+    "worktreeSwitchDisabledActiveTurn": "ワークツリーを切り替える前に、実行中のタスクが完了するまでお待ちください。",
+    "scStashPartialCleanupNotice": "{{stashRef}} を保存しましたが、未追跡ファイル {{count}} 件を作業ツリーから削除できませんでした。",
+    "scStashPartialCleanupGeneric": "{{stashRef}} を保存しましたが、一部の未追跡ファイルが作業ツリーに残っています。"
   },
   "mcp": {
     "sectionTitle": "集中型 MCP マルチプレクサ",
@@ -2019,7 +2032,9 @@
     "failedPausedBadge": "前回のエラーにより一時停止",
     "pausedBadge": "一時停止中・送信待ち",
     "continueSending": "送信を続ける",
-    "userStoppedPausedBadge": "手動停止 · 送信待機中"
+    "userStoppedPausedBadge": "手動停止 · 送信待機中",
+    "queueAction": "キューに追加",
+    "directSteerTooltip": "すぐに軌道修正（{{shortcut}}）"
   },
   "permissions": {
     "kind": {
@@ -2220,7 +2235,10 @@
     "copyExample": "使用例をコピー",
     "copyManualCmd": "手動インストールコマンドをコピー",
     "exampleCopied": "使用例をコピーしました",
-    "manualCmdCopied": "手動コマンドをコピーしました"
+    "manualCmdCopied": "手動コマンドをコピーしました",
+    "manualCmdUnavailable": "このビルドでは同梱の hex CLI バイナリを利用できません。",
+    "ephemeralBundleHint": "読み取り専用または一時ボリュームから実行中のため、独立したコピーを配置します。",
+    "notOnPathHint": "~/.local/bin がログイン PATH に含まれていません。シェル設定に追加すると hex を直接実行できます。"
   },
   "storage": {
     "diskTitle": "ローカルストレージ",
@@ -2384,7 +2402,8 @@
     "tiersCount_other": "{{count}} 段階",
     "unsupportedShort": "固定",
     "applyModelBtn": "モデルを適用",
-    "sectionDemo": "オフラインデモ（Offline demo）"
+    "sectionDemo": "オフラインデモ（Offline demo）",
+    "quickSwitchLabel": "クイック切替"
   },
   "activeRuns": {
     "cancelRun": "実行を停止",

@@ -1,4 +1,6 @@
-// Wave 3.4A Built-in `hex` CLI Status & 1-Click PATH Installer Card (W34A-UX §2.2).
+// Wave 3.4A + V414 §4 Built-in `hex` CLI Status & 1-Click PATH Installer Card.
+// Single source of truth: consumes runtime-resolved `manual_command` & `drift_status` from backend;
+// zero hardcoded bundle paths or frontend-constructed shell commands.
 import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Check, Copy, Terminal } from 'lucide-react'
@@ -10,7 +12,6 @@ import { Button } from '@/components/ui/button'
 import { IconButton } from '@/components/ui/icon-button'
 import { Badge } from '@/components/ui/badge'
 
-const MANUAL_INSTALL_CMD = 'ln -sf "/Applications/Hexagon.app/Contents/MacOS/hex" "$HOME/.local/bin/hex"'
 const USAGE_EXAMPLE_CMD = 'hex status && hex sessions'
 const DEFAULT_CLI_PATH = '~/.local/bin/hex'
 
@@ -27,6 +28,7 @@ export function HexCliStatusCard({
 } = {}) {
   const { t } = useTranslation()
   const cliStatus = useAppStore((s) => s.cliStatus)
+  const cliStatusDetail = useAppStore((s) => s.cliStatusDetail)
   const upgradeStatus = useAppStore((s) => s.upgradeStatus)
   const refreshCliStatus = useAppStore((s) => s.refreshCliStatus)
   const installCli = useAppStore((s) => s.installCli)
@@ -48,13 +50,22 @@ export function HexCliStatusCard({
   )
 
   const appVer = bundledVersion ?? upgradeStatus?.current_version ?? APP_VERSION
+  const driftStatus = cliStatusDetail?.drift_status
+  const manualCommand = cliStatusDetail?.manual_command?.trim() || null
+  const autoInstallDisabled =
+    cliStatus === 'unavailable' ||
+    cliStatus === 'blocked' ||
+    driftStatus === 'missing_bundled_binary'
+
   const effectiveMode: HexCliCardMode =
     modeOverride ??
-    (cliStatus === 'installed'
-      ? installedVersion && installedVersion !== appVer
-        ? 'update_available'
-        : 'installed'
-      : 'not_installed')
+    (driftStatus === 'stale_target'
+      ? 'update_available'
+      : cliStatus === 'installed'
+        ? installedVersion && installedVersion !== appVer
+          ? 'update_available'
+          : 'installed'
+        : 'not_installed')
 
   const copyText = (text: string, toastMsg: string) => {
     void navigator.clipboard?.writeText(text).catch(() => {})
@@ -87,6 +98,7 @@ export function HexCliStatusCard({
     <div
       data-slot="hex-cli-status-card"
       data-hex-cli-mode={effectiveMode}
+      data-hex-cli-drift={driftStatus ?? ''}
       className="flex flex-col gap-2.5 rounded-[var(--r-card)] bg-surface p-3.5 shadow-[var(--shadow-card)]"
     >
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -124,7 +136,7 @@ export function HexCliStatusCard({
           {effectiveMode === 'installed' && (
             <>
               <span className="hidden font-mono text-[11px] tabular-nums text-ink-3 sm:inline" data-hex-cli-path>
-                {DEFAULT_CLI_PATH} · v{appVer}
+                {cliStatusDetail?.installed_target || DEFAULT_CLI_PATH} · v{appVer}
               </span>
               <Button
                 size="xs"
@@ -147,6 +159,7 @@ export function HexCliStatusCard({
                 size="xs"
                 variant="ink"
                 loading={busy}
+                disabled={autoInstallDisabled}
                 data-hex-cli-update-btn
                 onClick={() => void handleInstall()}
               >
@@ -160,6 +173,7 @@ export function HexCliStatusCard({
               size="xs"
               variant="ink"
               loading={busy}
+              disabled={autoInstallDisabled}
               data-hex-cli-install-btn
               onClick={() => void handleInstall()}
             >
@@ -170,10 +184,12 @@ export function HexCliStatusCard({
           <IconButton
             size="sm"
             label={t('hexCli.copyManualCmd')}
+            disabled={!manualCommand}
             data-hex-cli-copy-manual-btn
             onClick={() => {
+              if (!manualCommand) return
               setShowManualFallback(true)
-              copyText(MANUAL_INSTALL_CMD, t('hexCli.manualCmdCopied'))
+              copyText(manualCommand, t('hexCli.manualCmdCopied'))
             }}
           >
             {copiedCmd ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
@@ -181,22 +197,52 @@ export function HexCliStatusCard({
         </div>
       </div>
 
+      {effectiveMode === 'installed' && cliStatusDetail?.on_path === false && (
+        <div
+          data-hex-cli-not-on-path
+          className="rounded-[var(--r-sm)] bg-inset px-3 py-1.5 text-[11.5px] text-ink-2 ring-1 ring-line-soft"
+        >
+          {t('hexCli.notOnPathHint')}
+        </div>
+      )}
+
       {(showManualFallback || cliStatus === 'blocked') && (
         <div
           data-slot="hex-cli-manual-bar"
-          className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-sm)] bg-inset px-3 py-2 text-[11.5px] ring-1 ring-line-soft"
+          className="flex flex-col gap-1.5 rounded-[var(--r-sm)] bg-inset px-3 py-2 text-[11.5px] ring-1 ring-line-soft"
         >
-          <span className="min-w-0 flex-1 truncate font-mono text-ink-2" title={MANUAL_INSTALL_CMD}>
-            {MANUAL_INSTALL_CMD}
-          </span>
-          <Button
-            size="xs"
-            variant="ghost"
-            onClick={() => copyText(MANUAL_INSTALL_CMD, t('hexCli.manualCmdCopied'))}
-          >
-            <Copy className="size-3" />
-            {t('common.copy')}
-          </Button>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            {manualCommand ? (
+              <span
+                data-hex-cli-manual-cmd
+                className="min-w-0 flex-1 truncate font-mono text-ink-2"
+                title={manualCommand}
+              >
+                {manualCommand}
+              </span>
+            ) : (
+              <span data-hex-cli-manual-unavailable className="min-w-0 flex-1 text-ink-3">
+                {t('hexCli.manualCmdUnavailable')}
+              </span>
+            )}
+            <Button
+              size="xs"
+              variant="ghost"
+              disabled={!manualCommand}
+              data-hex-cli-manual-bar-copy-btn
+              onClick={() => {
+                if (manualCommand) copyText(manualCommand, t('hexCli.manualCmdCopied'))
+              }}
+            >
+              <Copy className="size-3" />
+              {t('common.copy')}
+            </Button>
+          </div>
+          {cliStatusDetail?.ephemeral_bundle && manualCommand && (
+            <p data-hex-cli-ephemeral-hint className="text-[11px] text-ink-3">
+              {t('hexCli.ephemeralBundleHint')}
+            </p>
+          )}
         </div>
       )}
     </div>

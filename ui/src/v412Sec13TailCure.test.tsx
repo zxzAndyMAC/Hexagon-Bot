@@ -729,18 +729,18 @@ describe('V412 §13E: Agy 5h Quota On-Demand Refresh & D9.4 WorkspaceSet Visibil
     expect(gitSection!.textContent).toContain('shared:// · 读写')
   })
 
-  it('INV-V412-SEC13-08: enforces 7-locale 3,205-key parity, 0 FORBIDDEN_RE, 0 Latin CJK leaks, and version 4.14.0', () => {
-    expect(APP_VERSION).toBe('4.14.0')
-    expect(uiPackageJson.version).toBe('4.14.0')
+  it('INV-V412-SEC13-08: enforces 7-locale 3,224-key parity, 0 FORBIDDEN_RE, 0 Latin CJK leaks, and version 4.15.0', () => {
+    expect(APP_VERSION).toBe('4.15.0')
+    expect(uiPackageJson.version).toBe('4.15.0')
 
     const enFlat = flattenKeys(enLocale)
     const enKeys = Object.keys(enFlat).sort()
-    expect(enKeys).toHaveLength(3205)
+    expect(enKeys).toHaveLength(3224)
 
     for (const [locale, data] of Object.entries(ALL_LOCALES) as Array<[LocaleCode, typeof enLocale]>) {
       const flat = flattenKeys(data)
       const keys = Object.keys(flat).sort()
-      expect(keys, `${locale} key count`).toHaveLength(3205)
+      expect(keys, `${locale} key count`).toHaveLength(3224)
       expect(keys, `${locale} key set`).toEqual(enKeys)
       for (const k of ['p2b.workspaceSetManage', 'p2b.workspaceSetBadgeAria', 'search.hitCount_zero', 'search.hitCount_one', 'search.hitCount_other'] as const) {
         const val = flat[k]

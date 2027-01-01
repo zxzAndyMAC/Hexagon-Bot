@@ -95,7 +95,14 @@ export function SidebarProjectRow({
                   </span>
                 )}
               </div>
-              <div className="flex items-center gap-1.5 truncate text-[10.5px] text-ink-3">
+              <div
+                className="flex items-center gap-1.5 truncate text-[10.5px] text-ink-3"
+                title={
+                  item.kind === 'git_repo' && item.branch
+                    ? `${item.branch}${item.worktreeCount > 0 ? ` · ${item.worktreeCount} wt` : ''}`
+                    : `${t('projects.kindFolder')}${item.worktreeCount > 0 ? ` · ${item.worktreeCount} wt` : ''}`
+                }
+              >
                 {item.kind === 'git_repo' && item.branch ? (
                   <span className="inline-flex min-w-0 items-center gap-0.5 truncate font-mono">
                     <GitBranch className="size-2.5 shrink-0" />
@@ -111,7 +118,13 @@ export function SidebarProjectRow({
             </div>
           </button>
 
-          <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-focus-within/projrow:opacity-100 group-hover/projrow:opacity-100">
+          <div
+            data-sidebar-project-actions={item.scopeId}
+            className={[
+              'pointer-events-none absolute inset-y-0.5 right-1 z-10 flex items-center gap-0.5 rounded-[var(--r-xs)] pl-1.5 opacity-0 transition-opacity group-focus-within/projrow:pointer-events-auto group-focus-within/projrow:opacity-100 group-hover/projrow:pointer-events-auto group-hover/projrow:opacity-100',
+              selected ? 'bg-hover-2' : 'bg-hover',
+            ].join(' ')}
+          >
             <button
               type="button"
               data-sidebar-project-builtin-ide={item.scopeId}

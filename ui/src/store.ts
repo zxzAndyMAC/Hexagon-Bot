@@ -567,7 +567,7 @@ export interface AppState extends ThemeSlice, Omit<W3Slice, 'reviewProposedPlan'
   renameBot: (botId: BotId, displayName: string) => Promise<boolean>
   deleteBot: (botId: BotId) => Promise<Bot | null>
   restoreBot: (bot: Bot) => Promise<Bot | null>
-  createManualGroup: (displayName: string) => Promise<Group | null>
+  createManualGroup: (args: { displayName: string; memberBotIds: BotId[]; policy: GroupPolicy }) => Promise<Group | null>
   renameGroup: (groupId: GroupId, displayName: string) => Promise<boolean>
   deleteGroup: (groupId: GroupId) => Promise<Group | null>
   restoreGroup: (group: Group) => Promise<Group | null>
@@ -3518,16 +3518,18 @@ export const useAppStore = create<AppState>((set, get) => {
     }
   },
 
-  createManualGroup: async (displayName) => {
-    const { client, bots } = get()
+  createManualGroup: async ({ displayName, memberBotIds, policy }) => {
+    const deduped = Array.from(new Set(memberBotIds))
+    if (deduped.length === 0) return null
+    if (policy.routing_mode.kind === 'lead_bot' && !deduped.includes(policy.routing_mode.lead_bot_id)) return null
     try {
-      const res = await client.command({
+      const res = await get().client.command({
         op: 'upsert_group',
         group_id: null,
         display_name: displayName.trim() || 'New Group',
         color_token: 'c6',
-        member_bot_ids: bots.slice(0, 2).map((b) => b.bot_id),
-        policy: { routing_mode: { kind: 'smart_route', max_active_bots: 2 }, max_bot_hops: 3 },
+        member_bot_ids: deduped,
+        policy,
       })
       if (res.op === 'group_saved') {
         set((s) => ({
@@ -3539,9 +3541,7 @@ export const useAppStore = create<AppState>((set, get) => {
       }
       return null
     } catch (err) {
-      const error = normalizeProtocolError(err)
-      pushErrorToast(error)
-      return null
+      pushErrorToast(normalizeProtocolError(err)); return null
     }
   },
 

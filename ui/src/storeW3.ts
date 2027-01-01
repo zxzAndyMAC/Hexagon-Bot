@@ -148,6 +148,7 @@ export function createW3Slice<T extends W3Slice & W3SliceHost>(
         lookAroundSuggestions:
           suggRes && suggRes.op === 'look_around_suggestion_list' ? suggRes.suggestions : get().lookAroundSuggestions,
         cliStatus: cliRes ? cliRes.status : get().cliStatus,
+        cliStatusDetail: cliRes ? cliRes : get().cliStatusDetail,
         appSettings:
           appSettingsRes && appSettingsRes.op === 'app_settings' ? appSettingsRes.settings : get().appSettings,
         appSettingsLoaded:

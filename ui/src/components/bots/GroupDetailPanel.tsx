@@ -23,12 +23,11 @@ import { MemoryListPanel } from './MemoryListPanel'
 export function GroupDetailPanel({
   group,
   bots,
-  activeWorkspaceScope,
   onEditAvatar,
 }: {
   group: Group
   bots: Bot[]
-  activeWorkspaceScope: WorkspaceScope | null
+  activeWorkspaceScope?: WorkspaceScope | null
   onEditAvatar: () => void
 }) {
   const { t } = useTranslation()
@@ -73,7 +72,12 @@ export function GroupDetailPanel({
         bots={bots}
         onEditAvatar={onEditAvatar}
         onUpdateMembers={async (nextMembers) => {
-          await saveGroup(group.group_id, group.display_name, nextMembers, group.policy)
+          const nextPolicy: GroupPolicy =
+            group.policy.routing_mode.kind === 'lead_bot' &&
+            !nextMembers.includes(group.policy.routing_mode.lead_bot_id)
+              ? { ...group.policy, routing_mode: { kind: 'mention_only' } }
+              : group.policy
+          await saveGroup(group.group_id, group.display_name, nextMembers, nextPolicy)
         }}
         onQuickCreateBot={() => setCreateBotOpen(true)}
       />
@@ -90,13 +94,9 @@ export function GroupDetailPanel({
             variant="primary"
             data-group-start-chat-btn
             onClick={() => {
-              const targetWorkspace: WorkspaceScope =
-                activeWorkspaceScope && activeWorkspaceScope.kind !== 'unbound'
-                  ? activeWorkspaceScope
-                  : { kind: 'unbound' }
               void createNewSession(
                 { kind: 'group_chat', group_id: group.group_id },
-                targetWorkspace,
+                { kind: 'unbound' },
                 group.display_name,
               )
             }}
@@ -143,15 +143,19 @@ export function GroupDetailPanel({
                     title={opt.title}
                     description={opt.desc}
                     onClick={() => {
+                      if (opt.kind === 'lead_bot') {
+                        const firstMember = group.member_bot_ids[0]
+                        if (!firstMember) return
+                        void updateGroupPolicy({
+                          ...group.policy,
+                          routing_mode: { kind: 'lead_bot', lead_bot_id: firstMember },
+                        })
+                        return
+                      }
                       const routing_mode =
                         opt.kind === 'smart_route'
                           ? ({ kind: 'smart_route', max_active_bots: 2 } as const)
-                          : opt.kind === 'mention_only'
-                            ? ({ kind: 'mention_only' } as const)
-                            : ({
-                                kind: 'lead_bot',
-                                lead_bot_id: group.member_bot_ids[0] ?? bots[0]?.bot_id ?? 'bot-architect',
-                              } as const)
+                          : ({ kind: 'mention_only' } as const)
                       void updateGroupPolicy({ ...group.policy, routing_mode })
                     }}
                   />
