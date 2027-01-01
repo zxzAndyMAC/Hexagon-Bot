@@ -126,6 +126,7 @@ pub(in crate::transport::wire) fn plan_retry(
                 return Err(Error::Stale);
             }
             TimelineEntryKind::UserMessage {
+                steered_turn_id: None,
                 text,
                 attachments,
                 mentions,
@@ -145,15 +146,19 @@ pub(in crate::transport::wire) fn plan_retry(
                 break;
             }
             TimelineEntryKind::AssistantMessage {
+                interrupted,
                 bot_id,
                 text,
                 tool_receipts,
                 ..
             } => {
-                let has_committed = !text.trim().is_empty()
-                    || tool_receipts
-                        .iter()
-                        .any(|r| r.status == ToolExecutionStatus::Committed);
+                let has_committed = (!interrupted && !text.trim().is_empty())
+                    || tool_receipts.iter().any(|r| {
+                        matches!(
+                            r.status,
+                            ToolExecutionStatus::Committed | ToolExecutionStatus::OutcomeUnknown
+                        )
+                    });
                 if has_committed {
                     committed_bots.insert(bot_id);
                 }
@@ -168,6 +173,20 @@ pub(in crate::transport::wire) fn plan_retry(
         attachments,
         mentions,
     } = latest_user.ok_or(Error::Stale)?;
+
+    // Effects survive a cancellation even when the turn has no assistant text.
+    let mut effects = db.prepare(
+        "SELECT DISTINCT json_extract(body,'$.bot_id') FROM wire_records
+         WHERE kind='ToolReceipt' AND json_extract(body,'$.session_id')=?
+         AND json_extract(body,'$.seq')>=?
+         AND json_extract(body,'$.receipt.status') IN ('committed','outcome_unknown')",
+    )?;
+    for bot in effects.query_map(
+        params![session_id.as_str(), user_entry_seq.get() as i64],
+        |r| r.get::<_, String>(0),
+    )? {
+        committed_bots.insert(BotId::new(bot?));
+    }
 
     let topic = json(&StreamTopic::SessionTimeline {
         session_id: session_id.clone(),

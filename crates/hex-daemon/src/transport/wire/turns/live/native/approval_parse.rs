@@ -1503,6 +1503,87 @@ printf 'bytes=%s\n' "$(wc -c < i7.html)" && test -s i7.html"#;
     }
 
     #[test]
+    fn inv_v414_sec2_rg_git_walk() -> Result<()> {
+        unknown_in_pair(|a, b, parse| {
+            for dir in [a, b] {
+                std::fs::create_dir(dir.join(".git"))?;
+                std::fs::write(dir.join("note"), "match")?;
+                for cmd in ["rg --files", "rg match"] {
+                    let line = format!("{cmd} {}", dir.display());
+                    assert!(matches!(parse(&line), Ok(Operation::Read(_))), "{line}");
+                }
+            }
+            assert!(parse("rg --files").is_ok());
+            let mut runner = TestRunner::new(ProptestConfig {
+                cases: 64,
+                rng_seed: RngSeed::Fixed(0x41502),
+                failure_persistence: None,
+                ..Default::default()
+            });
+            runner
+                .run(
+                    &(
+                        prop::sample::select(vec![
+                            "--hidden",
+                            "--no-ignore",
+                            "-.",
+                            "-u",
+                            "-uuu",
+                            "-g *",
+                            "--glob=*",
+                            "--pre=cat",
+                        ]),
+                        any::<bool>(),
+                    ),
+                    |(flag, first)| {
+                        let cmd = if first {
+                            format!("rg {flag} match .")
+                        } else {
+                            format!("rg --files . {flag}")
+                        };
+                        prop_assert!(parse(&cmd).is_err());
+                        Ok(())
+                    },
+                )
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            for cmd in [
+                "find .",
+                "rg --files .git",
+                "rg --files -g '*'",
+                "rg --files --hidden",
+                "rg --files -.",
+                "rg --files -u",
+                "rg --no-ignore match .",
+                "rg --files --no-ignore-vcs",
+                "rg --files --unrestricted",
+                "RIPGREP_CONFIG_PATH=x rg --files",
+                "python3 -c x",
+            ] {
+                assert!(parse(cmd).is_err(), "{cmd}");
+            }
+            std::fs::create_dir(b.join(".git/info"))?;
+            for name in [
+                ".gitignore",
+                ".git/info/exclude",
+                ".ignore",
+                ".rgignore",
+                ".env",
+                ".ssh",
+                ".hexagon",
+                ".hexignore",
+            ] {
+                std::fs::write(b.join(name), "!.git")?;
+                assert!(
+                    parse(&format!("rg --files {}", b.display())).is_err(),
+                    "{name}"
+                );
+                std::fs::remove_file(b.join(name))?;
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
     fn v414_fix1_real_walk_budget_is_per_request() -> Result<()> {
         unknown_in_pair(|a, b, parse| {
             let fill = |dir: &Path, n| -> Result<()> {

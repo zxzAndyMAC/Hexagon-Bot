@@ -542,6 +542,7 @@ fn d83_p1_1_rpc_timeline_accepts_blank_assistant_message_with_tool_receipts() {
         session_id: SessionId::new("01960c1a-7b2e-7a11-8f30-aa2b3c4d5e02"),
         timestamp_ms: SafeU64::from_u32(1_700_000_000),
         kind: TimelineEntryKind::AssistantMessage {
+            interrupted: false,
             full_text_bytes: None,
             full_text_sha256: None,
             bot_id: BotId::new("01960c1a-7b2e-7a11-8f30-aa2b3c4d5e05"),
@@ -879,6 +880,7 @@ fn load_history(sid: &SessionId, body: &str, end: usize) -> (Q, S) {
         session_id: sid.clone(),
         timestamp_ms: 1.into(),
         kind: TimelineEntryKind::AssistantMessage {
+            interrupted: false,
             bot_id: "b".into(),
             turn_id: "t".into(),
             attempt_epoch: 1.into(),
@@ -1379,6 +1381,7 @@ async fn inv_v412_sec4_09_eight_slot_history_hydrates_six_plus_cross_chunk_messa
                     session_id: sid.clone(),
                     timestamp_ms: SafeU64::new(1_765_700_000_000 + seq).unwrap_or(SafeU64::ZERO),
                     kind: TimelineEntryKind::AssistantMessage {
+                        interrupted: false,
                         bot_id: BotId::new("01960c1a-7b01-7a11-8f30-1a2b3c4d5e03"),
                         turn_id: TurnId::new("01960c1a-7b30-7a11-8f30-1a2b3c4d5e02"),
                         attempt_epoch: SafeU64::from_u32(1),

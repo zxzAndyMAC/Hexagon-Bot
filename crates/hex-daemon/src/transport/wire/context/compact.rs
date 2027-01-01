@@ -305,17 +305,37 @@ impl Transcript {
                 self.own = false;
                 ("relay", text)
             }
-            TimelineEntryKind::UserMessage { text, mentions, .. } => {
+            TimelineEntryKind::UserMessage {
+                text,
+                mentions,
+                steered_turn_id,
+                ..
+            } => {
                 let visible = received
                     .unwrap_or_else(|| mentions.is_empty() || mentions.contains(bot))
                     && (self.own || pending);
-                self.own = false;
+                if steered_turn_id.is_none() {
+                    self.own = false;
+                }
                 if !visible {
                     return;
                 }
                 ("user", text)
             }
             _ => return,
+        };
+        let marked;
+        let text = if matches!(
+            kind,
+            TimelineEntryKind::AssistantMessage {
+                interrupted: true,
+                ..
+            }
+        ) {
+            marked = super::response_text(text.clone(), true);
+            &marked
+        } else {
+            text
         };
         let short;
         let text = if legacy {

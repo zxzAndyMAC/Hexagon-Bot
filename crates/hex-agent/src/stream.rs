@@ -210,6 +210,18 @@ impl RoundEvidence {
     }
 }
 
+pub fn normalize_group_arguments(schema: &Value, args: &mut Value) {
+    if let Some(fields) = args.as_object_mut() {
+        fields.retain(|key, value| {
+            !value.is_null()
+                || schema["properties"].get(key).is_none()
+                || schema["required"]
+                    .as_array()
+                    .is_none_or(|keys| keys.iter().any(|k| k == key.as_str()))
+        });
+    }
+}
+
 impl ApiStream {
     pub fn new(api: Api, tools: &[ToolDefinition]) -> Self {
         Self {
@@ -314,11 +326,17 @@ impl ApiStream {
         }
         let schema = self.allowed.get(&tool.name).ok_or(AgentError::Denied)?;
         let text = snapshot.unwrap_or(&tool.args);
-        let args = if text.is_empty() {
+        let mut args = if text.is_empty() {
             tool.initial
         } else {
             serde_json::from_str(text).map_err(|_| InvalidFrame)?
         };
+        if matches!(
+            tool.name.as_str(),
+            "group_create_task" | "group_delegate_bot" | "group_update_task"
+        ) {
+            normalize_group_arguments(schema, &mut args);
+        }
         if !args.is_object() || !crate::schema::valid(schema, &args) {
             return Err(InvalidFrame);
         }

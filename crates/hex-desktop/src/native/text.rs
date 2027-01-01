@@ -922,8 +922,8 @@ messages! {
         "Supprimer définitivement les modifications locales ?\nEspace de travail  {{workspace}}\nChemins  ({{count}}) {{paths}}\nInclure les fichiers non suivis  {{untracked}}\n{{sig}}",
     ];
     git_drop(workspace,stash,sig) => [
-        "永久删除这条 Git 暂存记录？\n工作区  {{workspace}}\n记录  {{stash}}\n{{sig}}",
-        "永久刪除這筆 Git 暫存記錄？\n工作區  {{workspace}}\n記錄  {{stash}}\n{{sig}}",
+        "永久删除这条 Git 储藏记录？\n工作区  {{workspace}}\n记录  {{stash}}\n{{sig}}",
+        "永久刪除這筆 Git 儲藏記錄？\n工作區  {{workspace}}\n記錄  {{stash}}\n{{sig}}",
         "Permanently remove this Git stash?\nWorkspace  {{workspace}}\nEntry  {{stash}}\n{{sig}}",
         "この Git スタッシュを完全に削除しますか？\nワークスペース  {{workspace}}\n項目  {{stash}}\n{{sig}}",
         "¿Eliminar definitivamente esta entrada de Git stash?\nEspacio de trabajo  {{workspace}}\nEntrada  {{stash}}\n{{sig}}",

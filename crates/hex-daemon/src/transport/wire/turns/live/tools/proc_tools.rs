@@ -348,27 +348,14 @@ fn emit_proc_receipt(
         payload: None,
     };
     // Persist the launch (not process completion) before cancellation can skip terminal projection.
-    let launch = (ok && op == TOOL_PROC_START).then(String::new);
+    let launch = ok && op == TOOL_PROC_START;
     let active = ctx.active.clone();
     ctx.rt.store.db.write(move |db| {
-        // Projected call IDs are turn-local. Terminal recovery subtracts committed IDs.
-        if launch.is_some()
-            && db
-                .prepare_cached(
-                    "SELECT 1 FROM wire_timeline t, json_each(t.body,'$.kind.tool_receipts') r
-             WHERE t.session=? AND json_extract(t.body,'$.kind.turn_id')=?
-             AND json_extract(r.value,'$.call_id')=? LIMIT 1",
-                )?
-                .exists([
-                    active.session_id.as_str(),
-                    active.turn_id.as_str(),
-                    receipt.call_id.as_str(),
-                ])?
-        {
-            return Ok(());
+        if launch {
+            active.publish_effect(db, receipt)
+        } else {
+            active.publish_tool(db, receipt, None).map(drop)
         }
-        active.publish_tool(db, receipt, launch)?;
-        Ok(())
     })?;
     ctx.rt.changes.notify();
     Ok(())

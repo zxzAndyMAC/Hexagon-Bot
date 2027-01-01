@@ -12,6 +12,7 @@ readonly TCC_PLIST_HELPER="$SCRIPT_DIR/tcc-plist.py"
 readonly NOTICES_HELPER="$SCRIPT_DIR/generate-notices.py"
 
 APP_PATH=""
+BUILD_LOG=""
 DMG_PATH=""
 MANIFEST_PATH=""
 TCC_SOURCE_PLIST="$REPO_ROOT/crates/hex-desktop/Info.plist"
@@ -39,6 +40,7 @@ Read-only end-to-end verification for macOS arm64 Hexagon.app and optional .dmg.
 
 Options:
   --app-path <path>          Path to Hexagon.app bundle (required, never mutated)
+  --build-log <path>         Optional build log to check for strip warnings
   --dmg-path <path>          Optional path to Hexagon-<ver>-arm64.dmg (never mutated)
   --manifest <path>          Optional path to build manifest.json for parity checks
   --tcc-source-plist <path>  Single-source TCC Info.plist (default: crates/hex-desktop/Info.plist)
@@ -93,7 +95,7 @@ verify_third_party_notices() {
 
 verify_embedded_binaries_and_hygiene() {
   local target_app="$1"
-  python3 - "$target_app" <<'PY'
+  python3 - "$target_app" "$BUILD_LOG" <<'PY'
 import os, stat, subprocess, sys
 from pathlib import Path
 
@@ -165,14 +167,26 @@ for root, dirs, files in os.walk(app):
             if dep and not dep.startswith(allowed_prefixes):
                 leaks.append(f"{rel} -> {dep}")
 
-required_macho = {
-    "Contents/MacOS/hex",
-    "Contents/MacOS/hex-daemon",
-    "Contents/MacOS/hex-desktop",
-}
+limits = {"hex-desktop": 2000, "hex-daemon": 2000, "hex": 1000}
+required_macho = {f"Contents/MacOS/{name}" for name in limits}
 missing_macho = sorted(required_macho - audited_paths)
 if missing_macho:
     raise SystemExit(f"Required arm64 Mach-O binaries missing or not Mach-O: {missing_macho}")
+if sys.argv[2]:
+    with open(sys.argv[2], encoding="utf-8") as build:
+        for line in build:
+            line = line.lower()
+            if "rust-objcopy" in line or ("strip" in line and any(
+                word in line for word in ("warning", "failed", "failure", "error")
+            )):
+                raise SystemExit("Build log contains a stripping diagnostic")
+for name, limit in limits.items():
+    path = str(app / "Contents/MacOS" / name)
+    count = len(subprocess.check_output(["nm", "-a", path]).splitlines())
+    commands = subprocess.check_output(["otool", "-l", path])
+    if not commands.strip() or b"__DWARF" in commands or not 0 < count <= limit:
+        raise SystemExit(f"Strip verification failed for {name}: nm -a {count}/{limit}, check DWARF")
+    print(f"{name}: nm -a {count}/{limit}, no DWARF")
 if arch_errors:
     raise SystemExit(f"Mach-O arm64 check failed: {arch_errors}")
 if leaks:
@@ -515,6 +529,11 @@ while [[ $# -gt 0 ]]; do
       APP_PATH="$2"
       shift 2
       ;;
+    --build-log)
+      [[ $# -ge 2 && -n "$2" && -f "$2" && -r "$2" ]] || die "--build-log requires a readable file"
+      BUILD_LOG="$2"
+      shift 2
+      ;;
     --dmg-path)
       [[ $# -ge 2 ]] || die "--dmg-path requires a value"
       DMG_PATH="$2"
@@ -574,7 +593,7 @@ else
 fi
 export TMPDIR="$TMP_ROOT"
 
-for cmd in python3 plutil lipo otool codesign shasum hdiutil; do
+for cmd in python3 plutil lipo otool nm codesign shasum hdiutil; do
   command -v "$cmd" >/dev/null 2>&1 || die "Required tool not found: $cmd"
 done
 [[ -f "$TCC_PLIST_HELPER" ]] || die "TCC plist helper not found: $TCC_PLIST_HELPER"

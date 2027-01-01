@@ -2074,6 +2074,40 @@ fn direct_apply_patch_keeps_its_scoped_approval_and_cannot_select_native_write()
     send_sse_text(&mut stream, "ok", 20)?;
     drop(stream);
     assert_eq!(answer(&mut c, &id, &turn)?, "ok");
+    let R::SessionLoaded { snapshot } = query(
+        &mut c,
+        Q::LoadSession {
+            session_id: id.clone(),
+            since_seq: None,
+            limit: None,
+        },
+    )?
+    else {
+        return Err("snapshot".into());
+    };
+    let replies = snapshot
+        .entries
+        .iter()
+        .filter_map(|e| match &e.kind {
+            protocol::TimelineEntryKind::AssistantMessage {
+                turn_id,
+                text,
+                tool_receipts,
+                ..
+            } if turn_id == &turn => Some((text, tool_receipts)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].0, "ok");
+    let patches = replies[0]
+        .1
+        .iter()
+        .filter(|r| r.call_id == "native_write")
+        .collect::<Vec<_>>();
+    assert_eq!(patches.len(), 1);
+    assert_eq!(patches[0].tool_name, "apply_patch");
+    assert_eq!(patches[0].status, protocol::ToolExecutionStatus::Committed);
     assert_eq!(fs::read_to_string(dir.join("source.rs"))?, "changed\n");
     d.stop()
 }

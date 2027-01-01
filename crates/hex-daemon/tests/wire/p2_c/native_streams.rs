@@ -525,11 +525,36 @@ fn claude_and_gemini_mid_turn_cancel_reaps_process_group_and_recovers() -> Test 
         assert_eq!(pids.len(), 2);
         let (leader, descendant) = (Pid::from_raw(pids[0]), Pid::from_raw(pids[1]));
         assert!(leader.as_raw() > 1 && descendant.as_raw() > 1);
+        assert!(
+            matches!(sub.event("cancel",2)?,StreamPayload::SessionDelta{delta:StreamDeltaEvent::TextDelta{delta,..}} if delta=="partial")
+        );
+        let queued = "Fresh turn after cancel";
+        assert!(matches!(
+            client.cmd(C::SteerTurn {
+                session_id: id.clone(),
+                turn_id: turn_id.clone(),
+                text: queued.into(),
+                attachment_tokens: vec![]
+            })?,
+            A::TurnSteered {
+                disposition: SteerDisposition::QueuedAfterActive,
+                ..
+            }
+        ));
         client.cmd(C::CancelTurn {
             session_id: id.clone(),
             turn_id,
         })?;
-        let events = sub.turn("cancel", 2)?;
+        let events = sub.turn("cancel", 3)?;
+        let prior = client.load(&id)?;
+        assert!(prior.entries.iter().any(|e|matches!(&e.kind,TimelineEntryKind::AssistantMessage{interrupted:true,text,..} if text=="partial")));
+        assert!(!prior.entries.iter().any(|e| matches!(
+            &e.kind,
+            TimelineEntryKind::UserMessage {
+                steered_turn_id: Some(_),
+                ..
+            }
+        )));
         assert!(matches!(
             events.last(),
             Some(StreamDeltaEvent::TurnCancelled { .. })
@@ -560,8 +585,9 @@ fn claude_and_gemini_mid_turn_cancel_reaps_process_group_and_recovers() -> Test 
         let next_session = client.direct()?;
         let mut sub2 = daemon.client()?;
         sub2.sub("after-cancel", timeline(&next_session), None)?;
-        client.chat(&next_session, "Fresh turn after cancel")?;
+        client.chat(&next_session, queued)?;
         let after = sub2.turn("after-cancel", 1)?;
+        assert_eq!(client.load(&next_session)?.entries.iter().filter(|e|matches!(&e.kind,TimelineEntryKind::UserMessage{steered_turn_id:None,text,..} if text==queued)).count(),1);
         assert!(matches!(
             after.last(),
             Some(StreamDeltaEvent::TurnCompleted { .. })

@@ -811,7 +811,7 @@ fn d65_select_turn_model_next_turn_and_abort_handoff_consistency() -> Test {
 #[test]
 fn d65_mid_stream_cancel_and_secret_abort_reap_without_ghost_deltas() -> Test {
     // Subcase A: Mid-stream CancelTurn after visible delta emitted.
-    {
+    for with_steer in [false, true] {
         let (_tmp, home) = temp_home()?;
         write_codex_cache(&home)?;
         let pid_file = home.join("cancel_child.pid");
@@ -840,6 +840,16 @@ echo '{{"method":"item/agentMessage/delta","params":{{"threadId":"th-cancel","tu
 "#,
             pid_file.display()
         );
+        let script = if with_steer {
+            script.replace(
+                "/bin/sleep 30",
+                r#"read -r steer
+echo '{"id":4,"result":{"turnId":"tu-cancel"}}'
+/bin/sleep 30"#,
+            )
+        } else {
+            script
+        };
         write_exec(&home.join(".local/bin/codex"), &script)?;
 
         let daemon =
@@ -904,9 +914,37 @@ echo '{{"method":"item/agentMessage/delta","params":{{"threadId":"th-cancel","tu
             }
         }
 
+        let instruction = "steerunique ".repeat(30);
+        if with_steer {
+            ctrl.cmd(C::SteerTurn {
+                session_id: session.session_id.clone(),
+                turn_id: turn_id.clone(),
+                text: instruction.clone(),
+                attachment_tokens: vec![],
+            })?;
+            loop {
+                if let Some(ServerFrame::StreamEvent {
+                    payload:
+                        StreamPayload::SessionDelta {
+                            delta:
+                                StreamDeltaEvent::TurnSteered {
+                                    disposition: protocol::SteerDisposition::Injected,
+                                    ..
+                                },
+                        },
+                    ..
+                }) = sub.recv_timeout(Duration::from_secs(2))?
+                {
+                    break;
+                }
+                if Instant::now() > deadline {
+                    return Err("no live steer ACK".into());
+                }
+            }
+        }
         ctrl.cmd(C::CancelTurn {
             session_id: session.session_id.clone(),
-            turn_id,
+            turn_id: turn_id.clone(),
         })?;
 
         // Drain until TurnCancelled, then verify ZERO late ghost TextDelta arrive for 150ms.
@@ -952,14 +990,42 @@ echo '{{"method":"item/agentMessage/delta","params":{{"threadId":"th-cancel","tu
             "child pid {child_pid} survived CancelTurn"
         );
         let snapshot = wait_settled(&mut ctrl, &session.session_id)?;
-        assert!(
-            !snapshot
-                .entries
-                .iter()
-                .any(|e| matches!(e.kind, TimelineEntryKind::AssistantMessage { .. })),
-            "cancelled turn must not commit truncated AssistantMessage"
-        );
+        let messages: Vec<_> = snapshot
+            .entries
+            .iter()
+            .filter_map(|entry| match &entry.kind {
+                TimelineEntryKind::AssistantMessage {
+                    text, interrupted, ..
+                } => Some((text, *interrupted)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(messages.len(), 1, "with_steer={with_steer}");
+        assert!(messages[0].0.starts_with("Visible") && messages[0].1);
+        let check = |snap: &protocol::CanonicalSessionSnapshot| {
+            assert_eq!(snap.entries.iter().filter(|e|matches!(&e.kind,TimelineEntryKind::UserMessage{steered_turn_id:Some(tid),text,..} if tid==&turn_id && text==&instruction)).count(),usize::from(with_steer));
+        };
+        check(&snapshot);
         daemon.shutdown()?;
+        if with_steer {
+            let daemon =
+                DaemonHandle::start(&home, HostServices::default().with_home_dir(home.clone()))?;
+            let mut ctrl = daemon.peer()?;
+            check(&wait_settled(&mut ctrl, &session.session_id)?);
+            let R::HistorySearchResults { hits, .. } = ctrl.query(Q::SearchHistory {
+                query: "steerunique".into(),
+                session_id: Some(session.session_id.clone()),
+                workspace_scope_id: None,
+                include_archived: false,
+                limit: None,
+                offset: None,
+            })?
+            else {
+                return Err("history".into());
+            };
+            assert_eq!(hits.len(), 1);
+            daemon.shutdown()?;
+        }
     }
 
     // Subcase B: Mid-stream cross-boundary secret abort.

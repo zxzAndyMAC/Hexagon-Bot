@@ -3038,6 +3038,7 @@ mod ade_p0_tools_tests {
                         session_id: sid_c.clone(),
                         timestamp_ms: ts1,
                         kind: TimelineEntryKind::UserMessage {
+                            steered_turn_id: None,
                             text: format!("Turn {i} user prompt: {}", "details ".repeat(48)),
                             attachments: vec![],
                             mentions: vec![],
@@ -3049,6 +3050,7 @@ mod ade_p0_tools_tests {
                         session_id: sid_c.clone(),
                         timestamp_ms: ts1,
                         kind: TimelineEntryKind::AssistantMessage {
+                            interrupted: false,
                             full_text_bytes: None,
                             full_text_sha256: None,
                             bot_id: bot_c.bot_id.clone(),

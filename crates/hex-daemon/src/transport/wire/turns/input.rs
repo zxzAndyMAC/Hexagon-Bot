@@ -769,6 +769,7 @@ pub(super) fn dispatch(
         }
     } else {
         TimelineEntryKind::UserMessage {
+            steered_turn_id: None,
             text: text.clone(),
             attachments,
             mentions,

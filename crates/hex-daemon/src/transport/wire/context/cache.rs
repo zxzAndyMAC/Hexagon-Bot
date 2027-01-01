@@ -267,7 +267,13 @@ pub(super) fn read_room_epoch_l2(
                 text,
                 !attachments.is_empty(),
             ),
-            TimelineEntryKind::AssistantMessage { bot_id, text, .. } => {
+            TimelineEntryKind::AssistantMessage {
+                bot_id,
+                text,
+                interrupted,
+                ..
+            } => {
+                let text = super::response_text(text, interrupted);
                 let Some(label) = labels.get(&bot_id) else {
                     continue;
                 };
@@ -328,8 +334,10 @@ pub(super) fn read_visible_l2(
                 bot_id,
                 text,
                 tool_receipts,
+                interrupted,
                 ..
             } if &bot_id == bot => {
+                let text = super::response_text(text, interrupted);
                 let cand = extract_tool_candidate(seq, &tool_receipts, &text);
                 if text.trim().is_empty() && cand.is_none() {
                     continue;
@@ -363,12 +371,15 @@ pub(super) fn read_visible_l2(
             TimelineEntryKind::UserMessage {
                 text,
                 mentions,
+                steered_turn_id,
                 attachments,
                 ..
             } => {
                 let vis = received.unwrap_or_else(|| mentions.is_empty() || mentions.contains(bot))
                     && own;
-                own = false;
+                if steered_turn_id.is_none() {
+                    own = false;
+                }
                 if vis {
                     rows.push(L2Row {
                         has_attachments: !attachments.is_empty(),

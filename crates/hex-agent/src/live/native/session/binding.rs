@@ -187,7 +187,7 @@ impl NativeBinding {
                 })
                 .collect();
             params["developerInstructions"] = json!(format!(
-                "{}\nHexagon enforces {:?} for this session. workspace-write and untrusted are Codex transport settings, not Hexagon permission tiers. Use the verified absolute paths in linked_roots. Never use alias:// in native commands. When shell execution is enabled, search explicit files only using simple read commands (ls, find, rg, grep, cat, head, tail, sed -n, wc, tree); do not use python3 -c, node -e, or globs to read files. Never write read_only roots. When writable, invoke native apply_patch directly for .hexagon/skills/<name>/SKILL.md to request one-time approval. Never use shell or request_permissions for that edit. Never modify .hexagon/** metadata except through explicit host approval for a workspace skill. linked_roots={}",
+                "{}\nHexagon enforces {:?} for this session. workspace-write and untrusted are Codex transport settings, not Hexagon permission tiers. Use verified absolute linked_roots for read-only commands only. Read references first, then use apply_patch in the primary workspace. Avoid bare find and python3 -c. Never use alias:// in native commands. When shell execution is enabled, search explicit files only using simple read commands (ls, find, rg, grep, cat, head, tail, sed -n, wc, tree); do not use python3 -c, node -e, or globs to read files. Never write read_only roots. When writable, invoke native apply_patch directly for .hexagon/skills/<name>/SKILL.md to request one-time approval. Never use shell or request_permissions for that edit. Never modify .hexagon/** metadata except through explicit host approval for a workspace skill. linked_roots={}",
                 sys.unwrap_or_default(),
                 self.mode(),
                 json!(links)
@@ -1155,13 +1155,67 @@ pub(super) fn command_preview(request: &Value, red: &SecretRedactor) -> Option<S
             .find_map(|k| input[k].as_str())
     })?;
     red.inspect_workspace_source(command).ok()?;
-    let mut words = command.split_whitespace();
-    let bin = words.next()?.rsplit('/').next()?;
-    if !"python python3 node curl wget nc sudo ls cat rg grep find tree sort sed file du sh bash zsh".split_ascii_whitespace().any(|name|name==bin) {
+    // Parse only the static words needed for the label. Never interpret expansions.
+    fn word(input: &str) -> Option<(String, &str)> {
+        let mut quote = None;
+        let mut out = String::new();
+        let mut chars = input.trim_start().char_indices();
+        while let Some((i, c)) = chars.next() {
+            match (quote, c) {
+                (None, ' ' | '\t' | ';' | '&' | '|') => {
+                    return Some((out, &input.trim_start()[i..]));
+                }
+                (Some(q), _) if q == c => quote = None,
+                (None, '\'' | '"') => quote = Some(c),
+                (Some('\''), _) => out.push(c),
+                (_, '\\') => out.push(chars.next()?.1),
+                (_, '$' | '\x60' | '\n' | '\r') => return None,
+                _ => out.push(c),
+            }
+        }
+        quote.is_none().then_some((out, ""))
+    }
+    let (shell, rest) = word(command)?;
+    let inner;
+    let line = if matches!(shell.rsplit('/').next()?, "sh" | "bash" | "zsh") {
+        let (flag, tail) = word(rest)?;
+        if !matches!(flag.as_str(), "-c" | "-lc" | "-cl") {
+            return None;
+        }
+        let (script, extra) = word(tail)?;
+        if !extra.trim().is_empty() {
+            return None;
+        }
+        inner = script;
+        &inner
+    } else {
+        command
+    };
+    if line
+        .split(|c: char| !c.is_ascii_alphanumeric() && !".-_".contains(c))
+        .any(protected_segment)
+    {
         return None;
     }
+    let (mut name, mut tail) = word(line)?;
+    if name == "cd" {
+        let (_, rest) = word(tail)?;
+        let rest = rest.trim_start();
+        (name, tail) = word(rest.strip_prefix("&&").or_else(|| rest.strip_prefix(';'))?)?;
+    }
+    let bin = name.rsplit('/').next()?;
+    if !"python python3 node curl wget nc sudo ls cat rg grep find tree sort sed file du jq"
+        .split_ascii_whitespace()
+        .any(|name| name == bin)
+    {
+        return None;
+    }
+    let mut words = tail.split_whitespace();
     let preview = match words.next() {
-        Some(flag @ ("-c" | "-lc" | "-e" | "--eval" | "-i" | "-L" | "-H" | "--pre" | "-o")) => {
+        Some(
+            flag @ ("--files" | "-c" | "-lc" | "-e" | "--eval" | "-i" | "-L" | "-H" | "--pre"
+            | "-o"),
+        ) => {
             format!("{bin} {flag}")
         }
         _ => bin.to_owned(),
@@ -1353,5 +1407,33 @@ fn inv_v49_sec5_01_redact_before_utf8_tail() {
             detail.contains("fatal:") && !detail.contains("tester") && !detail.contains("ghp_")
         );
         assert!((318..=320).contains(&(detail.len() - label.len() - 2)));
+    }
+}
+
+#[test]
+fn inv_v414_sec2_preview() {
+    let red = SecretRedactor::new();
+    for shell in ["sh", "/bin/bash", "/bin/zsh"] {
+        for flag in ["-lc", "-cl", "-c"] {
+            for (cmd, expected) in [
+                ("rg --files ../atlas", "rg --files"),
+                ("python3 -c script", "python3 -c"),
+                ("find .", "find"),
+                ("jq x", "jq"),
+            ] {
+                let request =
+                    json!({"command":format!("{shell} {flag} 'cd \"private dir\" && {cmd}'")});
+                assert_eq!(command_preview(&request, &red).as_deref(), Some(expected));
+            }
+        }
+    }
+    for cmd in [
+        "cat .env",
+        "rg --files .git",
+        "cat ~/.ssh/a",
+        "cat sk-abcdefghijklmnopqrstuvwxyz123456",
+        "bash -c \"cat secret\"",
+    ] {
+        assert!(command_preview(&json!({"command":format!("sh -c '{cmd}'")}), &red).is_none());
     }
 }

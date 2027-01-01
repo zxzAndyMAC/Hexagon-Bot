@@ -1792,7 +1792,7 @@ fn contains_high_entropy_in_tokens(text: &str, allow_hex: bool) -> bool {
             || token.starts_with("~/")
             || (raw == token
                 && is_canonical_rfc4122_uuid(token)
-                && matches!(token.as_bytes()[14], b'1'..=b'5')
+                && matches!(token.as_bytes()[14], b'1'..=b'5' | b'7')
                 && matches!(
                     token.as_bytes()[19],
                     b'8' | b'9' | b'a' | b'A' | b'b' | b'B'
@@ -2707,6 +2707,21 @@ mod tests {
 
         // Dropping SecretRedactor runs Drop cleanly without panic
         drop(redactor);
+    }
+
+    #[test]
+    fn inv_v414_sec2_uuid7() {
+        let r = SecretRedactor::new();
+        assert!(
+            r.inspect_workspace_source("01960c1a-7b30-7a11-8f30-1a2b3c4d5e02")
+                .is_ok()
+        );
+        assert!(
+            r.inspect_workspace_source(
+                "01960c1a-7b30-7a11-8f30-1a2b3c4d5e02 Bearer sk-123456789012345678901234"
+            )
+            .is_err()
+        );
     }
 
     #[test]

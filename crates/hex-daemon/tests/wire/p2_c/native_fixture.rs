@@ -8,8 +8,13 @@ fn main() -> io::Result<()> {
     let mut input = io::stdin().lock();
     let mut out = io::stdout().lock();
     if std::env::args().nth(1).as_deref() == Some("acp") {
+        let overlap = home.join("overlap").exists();
         for reply in [
-            r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#,
+            if overlap {
+                r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"steering":true}}}"#
+            } else {
+                r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#
+            },
             r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s"}}"#,
             r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ok"}}}}"#,
         ] {
@@ -18,8 +23,32 @@ fn main() -> io::Result<()> {
             if line.contains("session/new") {
                 std::fs::write(home.join("acp-cwd"), line)?;
             }
-            writeln!(out, "{reply}")?;
+            if overlap || home.join("wait-after-message").exists() {
+                writeln!(
+                    out,
+                    "{}",
+                    reply.replace(r#""text":"ok""#, r#""text":"ok ""#)
+                )?;
+            } else {
+                writeln!(out, "{reply}")?;
+            }
             out.flush()?;
+        }
+        if overlap {
+            let mut line = String::new();
+            input.read_line(&mut line)?;
+            assert!(line.contains("_session/steering") && line.contains("check comments"));
+            writeln!(
+                out,
+                "{}",
+                r#"{"jsonrpc":"2.0","id":4,"result":{"accepted":true}}"#
+            )?;
+            out.flush()?;
+            if home.join("eof-after-ack").exists() {
+                return Ok(());
+            }
+        } else if home.join("wait-after-message").exists() {
+            std::thread::sleep(std::time::Duration::from_secs(10));
         }
         writeln!(
             out,

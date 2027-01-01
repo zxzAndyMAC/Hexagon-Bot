@@ -882,6 +882,10 @@ pub(super) fn diff(k: &Kernel, s: &Session, id: SessionId, turn: Option<TurnId>)
                 SELECT json_extract(body,'$.kind.turn_id'),seq,0,1 FROM wire_timeline
                 WHERE session=?1 AND json_extract(body,'$.kind.kind')='assistant_message'
                 UNION ALL
+                SELECT json_extract(body,'$.turn_id'),json_extract(body,'$.seq'),0,1
+                FROM wire_records WHERE kind='ToolReceipt' AND json_extract(body,'$.session_id')=?1
+                AND json_extract(body,'$.receipt.status')='committed'
+                UNION ALL
                 SELECT json_extract(body,'$.delta.turn_id'),json_extract(body,'$.delta.committed_seq'),seq,0
                 FROM wire_log WHERE topic=?2 AND json_extract(body,'$.delta.kind')='turn_completed'
                 AND json_extract(body,'$.delta.session_id')=?1)
@@ -897,7 +901,7 @@ pub(super) fn diff(k: &Kernel, s: &Session, id: SessionId, turn: Option<TurnId>)
         let mut latest = None;
         while let Some(row) = rows.next()? {
             let tid = TurnId::new(row.get::<_, String>(0)?);
-            // The rollback facade requires a matching timeline entry.
+            // Rollback requires a message or a committed effect in this workspace.
             let writable = !running && row.get::<_, bool>(1)?;
             if retained.contains(tid.as_str())
                 && let Some(mut diff) = shadow_facade::shadow_diff(&v2_root, &root, &id, &tid)?

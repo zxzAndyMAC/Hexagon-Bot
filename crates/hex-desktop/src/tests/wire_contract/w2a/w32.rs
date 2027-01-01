@@ -494,6 +494,7 @@ fn timeline_budget_includes_serialization_overhead() -> Test {
         session_id: "s".into(),
         timestamp_ms: 1.into(),
         kind: TimelineEntryKind::UserMessage {
+            steered_turn_id: None,
             text: String::new(),
             attachments: vec![],
             mentions: vec![],

@@ -5,8 +5,8 @@ use super::{GitOut, parse_stash_records, run_git_bounded};
 use crate::{Error, Result};
 use hex_core::SecretRedactor;
 use hex_core::scm_worktree::{
-    AUTO_STASH_MESSAGE, BranchSwitchPlan, BranchSwitchRequest, ScmPolicyError,
-    evaluate_branch_switch, validate_git_branch_name,
+    BranchSwitchPlan, BranchSwitchRequest, ScmPolicyError, evaluate_branch_switch,
+    validate_git_branch_name,
 };
 use hex_protocol::{
     ErrorCode, GitBranchEntry, GitBranchSwitchResult, GitStashEntry, GitStashOp,
@@ -80,6 +80,7 @@ pub fn switch_branch(
     scope_id: WorkspaceScopeId,
     branch_name: &str,
     stash_dirty: bool,
+    shield: &hex_core::PrivacyShield,
     has_active_turn: bool,
     has_pending_write_batch: bool,
 ) -> Result<GitBranchSwitchResult> {
@@ -96,39 +97,20 @@ pub fn switch_branch(
             stash_message,
             ..
         } => {
-            let st = run_br(
-                repo,
-                &["status", "--porcelain=v2", "-z", "--untracked-files=all"],
-            )?;
-            if !st.success {
-                return Err(Error::Stale);
-            }
-            let sr = if !st.stdout.is_empty() {
-                let before_len = list_stashes(repo)?.len();
-                let before_top = rev_oid(repo, "stash@{0}")?;
-                if !run_br(repo, &["stash", "push", "-u", "-m", stash_message])?.success {
-                    return Err(Error::Stale);
-                }
-                let after = list_stashes(repo)?;
-                let after_top = rev_oid(repo, "stash@{0}")?;
-                let created =
-                    after.len() == before_len + 1 && after_top.is_some() && after_top != before_top;
-                if !created {
-                    return Err(Error::Stale);
-                }
-                let top = after.first().ok_or(Error::Stale)?;
-                if !top.message.contains(stash_message) && !top.message.contains(AUTO_STASH_MESSAGE)
-                {
-                    return Err(Error::Stale);
-                }
-                Some(top.stash_ref.clone())
-            } else {
-                None
-            };
+            let sr = super::stash_ops::push(repo, shield, true, stash_message)?;
             (branch, sr)
         }
     };
-    let sw = run_br(repo, &["switch", "--no-guess", "--", &target])?;
+    let sw = run_br(
+        repo,
+        &[
+            "switch",
+            "--no-overwrite-ignore",
+            "--no-guess",
+            "--",
+            &target,
+        ],
+    )?;
     if !sw.success {
         if let Some(sr) = stash_ref {
             let msg = format!("Branch switch failed; dirty changes preserved in {sr}");
@@ -196,16 +178,16 @@ pub fn list_stashes(repo: &Path) -> Result<Vec<GitStashEntry>> {
     parse_stash_records(&out.stdout)
 }
 
-pub fn run_stash_op(repo: &Path, op: &GitStashOp) -> Result<(Option<String>, u32)> {
+pub fn run_stash_op(
+    repo: &Path,
+    op: &GitStashOp,
+    shield: &hex_core::PrivacyShield,
+) -> Result<(Option<String>, u32)> {
     let sr = match op {
         GitStashOp::Push {
             message,
             include_untracked,
         } => {
-            let mut args = vec!["stash", "push"];
-            if *include_untracked {
-                args.push("-u");
-            }
             if let Some(msg) = message {
                 let bad =
                     msg.trim().is_empty() || msg.len() > 256 || msg.chars().any(char::is_control);
@@ -215,12 +197,16 @@ pub fn run_stash_op(repo: &Path, op: &GitStashOp) -> Result<(Option<String>, u32
                 SecretRedactor::new()
                     .inspect(msg)
                     .map_err(|_| Error::Rpc(ErrorCode::SecretRedactionBlocked))?;
-                args.extend(["-m", msg]);
             }
-            if !run_br(repo, &args)?.success {
-                return Err(Error::Stale);
-            }
-            list_stashes(repo)?.first().map(|s| s.stash_ref.clone())
+            Some(
+                super::stash_ops::push(
+                    repo,
+                    shield,
+                    *include_untracked,
+                    message.as_deref().unwrap_or("Hexagon stash"),
+                )?
+                .ok_or(Error::Invalid)?,
+            )
         }
         GitStashOp::Pop { index }
         | GitStashOp::Apply { index }
@@ -231,8 +217,22 @@ pub fn run_stash_op(repo: &Path, op: &GitStashOp) -> Result<(Option<String>, u32
                 _ => "drop",
             };
             let r = format!("stash@{{{index}}}");
-            if !run_br(repo, &["stash", sub, &r])?.success {
-                return Err(Error::Stale);
+            if rev_oid(repo, &r)?.is_none() {
+                return Err(Error::Rpc(ErrorCode::NotFound));
+            }
+            let out = run_br(repo, &["stash", sub, &r])?;
+            if !out.success {
+                let err = String::from_utf8_lossy(&out.stderr);
+                let reason = if err.contains("already exists") || err.contains("untracked") {
+                    "Untracked files prevent restoration. Move them aside and retry."
+                } else if err.contains("conflict")
+                    || out.stdout.windows(8).any(|s| s == b"CONFLICT")
+                {
+                    "Stash merge conflict. Resolve the working tree before retrying."
+                } else {
+                    "Stash operation failed. Check the index and working tree."
+                };
+                return Err(Error::Public(ErrorCode::Conflict, reason));
             }
             Some(r)
         }

@@ -178,12 +178,22 @@ impl Actor {
         &self,
         f: impl FnOnce(&Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
+        self.write_transaction(move |tx| {
+            let value = f(&tx)?;
+            tx.commit()?;
+            Ok(value)
+        })
+    }
+
+    pub(crate) fn write_transaction<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(rusqlite::Transaction<'_>) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
         let activity = self.0.activity.get().cloned();
         self.call(move |db| {
             let before = db.total_changes();
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let value = f(&tx)?;
-            tx.commit()?;
+            let value = f(tx)?;
             if db.total_changes() != before
                 && let Some(notify) = activity
             {

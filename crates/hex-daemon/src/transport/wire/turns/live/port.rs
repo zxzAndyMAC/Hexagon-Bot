@@ -1328,6 +1328,9 @@ impl LiveHost for Host {
         }
         Ok(exec)
     }
+    fn steer_notify(&self) -> Option<std::sync::Arc<agent::live::SteerNotify>> {
+        Some(self.control.steer.wake.clone())
+    }
     fn poll_steer(
         &mut self,
         f: &agent::TurnDispatch,
@@ -1371,24 +1374,35 @@ impl LiveHost for Host {
         steer_id: &str,
         disposition: agent::live::SteerDisposition,
     ) -> agent::Result<()> {
-        if self.bound.as_ref() != Some(f) && !self.token.is_cancelled() {
+        if self.bound.as_ref() != Some(f) || self.token.is_cancelled() {
             return Ok(());
         }
         let wire_disp = steer::to_wire_disposition(disposition);
-        let preview = self
-            .control
-            .steer()
-            .settle(steer_id, wire_disp)
-            .map(|p| steer::format_steer_preview(&p, &self.secret))
-            .unwrap_or_default();
+        if wire_disp == SteerDisposition::Injected {
+            self.control
+                .steer
+                .confirm(steer_id, &self.redactor, &self.secret);
+            return self
+                .control
+                .steer
+                .flush_confirmed(&self.rt, &self.lane.active)
+                .map_err(|_| Denied);
+        }
+        let Some(entry) = self.control.steer.settle(steer_id) else {
+            return Ok(());
+        };
         steer::emit_steer_event(
             &self.rt.store,
             &self.rt.changes,
             &self.lane.active.session_id,
             &self.lane.active.turn_id,
             wire_disp,
-            preview,
-        );
+            steer::format_steer_preview(&entry.preview, &self.secret),
+        )
+        .map_err(|_| Denied)?;
+        if let Some(tx) = entry.responder {
+            let _ = tx.send(wire_disp);
+        }
         Ok(())
     }
     fn observe_rate_limit_headers(

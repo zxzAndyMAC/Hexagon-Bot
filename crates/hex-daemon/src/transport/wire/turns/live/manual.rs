@@ -7,7 +7,6 @@ pub(super) type Mailbox = Arc<Mutex<Pending>>;
 pub(super) struct Pending {
     pub lane: Option<Lane>,
     pub request: Option<(usize, Reply, Option<String>)>,
-    pub steer: steer::SteerMailbox,
 }
 impl Workers {
     pub(in crate::transport::wire::turns) fn manual(
@@ -45,7 +44,7 @@ impl Workers {
             if turn_id.is_some_and(|v| v != id) {
                 continue;
             }
-            let mut mailbox = entry.control.1.lock().map_err(|_| Error::Stopped)?;
+            let mut mailbox = entry.control.manual.lock().map_err(|_| Error::Stopped)?;
             let Some(lane) = &mailbox.lane else { continue };
             if lane.active.session_id != *session_id || lane.active.summary.bot_id != *bot_id {
                 continue;
@@ -96,14 +95,15 @@ impl Workers {
                 }
                 Ok(())
             })?;
-            let mut token = entry.control.0.lock().map_err(|_| Error::Stopped)?;
+            let mut token = entry.control.token.lock().map_err(|_| Error::Stopped)?;
             require(!token.is_cancelled())?;
             let effort = match cmd {
                 C::SelectTurnModel { effort, .. } => effort.clone(),
                 _ => None,
             };
             mailbox.request = Some((index, Reply(Some(reply.clone()), select), effort));
-            mailbox.steer.drain_preempted();
+            entry.control.steer().drain_preempted();
+            entry.control.block_partial(&token);
             if !selecting {
                 std::mem::take(&mut *token).cancel();
             }
@@ -133,14 +133,19 @@ impl Drop for Reply {
 impl Host {
     pub(super) fn manual(&mut self, runtime: &mut agent::TurnRuntime) -> Result<Option<Reply>> {
         let request = {
-            let mut pending = self.control.1.lock().map_err(|_| Error::Stopped)?;
+            let mut pending = self.control.manual.lock().map_err(|_| Error::Stopped)?;
             pending.lane = None;
             pending.request.take()
         };
         let Some((target_slot_index, reply, effort)) = request else {
             return Ok(None);
         };
-        self.token = self.control.0.lock().map_err(|_| Error::Stopped)?.clone();
+        self.token = self
+            .control
+            .token
+            .lock()
+            .map_err(|_| Error::Stopped)?
+            .clone();
         let attempt = runtime.state().epoch();
         if reply.1 {
             self.lane.manual_effort = Some((target_slot_index, effort));

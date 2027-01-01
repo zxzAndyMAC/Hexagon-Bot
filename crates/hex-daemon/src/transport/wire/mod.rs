@@ -1099,6 +1099,7 @@ impl Kernel {
                 // and trigger this turn's teardown subtree without disrupting sibling turns.
                 let cancel_ts = now()?.get();
                 let owner = ask_wizard::begin_cancel(session_id, turn_id)?;
+                let _pin = self.turns.pin_cancel(session_id, turn_id);
                 self.turns.preempt_turn(session_id, turn_id);
                 self.turns.signal_cancel(session_id, turn_id);
                 let _ = self

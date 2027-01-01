@@ -301,6 +301,46 @@ impl Active {
         .ok_or(Error::Invalid)
     }
 
+    pub(super) fn publish_effect(
+        &self,
+        db: &Connection,
+        receipt: ToolReceiptSummary,
+    ) -> Result<()> {
+        // Anchor the effect to this wave without spending a timeline sequence.
+        let session = SessionSummary::get(db, &self.session_id)?;
+        let id = format!(
+            "{}/{}/{}/{}",
+            self.session_id, self.turn_id, self.summary.bot_id, receipt.call_id
+        );
+        let body = json(&serde_json::json!({
+            "session_id": self.session_id, "turn_id": self.turn_id, "bot_id": self.summary.bot_id,
+            "seq": session.last_seq, "receipt": receipt,
+        }))?;
+        if db.execute(
+            "INSERT INTO wire_records(kind,id,body) VALUES('ToolReceipt',?,?)
+             ON CONFLICT(kind,id) DO NOTHING",
+            [id, body],
+        )? == 1
+        {
+            self.publish_tool(db, receipt, None)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn effects(&self, db: &Connection) -> Result<Vec<ToolReceiptSummary>> {
+        let pattern = format!(
+            "{}/{}/{}/*",
+            self.session_id, self.turn_id, self.summary.bot_id
+        );
+        let mut stmt = db.prepare_cached(
+            "SELECT json_extract(body,'$.receipt') FROM wire_records
+             WHERE kind='ToolReceipt' AND id GLOB ? ORDER BY rowid",
+        )?;
+        stmt.query_map([pattern], |row| row.get::<_, String>(0))?
+            .map(|row| decode(row?))
+            .collect()
+    }
+
     pub(in crate::transport::wire::turns) fn publish_tool(
         &self,
         db: &Connection,
@@ -334,6 +374,7 @@ impl Active {
                     db,
                     &mut s,
                     TimelineEntryKind::AssistantMessage {
+                        interrupted: false,
                         full_text_bytes: None,
                         full_text_sha256: None,
                         bot_id: t.bot_id.clone(),
@@ -377,6 +418,7 @@ impl Active {
                     db,
                     &mut s,
                     TimelineEntryKind::AssistantMessage {
+                        interrupted: false,
                         full_text_bytes: None,
                         full_text_sha256: None,
                         bot_id: t.bot_id.clone(),

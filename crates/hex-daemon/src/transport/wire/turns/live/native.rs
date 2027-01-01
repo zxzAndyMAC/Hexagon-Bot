@@ -98,7 +98,23 @@ impl NativePlan {
 use hex_telemetry::timing::{Phase, Wait};
 use std::sync::mpsc::Sender;
 
+impl steer::SteerMailbox {
+    fn receive_native(
+        &self,
+        tx: &Sender<NativeBridgeEvent>,
+        guard: &core::SecretRedactor,
+        secret: &[u8],
+        id: String,
+        d: agent::live::SteerDisposition,
+    ) {
+        if d == agent::live::SteerDisposition::Injected {
+            self.confirm(&id, guard, secret);
+        }
+        let _ = tx.send(NativeBridgeEvent::SteerSettled(id, d));
+    }
+}
 enum NativeBridgeEvent {
+    SteerSettled(String, agent::live::SteerDisposition),
     Delta(String),
     Usage(
         core::TokenCounts,
@@ -131,6 +147,19 @@ impl Drop for MeterWaitGuard {
             .tx
             .send(NativeBridgeEvent::MeterPhase(Phase::End(self.wait)));
     }
+}
+
+#[cfg(test)]
+pub(super) fn held_ack(mb: &steer::SteerMailbox, id: String) -> impl Sized {
+    let (tx, rx) = std::sync::mpsc::channel();
+    mb.receive_native(
+        &tx,
+        &core::SecretRedactor::new(),
+        &[],
+        id,
+        agent::live::SteerDisposition::Injected,
+    );
+    rx
 }
 
 #[test]
@@ -171,6 +200,7 @@ struct NativeRun {
     checkpoint: Checkpoint,
     acp: Mutex<Option<(agent::Session, agent::Outbound)>>,
     redactor: core::SecretRedactor,
+    secret: zeroize::Zeroizing<Vec<u8>>,
     generation: u128,
     registered: AtomicBool,
     active: Arc<AtomicBool>,
@@ -406,6 +436,7 @@ impl Host {
             .clone()
             .filter(InferenceLease::current)
             .ok_or(Error::Denied)?;
+        self.control.bind_channel(channel.clone())?;
         let home = channel.direct_home().ok_or(Error::Denied)?;
         let route = &plan.route;
         let rights = plan.rights.clone();
@@ -730,6 +761,7 @@ impl Host {
             checkpoint,
             acp: Mutex::new(acp_mode.then_some((session, first))),
             redactor: tools::redactor_with_canary(&self.secret),
+            secret: self.secret.clone(),
             generation: u128::from_be_bytes(*self.run.as_bytes()),
             tools_confirmed: AtomicBool::new(false),
             driver_error: std::sync::OnceLock::new(),
@@ -805,6 +837,11 @@ impl Host {
             while let Ok(event) = event_rx.try_recv() {
                 require(channel.current() && !host.token.is_cancelled())?;
                 let payload = match event {
+                    NativeBridgeEvent::SteerSettled(id, d) => {
+                        host.resolve_steer(&fence, &id, d)
+                            .map_err(|_| Error::Stale)?;
+                        continue;
+                    }
                     NativeBridgeEvent::Delta(text) => {
                         emitted_text.set(true);
                         agent::Payload::Delta("native".into(), text)
@@ -879,6 +916,11 @@ impl Host {
                 record_drain_err(err, &mut host_stream, &mut host_stream_redaction)
             })
         });
+        // A terminal error can skip every remaining tick. Flush only ACKs,
+        // never pending output, after the driver has stopped producing events.
+        self.control
+            .steer
+            .flush_confirmed(&self.rt, &self.lane.active)?;
         self.native_spawn_attempted = bridge.registered.load(Ordering::Acquire);
         let mcp_seen = launcher.as_ref().map(|g| g.tool_observed());
         drop(launcher);
@@ -1026,14 +1068,18 @@ impl Host {
                 let checkpoint = bridge.checkpoint.clone();
                 let active = self.lane.active.clone();
                 let through = self.through;
-                // Only daemon restart retains guarded text. User cancellation and logout retire it.
+                // The scheduler owns manual cancellation. Logout revokes both copies.
                 let cancelled = self.token.is_cancelled();
                 let restart = cancelled && self.services.shutting_down.load(Ordering::Acquire);
-                if !restart && (cancelled || !bridge.channel.current()) {
-                    self.token.revoke_output();
+                if !bridge.channel.current() {
+                    self.control.block_partial(&self.token);
                 }
                 let no_output = self.output.is_empty() && !self.token.output_revoked();
-                let visible = self.take_visible_output();
+                let mut visible = self.take_visible_output();
+                if cancelled && !restart {
+                    use zeroize::Zeroize;
+                    visible.text.zeroize();
+                }
                 let (notice, has_receipts) = self.rt.store.db.write(move |db| {
                     checkpoint.settle(db, None)?;
                     let current = Active::get(db, &active.turn_id)?;

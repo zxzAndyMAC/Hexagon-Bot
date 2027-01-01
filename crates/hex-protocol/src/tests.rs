@@ -4042,6 +4042,7 @@ fn d29_6_reply_reference_roundtrip_and_legacy_compat() -> TestResult {
         session_id: session_id.clone(),
         timestamp_ms: SafeU64::new(1_765_800_700_000)?,
         kind: TimelineEntryKind::UserMessage {
+            steered_turn_id: None,
             text: "No quote".to_owned(),
             attachments: Vec::new(),
             mentions: Vec::new(),
@@ -4050,12 +4051,14 @@ fn d29_6_reply_reference_roundtrip_and_legacy_compat() -> TestResult {
     };
     let user_none_json = roundtrip(&user_entry_none)?;
     assert!(!user_none_json.contains("reply_to"));
+    assert!(!user_none_json.contains("steered_turn_id"));
 
     let user_entry_reply = TimelineEntry {
         seq: SafeU64::from_u32(2),
         session_id: session_id.clone(),
         timestamp_ms: SafeU64::new(1_765_800_701_000)?,
         kind: TimelineEntryKind::UserMessage {
+            steered_turn_id: None,
             text: "Quoted reply".to_owned(),
             attachments: Vec::new(),
             mentions: Vec::new(),
@@ -4086,6 +4089,7 @@ fn d29_6_reply_reference_roundtrip_and_legacy_compat() -> TestResult {
             session_id,
             timestamp_ms: SafeU64::new(1_765_800_702_000)?,
             kind: TimelineEntryKind::UserMessage {
+                steered_turn_id: None,
                 text: "Legacy timeline entry".to_owned(),
                 attachments: Vec::new(),
                 mentions: Vec::new(),
@@ -4668,6 +4672,7 @@ fn w32a_all_8_groups_roundtrip_and_contracts() -> TestResult {
 
     // Group 1b: StagedAsset is authoritatively projected into TimelineEntryKind::UserMessage
     let _ = roundtrip(&TimelineEntryKind::UserMessage {
+        steered_turn_id: None,
         text: "Review the attached mockup, spec, and folder".to_owned(),
         attachments: vec![staged_img, staged_doc, staged_folder],
         mentions: vec![bot_id.clone()],
@@ -4701,6 +4706,7 @@ fn w32a_all_8_groups_roundtrip_and_contracts() -> TestResult {
         })?;
     }
     let _ = roundtrip(&TimelineEntryKind::AssistantMessage {
+        interrupted: false,
         full_text_bytes: None,
         full_text_sha256: None,
         bot_id: bot_id.clone(),
@@ -10792,5 +10798,13 @@ fn ade_core_p2_all_roundtrip_legacy_compat_and_zero_proxy() -> TestResult {
         );
     }
 
+    Ok(())
+}
+
+#[test]
+fn inv_v414_sec6_timeline_wire() -> TestResult {
+    let steer = r#"{"kind":"user_message","text":"more","attachments":[],"mentions":[],"steered_turn_id":"01960c1a-7b30-7a11-8f30-1a2b3c4d5e02"}"#;
+    let value: TimelineEntryKind = from_str(steer)?;
+    assert!(roundtrip(&value)?.contains("01960c1a-7b30-7a11-8f30-1a2b3c4d5e02"));
     Ok(())
 }

@@ -1614,13 +1614,31 @@ done
         );
     }
 
-    // A session grant cannot authorize opening an entire directory for content search.
+    // The bounded walk admits clean directories, even for a regex search.
     let before = fs::read_to_string(&log_file)?.lines().count();
     fs::write(
         &mode_file,
         format!("exec_json:{}", serde_json::to_string("rg 'foo.*bar' src/")?),
     )?;
     send_message(&mut c, &sid, "acp search directory")?;
+    wait_idle(&mut c, &sid)?;
+    let log = fs::read_to_string(&log_file)?;
+    assert_eq!(log.lines().count(), before + 1);
+    assert!(
+        log.lines().last().unwrap_or("").contains("\"allow\""),
+        "{log}"
+    );
+
+    // A session grant cannot bypass the walk's hidden-file boundary.
+    let before = fs::read_to_string(&log_file)?.lines().count();
+    fs::write(
+        &mode_file,
+        format!(
+            "exec_json:{}",
+            serde_json::to_string("rg --hidden 'foo.*bar' src/")?
+        ),
+    )?;
+    send_message(&mut c, &sid, "acp search hidden files")?;
     wait_idle(&mut c, &sid)?;
     let log = fs::read_to_string(&log_file)?;
     assert_eq!(log.lines().count(), before + 1);

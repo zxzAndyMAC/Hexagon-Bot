@@ -1534,6 +1534,18 @@ impl Walk {
         )
     }
 
+    // A negated ignore rule can explicitly re-include hidden .git even without --hidden.
+    fn check_ignore(&mut self, base: &Path, rel: &str) -> Result<()> {
+        match crate::scm::wt_guard::read_rel_file_nofollow_bounded(base, rel, 65536) {
+            Ok(bytes) => {
+                require(!bytes.contains(&b'!'))?;
+                self.observe(&base.join(rel))
+            }
+            Err(Error::Rpc(ErrorCode::NotFound)) => Ok(()),
+            Err(_) => Err(Error::Denied),
+        }
+    }
+
     fn content(
         &mut self,
         path: &Path,
@@ -1572,7 +1584,35 @@ impl Walk {
     ) -> Result<()> {
         let bin = shell_risk::std_bin(&seg.command);
         let listing = bin == "rg" && seg.args.first().is_some_and(|v| v == "--files");
-        if bin != "find" && !listing {
+        let rg_tree = bin == "rg"
+            && (listing
+                || paths
+                    .iter()
+                    .any(|p| p.symlink_metadata().is_ok_and(|m| m.is_dir())));
+        if rg_tree {
+            // The general read parser also accepts globs and options that unhide entries.
+            require(
+                seg.env_assigns.is_empty()
+                    && seg.args.iter().all(|a| {
+                        !a.starts_with('-')
+                            || matches!(
+                                a.as_str(),
+                                "--files"
+                                    | "--color=never"
+                                    | "--"
+                                    | "-n"
+                                    | "-i"
+                                    | "-l"
+                                    | "-F"
+                                    | "-S"
+                                    | "--line-number"
+                                    | "--fixed-strings"
+                            )
+                    }),
+            )?;
+            require(std::env::var_os("RIPGREP_CONFIG_PATH").is_none_or(|v| v.is_empty()))?;
+        }
+        if bin != "find" && !rg_tree {
             // Native tools cannot be confined to a snapshot of directory contents.
             require(!paths.is_empty() || tools::readonly_inspect::stdin_search(seg))?;
             for path in paths {
@@ -1581,7 +1621,7 @@ impl Walk {
             return Ok(());
         }
         require(!paths.is_empty())?;
-        let prune = find.is_some_and(|f| f.prune);
+        let prune = rg_tree || find.is_some_and(|f| f.prune);
         let limit = find.and_then(|f| f.max_depth);
         let mut pending: Vec<_> = paths.iter().cloned().map(|path| (path, 0usize)).collect();
         while let Some((path, depth)) = pending.pop() {
@@ -1617,9 +1657,22 @@ impl Walk {
                 self.children += 1;
                 require(self.children <= 64)?;
                 let child = path.join(name);
+                if rg_tree && matches!(name, ".ignore" | ".rgignore") {
+                    return Err(Error::Denied);
+                }
+                if rg_tree && name == ".gitignore" {
+                    let raw = child.to_str().ok_or(Error::Denied)?;
+                    bound_in(raw, root, links, false, false, false, self.primary.as_ref())?
+                        .ok_or(Error::Denied)?;
+                    self.check_ignore(&path, name)?;
+                }
                 if prune && name == ".git" {
                     let meta = child.symlink_metadata().map_err(|_| Error::Denied)?;
                     self.record(&child, &meta)?;
+                    if rg_tree {
+                        require(meta.is_dir())?;
+                        self.check_ignore(&child, "info/exclude")?;
+                    }
                     continue;
                 }
                 require(!tools::is_protected_workspace_metadata_path(

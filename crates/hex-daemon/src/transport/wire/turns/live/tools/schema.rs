@@ -457,7 +457,14 @@ pub(in crate::transport::wire) const GROUP_TOOLS: [&str; 5] = [
 
 pub(in crate::transport::wire) fn group_tools() -> Vec<ToolDefinition> {
     let s = json!({"type":"string"});
-    let paths = json!({"type":"array","items":s});
+    let field = |description: &str| json!({"type":"string","description":description});
+    let title = field("Single line, at most 200 UTF-8 bytes");
+    let done = field("Acceptance criteria, at most 1024 UTF-8 bytes");
+    let owner = field("Non-lead group member UUID from group_list_members, never a display name");
+    let instruction = field(
+        "Nonempty for delegation, at most 4096 UTF-8 bytes. Include read-only references here",
+    );
+    let paths = json!({"type":"array","items":s,"description":"Up to 16 unique primary workspace relative paths, each <=256 UTF-8 bytes. No absolute paths, alias://, dot segments or trailing slash. Omit unused optional keys instead of null."});
     let rev = json!({"type":"integer"});
     let priority = json!({"type":"string","enum":["low","medium","high"]});
     let spec = [
@@ -474,22 +481,22 @@ pub(in crate::transport::wire) fn group_tools() -> Vec<ToolDefinition> {
         (
             "Lead only. Create and delegate to owner by default. Include an instruction. With delegate=true the task automatically becomes in_progress and wakes the specialist at turn end. Never duplicate a waiting task. Use group_delegate_bot for existing work. End the turn at four assignments or batch_full.",
             json!({
-                "title":s,"done_means":s,"priority":priority,"owner_bot_id":s,"delegate":{"type":"boolean"},"instruction":s,"linked_rel_paths":paths
+                "title":title,"done_means":done,"priority":priority,"owner_bot_id":owner,"delegate":{"type":"boolean","description":"true requires owner_bot_id and instruction"},"instruction":instruction,"linked_rel_paths":paths
             }),
             json!(["title"]),
         ),
         (
             "Lead only. Assign or retry an existing waiting task by task_id, once per batch. Queued tasks start automatically at turn end. End the turn at four.",
             json!({
-                "task_id":s,"target_bot_id":s,"instruction":s,"rev":rev
+                "task_id":s,"target_bot_id":owner,"instruction":instruction,"rev":rev
             }),
             json!(["task_id", "target_bot_id", "instruction"]),
         ),
         (
             crate::transport::wire::group_tasks::coordinator_prompt::CLOSE_GUIDANCE,
             json!({
-                "task_id":s,"rev":rev,"comment":s,"title":s,"done_means":s,"priority":priority,
-                "owner_bot_id":s,"linked_rel_paths":paths,"status":{"type":"string","enum":["planned","in_progress","waiting","needs_you","done","cancelled"]}
+                "task_id":s,"rev":rev,"comment":field("At most 2048 UTF-8 bytes"),"title":title,"done_means":done,"priority":priority,
+                "owner_bot_id":owner,"linked_rel_paths":paths,"status":{"type":"string","enum":["planned","in_progress","waiting","needs_you","done","cancelled"]}
             }),
             json!(["task_id", "rev"]),
         ),

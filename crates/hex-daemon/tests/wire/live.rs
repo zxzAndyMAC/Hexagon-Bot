@@ -3406,3 +3406,189 @@ fn final_explicit_stop_never_interrupts_another_member_or_later_turn() -> Test {
     assert!(a.accept().is_err());
     d.stop()
 }
+
+#[test]
+fn inv_v414_sec6_interrupted_full_text_pending_and_retry() -> Test {
+    let h = home()?;
+    let server = TcpListener::bind("127.0.0.1:0")?;
+    let list = vec![direct(&server)?];
+    let d = boot(h.path(), json!(list))?;
+    let mut c = d.client()?;
+    let id = configure(&mut c, &list)?;
+    let mut sub = d.client()?;
+    sub.sub("partial", timeline(&id), None)?;
+    let tid = c.chat(&id, "original question")?.remove(0);
+    let mut io = accept(&server)?;
+    headers(&mut io)?;
+    let visible = "safe prose ".repeat(3500);
+    delta(&mut io, json!({"content":visible}))?;
+    let mut seen = String::new();
+    let mut seq = 1;
+    while seen.len() < visible.len() {
+        if let StreamPayload::SessionDelta {
+            delta: StreamDeltaEvent::TextDelta { delta, .. },
+        } = sub.event("partial", seq)?
+        {
+            seen.push_str(&delta);
+        }
+        seq += 1;
+    }
+    assert_eq!(seen, visible);
+    delta(&mut io, json!({"content":"fixture-only-"}))?;
+    std::thread::sleep(Duration::from_millis(80));
+    c.cmd(C::CancelTurn {
+        session_id: id.clone(),
+        turn_id: tid,
+    })?;
+    let snapshot = c.load(&id)?;
+    assert!(
+        matches!(&snapshot.entries.last().ok_or("missing partial")?.kind,TimelineEntryKind::AssistantMessage{interrupted:true,full_text_bytes:Some(size),text,..} if size.get()==visible.len() as u64 && !text.contains("fixture-only-"))
+    );
+    let A::LastTurnRetried {
+        dispatched_turn_ids,
+        ..
+    } = c.cmd(C::RetryLastTurn {
+        command_id: CommandId::new(uuid::Uuid::now_v7().to_string()),
+        session_id: id.clone(),
+    })?
+    else {
+        return Err("retry".into());
+    };
+    assert_eq!(dispatched_turn_ids.len(), 1);
+    let (mut retry, body) = accept_body(&server)?;
+    assert!(body.contains("original question") && !body.contains("fixture-only-"));
+    headers(&mut retry)?;
+    delta(&mut retry, json!({"content":"completed"}))?;
+    done(&mut retry)?;
+    assert!(matches!(
+        sub.turn("partial", seq)?.last(),
+        Some(StreamDeltaEvent::TurnCancelled { .. })
+    ));
+    drop(retry);
+    d.stop()
+}
+
+#[test]
+fn inv_v414_sec6_acp_without_overlap_cannot_inject() -> Test {
+    acp_steering(false, false)
+}
+
+#[test]
+fn inv_v414_sec6_acp_negotiated_ack_advances_cursor() -> Test {
+    acp_steering(true, false)
+}
+
+#[test]
+fn v415_acp_ack_then_abnormal_eof() -> Test {
+    acp_steering(true, true)
+}
+
+fn acp_steering(overlap: bool, eof: bool) -> Test {
+    let h = tempfile::tempdir()?;
+    if eof {
+        std::fs::write(h.path().join("eof-after-ack"), [])?;
+    }
+    for marker in [
+        "observe-native",
+        if overlap {
+            "overlap"
+        } else {
+            "wait-after-message"
+        },
+    ] {
+        std::fs::write(h.path().join(marker), [])?;
+    }
+    let (daemon, route) = native(h.path(), hex_daemon::platform::Agent::Agy)?;
+    let mut c = daemon.client()?;
+    let mut sub = daemon.client()?;
+    let id = configure(&mut c, &[route])?;
+    sub.sub("acp", timeline(&id), None)?;
+    let turn_id = c.chat(&id, "original")?.remove(0);
+    sub.event("acp", 1)?;
+    assert!(
+        matches!(sub.event("acp",2)?,StreamPayload::SessionDelta{delta:StreamDeltaEvent::TextDelta{delta,..}} if delta=="ok ")
+    );
+    let out = c.cmd(C::SteerTurn {
+        session_id: id.clone(),
+        turn_id: turn_id.clone(),
+        text: "check comments".into(),
+        attachment_tokens: vec![],
+    })?;
+    if overlap {
+        assert!(
+            matches!(
+                out,
+                A::TurnSteered {
+                    disposition: SteerDisposition::Injected,
+                    ..
+                }
+            ),
+            "{out:?}"
+        );
+        let events = sub.turn("acp", 3)?;
+        if eof {
+            assert!(
+                matches!(events.last(), Some(StreamDeltaEvent::TurnFailed { .. })),
+                "{events:?}"
+            );
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|e| matches!(
+                        e,
+                        StreamDeltaEvent::TurnSteered {
+                            disposition: SteerDisposition::Injected,
+                            ..
+                        }
+                    ))
+                    .count(),
+                1
+            );
+            daemon.stop()?;
+            let restarted = Daemon::launch(h.path(), false)?;
+            let snapshot = restarted.client()?.load(&id)?;
+            assert_eq!(snapshot.entries.iter().filter(|e|matches!(&e.kind,TimelineEntryKind::UserMessage{steered_turn_id:Some(tid),text,..} if tid==&turn_id && text=="check comments")).count(),1);
+            let db = rusqlite::Connection::open(h.path().join(".hexagon/v2/db/main.sqlite"))?;
+            assert_eq!(db.query_row("SELECT count(*) FROM session_history_fts WHERE session_history_fts MATCH 'comments'",[],|r| r.get::<_,i64>(0))?,1);
+            return restarted.stop();
+        }
+        assert!(
+            matches!(events.last(), Some(StreamDeltaEvent::TurnCompleted { .. })),
+            "{events:?}"
+        );
+        let snapshot = c.load(&id)?;
+        assert_eq!(snapshot.entries.len(), 3);
+        assert!(
+            matches!(&snapshot.entries[1].kind,TimelineEntryKind::UserMessage{steered_turn_id:Some(tid),text,..} if tid==&turn_id && text=="check comments")
+        );
+        let db = rusqlite::Connection::open(h.path().join(".hexagon/v2/db/main.sqlite"))?;
+        let through: i64 = db.query_row(
+            "SELECT max(synced_through_seq) FROM backend_bindings",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(through, 3);
+        return daemon.stop();
+    }
+    assert!(matches!(
+        out,
+        A::TurnSteered {
+            disposition: SteerDisposition::QueuedAfterActive,
+            ..
+        }
+    ));
+    c.cmd(C::CancelTurn {
+        session_id: id.clone(),
+        turn_id,
+    })?;
+    let snapshot = c.load(&id)?;
+    assert!(snapshot.entries.iter().any(|e|matches!(&e.kind,TimelineEntryKind::AssistantMessage{interrupted:true,text,..} if text=="ok ")));
+    assert!(!snapshot.entries.iter().any(|e| matches!(
+        &e.kind,
+        TimelineEntryKind::UserMessage {
+            steered_turn_id: Some(_),
+            ..
+        }
+    )));
+    daemon.stop()
+}

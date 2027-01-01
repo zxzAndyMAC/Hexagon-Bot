@@ -441,32 +441,7 @@ fn apply_patch_inner(
         )
         .map_err(|e| format!("Atomic batch patch failed: {e}"))?;
 
-    let window = crate::transport::wire::p2::code_intel::Edit::begin(
-        &ctx.rt.store,
-        &ctx.root.scope,
-        &ctx.active.session_id,
-        &ctx.active.turn_id,
-        primary,
-    )
-    .ok();
-    // 2b. Durably record exact post-write file digests into the active turn's `Pending`
-    // shadow record so reopen recovery can distinguish attributed managed writes from
-    // external edits without ever synthesizing attribution on reopen (`INV-ADE-22`).
-    let attributed: Vec<(String, Option<String>)> = committed
-        .applied_files
-        .iter()
-        .map(|f| (f.rel_path.clone(), f.sha256.clone()))
-        .collect();
-    if let Err(err) = super::super::record_turn_shadow_managed_writes(
-        &ctx.rt.store,
-        &ctx.active.turn_id,
-        &attributed,
-    ) {
-        return Err(format!("Failed to persist shadow write attribution: {err}"));
-    }
-
-    // 3. Post-write: update Shadow Checkpoint post-state & publish tool receipt.
-    ctx.shadow.record_post_turn(ctx.active.turn_id.as_str())?;
+    // Record the committed write even if post-write checkpointing fails.
     let total_added: u32 = committed.applied_files.iter().map(|f| f.added).sum();
     let total_removed: u32 = committed.applied_files.iter().map(|f| f.removed).sum();
     let primary_sha = committed
@@ -512,12 +487,39 @@ fn apply_patch_inner(
         }),
     };
     let active = ctx.active.clone();
-    let _ = ctx
-        .rt
+    ctx.rt
         .store
         .db
-        .write(move |db| active.publish_tool(db, receipt, None));
+        .write(move |db| active.publish_effect(db, receipt))
+        .map_err(|_| "Patch committed but receipt persistence failed".to_owned())?;
     ctx.rt.changes.notify();
+
+    let window = crate::transport::wire::p2::code_intel::Edit::begin(
+        &ctx.rt.store,
+        &ctx.root.scope,
+        &ctx.active.session_id,
+        &ctx.active.turn_id,
+        primary,
+    )
+    .ok();
+    // 2b. Durably record exact post-write file digests into the active turn's `Pending`
+    // shadow record so reopen recovery can distinguish attributed managed writes from
+    // external edits without ever synthesizing attribution on reopen (`INV-ADE-22`).
+    let attributed: Vec<(String, Option<String>)> = committed
+        .applied_files
+        .iter()
+        .map(|f| (f.rel_path.clone(), f.sha256.clone()))
+        .collect();
+    if let Err(err) = super::super::record_turn_shadow_managed_writes(
+        &ctx.rt.store,
+        &ctx.active.turn_id,
+        &attributed,
+    ) {
+        return Err(format!("Failed to persist shadow write attribution: {err}"));
+    }
+
+    // 3. Update the Shadow Checkpoint post-state.
+    ctx.shadow.record_post_turn(ctx.active.turn_id.as_str())?;
 
     // 4. Run debounced post-edit diagnostics (timeout NEVER fails apply_patch).
     let mut delta = Vec::new();

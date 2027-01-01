@@ -144,6 +144,12 @@ impl Host {
                 && !self.unknown_side_effect.load(Ordering::Acquire),
         )?;
         let direct = route.live_probe().is_some_and(|v| v.direct());
+        let lane = self.lane.clone();
+        let rights = self.rt.store.db.call(move |db| policy(db, &lane))?;
+        if direct && rights.effective() != core::SessionPermissionMode::ReadOnlyPlan {
+            self.begin_turn_shadow_checkpoint(true)?;
+            require(!self.token.is_cancelled())?;
+        }
         let (path, plan, restricted) = match &mut self.cwd.as_mut().ok_or(Error::Denied)?.directory
         {
             Directory::Bound {
@@ -155,8 +161,6 @@ impl Host {
             _ => return Err(Error::Denied),
         };
         require(plan.is_none())?;
-        let lane = self.lane.clone();
-        let rights = self.rt.store.db.call(move |db| policy(db, &lane))?;
         let request = self.request_id.to_string();
         let agent = route.native().ok_or(Error::Denied)?;
         use NativeProtocol::*;
@@ -564,6 +568,24 @@ impl NativeHost for NativeRun {
                     return;
                 }
                 NativeBridgeEvent::Usage(counts, basis, source)
+            }
+            SteerNegotiated(capability) => {
+                if capability == core::SteerCapability::OverlappingPrompt {
+                    self.steer.set_capability(capability);
+                    self.steer
+                        .set_phase(core::TurnSteerPhase::StreamingOrToolLoop);
+                    self.rt.changes.notify();
+                }
+                return;
+            }
+            SteerSettled(id, d) => {
+                return self.steer.receive_native(
+                    &self.event_tx,
+                    &self.redactor,
+                    &self.secret,
+                    id,
+                    d,
+                );
             }
             ContextUsed(n) => NativeBridgeEvent::ContextUsed(n),
             RateLimits {

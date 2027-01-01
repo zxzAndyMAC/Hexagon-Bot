@@ -2228,3 +2228,177 @@ fn red_team_r3_unstage_removed_head_directory_with_protected_file_blocked() -> T
     );
     Ok(())
 }
+
+#[test]
+fn inv_v414_sec5_stash_ops() -> Test {
+    let fx = Fixture::start()?;
+    let mut c = fx.client()?;
+    let (_, scope, _) = fx.bind_repo(&mut c)?;
+    let op = |stash_op| C::RunGitStashOp {
+        workspace_scope_id: scope.clone(),
+        stash_op,
+    };
+    let push = || {
+        op(GitStashOp::Push {
+            message: None,
+            include_untracked: true,
+        })
+    };
+    let file = fx.repo.join("sub/[1] 秋,雪.txt");
+    fs::create_dir(fx.repo.join("sub"))?;
+    fs::write(&file, "snow")?;
+    command(&mut c, push())?;
+    assert!(!fx.repo.join("sub").exists());
+    assert_eq!(
+        git_cmd(&fx.repo, &["show", "stash@{0}^3:sub/[1] 秋,雪.txt"])?.trim(),
+        "snow"
+    );
+    assert_eq!(
+        command_err(&mut c, push())?.code,
+        ErrorCode::ValidationFailed
+    );
+    command(&mut c, op(GitStashOp::Pop { index: 0 }))?;
+    assert_eq!(fs::read_to_string(file)?, "snow");
+    Ok(())
+}
+
+#[test]
+fn inv_v414_sec5_stash_ops_mixed_privacy_and_conflicts() -> Test {
+    use std::os::unix::fs::{MetadataExt, symlink};
+    let fx = Fixture::start()?;
+    let r = &fx.repo;
+    fs::write(r.join(".hexignore"), "excluded\n")?;
+    let mut c = fx.client()?;
+    let (_, scope, _) = fx.bind_repo(&mut c)?;
+    let op = |stash_op| C::RunGitStashOp {
+        workspace_scope_id: scope.clone(),
+        stash_op,
+    };
+    let push = || {
+        op(GitStashOp::Push {
+            message: Some("mixed".into()),
+            include_untracked: true,
+        })
+    };
+    for name in [".env", "excluded", "hard"] {
+        fs::write(r.join(name), "untouched")?;
+    }
+    fs::hard_link(r.join("hard"), r.join("other"))?;
+    symlink("README.md", r.join("link"))?;
+    let ids = || {
+        [".env", ".hexignore", "excluded", "hard", "other", "link"]
+            .map(|p| r.join(p).symlink_metadata().ok().map(|m| m.ino()))
+    };
+    let before = ids();
+    git_cmd(r, &["mv", "orig_name.txt", "renamed.txt"])?;
+    fs::write(r.join("README.md"), "new work")?;
+    fs::write(r.join("-new"), "autumn")?;
+    command(&mut c, push())?;
+    assert_eq!(ids(), before);
+    assert_eq!(
+        git_cmd(r, &["ls-tree", "-r", "--name-only", "stash@{0}^3"])?,
+        "-new"
+    );
+    assert_eq!(
+        git_cmd(r, &["show", "stash@{0}^2:renamed.txt"])?,
+        "rename me"
+    );
+    assert_eq!(git_cmd(r, &["show", "stash@{0}:README.md"])?, "new work");
+    assert!(r.join("orig_name.txt").exists() && !r.join("renamed.txt").exists());
+    assert_eq!(
+        command_err(&mut c, op(GitStashOp::Apply { index: 9 }))?.code,
+        ErrorCode::NotFound
+    );
+    fs::write(r.join("-new"), "newer")?;
+    let err = command_err(&mut c, op(GitStashOp::Pop { index: 0 }))?;
+    assert_eq!(err.code, ErrorCode::Conflict);
+    assert!(err.message.contains("Untracked"), "{err:?}");
+    assert_eq!(fs::read_to_string(r.join("-new"))?, "newer");
+    assert_eq!(ids(), before);
+    Ok(())
+}
+
+#[test]
+fn inv_v414_sec5_stash_ops_partial_and_switch() -> Test {
+    let fx = Fixture::start()?;
+    let r = &fx.repo;
+    git_cmd(r, &["switch", "-c", "other"])?;
+    fs::write(r.join("collision"), "target")?;
+    git_cmd(r, &["add", "collision"])?;
+    git_cmd(r, &["commit", "-m", "other"])?;
+    git_cmd(r, &["switch", "main"])?;
+    let mut c = fx.client()?;
+    let (sid, scope, _) = fx.bind_repo(&mut c)?;
+    fs::write(r.join("collision"), "local")?;
+    command(
+        &mut c,
+        C::SwitchGitBranch {
+            session_id: sid,
+            workspace_scope_id: scope.clone(),
+            branch_name: "other".into(),
+            stash_dirty: true,
+        },
+    )?;
+    assert_eq!(fs::read_to_string(r.join("collision"))?, "target");
+    assert_eq!(git_cmd(r, &["show", "stash@{0}^3:collision"])?, "local");
+    let dir = r.join("readonly");
+    fs::create_dir(&dir)?;
+    fs::write(dir.join("item"), "item")?;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o500))?;
+    let result = command_err(
+        &mut c,
+        C::RunGitStashOp {
+            workspace_scope_id: scope,
+            stash_op: GitStashOp::Push {
+                message: None,
+                include_untracked: true,
+            },
+        },
+    );
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    let err = result?;
+    assert_eq!(err.code, ErrorCode::Conflict);
+    assert_eq!(
+        err.details.as_deref(),
+        Some("stash_ref=stash@{0};untracked_remaining=1")
+    );
+    assert_eq!(git_cmd(r, &["show", "stash@{0}^3:readonly/item"])?, "item");
+    assert_eq!(fs::read_to_string(dir.join("item"))?, "item");
+    Ok(())
+}
+
+#[test]
+fn inv_v414_sec5_stash_ops_unborn_and_linked_worktree() -> Test {
+    use hex_daemon::scm::branch_ops::run_stash_op;
+    let root = tempfile::tempdir_in("/private/tmp")?;
+    let primary = private_dir(root.path(), "main")?;
+    let linked = root.path().join("linked");
+    let push = GitStashOp::Push {
+        message: None,
+        include_untracked: true,
+    };
+    let shield = hex_core::PrivacyShield::absent();
+    git_cmd(&primary, &["init", "-q", "-b", "main"])?;
+    assert!(matches!(
+        run_stash_op(&primary, &push, &shield),
+        Err(hex_daemon::Error::Invalid)
+    ));
+    git_cmd(&primary, &["commit", "--allow-empty", "-m", "base"])?;
+    git_cmd(
+        &primary,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "linked",
+            linked.to_str().ok_or("path")?,
+        ],
+    )?;
+    fs::write(primary.join("note"), "primary")?;
+    fs::write(linked.join("note"), "linked")?;
+    run_stash_op(&linked, &push, &shield)?;
+    assert_eq!(git_cmd(&linked, &["show", "stash@{0}^3:note"])?, "linked");
+    assert!(!linked.join("note").exists());
+    assert_eq!(fs::read_to_string(primary.join("note"))?, "primary");
+    Ok(())
+}

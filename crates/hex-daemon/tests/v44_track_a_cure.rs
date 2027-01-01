@@ -764,6 +764,15 @@ exec /usr/bin/python3 -IBu "$HOME/mock.py" "$@" 2>>"$HOME/fixture-error"
 
 #[test]
 fn inv_v412_sec1_08_five_bot_mock_codex_readonly_for_loop_and_group_create_task() -> Test {
+    five_codex(false)
+}
+
+#[test]
+fn inv_v414_sec2_codex_four_writers_unborn() -> Test {
+    five_codex(true)
+}
+
+fn five_codex(wave: bool) -> Test {
     use std::os::unix::fs::DirBuilderExt;
     const SEC1_08_DRIVER: &str = r#"import json,sys,subprocess,pathlib,os
 home=pathlib.Path.home()
@@ -775,7 +784,8 @@ for row in sys.stdin:
     if m=='initialize': out=dict(protocolVersion=1,agentCapabilities=dict(loadSession=True))
     elif m in ('thread/start','thread/resume'):
         assert 'WorkspaceAuto' in p['developerInstructions'] and 'apply_patch' in p['developerInstructions']
-        links=json.loads(p['developerInstructions'].split('linked_roots=')[-1])
+        sys_prompt=p['developerInstructions']
+        links=json.loads(sys_prompt.split('linked_roots=')[-1])
         assert len(links)==1 and links[0]['read_only'] and links[0]['alias']=='atlas'
         atlas=pathlib.Path(links[0]['root'])
         ade=p['config']['mcp_servers']['ade']['command']
@@ -797,7 +807,28 @@ for row in sys.stdin:
             emit(id=400+index,method='mcpServer/elicitation/request',params=params)
             reply=json.loads(next(sys.stdin))
             assert reply['id']==400+index and (reply.get('result',{}).get('action')=='accept')==accept,reply
-        if not (home/'lead_done').exists():
+        wave=(home/'wave').exists()
+        def group(name,args):
+            req=dict(jsonrpc='2.0',id=1,method='tools/call',params=dict(name=name,arguments=args))
+            reply=json.loads(subprocess.check_output([ade],input=json.dumps(req)+'\n',text=True,timeout=10))
+            return json.loads(reply['result']['content'][0]['text'])
+        if wave and (home/'lead_done').exists():
+            tasks=group('group_list_tasks',{})
+            assert len(tasks)==4,tasks
+            prompt=sys_prompt+' '+str(p)
+            if 'Assigned Group Task' in prompt:
+                import fcntl
+                exclusive=(home/'writer-lock').open('a')
+                fcntl.flock(exclusive,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                [task]=[t for t in tasks if 'specialist '+t['owner_bot_id'] in prompt and t['owner_bot_id'] in prompt.split('Assigned Group Task')[-1].split('Active members')[0]]
+                assert (atlas/'atlas.md').read_text()=='Atlas body'
+                group('group_update_task',dict(task_id=task['task_id'],rev=task['rev'],comment='Checked atlas'))
+            else:
+                for task in tasks:
+                    assert task['comment_count']==2 and task['latest_comment']=='Explored workspace and created group task.',tasks
+                    assert group('group_update_task',dict(task_id=task['task_id'],rev=task['rev'],status='done'))['status']=='done'
+                (home/'joined').touch()
+        elif not (home/'lead_done').exists():
             (home/'lead_done').touch()
             # 1. Execute static read-only for/printf/cat/sed exploration via Codex commandExecution approval
             cmd='for f in 需求.md spec.md; do printf "=== %s ===\\n" "$f"; cat "$f" 2>/dev/null; sed -n "1,5p" "$f"; done'
@@ -822,7 +853,11 @@ for row in sys.stdin:
             # 2. Invoke group_create_task via ADE MCP stdio bridge so GroupTasks board grows (>0)
             owner=(home/'owner_bot').read_text().strip()
             def line(**d): return json.dumps(dict(jsonrpc='2.0',**d))+'\n'
-            args=dict(title='Implement Optics Module',delegate=False,owner_bot_id=owner,instruction='Follow 需求.md and spec.md')
+            args=dict(title='Implement Optics Module',delegate=wave,owner_bot_id=owner,instruction='Follow 需求.md and spec.md')
+            if wave: args.update(instruction='specialist '+owner,linked_rel_paths=None,done_means=None)
+            if wave:
+                for i,bot in enumerate((home/'wave').read_text().splitlines()):
+                    assert group('group_create_task',dict(args,title='Review '+str(i),owner_bot_id=bot,instruction='specialist '+bot))['delegated']
             payload=line(method='notifications/initialized')+line(id=301,method='tools/call',params=dict(name='group_create_task',arguments=args))
             raw=subprocess.check_output([ade],input=payload,text=True,timeout=10)
             resp=json.loads(raw)
@@ -845,6 +880,15 @@ for row in sys.stdin:
             .create(home.join(dir))?;
     }
     let repo = home.join("repo");
+    if wave {
+        assert!(
+            std::process::Command::new("/usr/bin/git")
+                .args(["init", "-q"])
+                .current_dir(&repo)
+                .status()?
+                .success()
+        );
+    }
     fs::write(repo.join("需求.md"), "# 光学需求\n第一行\n")?;
     fs::write(repo.join("spec.md"), "# Spec Body\nSecond line\n")?;
     fs::write(
@@ -957,6 +1001,16 @@ exec /usr/bin/python3 -IBu "$HOME/mock_sec1_08.py" "$@" 2>>"$HOME/fixture-error"
         assert_eq!(bots.len(), 5);
         let lead = bots[0].clone();
         fs::write(home.join("owner_bot"), bots[1].as_str())?;
+        if wave {
+            fs::write(
+                home.join("wave"),
+                bots[2..]
+                    .iter()
+                    .map(|b| b.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )?;
+        }
         let group = call!(UpsertGroup {
             group_id: None,
             display_name: "FiveBotCodex".into(),
@@ -966,7 +1020,7 @@ exec /usr/bin/python3 -IBu "$HOME/mock_sec1_08.py" "$@" 2>>"$HOME/fixture-error"
                 routing_mode: GroupRoutingMode::LeadBot {
                     lead_bot_id: lead,
                 },
-                max_bot_hops: 2,
+                max_bot_hops: if wave {3} else {2},
             },
         } => GroupSaved.group);
         let session = call!(CreateSession {
@@ -1059,6 +1113,7 @@ exec /usr/bin/python3 -IBu "$HOME/mock_sec1_08.py" "$@" 2>>"$HOME/fixture-error"
                 limit: None,
             } => SessionLoaded.snapshot);
             if !snapshot.summary.is_running
+                && (!wave || home.join("joined").exists())
                 && snapshot
                     .entries
                     .iter()
@@ -1068,8 +1123,9 @@ exec /usr/bin/python3 -IBu "$HOME/mock_sec1_08.py" "$@" 2>>"$HOME/fixture-error"
             }
             assert!(
                 wait_start.elapsed() < Duration::from_secs(20),
-                "timed out waiting for 5-bot mock Codex turn: {:?}",
-                snapshot.entries
+                "timed out waiting for 5-bot mock Codex turn: {:?} {:?}",
+                snapshot.entries,
+                fs::read_to_string(home.join("fixture-error"))
             );
             thread::sleep(Duration::from_millis(25));
         }
@@ -1088,6 +1144,14 @@ exec /usr/bin/python3 -IBu "$HOME/mock_sec1_08.py" "$@" 2>>"$HOME/fixture-error"
         assert_eq!(fs::read_to_string(atlas.join("atlas.md"))?, "Atlas body");
         assert_eq!(fs::read_dir(&atlas)?.count(), 1);
         fs::set_permissions(&atlas, fs::Permissions::from_mode(0o700))?;
+        if wave {
+            assert_eq!(after_tasks.len(), 4);
+            assert!(
+                after_tasks
+                    .iter()
+                    .all(|t| t.status == GroupTaskStatus::Done && t.comment_count >= 2)
+            );
+        }
         let created_id = fs::read_to_string(home.join("created_task_id"))?;
         assert!(
             after_tasks

@@ -170,6 +170,7 @@ pub(crate) fn reply_budget(frame: &ClientFrame) -> Duration {
                 | CommandRequest::CompleteConnectorAuth { .. }
                 | CommandRequest::TestSpeechRoute { .. }
                 | CommandRequest::ResolveToolApproval { .. }
+                | CommandRequest::RunGitStashOp { .. }
                 | CommandRequest::SwitchGitBranch { .. }
                 | CommandRequest::CreateGitBranch { .. }
                 | CommandRequest::UndoEpochRotation { .. }
