@@ -1081,7 +1081,7 @@ fn meter(
     } else {
         0
     };
-    let instruction = turns::handoff::instruction(db, s)?;
+    let instruction = turns::handoff::instruction(db, s, b)?;
     let ws_instruction_tokens = instruction_tokens(db, &s.session_id)?;
     let segments = ContextSegments {
         system_rules: assemble::constitution(instruction, b, "").len().div_ceil(4) as u64

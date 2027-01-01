@@ -113,11 +113,12 @@ fn open_scope_root_meta(
         workspace::check_session(db, sid.as_str(), &scope_id)?;
         turns::admission::open(db, &gen_check)?;
         if !workspace::selected(db, &scope_id, &gen_check, &fp_check)?
-            || db.query_row(
-                "SELECT count(*) FROM workspace_paths WHERE generation=?",
-                [&gen_check],
-                |r| r.get::<_, u32>(0),
-            )? != 1
+            || !db.query_row(
+                "SELECT (SELECT directory FROM workspace_path_roots WHERE generation=?1
+                    ORDER BY selected_at_ms DESC,rowid DESC LIMIT 1) IS ?2",
+                [&gen_check, &fp_check],
+                |row| row.get::<_, bool>(0),
+            )?
         {
             return Err(Error::Denied);
         }
@@ -161,7 +162,7 @@ pub(in crate::transport::wire) fn confirm_session_db(
                    WHERE id=?1 AND scope=?2 AND generation=?3),
             NOT EXISTS(SELECT 1 FROM wire_records WHERE kind='Closing' AND id=?3),
             EXISTS(SELECT 1 FROM workspace_paths WHERE generation=?3 AND directory=?4),
-            (SELECT count(*) FROM workspace_paths WHERE generation=?3),
+            (SELECT directory FROM workspace_path_roots WHERE generation=?3 ORDER BY selected_at_ms DESC,rowid DESC LIMIT 1) IS ?4,
             s.body
          FROM wire_records s WHERE s.kind='SessionSummary' AND s.id=?1",
     )?;
@@ -177,17 +178,17 @@ pub(in crate::transport::wire) fn confirm_session_db(
                     r.get::<_, bool>(4)?,
                     r.get::<_, bool>(5)?,
                     r.get::<_, bool>(6)?,
-                    r.get::<_, u32>(7)?,
+                    r.get::<_, bool>(7)?,
                     r.get::<_, String>(8)?,
                 ))
             },
         )
         .optional()?;
-    let Some((scope_ok, running, archived, last_seq, bound, open, selected, count, body)) = row
+    let Some((scope_ok, running, archived, last_seq, bound, open, selected, active, body)) = row
     else {
         return Ok(FastDbCheck::Drift);
     };
-    if scope_ok != Some(true) || !bound || !open || !selected || count != 1 {
+    if scope_ok != Some(true) || !bound || !open || !selected || !active {
         return Ok(FastDbCheck::Drift);
     }
     if running || archived || last_seq <= 0 {

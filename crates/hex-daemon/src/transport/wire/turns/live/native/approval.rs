@@ -894,20 +894,21 @@ fn redirected(text: &str, commands: &[shell_lex::StaticBucketCommand]) -> bool {
 fn stderr_only(hdr: &str) -> bool {
     !hdr.contains('<')
         && hdr.match_indices('>').all(|(i, _)| {
-            hdr[..i]
-                .strip_suffix('2')
-                .is_some_and(|s| s.ends_with([' ', '\t']))
-                && ["/dev/null", "&1"].iter().any(|dest| {
-                    hdr[i + 1..].strip_prefix(*dest).is_some_and(|tail| {
-                        tail.is_empty() || tail.starts_with([' ', '\t', '\n', '|', ';', '&'])
-                    })
+            hdr[..i].strip_suffix('2').is_some_and(|s| {
+                s.strip_suffix([' ', '\t'])
+                    .is_some_and(|prefix| !prefix.ends_with('\\'))
+            }) && ["/dev/null", "&1"].iter().any(|dest| {
+                hdr[i + 1..].strip_prefix(*dest).is_some_and(|tail| {
+                    tail.is_empty() || tail.starts_with([' ', '\t', '\n', '|', ';', '&'])
                 })
+            })
         })
 }
 
 fn leading_cd<'a>(
     hdr: &'a str,
     segments: &[shell_lex::StaticBucketCommand],
+    probe: bool,
 ) -> Result<Option<&'a str>> {
     let Some(first) = segments.first().filter(|s| s.command == "cd") else {
         return Ok(None);
@@ -923,6 +924,26 @@ fn leading_cd<'a>(
     )?;
     if segments.len() == 1 {
         return Ok(Some(""));
+    }
+    if probe
+        && !hdr.contains("||")
+        && !segments[1..]
+            .iter()
+            .flat_map(|s| &s.args)
+            .any(|p| tools::skill_operand(p) || tools::skill_discovery_operand(p))
+        && stderr_only(hdr)
+        && segments[1..]
+            .iter()
+            .all(|s| shell_risk::inspection_paths(s).is_some())
+        && let Some(i) = hdr.find([';', '\n', '&'])
+    {
+        let (head, tail) = hdr.split_at(i);
+        require(shell_lex::lex_static_bucket_tokens(head).as_deref() == Some(&segments[..1]))?;
+        return Ok(Some(
+            tail.strip_prefix("&&")
+                .or_else(|| tail.strip_prefix([';', '\n']))
+                .ok_or(Error::Denied)?,
+        ));
     }
     let (head, tail) = hdr.split_once("&&").ok_or(Error::Denied)?;
     require(shell_lex::lex_static_bucket_tokens(head).as_deref() == Some(&segments[..1]))?;
@@ -979,6 +1000,13 @@ impl action_intent::ParseCtx<'_> {
         use action_intent::array;
         let (hdr, docs) = unwrap_heredoc(cmd)?;
         require(!hdr.trim().is_empty())?;
+        let clean = if docs.is_empty() && codex.is_some() {
+            tools::readonly_inspect::strip_static_readonly_comments(&hdr)
+        } else {
+            None
+        };
+        let stripped = clean.is_some();
+        let hdr = clean.unwrap_or(hdr);
         let git = NativeBinding::status_probe(&hdr);
         let mut hinted = false;
         let mut skill = docs.is_empty() && tools::workspace_skill_reader(&hdr);
@@ -1013,7 +1041,7 @@ impl action_intent::ParseCtx<'_> {
             let mut offset = 0;
             if !expanded_for
                 && docs.is_empty()
-                && let Some(tail) = leading_cd(&hdr, &segments)?
+                && let Some(tail) = leading_cd(&hdr, &segments, readonly)?
             {
                 let dir = base.join(&segments[0].args[0]);
                 (base, owner, _) =
@@ -1039,7 +1067,11 @@ impl action_intent::ParseCtx<'_> {
             } else if docs.is_empty() {
                 for seg in &segments[offset..] {
                     let inspection = shell_risk::inspection_paths(seg);
-                    for arg in &seg.args {
+                    for (i, arg) in seg.args.iter().enumerate() {
+                        let exclude = inspection
+                            .as_ref()
+                            .is_some_and(|paths| !paths.contains(arg))
+                            && tools::readonly_inspect::is_safe_exclude_arg(seg, i);
                         // A pattern or heading is never authority to bypass metadata checks.
                         if skill
                             && tools::skill_operand(arg)
@@ -1057,8 +1089,12 @@ impl action_intent::ParseCtx<'_> {
                             !(skill || skill_discovery) || !shell_risk::has_sensitive_shell(arg),
                         )?;
                         require(!arg.split_whitespace().any(|part| {
+                            let part = part.trim_start_matches(['!', '*']);
                             sensitive_operand(part)
-                                || tools::is_protected_workspace_metadata_path(part)
+                                || part
+                                    .split(['/', '='])
+                                    .any(|s| s.eq_ignore_ascii_case(".ssh"))
+                                || (!exclude && tools::is_protected_workspace_metadata_path(part))
                         }))?;
                     }
                     let Some(args) = inspection else {
@@ -1072,7 +1108,15 @@ impl action_intent::ParseCtx<'_> {
                     }
                     let paths = args
                         .iter()
-                        .map(|arg| shell_operand(&base, arg, root, links))
+                        .map(|arg| {
+                            shell_operand(
+                                &base,
+                                arg,
+                                root,
+                                links,
+                                matches!(shell_risk::std_bin(&seg.command), "ls" | "tree" | "find"),
+                            )
+                        })
                         .collect::<Result<Vec<_>>>()?;
                     targets.extend(paths.iter().cloned());
                     operands.push(paths);
@@ -1115,14 +1159,20 @@ impl action_intent::ParseCtx<'_> {
                             } else {
                                 &base
                             };
-                            let target = shell_operand(cwd, arg, root, links)?;
+                            let target = shell_operand(
+                                cwd,
+                                arg,
+                                root,
+                                links,
+                                readonly && a["type"] == "listFiles",
+                            )?;
                             if (skill || skill_discovery) && index.is_none() {
                                 require(segments.len() == 1)?;
                                 index = Some(0);
                             }
                             if let Some(paths) = index.and_then(|i| operands.get(i)) {
                                 require(if !(skill || skill_discovery) && paths.is_empty() {
-                                    target == *cwd
+                                    !readonly || target == *cwd
                                 } else {
                                     paths.contains(&target)
                                 })?;
@@ -1133,14 +1183,6 @@ impl action_intent::ParseCtx<'_> {
                         }
                     }
                 }
-            }
-            if readonly && redirection {
-                require(!links.iter().any(|l| {
-                    l.read_only
-                        && (base.starts_with(&l.root)
-                            || initial.starts_with(&l.root)
-                            || targets.iter().any(|t| t.starts_with(&l.root)))
-                }))?;
             }
             if readonly && offset != 0 && !skill && !skill_discovery {
                 targets.insert(base);
@@ -1177,7 +1219,7 @@ impl action_intent::ParseCtx<'_> {
                 return Ok(Operation::Read(paths));
             }
         }
-        require(self.shell && !skill && !skill_discovery)?;
+        require(!stripped && self.shell && !skill && !skill_discovery)?;
         let risky = recheck_direct_command_inner(cmd, cwd, self.root, self.linked_roots)
             .map_err(|_| Error::Public(ErrorCode::PolicyHardRefusal, "CommandPolicyDenied"))?;
         let risk = if risky {
@@ -1215,9 +1257,13 @@ pub(super) fn recheck_direct_command_inner(
     } else {
         shell_lex::lex_static_bucket_tokens(&hdr).unwrap_or_default()
     };
-    let mut reads = segments
-        .iter()
-        .map(|s| shell_risk::inspection_paths(s).is_some());
+    // Descriptor duplication has no path token. Unknown redirect ownership fails closed.
+    let stderr = stderr_only(&hdr);
+    let accounted = hdr.matches(['<', '>']).count()
+        == segments.iter().map(|s| s.redirects.len()).sum::<usize>();
+    let mut reads = segments.iter().map(|s| {
+        (stderr || accounted && s.redirects.is_empty()) && shell_risk::inspection_paths(s).is_some()
+    });
     let write = segments.is_empty() || hdr.contains(['<', '>']) || !reads.clone().all(|r| r);
     let (mut base, mut canon, mut sh) = check_cwd_path(cwd.unwrap_or("."), root, links, write)?;
     let (mut py, mut scan_buf) = (false, String::new());
@@ -1237,7 +1283,7 @@ pub(super) fn recheck_direct_command_inner(
     let sens = shell_risk::has_sensitive_shell;
     require(!sens(&hdr) && (!docs.is_empty() || !sens(cmd)))?;
     // Only a leading static cd followed by && gives the next command a known directory.
-    if let Some(tail) = leading_cd(scan, &segments)? {
+    if let Some(tail) = leading_cd(scan, &segments, false)? {
         let dir = base.join(&segments[0].args[0]);
         (base, canon, sh) = check_cwd_path(dir.to_str().ok_or(Error::Denied)?, root, links, write)?;
         if tail.is_empty() {
@@ -1369,7 +1415,7 @@ pub(super) fn recheck_direct_command_inner(
         } else {
             &candidate
         };
-        let mapped = resolve_link(operand, root, links)?;
+        let mapped = resolve_link(operand, root, links, false)?;
         let candidate = mapped.to_str().ok_or(Error::Denied)?.to_owned();
         if let Some(link) = links
             .iter()
@@ -1412,12 +1458,16 @@ fn shell_operand(
     arg: &str,
     root: &Root,
     links: &[agent::live::LinkedNativeRoot],
+    list: bool,
 ) -> Result<PathBuf> {
+    if arg.contains("://") {
+        return resolve_link(arg, root, links, list);
+    }
     require(
         !arg.is_empty() && !arg.starts_with('~') && !arg.contains('\\') && !sensitive_operand(arg),
     )?;
     let path = base.join(arg);
-    resolve_link(path.to_str().ok_or(Error::Denied)?, root, links)
+    resolve_link(path.to_str().ok_or(Error::Denied)?, root, links, false)
 }
 
 pub(super) fn check_cwd_path(
@@ -1426,7 +1476,7 @@ pub(super) fn check_cwd_path(
     links: &[agent::live::LinkedNativeRoot],
     write: bool,
 ) -> Result<(PathBuf, PathBuf, Shield)> {
-    let mapped = resolve_link(c, root, links)?;
+    let mapped = resolve_link(c, root, links, false)?;
     let c = mapped.to_str().ok_or(Error::Denied)?;
     let path = Path::new(c);
     if let Some(link) = links.iter().find(|l| path.starts_with(&l.root)) {
@@ -1572,7 +1622,7 @@ pub(super) fn bound_path(
             && !raw.starts_with('~')
             && !raw.contains(['$', '`']),
     )?;
-    let mapped = resolve_link(raw, root, links)?;
+    let mapped = resolve_link(raw, root, links, dot && !write)?;
     let raw = mapped.to_str().ok_or(Error::Denied)?;
     let path = Path::new(raw);
     if let Some(link) = links.iter().find(|l| path.starts_with(&l.root)) {
@@ -1603,7 +1653,7 @@ pub(super) fn bound_skill_discovery_dir(
             && !raw.contains(['$', '`']),
     )?;
     let trimmed = raw.strip_suffix('/').unwrap_or(raw);
-    let mapped = resolve_link(trimmed, root, links)?;
+    let mapped = resolve_link(trimmed, root, links, false)?;
     let mapped_str = mapped.to_str().ok_or(Error::Denied)?;
     let path = Path::new(mapped_str);
     if let Some(link) = links.iter().find(|l| path.starts_with(&l.root)) {
@@ -2210,12 +2260,16 @@ fn resolve_link(
     raw: &str,
     root: &Root,
     links: &[agent::live::LinkedNativeRoot],
+    list: bool,
 ) -> Result<PathBuf> {
     if let Some((alias, tail)) = raw.split_once("://") {
         let link = links
             .iter()
             .find(|l| l.alias == alias)
             .ok_or(Error::Denied)?;
+        if list && matches!(tail, "" | ".") {
+            return Ok(link.root.clone());
+        }
         require(
             !tail.is_empty()
                 && !tail.contains(['%', '\\'])

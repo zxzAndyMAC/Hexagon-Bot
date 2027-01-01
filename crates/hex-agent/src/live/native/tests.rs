@@ -1103,6 +1103,9 @@ impl session::NativeHost for AcpTestHost {
         call: &session::NativeCall,
         _: &Value,
     ) -> Result<Option<session::NativeReceipt>> {
+        if self.fault == Some("wait_for_peer_exit") {
+            return std::future::pending().await;
+        }
         if self.fault == Some("review") {
             return Err(AgentError::Conflict);
         }
@@ -1668,7 +1671,11 @@ fn config_without_model_is_not_a_model_id() {
                 "unbounded_connection_retries"
             ]
         );
-        assert_eq!(&args[9..], expected.as_slice());
+        assert_eq!(
+            &args[9..11],
+            &["--disable", "default_mode_request_user_input"]
+        );
+        assert_eq!(&args[11..], expected.as_slice());
     }
 }
 
@@ -1942,5 +1949,161 @@ read -r _eof || true
             "{label} must report unified acp_host_stream:redaction diagnostic"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn v414_stream_paths_and_seams() -> Check {
+    let (_dir, host) = RecordingHost::dummy()?;
+    for n in 1..=30 {
+        let mut s = stream::StreamSanitizer::default();
+        let text = format!(
+            "[red.txt](file:///Volumes/HexagonBuildCache/dogfood-projects/v413-acoustics-lab/colors413/red.txt) {}\n\n/Volumes/HexagonBuildCache/dogfood-projects/v413-acoustics-lab/colors413/blue.txt {}",
+            "海风吹过".repeat(8),
+            "summary ".repeat(76)
+        );
+        for part in text.chars().collect::<Vec<_>>().chunks(n) {
+            s.push(&part.iter().collect::<String>(), host.redactor(), &host)?;
+        }
+        assert_eq!(s.finish(host.redactor(), &host)?, text);
+    }
+    Ok(())
+}
+
+#[test]
+fn v414_glob_depth() {
+    for d in [serde_json::json!(3), Value::Null] {
+        assert!(
+            NativeBinding::permission_reads(
+                &serde_json::json!({"fileSystem":{"read":["/tmp"],"globScanMaxDepth":d}})
+            )
+            .is_some()
+        );
+    }
+    for frame in [
+        serde_json::json!({"fileSystem":{"globScanMaxDepth":-1}}),
+        serde_json::json!({"fileSystem":{"globScanMaxDepth":1,"write":["/tmp"]}}),
+        serde_json::json!({"network":{"enabled":true}}),
+    ] {
+        assert!(NativeBinding::permission_reads(&frame).is_none());
+    }
+}
+
+#[tokio::test]
+async fn v414_acp_all_chunk_sizes() -> Check {
+    let text = "[red.txt](file:///Volumes/HexagonBuildCache/dogfood-projects/v413-acoustics-lab/colors413/red.txt) 海风吹过红蓝两份文档，测试分块长链接与正文之间的边界。\n\n/Volumes/HexagonBuildCache/dogfood-projects/v413-acoustics-lab/colors413/blue.txt 正文继续，两个文件都已完整写入，接下来可以逐一核对。";
+    for n in 1..=30 {
+        let mut script = ACP_HANDSHAKE.to_owned();
+        for part in text.chars().collect::<Vec<_>>().chunks(n) {
+            let frame = serde_json::json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-u1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":part.iter().collect::<String>()}}}});
+            script.push_str(&format!("printf '%s\\n' '{frame}'\n"));
+        }
+        script.push_str("echo '{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}'\nread -r _eof || true\n");
+        let (res, reply, _) = run_acp_turn(&script, vec![]).await?;
+        res?;
+        assert_eq!(reply.ok_or(Denied)?.text, text);
+    }
+    Ok(())
+}
+
+#[test]
+fn v414_canary_after_raw_tail_collection() -> Check {
+    let (_dir, mut host) = RecordingHost::dummy()?;
+    let marker = "canary-v413-secret-marker";
+    host.redactor.register_canary(marker);
+    for index in 1..marker.len() {
+        let mut s = stream::StreamSanitizer::default();
+        let text = format!(
+            "file:///Volumes/{}red.txt {}{}",
+            "example/".repeat(35),
+            "body ".repeat(58),
+            &marker[..index]
+        );
+        s.push(&text, host.redactor(), &host)?;
+        assert_eq!(
+            s.push(&marker[index..], host.redactor(), &host),
+            Err(Denied)
+        );
+        assert!(s.redaction_rejected());
+    }
+    Ok(())
+}
+
+#[test]
+fn v414_incremental_identifier_and_hard_entropy() -> Check {
+    let (_dir, host) = RecordingHost::dummy()?;
+    for value in [
+        "Hexagon-v2.0.1-darwin-arm64.tar.gz",
+        "a1B2c3D4-5e6F-4123-9abc-DEf012345678",
+        "Volumes/HexagonBuildCache/dogfood-projects/v413-acoustics-lab/colors413/red.txt",
+    ] {
+        for i in 1..value.len() {
+            let mut s = stream::StreamSanitizer::default();
+            s.push(&format!("prefix {}", &value[..i]), host.redactor(), &host)?;
+            s.push(&value[i..], host.redactor(), &host)?;
+            assert_eq!(s.finish(host.redactor(), &host)?, format!("prefix {value}"));
+        }
+    }
+    let key = "aB3dE9fG2hJ5kL8mN1pQ4rS7tU0vW3xY";
+    for delim in ["", " "] {
+        let mut s = stream::StreamSanitizer::default();
+        let result = s.push(&format!("prefix {key}{delim}"), host.redactor(), &host);
+        assert_eq!(result, Err(Denied));
+        assert!(s.redaction_rejected());
+        assert!(!host.chunks().concat().contains(key));
+    }
+    Ok(())
+}
+
+#[test]
+fn v414_rejection_preview() {
+    use serde_json::json;
+    use session::engine_policy::safe_rejection_preview;
+    let red = SecretRedactor::new();
+    let show = |arg: &str| {
+        safe_rejection_preview(
+            &json!({"item":{"command":format!("python3 -c {arg}")}}),
+            &red,
+        )
+    };
+    assert_eq!(
+        show(&std::env::var("HOME").unwrap_or_default()).as_deref(),
+        Some("python3 -c")
+    );
+    for mixed in [
+        json!({"rawInput":{"cmd":"node test.js","path":"/etc/passwd"}}),
+        json!({"rawInput":{"cmd":"node test.js"},"content":[{"type":"diff"}]}),
+    ] {
+        assert_eq!(safe_rejection_preview(&mixed, &red), None);
+    }
+    for secret in [
+        ".env",
+        "~/.ssh/key",
+        ".git/config",
+        "hooks.json",
+        "sk-live-1234567890abcdefghijklmnop",
+    ] {
+        assert_eq!(show(secret), None);
+    }
+}
+
+#[tokio::test]
+async fn v414_watchdog_eof_during_permission_review() -> Check {
+    let script = format!(
+        r#"{ACP_HANDSHAKE}
+echo '{{"jsonrpc":"2.0","id":"p1","method":"session/request_permission","params":{{"sessionId":"agy-u1","toolCall":{{"kind":"execute","toolCallId":"tc1","rawInput":{{"cmd":"ls"}}}},"options":[{{"kind":"allow_once","optionId":"allow"}},{{"kind":"reject_once","optionId":"reject"}}]}}}}'
+sleep 0.08
+exit 0
+"#
+    );
+    let (_dir, install, mut host) = AcpTestHost::new(&script, vec![])?;
+    host.fault = Some("wait_for_peer_exit");
+    let (result, reply) = serve_acp_turn(install, &host).await?;
+    assert!(result.is_err() && reply.is_none());
+    assert_eq!(host.driver_error.get(), Some(&Unavailable));
+    assert_eq!(
+        host.diagnostics.lock().map_err(|_| "poison")?.as_slice(),
+        &[(1, "acp_eof")]
+    );
     Ok(())
 }

@@ -124,30 +124,24 @@ pub(in crate::transport::wire) fn command(k: &Kernel, s: &Session, c: C) -> Resu
         C::CreateSkill { scope, name, .. } if grant.is_some() => {
             k.check_skill_creation(s, scope, name)
         }
-        _ => Ok(()),
-    };
-    let deletion = if let C::DeleteSkill {
-        scope: SkillScope::Workspace { workspace_scope_id },
-        ..
-    } = &c
-    {
-        let owner = k.owner(s, None, Some(workspace_scope_id.clone()))?;
-        if k.skill_paths(&owner)?.is_empty() {
-            return Err(Error::Denied);
+        C::DeleteSkill {
+            scope: SkillScope::Workspace { workspace_scope_id },
+            ..
+        } => {
+            let owner = k.owner(s, None, Some(workspace_scope_id.clone()))?;
+            let path = k.active_skill_path(&owner)?;
+            Ok(Some((owner, path)))
         }
-        Some((workspace_scope_id.clone(), owner.generation))
-    } else {
-        None
+        _ => Ok(None),
     };
     let result = k.store.db.write(move |db| {
         let approved = grant.is_some();
         if let Some(grant) = grant {
             grant.consume(db, &c)?;
         }
-        if let Some((scope, generation)) = deletion {
-            require(Some(workspace::generation(db, &scope)?) == generation)?;
+        if let Some((owner, path)) = available? {
+            resources::confirm_skill_path(db, &owner, &path)?;
         }
-        available?;
         match c {
             C::DeleteAvatar { target } => avatars::replace(db, target, None),
             C::UpdateSessionMeta {

@@ -644,3 +644,66 @@ fn w32b1_r2_edit_and_regenerate_branch_preserves_instruction_context_tokens() ->
     assert!(branch_rules > baseline_rules);
     d.stop()
 }
+
+#[test]
+fn v414_active_tree_attachment_delivery() -> Test {
+    let h = home()?;
+    repo(h.path())?;
+    let main = h.path().join("repo");
+    let linked = h.path().join("tree");
+    fs::write(main.join(".hexignore"), "练习簿.md\n")?;
+    fs::write(linked.join(".hexignore"), "hidden.txt\n")?;
+    let server = TcpListener::bind("127.0.0.1:0")?;
+    let list = vec![live::direct(&server)?];
+    let d = live::boot(h.path(), json!(list))?;
+    let mut c = d.client()?;
+    let sid = live::configure(&mut c, &list)?;
+    let ws = c.bind(&main)?;
+    c.cmd(C::BindWorkspace {
+        session_id: sid.clone(),
+        workspace: ws.clone(),
+    })?;
+    c.bind(&linked)?;
+    c.query(Q::GetWorkspaceContextPolicy {
+        session_id: sid.clone(),
+    })?;
+    let body = "海风".repeat(152) + "ok";
+    assert_eq!(body.len(), 914);
+    for (id, mode) in [
+        (sid, SessionPermissionMode::ReadOnlyPlan),
+        (c.direct()?, SessionPermissionMode::ControlledApproval),
+    ] {
+        if mode == SessionPermissionMode::ControlledApproval {
+            c.cmd(C::BindWorkspace {
+                session_id: id.clone(),
+                workspace: ws.clone(),
+            })?;
+        }
+        c.cmd(C::SetSessionPermissionMode {
+            session_id: id.clone(),
+            mode,
+            host_approval_receipt_id: None,
+        })?;
+        for name in ["hidden.txt", "练习簿.md"] {
+            let token = stage_doc(&mut c, &id, name, body.as_bytes())?;
+            let mut cmd = send_text(&id, "Review the document");
+            if let C::SendMessage {
+                attachment_tokens, ..
+            } = &mut cmd
+            {
+                attachment_tokens.push(token);
+            }
+            if name == "hidden.txt" {
+                assert_eq!(c.call(cmd)?, Err(ErrorCode::Unauthorized));
+                continue;
+            }
+            assert!(matches!(c.cmd(cmd)?, A::MessageAccepted { .. }));
+            let (mut io, sent) = live::accept_body(&server)?;
+            assert!(sent.contains(&body));
+            live::headers(&mut io)?;
+            live::delta(&mut io, json!({"content":"done"}))?;
+            live::done(&mut io)?;
+        }
+    }
+    d.stop()
+}

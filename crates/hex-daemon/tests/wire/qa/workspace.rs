@@ -63,15 +63,27 @@ fn qa_skill_roots() -> Test {
     );
     let b = pick(&d, &plain)?.scope_id().ok_or("plain")?.clone();
     let all = skills(&d, None, None)?;
-    assert_eq!(all.len(), 4);
-    assert_eq!(all.iter().filter(|m| m.name == "qa-local").count(), 2);
+    fn names(items: &[SkillManifestSummary]) -> Vec<&str> {
+        let mut names: Vec<_> = items.iter().map(|m| m.name.as_str()).collect();
+        names.sort_unstable();
+        names
+    }
+    assert_eq!(names(&all), ["qa-local", "qa-shared", "qa-tree"]);
+    assert!(all.iter().any(|m| m.name == "qa-local"
+        && matches!(&m.scope,SkillScope::Workspace{workspace_scope_id} if workspace_scope_id==&b)));
     assert!(
         all.iter()
             .all(|m| m.name != "qa-hidden" && m.name != "qa-bot")
     );
-    assert_eq!(skills(&d, Some(a), None)?.len(), 3);
-    assert_eq!(skills(&d, Some(&b), None)?.len(), 2);
-    assert_eq!(skills(&d, None, Some(&bot))?.len(), 5);
+    assert_eq!(names(&skills(&d, Some(a), None)?), ["qa-shared", "qa-tree"]);
+    assert_eq!(
+        names(&skills(&d, Some(&b), None)?),
+        ["qa-local", "qa-shared"]
+    );
+    assert_eq!(
+        names(&skills(&d, None, Some(&bot))?),
+        ["qa-bot", "qa-local", "qa-shared", "qa-tree"]
+    );
     let item = all
         .iter()
         .find(|m| m.name == "qa-tree")
@@ -92,6 +104,27 @@ fn qa_skill_roots() -> Test {
         Err(ErrorCode::Unauthorized)
     );
     d.client()?.cmd(attach(Some(a.clone())))?;
+    let main_id = trees(&mut d.client()?, a)?
+        .into_iter()
+        .find(|t| t.is_main == Some(true))
+        .ok_or("main worktree")?
+        .worktree_id;
+    d.client()?.cmd(C::SelectActiveWorktree {
+        workspace_scope_id: a.clone(),
+        worktree_id: main_id,
+    })?;
+    assert_eq!(
+        names(&skills(&d, Some(a), None)?),
+        ["qa-local", "qa-shared"]
+    );
+    assert_eq!(
+        names(&skills(&d, None, None)?),
+        ["qa-local", "qa-local", "qa-shared"]
+    );
+    assert_eq!(
+        d.client()?.call(attach(Some(a.clone())))?,
+        Err(ErrorCode::Unauthorized)
+    );
     d.client()?.cmd(C::UnbindWorkspace {
         workspace_scope_id: a.clone(),
     })?;
@@ -408,14 +441,31 @@ fn qa_equivalent_skills() -> Test {
     assert_eq!(enabled_digest()?, single[0].content_digest);
     let changed = [data.as_slice(), b"\nChanged"].concat();
     fs::write(&copy, &changed)?;
-    refused(&d, catalog.clone(), ErrorCode::Unauthorized)?;
-    for digest in [
-        single[0].content_digest.clone(),
-        hex_core::sha256(&changed).to_hex().into(),
-    ] {
+    let new_digest = hex_core::sha256(&changed).to_hex();
+    assert_eq!(enabled_digest()?.as_str(), new_digest);
+    assert!(
+        d.client()?
+            .call(attach(single[0].content_digest.clone()))?
+            .is_err()
+    );
+    d.client()?.cmd(attach(new_digest.clone().into()))?;
+    let list = trees(&mut d.client()?, scope)?;
+    for main_active in [true, false] {
+        let tree = list
+            .iter()
+            .find(|t| t.is_main == Some(main_active))
+            .ok_or("tree")?;
+        d.client()?.cmd(C::SelectActiveWorktree {
+            workspace_scope_id: scope.clone(),
+            worktree_id: tree.worktree_id.clone(),
+        })?;
         assert_eq!(
-            d.client()?.call(attach(digest))?,
-            Err(ErrorCode::Unauthorized)
+            enabled_digest()?.as_str(),
+            if main_active {
+                single[0].content_digest.as_str()
+            } else {
+                &new_digest
+            }
         );
     }
     fs::write(&original, &changed)?;
@@ -567,7 +617,7 @@ fn qa_git_discovery_error_cannot_choose_one_skill_copy() -> Test {
     };
     let body = fs::read(&first)?;
     fs::write(&second, [body.as_slice(), b"\nDiverged"].concat())?;
-    refused(&d, filtered.clone(), ErrorCode::Unauthorized)?;
+    assert_ne!(skills(&d, None, None)?, single);
     let admin = main.join(".git/worktrees/linked");
     let meta = admin.join("commondir");
     let original = fs::read(&meta)?;
@@ -587,11 +637,8 @@ fn qa_git_discovery_error_cannot_choose_one_skill_copy() -> Test {
         Err(ErrorCode::ValidationFailed)
     );
     assert_eq!(pick(&d, &main)?.scope_id(), Some(scope));
-    refused(&d, filtered.clone(), ErrorCode::ValidationFailed)?;
-    assert_eq!(
-        d.client()?.call(bind.clone())?,
-        Err(ErrorCode::ValidationFailed)
-    );
+    assert_eq!(skills(&d, None, None)?, single);
+    d.client()?.cmd(bind.clone())?;
     fs::write(&meta, original)?;
     let read = |r| -> Test<Option<ErrorCode>> {
         Ok(match r {
@@ -611,12 +658,11 @@ fn qa_git_discovery_error_cannot_choose_one_skill_copy() -> Test {
     )?;
     assert_eq!(reads, [Some(ErrorCode::ValidationFailed); 2]);
     assert_eq!(during, Some(ErrorCode::ValidationFailed));
-    refused(&d, all, ErrorCode::Unauthorized)?;
-    refused(&d, filtered, ErrorCode::Unauthorized)?;
-    assert_eq!(
-        d.client()?.call(bind.clone())?,
-        Err(ErrorCode::Unauthorized)
+    assert!(matches!(d.client()?.query(all)?,R::SkillCatalog{manifests,..} if manifests==single));
+    assert!(
+        matches!(d.client()?.query(filtered)?,R::SkillCatalog{manifests,..} if manifests==single)
     );
+    d.client()?.cmd(bind.clone())?;
     fs::write(&second, &body)?;
     assert_eq!(skills(&d, None, None)?, single);
     d.client()?.cmd(bind)?;

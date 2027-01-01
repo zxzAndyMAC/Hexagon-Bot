@@ -2273,7 +2273,7 @@ impl Host {
                 Ok((
                     s.last_seq.get(),
                     context::history(db, &s, &a.summary.bot_id)?,
-                    handoff::instruction(db, &s)?,
+                    handoff::instruction(db, &s, &Bot::get(db, &a.summary.bot_id)?)?,
                 ))
             })?
         };
@@ -2354,7 +2354,7 @@ impl Host {
             if out.masked_through_seq.is_some() {
                 context::cache::save_masked_through_seq(db, &a.session_id, out.masked_through_seq)?;
             }
-            let perm = handoff::instruction(db, &s)?;
+            let perm = handoff::instruction(db, &s, &b)?;
             let ctx = NativeTurnMeta {
                 workspace_bound: !matches!(s.workspace, WorkspaceScope::Unbound),
                 is_group: matches!(s.target, SessionTarget::GroupChat { .. }),

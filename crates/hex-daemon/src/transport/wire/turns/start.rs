@@ -435,7 +435,11 @@ impl Lane {
                 })?;
             context::assemble::structured_rendered_len(&assembled.structured)
         } else {
-            let prompt = self.prompt(s.last_seq.get(), history, handoff::instruction(db, s)?);
+            let prompt = self.prompt(
+                s.last_seq.get(),
+                history,
+                handoff::instruction(db, s, &Bot::get(db, &self.active.summary.bot_id)?)?,
+            );
             self.rendered_len(&prompt, &redactor)?
         };
         context::check_rendered(

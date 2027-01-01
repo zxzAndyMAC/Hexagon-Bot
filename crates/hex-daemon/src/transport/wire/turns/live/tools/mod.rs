@@ -15,6 +15,7 @@ pub mod fs_tools;
 pub mod patch_tool;
 pub mod plan_tools;
 pub mod proc_tools;
+pub(super) mod readonly_inspect;
 pub mod schema;
 pub mod shell_lex;
 pub mod shell_risk;
@@ -765,101 +766,6 @@ pub(in crate::transport::wire::turns::live) fn is_dangerous_bucket_env(assign: &
     .any(|p| n.starts_with(p))
 }
 
-fn safe_printf_args(args: &[String], is_env: fn(&str) -> bool) -> bool {
-    let (fmt, rest) = match args {
-        [d, f, r @ ..] if d == "--" => (f, r),
-        [f, r @ ..] => (f, r),
-        [] => return false,
-    };
-    let opt = fmt
-        .strip_prefix("--")
-        .or_else(|| fmt.strip_prefix('-'))
-        .is_some_and(|s| s.starts_with(|c: char| c.is_ascii_alphabetic()));
-    if opt || is_env(fmt) {
-        return false;
-    }
-    if fmt.contains("%d") && rest.iter().any(|v| v.parse::<i64>().is_err()) {
-        return false;
-    }
-    let plain = fmt
-        .replace(r"\n", "")
-        .replace("%%", "")
-        .replace("%s", "")
-        .replace("%d", "");
-    !plain.contains(['%', '\\'])
-}
-
-fn attached_read_option(bin: &str, arg: &str) -> bool {
-    const RG_LONG_VALS: &[&str] = &[
-        "--max-count",
-        "--glob",
-        "--type",
-        "--type-not",
-        "--max-depth",
-        "--colors",
-        "--context",
-        "--after-context",
-        "--before-context",
-        "--sort",
-        "--sortr",
-        "--devices",
-        "--directories",
-        "--label",
-        "--exclude",
-        "--include",
-        "--exclude-dir",
-    ];
-    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    if matches!(bin, "head" | "tail") && arg.strip_prefix('-').is_some_and(digits) {
-        return true;
-    }
-    if arg.starts_with("--") {
-        return match bin {
-            "sed" => matches!(arg, "--quiet" | "--silent"),
-            "ls" => matches!(arg, "--color=never" | "--all"),
-            "cat" => arg == "--number",
-            "wc" => matches!(arg, "--lines" | "--bytes" | "--words" | "--chars"),
-            "head" | "tail" => arg
-                .strip_prefix("--lines=")
-                .or_else(|| arg.strip_prefix("--bytes="))
-                .is_some_and(|v| digits(v.strip_prefix(['+', '-']).unwrap_or(v))),
-            "rg" | "grep" => {
-                matches!(
-                    arg,
-                    "--hidden"
-                        | "--no-ignore"
-                        | "--line-number"
-                        | "--fixed-strings"
-                        | "--no-heading"
-                        | "--color=never"
-                ) || arg
-                    .split_once('=')
-                    .is_some_and(|(k, v)| !v.is_empty() && RG_LONG_VALS.contains(&k))
-            }
-            _ => false,
-        };
-    }
-    let Some((flag, value)) = arg.split_at_checked(2) else {
-        return false;
-    };
-    if value.is_empty() {
-        return false;
-    }
-    match (bin, flag) {
-        ("head" | "tail", "-n" | "-c") => digits(value.strip_prefix(['+', '-']).unwrap_or(value)),
-        ("uniq", "-f" | "-s" | "-w") | ("shasum", "-a") | ("diff", "-U") => digits(value),
-        ("sort", "-k") => value.split([',', '.']).all(digits),
-        ("cut", "-f" | "-c" | "-b") => value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || b",-".contains(&b)),
-        ("cut", "-d") | ("sort", "-t") => value.chars().count() == 1,
-        ("nl", "-w" | "-v" | "-i") => digits(value),
-        ("nl", "-b" | "-s" | "-n") | ("rg" | "grep", "-e") => true,
-        ("od", "-A" | "-j" | "-N" | "-t" | "-w") => true,
-        _ => false,
-    }
-}
-
 // An unrecognized option in a reader may supply an output sink or run another program.
 // It must not fall back to a scoped shell grant when the read proof fails.
 pub(super) fn unsafe_inspection_options(seg: &shell_lex::StaticBucketCommand) -> bool {
@@ -867,6 +773,7 @@ pub(super) fn unsafe_inspection_options(seg: &shell_lex::StaticBucketCommand) ->
     if !matches!(
         bin,
         "sort"
+            | "du"
             | "uniq"
             | "diff"
             | "shasum"

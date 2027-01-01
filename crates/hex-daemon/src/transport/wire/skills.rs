@@ -88,6 +88,14 @@ impl Binding {
     ) -> Result<(hex_core::ContentDigest, String)> {
         use rusqlite::OptionalExtension;
         let name = &self.binding.skill_name;
+        clean_identifier_token(name, 64)?;
+        let refused = |reason: &str| {
+            Error::Protocol(Box::new(ProtocolError::new(
+                ErrorCode::PolicyHardRefusal,
+                format!("{reason}:{name}"),
+            )))
+        };
+        let changed = || refused("SkillDigestChanged");
         let source_generation = match &self.scope {
             SkillScope::Workspace { workspace_scope_id } => {
                 require(session.workspace.scope_id() == Some(workspace_scope_id))?;
@@ -106,16 +114,19 @@ impl Binding {
             [id], |r| r.get(0)).optional()?;
         if let Some(body) = created {
             let digest = hex_core::sha256(body.as_bytes());
-            require(
-                (self.created || self.had_lifecycle_hook.is_none())
-                    && digest.to_hex() == self.binding.content_digest.as_str(),
-            )?;
+            if !(self.created || self.had_lifecycle_hook.is_none())
+                || digest.to_hex() != self.binding.content_digest.as_str()
+            {
+                return Err(changed());
+            }
             hex_core::SecretRedactor::new()
                 .inspect_workspace_source(&body)
                 .map_err(|_| Error::Denied)?;
             return Ok((digest, body));
         }
-        require(!self.created)?;
+        if self.created {
+            return Err(changed());
+        }
         if matches!(self.scope, SkillScope::Global) {
             // The daemon database is under db/ or the legacy run/ directory.
             let database = std::path::Path::new(db.path().ok_or(Error::Denied)?);
@@ -124,7 +135,9 @@ impl Binding {
             let (summary, body) = crate::skills::read_global_skill(&data.join("skills"), name)
                 .map_err(|_| Error::Denied)?;
             let digest = summary.manifest.content_digest();
-            require(digest.to_hex() == self.binding.content_digest.as_str())?;
+            if digest.to_hex() != self.binding.content_digest.as_str() {
+                return Err(changed());
+            }
             return Ok((digest, body));
         }
         let SkillScope::Workspace {
@@ -138,39 +151,42 @@ impl Binding {
             raw.parse().map_err(|_| Error::Denied)?,
         ));
         let rel = format!(".hexagon/skills/{name}/SKILL.md");
-        let mut selected = None;
-        let mut found_root = root.is_none();
-        for picked in workspace::persisted_roots(db, scope)? {
-            if let Some(root) = root {
-                require(root.scope == *scope && root.generation == picked.generation)?;
-            }
-            let work = w3_work::files::Root::from_verified(
-                session.session_id.clone(),
-                scope.clone(),
-                picked.generation,
-                picked.directory,
-                picked.canonical_path,
+        let picked = resources::active_skill_root(
+            scope,
+            generation.ok_or(Error::Denied)?,
+            workspace::persisted_roots(db, scope)?,
+        )?;
+        if let Some(root) = root {
+            require(
+                root.session == session.session_id
+                    && root.scope == *scope
+                    && root.generation == picked.generation,
             )?;
-            work.check(db)?;
-            let fd = work.dir(None)?;
-            let shield = workspace_policy::load_shield_at_dir(&fd);
-            let data = crate::skills::read_workspace_skill(&fd, work.path(), &rel, &shield)
-                .map_err(|_| Error::Denied)?;
-            let (summary, body) = crate::skills::parse(&data, layer).map_err(|_| Error::Denied)?;
-            let digest = summary.manifest.content_digest();
-            if summary.manifest.name() != name
-                || !self.accepts(&digest.to_hex().into(), summary.hook.is_some())
-                || selected.as_ref().is_some_and(|(d, _)| *d != digest)
-            {
-                return Err(Error::Denied);
+            root.check(db)?;
+            if root.directory != picked.directory || root.path() != picked.canonical_path {
+                return Err(refused("SkillWorktreeDivergence"));
             }
-            found_root |= root.is_some_and(|r| r.directory == work.directory);
-            selected = Some((digest, body));
         }
-        if !found_root {
-            return Err(Error::Denied);
+        let work = w3_work::files::Root::from_verified(
+            session.session_id.clone(),
+            scope.clone(),
+            picked.generation,
+            picked.directory,
+            picked.canonical_path,
+        )?;
+        work.check(db)?;
+        let fd = work.dir(None)?;
+        let shield = workspace_policy::load_shield_at_dir(&fd);
+        let data = crate::skills::read_workspace_skill(&fd, work.path(), &rel, &shield)
+            .map_err(|_| Error::Denied)?;
+        let (summary, body) = crate::skills::parse(&data, layer).map_err(|_| Error::Denied)?;
+        let digest = summary.manifest.content_digest();
+        if summary.manifest.name() != name
+            || !self.accepts(&digest.to_hex().into(), summary.hook.is_some())
+        {
+            return Err(changed());
         }
-        selected.ok_or(Error::Denied)
+        Ok((digest, body))
     }
 }
 
@@ -198,7 +214,7 @@ struct View<'a> {
     owner: Owner,
     bot: Option<BotId>,
     context: h::SkillResolutionContext,
-    picks: Vec<std::path::PathBuf>,
+    pick: Option<std::path::PathBuf>,
     catalog: Catalog<'a>,
     created: Vec<SkillManifestSummary>,
 }
@@ -359,6 +375,9 @@ fn mount_workspace(
     w: hex_core::WorkspaceScopeId,
     path: &std::path::Path,
 ) -> Result<()> {
+    if !path.join(".hexagon/skills").try_exists()? {
+        return Ok(());
+    }
     let fd = crate::scm::open_dir_nofollow(path)?;
     let shield = workspace_policy::load_shield_at_dir(&fd);
     catalog.mount_filtered(
@@ -398,7 +417,7 @@ impl Kernel {
                 .transpose()?,
         };
         let mut catalog = Catalog::new(&self.gate, s)?;
-        let mut picks = vec![];
+        let mut pick = None;
         if mount {
             let root = crate::upgrade::data_root(&self.store.root).canonicalize()?;
             let mut add = |layer, path: std::path::PathBuf| -> Result<()> {
@@ -415,16 +434,9 @@ impl Kernel {
                 )?;
             }
             if let Some(w) = context.workspace_scope_id {
-                picks = self.skill_paths(&owner)?;
-                if picks.is_empty() {
-                    return Err(Error::Denied);
-                }
-                for path in &picks {
-                    let root = path.join(".hexagon/skills");
-                    if root.try_exists()? {
-                        mount_workspace(&mut catalog, w, path)?;
-                    }
-                }
+                let path = self.active_skill_path(&owner)?;
+                mount_workspace(&mut catalog, w, &path)?;
+                pick = Some(path);
             }
         }
         Ok(View {
@@ -433,7 +445,7 @@ impl Kernel {
             context,
             catalog,
             created,
-            picks,
+            pick,
         })
     }
 
@@ -442,7 +454,7 @@ impl Kernel {
         s: &Session,
         scope: &SkillScope,
         name: &str,
-    ) -> Result<()> {
+    ) -> Result<Option<(Owner, std::path::PathBuf)>> {
         let (workspace, bot) = match scope {
             SkillScope::Global => (None, None),
             SkillScope::Workspace { workspace_scope_id } => {
@@ -470,16 +482,9 @@ impl Kernel {
             }
             SkillScope::Workspace { .. } => {
                 let w = view.context.workspace_scope_id.ok_or(Error::Invalid)?;
-                let picks = self.skill_paths(&view.owner)?;
-                if picks.is_empty() {
-                    return Err(Error::Denied);
-                }
-                for path in &picks {
-                    if path.join(".hexagon/skills").try_exists()? {
-                        mount_workspace(&mut view.catalog, w, path)?;
-                    }
-                }
-                view.picks = picks;
+                let path = self.active_skill_path(&view.owner)?;
+                mount_workspace(&mut view.catalog, w, &path)?;
+                view.pick = Some(path);
                 h::SkillScope::Workspace(w)
             }
         };
@@ -494,10 +499,7 @@ impl Kernel {
                 .catalog
                 .has_entry_in_scope(&view.context, target_scope, name)?,
         )?;
-        if !view.picks.is_empty() {
-            require(self.skill_paths(&view.owner)? == view.picks)?;
-        }
-        Ok(())
+        Ok(view.pick.map(|path| (view.owner, path)))
     }
 
     pub(super) fn list_skills(
@@ -528,7 +530,7 @@ impl Kernel {
         let mut checked = vec![];
         let mut locals = std::collections::HashMap::new();
         if scope.is_none() {
-            // A listing can omit an unreadable workspace, never select a winner among conflicting copies.
+            // A listing can omit an unreadable workspace.
             let ids = if listing {
                 self.discoverable_skill_scopes()?
             } else {
@@ -539,16 +541,12 @@ impl Kernel {
                 let load = || -> Result<_> {
                     let mut local = self.skill_view(s, Some(id), bot.clone(), false)?;
                     let w = local.context.workspace_scope_id.ok_or(Error::Denied)?;
-                    let paths = self.skill_paths(&local.owner)?;
-                    for path in &paths {
-                        if path.join(".hexagon/skills").try_exists()? {
-                            mount_workspace(&mut local.catalog, w, path)?;
-                        }
-                    }
+                    let path = self.active_skill_path(&local.owner)?;
+                    mount_workspace(&mut local.catalog, w, &path)?;
                     let items = local.manifests(scan_mode)?;
-                    Ok((local, paths, items))
+                    Ok((local, path, items))
                 };
-                let (local, paths, items) = match load() {
+                let (local, path, items) = match load() {
                     Ok(data) => data,
                     Err(e) if listing => {
                         first_error.get_or_insert(e);
@@ -556,14 +554,11 @@ impl Kernel {
                     }
                     Err(e) => return Err(e),
                 };
-                if paths.is_empty() {
-                    continue;
-                }
                 manifests.extend(items);
                 if manifests.len() > 256 {
                     return Err(Error::Exhausted);
                 }
-                checked.push((local.owner.clone(), paths));
+                checked.push((local.owner.clone(), path));
                 locals.insert(local.owner.scope.clone().ok_or(Error::Denied)?, local);
             }
             if manifests.is_empty()
@@ -634,11 +629,8 @@ impl Kernel {
                 bindings.push(b);
             }
         }
-        if view.owner.scope.is_some() {
-            checked.push((view.owner.clone(), view.picks));
-        }
-        for (owner, paths) in &checked {
-            require(self.skill_paths(owner)? == *paths)?;
+        if let Some(path) = view.pick {
+            checked.push((view.owner.clone(), path));
         }
         let View { owner, bot, .. } = view;
         self.store.db.write(move |db| {
@@ -646,8 +638,8 @@ impl Kernel {
                 require(json(&Binding::get(db, &entry.id)?)? == old)?;
                 entry.save(db)?;
             }
-            for (picked, _) in checked {
-                current(db, &picked, None)?;
+            for (picked, path) in checked {
+                resources::confirm_skill_path(db, &picked, &path)?;
             }
             current(db, &owner, bot.as_ref())
         })?;
@@ -748,12 +740,12 @@ impl Kernel {
             }
         }
         view.apply(&entry.binding)?;
-        if !view.picks.is_empty() {
-            require(self.skill_paths(&view.owner)? == view.picks)?;
-        }
-        let owner = view.owner;
+        let View { owner, pick, .. } = view;
         self.store.db.write(move |db| {
             current(db, &owner, Some(&bot))?;
+            if let Some(path) = pick {
+                resources::confirm_skill_path(db, &owner, &path)?;
+            }
             require(json(&Binding::find(db, &entry.id)?)? == json(&prior)?)?;
             if entry.binding.enabled
                 && !w3_bots::skill_enabled(&Bot::get(db, &bot)?, &entry.binding.skill_name, true)?

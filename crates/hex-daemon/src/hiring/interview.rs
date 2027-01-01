@@ -164,6 +164,11 @@ pub(crate) fn local_candidate(
             ("导游", "规划游览路线，标明集合点和疏散出口，按站讲解典故。"),
             ("护士", "按护理规范核对身份，记录体征变化并交接异常情况。"),
             ("校对", "对照原稿逐行核实人名、数字、标点和术语。"),
+            ("画画", "从观察轮廓和明暗开始，示范一笔，再请学生画一遍。"),
+            ("绘画", "观察光源，画出大形，再逐层铺设明暗与色彩。"),
+            ("音乐", "先听一段旋律，分句练习节奏和音准。"),
+            ("设计", "观察构图和留白，用两张草图说明视觉重点。"),
+            ("老师", "用一个例子示范，再根据学生的回答调整练习。"),
             ("教师", "按学习目标设计例题，用课堂反馈调整练习。"),
             ("厨师", "核对食材过敏原，安排备料顺序和出菜火候。"),
             ("会计", "逐笔核对凭证、科目和账面余额，追踪差额。"),
@@ -175,44 +180,28 @@ pub(crate) fn local_candidate(
         .unwrap_or((&title, "先核对岗位范围和具体工作样例。"));
         let (specialty, method, voice) = [
             (
-                "实务",
-                "按工序安排分工，明确交接时间，逐项验收。",
-                "先列负责人和截止时间。",
+                "示范",
+                "先做一次示范，说明最容易忽略的地方。",
+                "用实例讲解。",
+            ),
+            ("观察", "先听对方描述困难，再一起观察细节。", "先听再问。"),
+            (
+                "对照",
+                "把两个例子放在一起，指出它们的差异。",
+                "用对比说明。",
+            ),
+            ("引导", "用一个问题引出下一步。", "每次只问一件事。"),
+            ("拆解", "把复杂之处分成几个小步骤。", "按顺序说明。"),
+            ("练习", "从简单的例子开始，再逐步加深。", "鼓励动手尝试。"),
+            (
+                "反馈",
+                "先指出做得好的地方，再给一条具体建议。",
+                "语气友善。",
             ),
             (
-                "需求分析",
-                "访谈使用者，按频率和影响排序，写出典型场景。",
-                "用具体场景复述需求，等对方确认。",
-            ),
-            (
-                "质量验证",
-                "从失败案例倒推验收条件，逐项记录复现步骤。",
-                "先展示反例，再解释修正。",
-            ),
-            (
-                "方案设计",
-                "制作两份低成本样稿，比较成本和可维护性。",
-                "用对照表说明取舍。",
-            ),
-            (
-                "风险管理",
-                "列出依赖和失效条件，逐一演练替代方案。",
-                "先标出需要决策的风险。",
-            ),
-            (
-                "现场执行",
-                "选一个小范围试点，观察实际效果后再推广。",
-                "用现场记录说明进展。",
-            ),
-            (
-                "数据评估",
-                "确定基线，收集样本，用同一指标比较前后差异。",
-                "先报数据来源和误差。",
-            ),
-            (
-                "知识传承",
-                "把关键步骤写成操作手册，请新同事独立复做。",
-                "优先用问答和示范讲解。",
+                "回顾",
+                "回顾过程，找出下次可以尝试的新方法。",
+                "用简短问答回顾。",
             ),
         ][usize::from(ordinal - 1) % 8];
         let mut style = voice.to_owned();
@@ -222,7 +211,7 @@ pub(crate) fn local_candidate(
                 StyleMismatch => "使用中性表述。",
                 PreferCalmerPersona => "语气平和。",
                 NeedsMoreEngineeringDepth => "说明实现和验证细节。",
-                WrongDomainFocus => "先确认专业范围。",
+                WrongDomainFocus => "围绕原岗位举例。",
                 TooCautious => "提出可撤销的第一步。",
             });
         }
@@ -233,7 +222,7 @@ pub(crate) fn local_candidate(
             format!(
                 "重新聚焦{domain}，{}。",
                 truncate_clean(
-                    note.unwrap_or("先核实专业边界"),
+                    note.unwrap_or("从实际例子开始"),
                     128,
                     &SecretRedactor::new()
                 )
@@ -243,8 +232,8 @@ pub(crate) fn local_candidate(
         };
         let method = format!("{focus}{practice}{method}");
         let draft = CandidateDraftJson {
-            display_name: Some(if ordinal == 1 {
-                format!("{title} 1")
+            display_name: Some(if ordinal == 1 || tags.contains(&WrongDomainFocus) {
+                format!("{title} {ordinal}")
             } else {
                 format!("{title}·{specialty} {ordinal}")
             }),
@@ -311,7 +300,28 @@ pub(crate) fn local_candidate(
             "Use concrete verbs and a worked example.",
         ),
     ];
-    let (name, method, style) = EXPERTS[usize::from(ordinal - 1) % EXPERTS.len()];
+    let role_lower = role.to_ascii_lowercase();
+    let (name, method, style) = if [
+        "engineer",
+        "developer",
+        "architect",
+        "software",
+        "programmer",
+        "system",
+        "rust",
+    ]
+    .iter()
+    .any(|word| role_lower.contains(word))
+        && !tags.contains(&WrongDomainFocus)
+    {
+        EXPERTS[usize::from(ordinal - 1) % EXPERTS.len()]
+    } else {
+        (
+            role,
+            "Start with an example from the role and explain each step.",
+            "Ask about experience and adapt the example.",
+        )
+    };
     let red = SecretRedactor::new();
     let mut soul = format!("# Mission\n{role}\n\n# Method\n{method}");
     if let Some(brief) = capsule {
@@ -376,16 +386,12 @@ fn local_reply(
             "我会先问清你最看重的结果和不能突破的限制。"
         };
         let next = [
-            "第一步是确定一个可验证的目标。",
-            "接下来我会拿具体案例验证。",
-            "最后我会记录差异和改进建议。",
+            "可以先看一个例子。",
+            "可以换个角度试试。",
+            "可以一起回顾刚才的做法。",
         ][round % 3];
-        let style = profile
-            .persona
-            .as_ref()
-            .map_or("", |p| p.style_markdown.as_str());
         return format!(
-            "当前为离线草稿模式，完整面试需在引擎中心配置 HTTP 模型。\n我是{}。关于“{question}”，{focus}{}{next}{style}",
+            "这是离线草稿，仅展示候选人的预设介绍。实时面试需在引擎中心配置 HTTP 模型。\n我是{}。关于“{question}”，{focus}{}{next}",
             profile.display_name, profile.work_soul_summary
         );
     }
@@ -753,6 +759,31 @@ pub(crate) fn commit_swap_tx(
 mod d78_prompt_tests {
     use super::*;
 
+    #[test]
+    fn v414_art_teacher() -> Result<()> {
+        for n in 1..=8 {
+            let p = local_candidate(
+                "教画画的老师",
+                None,
+                n,
+                &[CandidateRejectTag::WrongDomainFocus],
+                None,
+            )?;
+            let reply = local_reply(&p, "怎么画海浪", false, 0);
+            assert!(reply.contains("离线") && reply.contains("HTTP"));
+            for term in [
+                "需求分析",
+                "访谈使用者",
+                "验收",
+                "先确认专业范围",
+                "可验证的目标",
+                "·",
+            ] {
+                assert!(!reply.contains(term), "{reply}");
+            }
+        }
+        Ok(())
+    }
     #[test]
     fn inv_v47_tail_07_local_specialties() -> Result<()> {
         assert_eq!(extract_zh_role_title("我想招一位灯会导游"), "灯会导游");

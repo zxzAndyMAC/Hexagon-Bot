@@ -125,27 +125,44 @@ pub(in crate::transport::wire) fn context(
 pub(in crate::transport::wire) fn instruction(
     db: &Connection,
     s: &SessionSummary,
+    bot: &Bot,
 ) -> Result<&'static str> {
     if matches!(s.workspace, WorkspaceScope::Unbound) {
         return Ok("");
     }
-    Ok(match approval::effective(db, s)? {
-        AutonomyTier::L0 => "Only read-only inspection and planning are allowed.",
+    Ok(permission_instruction(
+        approval::effective(db, s)?,
+        &bot.tool_permissions,
+    ))
+}
+
+fn permission_instruction(session: AutonomyTier, profile: &ToolPermissionProfile) -> &'static str {
+    let tier = match profile {
+        ToolPermissionProfile::ReadOnly
+        | ToolPermissionProfile::Custom {
+            allow_write: false, ..
+        } => AutonomyTier::L0,
+        _ => session,
+    };
+    match tier {
+        AutonomyTier::L0 => {
+            "Hexagon ReadOnlyPlan (L0). Only read-only inspection and planning are allowed. Use ask_question for structured user choices."
+        }
         AutonomyTier::L1 => {
-            "Read-only workspace inspection (reading files, searching, listing directories, git status/diff) is permitted within the bound workspace. \
+            "Hexagon ControlledApproval (L1). Read-only workspace inspection (reading files, searching, listing directories, git status/diff) is permitted within the bound workspace. \
              Request approval before writing files, running mutating commands, or triggering external effects. \
-             For workspace file edits or mutating commands, invoke the edit or shell tool directly so the host's native approval gate intercepts and requests human approval — do not ask for permission via an async question tool first."
+             For workspace file edits or mutating commands, invoke the edit or shell tool directly so the host's native approval gate intercepts and requests human approval — do not ask for permission via an async question tool first. For .hexagon/skills/<name>/SKILL.md use native apply_patch only."
         }
         AutonomyTier::L2 => {
-            "Host-authorized workspace writes are permitted. \
-             Request approval before running commands or triggering external effects."
+            "Hexagon WorkspaceAuto (L2). Safe workspace edits and commands are automatically allowed. Destructive or external actions require human approval. \
+             For .hexagon/skills/<name>/SKILL.md invoke native apply_patch directly for one-time host approval. Never use shell, request_permissions or a verbal request for this edit."
         }
         AutonomyTier::L3 => {
-            "Only host-authorized writes and commands are permitted. \
+            "Hexagon FullAutonomy (L3). Only host-authorized writes and commands are permitted. \
              External effects, destructive actions, pushes, and setup hooks \
              require human approval."
         }
-    })
+    }
 }
 
 // The core capsule deliberately has no wire serialization. Persist its
@@ -196,7 +213,11 @@ impl Transfer {
             summary: core::StructuredHandoffSummary {
                 goal: self.goal.clone(),
                 constraints: {
-                    let instr = instruction(db, &SessionSummary::get(db, &t.session_id)?)?;
+                    let instr = instruction(
+                        db,
+                        &SessionSummary::get(db, &t.session_id)?,
+                        &Bot::get(db, &t.bot_id)?,
+                    )?;
                     if instr.is_empty() {
                         vec![]
                     } else {
@@ -641,5 +662,31 @@ fn native_recovery_actions() {
         assert_eq!(d.details.as_deref(), Some(detail));
         assert_eq!(d.recovery_action, action);
         assert!(d.message.contains(' '));
+    }
+}
+
+#[test]
+fn v414_bot_tier_limits_prompt() {
+    use AutonomyTier::*;
+    for (mode, label) in [
+        (L0, "ReadOnlyPlan (L0)"),
+        (L1, "ControlledApproval (L1)"),
+        (L2, "WorkspaceAuto (L2)"),
+        (L3, "FullAutonomy (L3)"),
+    ] {
+        let writable = permission_instruction(mode, &ToolPermissionProfile::StandardWorkspace);
+        assert!(writable.contains(label));
+        if mode == L2 {
+            assert!(
+                writable.contains(".hexagon/skills/<name>/SKILL.md")
+                    && writable.contains("apply_patch")
+            );
+        }
+        let read = permission_instruction(mode, &ToolPermissionProfile::ReadOnly);
+        assert!(
+            read.contains("ReadOnlyPlan (L0)")
+                && read.contains("ask_question")
+                && !read.contains("writing files")
+        );
     }
 }

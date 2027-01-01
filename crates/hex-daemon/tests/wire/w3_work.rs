@@ -1281,3 +1281,47 @@ fn unsafe_workspace_names_never_escape_full_or_incremental_replay() -> Test {
     }
     d.stop()
 }
+
+#[test]
+fn v414_ide_source_roundtrip() -> Test {
+    use std::os::unix::fs::MetadataExt;
+    let h = home()?;
+    let root = project(&h)?;
+    let d = Daemon::launch(h.path(), false)?;
+    let mut c = d.client()?;
+    let (id, scope) = attach(&mut c, &root)?;
+    let text = format!(
+        "QA413-manual-pause-1798701560167\n{}\nfetch('/api/fail?token=secret123')",
+        hex_core::sha256(b"v414").to_hex()
+    );
+    c.cmd(write(&id, &scope, "pause.txt", &text, None))?;
+    let R::WorkspaceFileContent { file } = c.query(read(&id, &scope, "pause.txt"))? else {
+        return Err("file".into());
+    };
+    assert_eq!(file.content_utf8, text);
+    assert_eq!(
+        file.sha256.as_str(),
+        hex_core::sha256(text.as_bytes()).to_hex()
+    );
+    let path = root.join("pause.txt");
+    let old = fs::metadata(&path)?;
+    assert_eq!(
+        c.call(write(
+            &id,
+            &scope,
+            "pause.txt",
+            "sk-test-marker",
+            Some(file.sha256)
+        ))?,
+        Err(ErrorCode::SecretRedactionBlocked)
+    );
+    let now = fs::metadata(&path)?;
+    assert_eq!((old.dev(), old.ino()), (now.dev(), now.ino()));
+    assert_eq!(fs::read_to_string(path)?, text);
+    assert!(
+        !fs::read_dir(root)?
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().starts_with(".hex-"))
+    );
+    d.stop()
+}

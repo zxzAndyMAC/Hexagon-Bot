@@ -855,3 +855,103 @@ fn inv_v413_sec11_select_active_worktree_summary_failure_zero_mutation() -> Test
     assert_main_active(&d, true)?;
     d.stop()
 }
+
+#[test]
+fn v414_active_catalog_after_restart() -> Test {
+    let h = home()?;
+    let main = repo(h.path())?;
+    git(&main, &["worktree", "add", "-b", "linked", "../linked"])?;
+    let linked = h.path().join("linked");
+    for tree in [&main, &linked] {
+        write_skill(&tree.join(".hexagon"), "moon", "Moon", "旧暗号")?;
+        write_skill(&tree.join(".hexagon"), "sun", "Sun", "太阳")?;
+    }
+    let trial = main.join(".hexagon/skills/trial");
+    fs::create_dir_all(&trial)?;
+    fs::write(trial.join("SKILL.md"), "malformed")?;
+    let d = desktop(h.path())?;
+    pick(&d, &linked)?;
+    let scope = pick(&d, &main)?.scope_id().ok_or("scope")?.clone();
+    let bot = d.client()?.bots()?.remove(0).bot_id;
+    let q = Q::ListSkills {
+        workspace_scope_id: Some(scope.clone()),
+        bot_id: Some(bot.clone()),
+    };
+    let R::SkillCatalog { manifests, .. } = d.client()?.query(q.clone())? else {
+        return Err("list".into());
+    };
+    let old = manifests
+        .iter()
+        .find(|m| m.name == "moon")
+        .ok_or("moon")?
+        .content_digest
+        .clone();
+    let bind = |content_digest| C::BindBotSkill {
+        bot_id: bot.clone(),
+        workspace_scope_id: Some(scope.clone()),
+        skill_name: "moon".into(),
+        content_digest,
+        credential_ref: None,
+    };
+    d.client()?.cmd(bind(old.clone()))?;
+    let layer = SkillScope::Workspace {
+        workspace_scope_id: scope.clone(),
+    };
+    let mut c = d.client()?;
+    let create = signed_create_skill(&mut c, "sea-breeze413", "Sea breeze", layer.clone(), "海风")?;
+    c.cmd(create)?;
+    drop(c);
+    d.stop()?;
+    let changed = write_skill(&main.join(".hexagon"), "moon", "Moon", "白帆四一三")?;
+    let digest = hex_core::sha256(&fs::read(changed)?).to_hex();
+    let d = desktop(h.path())?;
+    for request in [
+        q.clone(),
+        Q::ListSkills {
+            workspace_scope_id: None,
+            bot_id: None,
+        },
+    ] {
+        let R::SkillCatalog {
+            manifests,
+            bindings,
+            ..
+        } = d.client()?.query(request)?
+        else {
+            return Err("catalog".into());
+        };
+        assert_eq!(manifests.len(), 3);
+        assert!(
+            manifests
+                .iter()
+                .any(|m| m.name == "moon" && m.content_digest.as_str() == digest)
+        );
+        for name in ["sun", "sea-breeze413"] {
+            assert!(manifests.iter().any(|m| m.name == name));
+        }
+        if !bindings.is_empty() {
+            assert!(bindings[0].enabled);
+        }
+    }
+    d.client()?.cmd(bind(digest.into()))?;
+    d.client()?.cmd(C::DeleteSkill {
+        name: "sea-breeze413".into(),
+        scope: layer,
+    })?;
+    pick(&d, &linked)?;
+    let R::SkillCatalog {
+        manifests,
+        bindings,
+        ..
+    } = d.client()?.query(q)?
+    else {
+        return Err("catalog".into());
+    };
+    assert!(
+        manifests
+            .iter()
+            .any(|m| m.name == "moon" && m.content_digest == old)
+    );
+    assert!(bindings[0].enabled);
+    d.stop()
+}

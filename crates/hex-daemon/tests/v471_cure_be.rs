@@ -789,7 +789,9 @@ def matrix():
     approve('ls '+str(ro)+' && echo ok > '+str(rw/'out'))
     approve('cat SPEC.md',cwd=ro)
     approve('cd ../docs && cat SPEC.md')
-    for c in ('echo ok > out','touch out','ls > out','sort -oout SPEC.md','ls 2>&1'):
+    for c in ('ls 2>&1','ls 2>/dev/null'):
+        approve(c,cwd=ro)
+    for c in ('echo ok > out','touch out','ls > out','sort -oout SPEC.md','ls 1>&2','ls >> out'):
         approve(c,False,cwd=ro)
     for c in ('echo x > ','tee ','touch ','sort -o','uniq README.md '):
         approve(c+str(ro/'out'),False)
@@ -1574,7 +1576,7 @@ fn v48_reopens_v47_schema_and_rejects_downgrade() -> Test {
     let upgraded = upgrade::open(&run, &System)?;
     assert_eq!(
         upgrade::status(&upgraded)?.current_version,
-        option_env!("HEX_APP_VERSION").unwrap_or("4.13.0")
+        option_env!("HEX_APP_VERSION").unwrap_or("4.14.0")
     );
     drop(upgraded);
     assert!(before == schema()?);

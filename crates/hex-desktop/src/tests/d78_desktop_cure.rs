@@ -361,6 +361,8 @@ fn d78_p1_2_native_text_seven_locales_recovery_calibration() -> Test {
     assert_eq!(Language::En.resume(), "Confirm reviewed & unlock");
 
     let known_summaries = [
+        "Live external write requires reconciliation",
+        "Unverified effect — read-only reconciliation required",
         "External write requires reconciliation",
         "Separate approval required",
         "Local projection",
@@ -371,6 +373,22 @@ fn d78_p1_2_native_text_seven_locales_recovery_calibration() -> Test {
     ];
 
     for lang in ALL_LANGUAGES {
+        assert_ne!(lang.tool_label("native"), "native");
+        let process = lang
+            .process_cleanup((&"S", &"T", &"C", &"A", &1))
+            .map_err(|e| format!("{e:?}"))?;
+        assert!(
+            ![
+                "工作区",
+                "工作區",
+                "外部写入",
+                "外部寫入",
+                "workspace",
+                "external write"
+            ]
+            .iter()
+            .any(|w| process.contains(w))
+        );
         let resume = lang.resume();
         assert!(
             !resume.trim().is_empty(),

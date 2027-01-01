@@ -1501,6 +1501,81 @@ printf 'bytes=%s\n' "$(wc -c < i7.html)" && test -s i7.html"#;
         };
         let unknown = |cmd: &str| json!([{"type": "unknown", "command": cmd}]);
 
+        // INV-V413-SEC1: the same physically read-only linked checkout as the five-member group.
+        for cmd in [
+            "find . @ -maxdepth 3 2>/dev/null",
+            "ls -la @ 2>&1",
+            "for f in @/README.md @/media.json; do cat \"$f\" 2>/dev/null; done",
+            "find . -not -path '*/.git/*'",
+            "find . -name .git -prune -o -print",
+            "rg -g '!.git/**' 声学 .",
+            "grep --exclude-dir=.git -rnE 声学 .",
+            "rg -S --smart-case --files-with-matches --color never 声学 -n @",
+            r"find -maxdepth 3 \( -type f -o -type d \) -ls",
+            "sort -k1,1n --unique @/README.md",
+            "tree --noreport --dirsfirst -I .git @",
+            "file --mime-type @/README.md",
+            r"printf '%-20s\t' hello",
+            "du -sh @",
+            "cd @ && ls -la; head -n 40 README.md",
+            "cd @\nls -la",
+            "# top level\nls -la @",
+            "ls -la atlas://",
+            "ls atlas://.",
+        ] {
+            let cmd = cmd.replace('@', &atlas.to_string());
+            assert!(
+                matches!(parse_codex(&cmd, unknown(&cmd)), Ok(Operation::Read(_))),
+                "{cmd}"
+            );
+        }
+        for cmd in [
+            "cat .git/config",
+            "find . -name .git -print",
+            "find . ! -name .git -prune",
+            r"find . ! \( ! -path '*/.git/*' \)",
+            "find . -not -not -path '*/.git/*'",
+            "rg -- '.git' file",
+            "rg -g '!.env*' abc .",
+            "rg foo --pre cmd",
+            "find . -not -path '*/.env*'",
+            "rg -g '!.git/**' foo .git/HEAD",
+            "grep --exclude-dir=.ssh foo .",
+            "tree -I hooks.json .",
+            "find -L .",
+            "find -H .",
+            "find . -exec cat",
+            "find . -delete",
+            "find . -fprint out",
+            "sort -o out",
+            "rg --pre cat foo",
+            "grep -P foo .",
+            "file -f list",
+            "sed -i s/a/b/ file",
+            "cd @; touch x",
+            "cd @ && rm README.md",
+            "cat > atlas://",
+            "ls @ >out",
+            "ls @ >/dev/null",
+            "ls @ 1>&2",
+            "ls @ 2>&1 > /dev/null",
+            "ls @ <input",
+            "ls @ >>out",
+            "ls @ >|out",
+            "ls @ 2>/dev/null >out",
+            "ls @ 2>&1 <input",
+            "cat atlas://",
+            "cat @/.env",
+            "python3 -c 'print(1)' @",
+            "node -e '1' @",
+            "curl @",
+            "wget @",
+            "nc @",
+            "sudo ls @",
+        ] {
+            let cmd = cmd.replace('@', &atlas.to_string());
+            assert!(parse_codex(&cmd, unknown(&cmd)).is_err(), "{cmd}");
+        }
         // INV-V412-SEC1-01: Direct RW+RO reads (sed 1,+120p, --quiet, nl -w4, od, rg --color=never, ls --color=never, cat --number, wc --lines)
         for cmd in [
             "sed -n '1,120p' 需求.md".to_owned(),

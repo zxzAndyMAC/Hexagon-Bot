@@ -1,13 +1,11 @@
 //! Fail-closed shell risk classifier and lexical analyzers (`<= 450L` prod).
+use super::readonly_inspect::{extract_find, extract_tool, safe_printf_args};
 use super::shell_lex::{self, ShellTokenKind as Kind};
 use hex_core::ToolRiskClass;
 
 const GIT_VAL: &str = "-C -c --git-dir --work-tree --namespace --super-prefix --config-env";
 const ALWAYS_BAD: &str = "sudo su doas chmod chown chgrp dd kill pkill killall eval \
 halt poweroff shutdown reboot mkfs fdisk diskutil crontab launchctl security ln curl wget";
-const RG_VAL: &str = "-m --max-count -A -B -C -g --glob -t --type -T --type-not --max-depth \
---colors --context --after-context --before-context --sort --sortr -d --devices \
---directories --label --exclude --include --exclude-dir";
 const XARGS_V: &str =
     "-I -J -L -n -P -s -d -E -R -a --max-args --max-procs --replace --delimiter --eof";
 const RO_EXACT: &str = "pwd|ls|ls -la|ls -l|git status|git status -s|git status --short|\
@@ -19,7 +17,7 @@ TMPDIR TEMP TMP APPDATA LOCALAPPDATA";
 const LOCAL_TEXT_CMDS: &str = "test [ rg grep egrep fgrep sed echo printf tr cut head tail wc \
 cat ls stat file nl cmp diff sort uniq shasum sha256sum md5 cksum od basename dirname true false";
 
-fn has_word(list: &str, tok: &str) -> bool {
+pub(super) fn has_word(list: &str, tok: &str) -> bool {
     !list.is_empty() && list.split(' ').any(|x| x == tok)
 }
 fn has_sf(a: &str, cs: &str) -> bool {
@@ -42,7 +40,7 @@ pub(crate) fn has_sensitive_shell(text: &str) -> bool {
     };
     SENSITIVE.split(' ').any(|p| low.contains(p)) || text.split('$').skip(1).any(var)
 }
-pub(super) fn std_bin(c: &str) -> &str {
+pub(in crate::transport::wire::turns::live) fn std_bin(c: &str) -> &str {
     let b = c.strip_prefix("/usr").unwrap_or(c);
     b.strip_prefix("/bin/").unwrap_or(c)
 }
@@ -152,30 +150,7 @@ pub(crate) fn extract_readonly_inspection_paths(inner: &str) -> Option<Vec<Strin
     Some(paths)
 }
 
-fn extract_find(args: &[String], paths: &mut Vec<String>) -> Option<()> {
-    let mut it = args.iter().peekable();
-    while it.next_if(|a| has_word("-P -E -x", a)).is_some() {}
-    while let Some(path) = it.next_if(|a| !a.starts_with('-') && a.as_str() != "!") {
-        paths.push(path.clone());
-    }
-    (!paths.is_empty()).then_some(())?;
-    if paths.iter().any(|p| super::skill_discovery_operand(p)) {
-        return super::is_safe_skill_discovery_find(args).then_some(());
-    }
-    while let Some(arg) = it.next() {
-        match arg.as_str() {
-            "-not" | "!" | "-and" | "-or" | "-o" | "-a" | "-print" | "-print0" | "-prune"
-            | "-empty" => {}
-            "-name" | "-iname" | "-path" | "-ipath" | "-regex" | "-iregex" | "-type"
-            | "-maxdepth" | "-mindepth" | "-size" | "-mtime" => {
-                it.next()?;
-            }
-            _ => return None,
-        }
-    }
-    Some(())
-}
-fn safe_sed(s: &str) -> bool {
+pub(super) fn safe_sed(s: &str) -> bool {
     let (mut n, mut it) = (0usize, s.split([';', '\n']).map(str::trim));
     it.all(|mut r| {
         if r.is_empty() {
@@ -249,71 +224,12 @@ pub(crate) fn inspection_paths(seg: &shell_lex::StaticBucketCommand) -> Option<V
         "basename" | "dirname" => {
             paths.extend(args.iter().filter(|a| !a.starts_with('-')).cloned())
         }
-        "printf" => super::safe_printf_args(args, is_env).then_some(())?,
+        "printf" => safe_printf_args(args, is_env).then_some(())?,
         _ => extract_tool(bin, args, &mut paths)?,
     }
     Some(paths)
 }
 
-// Only known switches can consume a non-path operand. Everything after -- is positional.
-fn extract_tool(bin: &str, args: &[String], paths: &mut Vec<String>) -> Option<()> {
-    let (flags, vals) = match bin {
-        "sed" => ("nEr", ""),
-        "rg" | "grep" => ("ainvHhFwxloqscI", RG_VAL),
-        "head" | "tail" => ("qv", "-n -c --lines --bytes"),
-        "nl" => ("p", "-b -d -f -h -i -l -n -s -v -w"),
-        "stat" => ("lnqrsx", "-f -c --format --printf"),
-        "tree" => ("adfFisuhpD", "-L -P -I"),
-        "ls" => ("1aABbCcdEFfGghiklmnopqRrSstTuUwXx", ""),
-        "file" => ("bhiINr", ""),
-        "wc" => ("clmwL", ""),
-        "cat" => ("benstuvET", ""),
-        "pwd" => ("LP", ""),
-        "sort" => ("bdfghinMruV", "-k -t"),
-        "uniq" => ("cdiu", "-f -s -w"),
-        "cut" => ("ns", "-b -c -d -f"),
-        "diff" => ("abBiqrsuw", "-U -I"),
-        "cmp" => ("ls", "-n -i"),
-        "shasum" => ("btU", "-a"),
-        "sha256sum" => ("bt", ""),
-        "od" => ("aBbcDdeFfHhiIlOoSsvXx", "-A -j -N -t -w"),
-        _ => return None,
-    };
-    let search = matches!(bin, "rg" | "grep");
-    let (mut pat, mut dd) = (!(bin == "sed" || search), false);
-    let mut it = args.iter().map(String::as_str);
-    while let Some(a) = it.next() {
-        if bin == "uniq" && !paths.is_empty() {
-            return None;
-        }
-        if !dd && a == "--" {
-            dd = true;
-        } else if !dd && a.starts_with('-') && a.len() > 1 {
-            if a == "-e" && (search || bin == "sed") {
-                let expr = it.next()?;
-                (search || safe_sed(expr)).then_some(())?;
-                pat = true;
-            } else if bin == "rg" && a == "--files" {
-                pat = true;
-            } else if has_word(vals, a) {
-                it.next()?;
-            } else if super::attached_read_option(bin, a) {
-                pat |= search && a.starts_with("-e");
-            } else {
-                a[1..].chars().all(|c| flags.contains(c)).then_some(())?;
-            }
-        } else if !pat {
-            (bin != "sed" || safe_sed(a)).then_some(())?;
-            pat = true;
-            if !dd && it.clone().any(|rest| rest.starts_with('-') && rest != "-") {
-                return None;
-            }
-        } else {
-            paths.push(a.to_owned());
-        }
-    }
-    pat.then_some(())
-}
 pub(super) fn is_destructive(cmd: &str, links: &[hex_agent::live::LinkedNativeRoot]) -> bool {
     let Some(segs) = shell_lex::split_shell_commands(cmd) else {
         return true;

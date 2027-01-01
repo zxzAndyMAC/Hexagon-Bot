@@ -7,6 +7,7 @@ pub(super) fn configure(command: &mut Command, selection: &[String]) {
     for feature in ["plugins", "apps", "unbounded_connection_retries"] {
         command.args(["--disable", feature]);
     }
+    command.args(["--disable", "default_mode_request_user_input"]);
     if let [flag, model, options @ ..] = selection
         && flag == "--model"
     {
@@ -139,13 +140,7 @@ impl<H: NativeHost> Run<'_, H> {
 
     pub(super) async fn codex_open(&mut self, resume: Option<&str>) -> Result<()> {
         let init = self
-            .request(
-                "initialize",
-                json!({
-                    "clientInfo":{"name":"hexagon","title":"Hexagon","version":env!("CARGO_PKG_VERSION")},
-                    "capabilities":{"experimentalApi":true}
-                }),
-            )
+            .request("initialize", engine_policy::client_info())
             .await?;
         self.codex_response(init, None).await?;
         self.send(json!({"method":"initialized","params":{}}))
@@ -278,8 +273,7 @@ impl<H: NativeHost> Run<'_, H> {
                     "item/commandExecution/requestApproval" => true,
                     "item/fileChange/requestApproval" => false,
                     _ => {
-                        self.send(json!({"id":id,"error":{"code":-32601,"message":"Unsupported"}}))
-                            .await?;
+                        self.send(engine_policy::unsupported(method, id)).await?;
                         continue;
                     }
                 };
@@ -321,17 +315,21 @@ impl<H: NativeHost> Run<'_, H> {
                         )
                         .await?
                     } else {
-                        self.host()
-                            .on_acp_rejection(&AcpRejectionReason::PolicyDenied {
+                        self.reject(
+                            &AcpRejectionReason::PolicyDenied {
                                 reason: "Invalid scope, escalation or read-only mode",
-                            })?;
+                            },
+                            p,
+                        )?;
                         None
                     }
                 } else {
-                    self.host()
-                        .on_acp_rejection(&AcpRejectionReason::SchemaRejected {
+                    self.reject(
+                        &AcpRejectionReason::SchemaRejected {
                             tool_name: "Missing Codex item".into(),
-                        })?;
+                        },
+                        p,
+                    )?;
                     None
                 };
                 if approved_risk.is_some_and(|r| r != Risk::ReadOnlyProbe) {
@@ -365,7 +363,7 @@ impl<H: NativeHost> Run<'_, H> {
                 }
             } else if method == "item/completed" {
                 if p["threadId"] == self.id && p["turnId"] == active {
-                    msg_boundary |= p["item"]["type"] == "agentMessage" && !self.text.is_empty();
+                    msg_boundary |= self.completed_message(&p["item"])?;
                     if let Some(key) = p["item"]["id"].as_str() {
                         let _ = items.remove(key);
                     }

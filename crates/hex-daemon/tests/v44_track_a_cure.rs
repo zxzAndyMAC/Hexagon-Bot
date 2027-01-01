@@ -139,7 +139,9 @@ for row in sys.stdin:
             tools=json.loads(subprocess.check_output([ade],input=req,text=True))['result']['tools']
             for tool in tools:
                 assert len(tool['annotations'])==4
-                if tool['name'] in ('apply_patch','run_shell','ask_question'):
+                if tool['name']=='ask_question':
+                    assert tool['annotations']==dict(readOnlyHint=True,idempotentHint=False,destructiveHint=False,openWorldHint=False)
+                if tool['name'] in ('apply_patch','run_shell'):
                     assert not tool['annotations']['readOnlyHint']
             names={t['name'] for t in tools}
             assert not {'apply_patch','run_shell','hex_proc_start','mcp_invoke','tool_search'} & names
@@ -772,6 +774,10 @@ for row in sys.stdin:
     if 'id' not in v: continue
     if m=='initialize': out=dict(protocolVersion=1,agentCapabilities=dict(loadSession=True))
     elif m in ('thread/start','thread/resume'):
+        assert 'WorkspaceAuto' in p['developerInstructions'] and 'apply_patch' in p['developerInstructions']
+        links=json.loads(p['developerInstructions'].split('linked_roots=')[-1])
+        assert len(links)==1 and links[0]['read_only'] and links[0]['alias']=='atlas'
+        atlas=pathlib.Path(links[0]['root'])
         ade=p['config']['mcp_servers']['ade']['command']
         out=dict(thread=dict(id='lead'),approvalPolicy='untrusted',approvalsReviewer='user',sandbox=dict(type='workspaceWrite',networkAccess=False,writableRoots=[],excludeTmpdirEnvVar=True,excludeSlashTmp=True))
         emit(id=v['id'],result=out)
@@ -780,17 +786,37 @@ for row in sys.stdin:
     elif m=='turn/start':
         emit(id=v['id'],result=dict(turn=dict(id='active')))
         ctx=dict(threadId='lead',turnId='active')
+        for index,(mode,extra,accept) in enumerate([
+            ('form',{},True),('openai/form',{},True),('openaiForm',{},True),
+            ('url',{},False),('form',dict(threadId='stale'),False),
+            ('form',dict(turnId='other'),False),('form',dict(serverName='other'),False),
+            ('form',dict(requestedSchema=dict(type='object',properties=dict(answer={}))),False),
+            ('form',dict(_meta=dict(codex_approval_kind='mcp_tool_call',tool_name='ask_question',data='sk-test-marker')),False)]):
+            params=dict(threadId='lead',turnId=None,mode=mode,serverName='ade',message='Continue?',requestedSchema=dict(type='object',properties={}))
+            params.update(extra)
+            emit(id=400+index,method='mcpServer/elicitation/request',params=params)
+            reply=json.loads(next(sys.stdin))
+            assert reply['id']==400+index and (reply.get('result',{}).get('action')=='accept')==accept,reply
         if not (home/'lead_done').exists():
             (home/'lead_done').touch()
             # 1. Execute static read-only for/printf/cat/sed exploration via Codex commandExecution approval
-            cmd='for f in 需求.md spec.md; do printf "=== %s ===\\n" "$f"; cat "$f"; sed -n "1,5p" "$f"; done'
+            cmd='for f in 需求.md spec.md; do printf "=== %s ===\\n" "$f"; cat "$f" 2>/dev/null; sed -n "1,5p" "$f"; done'
+            cmd2='find . '+str(atlas)+' -name .git -prune -o -print 2>/dev/null; cat '+str(atlas/'atlas.md')+' 2>&1'
             item=dict(id='ro-explore-1',type='commandExecution',command=cmd,cwd=os.getcwd(),commandActions=[dict(type='unknown',command=cmd)])
             emit(method='item/started',params=dict(ctx,item=item))
             emit(id=201,method='item/commandExecution/requestApproval',params=dict(ctx,itemId='ro-explore-1',command=cmd,cwd=os.getcwd(),commandActions=[dict(type='unknown',command=cmd)]))
             reply=json.loads(next(sys.stdin))
             assert reply['id']==201 and reply['result']==dict(decision='accept'), reply
             out_text=subprocess.check_output(['/bin/sh','-c',cmd],text=True)
-            assert '光学需求' in out_text and 'Spec Body' in out_text, out_text
+            assert '光学需求' in out_text and 'Spec Body' in out_text , out_text
+            item['status']='completed'; item['exitCode']=0
+            emit(method='item/completed',params=dict(ctx,item=item))
+            item=dict(id='ro-explore-2',type='commandExecution',command=cmd2,cwd=os.getcwd(),commandActions=[dict(type='unknown',command=cmd2)])
+            emit(method='item/started',params=dict(ctx,item=item))
+            emit(id=202,method='item/commandExecution/requestApproval',params=dict(ctx,itemId=item['id'],command=cmd2,cwd=os.getcwd(),commandActions=item['commandActions']))
+            reply=json.loads(next(sys.stdin))
+            assert reply['id']==202 and reply['result']==dict(decision='accept'), reply
+            assert 'Atlas body' in subprocess.check_output(['/bin/sh','-c',cmd2],text=True)
             item['status']='completed'; item['exitCode']=0
             emit(method='item/completed',params=dict(ctx,item=item))
             # 2. Invoke group_create_task via ADE MCP stdio bridge so GroupTasks board grows (>0)
@@ -899,6 +925,14 @@ exec /usr/bin/python3 -IBu "$HOME/mock_sec1_08.py" "$@" 2>>"$HOME/fixture-error"
             thread::sleep(Duration::from_millis(50));
         };
         let scope = call!(BindWorkspacePath { raw_path: repo.display().to_string() } => WorkspaceBound.scope);
+        let atlas = home.join("atlas");
+        fs::create_dir(&atlas)?;
+        fs::write(atlas.join("atlas.md"), "Atlas body")?;
+        fs::set_permissions(atlas.join("atlas.md"), fs::Permissions::from_mode(0o444))?;
+        fs::set_permissions(&atlas, fs::Permissions::from_mode(0o555))?;
+        let linked =
+            call!(BindWorkspacePath{raw_path:atlas.display().to_string()}=>WorkspaceBound.scope);
+        let _ = call!(UpsertWorkspaceSet{set_id:None,display_name:"Team".into(),primary_scope_id:scope.scope_id().ok_or("scope")?.clone(),linked_roots:vec![LinkedWorkspaceRoot{alias:"atlas".into(),display_name:"Atlas".into(),read_only:true,workspace_scope_id:linked.scope_id().ok_or("linked")?.clone()}]}=>WorkspaceSetSaved.set);
         let mut bots = Vec::new();
         for name in ["Lead", "Architect", "Engineer", "QA", "Docs"] {
             let chain = call!(UpsertFallbackChain {
@@ -949,6 +983,43 @@ exec /usr/bin/python3 -IBu "$HOME/mock_sec1_08.py" "$@" 2>>"$HOME/fixture-error"
             mode: SessionPermissionMode::ControlledApproval,
             host_approval_receipt_id: None,
         } => SessionPermissionModeUpdated.mode);
+        macro_rules! attest {
+            ($kind:expr,$target:expr,$rev:expr,$resource:expr,$decision:expr) => {{
+                let Reply::ApprovalAttested(grant) = c.request(&Request::AttestHumanApproval {
+                    kind: $kind.into(),
+                    target_id: $target.into(),
+                    expected_rev_or_pin: $rev,
+                    resource_digest: $resource,
+                    decision_digest: digest(&$decision)?,
+                })?
+                else {
+                    return Err("attestation denied".into());
+                };
+                ApprovalReceiptId::new(grant.to_string())
+            }};
+        }
+        let session=get!(Q::LoadSession{session_id:sid.clone(),since_seq:None,limit:None} => SessionLoaded.snapshot).summary;
+        let settings = get!(Q::GetAppSettings => AppSettings.settings);
+        let patch = AppSettingsPatch {
+            default_autonomy_tier: Some(AutonomyTier::L2),
+            ..Default::default()
+        };
+        let k = "UpdateAppSettings";
+        let d = digest(&settings)?;
+        let pin = hex_core::ContentDigest::from_bytes(d).to_hex();
+        let grant = attest!(k, "global_app_settings", pin, d, (k, &patch));
+        let _ = call!(UpdateAppSettings {patch,host_approval_receipt_id:Some(grant)} => AppSettingsUpdated.settings);
+        let k = "SetSessionPermissionMode";
+        let m = SessionPermissionMode::WorkspaceAuto;
+        let rev = session.updated_at_ms.get().to_string();
+        let hash = digest(&(
+            &sid,
+            &session.target,
+            &session.workspace,
+            session.permission_mode,
+        ))?;
+        let grant = attest!(k, sid.as_str(), rev, hash, (k, &sid, m));
+        let _ = call!(SetSessionPermissionMode{session_id:sid.clone(),mode:m,host_approval_receipt_id:Some(grant)}=>SessionPermissionModeUpdated.mode);
         let before_tasks = get!(Q::ListGroupTasks {
             session_id: Some(sid.clone()),
             group_id: None,
@@ -1014,6 +1085,9 @@ exec /usr/bin/python3 -IBu "$HOME/mock_sec1_08.py" "$@" 2>>"$HOME/fixture-error"
             !after_tasks.is_empty(),
             "GroupTasks board must grow (>0) after static read-only exploration + group_create_task"
         );
+        assert_eq!(fs::read_to_string(atlas.join("atlas.md"))?, "Atlas body");
+        assert_eq!(fs::read_dir(&atlas)?.count(), 1);
+        fs::set_permissions(&atlas, fs::Permissions::from_mode(0o700))?;
         let created_id = fs::read_to_string(home.join("created_task_id"))?;
         assert!(
             after_tasks

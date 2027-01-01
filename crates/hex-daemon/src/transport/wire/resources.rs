@@ -315,6 +315,54 @@ pub(super) struct Owner {
     pub scope: Option<WorkspaceScopeId>,
     pub generation: Option<String>,
 }
+// persisted_roots joins the selected fingerprints and orders newest first.
+// Only a deleted checkout can be skipped. A substituted directory is never a fallback.
+pub(super) fn active_skill_root(
+    scope: &WorkspaceScopeId,
+    generation: &str,
+    rows: Vec<workspace::PersistedRoot>,
+) -> Result<workspace::PersistedRoot> {
+    let authorized = |ok: bool| ok.then_some(()).ok_or(Error::Denied);
+    for row in rows {
+        let path = &row.canonical_path;
+        authorized(
+            row.generation == generation
+                && path.is_absolute()
+                && path.to_str().is_some()
+                && !path.iter().any(|part| part.eq_ignore_ascii_case(".git")),
+        )?;
+        let meta = match path.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            result => result?,
+        };
+        authorized(
+            meta.is_dir()
+                && path.canonicalize()? == *path
+                && workspace::allowed(path)?
+                && workspace::directory_fingerprint(path, &meta)? == row.directory,
+        )?;
+        let resolved = match crate::memory::WorkspaceScope::resolve(Some(path)) {
+            Err(Error::Invalid) if missing_linked_repository(path, scope)? => continue,
+            result => result?,
+        };
+        authorized(resolved.id().as_deref() == Some(scope.as_str()))?;
+        return Ok(row);
+    }
+    Err(Error::Denied)
+}
+
+// Recheck against database order inside the same transaction that consumes the scan.
+pub(super) fn confirm_skill_path(
+    db: &Connection,
+    owner: &Owner,
+    path: &std::path::Path,
+) -> Result<()> {
+    let scope = owner.scope.as_ref().ok_or(Error::Denied)?;
+    let generation = owner.generation.as_deref().ok_or(Error::Denied)?;
+    let active = active_skill_root(scope, generation, workspace::persisted_roots(db, scope)?)?;
+    require(active.canonical_path == path)
+}
+
 pub(super) fn verify_rehydrated_root(
     scope: &WorkspaceScopeId,
     root: &workspace::PersistedRoot,
@@ -437,7 +485,7 @@ impl Kernel {
         ids.sort_by(|a, b| a.as_str().cmp(b.as_str()));
         Ok(ids)
     }
-    pub(super) fn skill_paths(&self, owner: &Owner) -> Result<Vec<PathBuf>> {
+    pub(super) fn active_skill_path(&self, owner: &Owner) -> Result<PathBuf> {
         let scope = owner.scope.clone().ok_or(Error::Denied)?;
         let generation = owner.generation.clone().ok_or(Error::Denied)?;
         let cached = self
@@ -447,66 +495,31 @@ impl Kernel {
             .map_err(|_| Error::Stopped)?
             .get(&scope)
             .filter(|p| p.generation == generation)
-            .map(|p| p.directories.clone());
-        // directory() may have rehydrated just the most recent checkout. Compare
-        // all selected copies without changing the current working directory.
+            .map(|p| p.directories.clone())
+            .unwrap_or_default();
         let id = scope.clone();
         let rows = self
             .store
             .db
             .call(move |db| workspace::persisted_roots(db, &id))?;
-        let mut paths = cached.unwrap_or_default();
-        for row in rows.iter().rev() {
-            // Run cold and cached selections through the same checks below. A failed
-            // Git lookup is not evidence that a conflicting checkout disappeared.
-            if row.generation == generation && !paths.contains(&row.canonical_path) {
-                paths.push(row.canonical_path.clone());
-            }
-        }
-        if paths.is_empty() {
-            return Err(Error::Denied);
-        }
-        let mut valid = vec![];
-        for path in paths {
-            require(
-                path.is_absolute()
-                    && path.to_str().is_some()
-                    && !path.iter().any(|part| part.eq_ignore_ascii_case(".git")),
-            )?;
-            // A checkout can have been reclaimed or replaced since selection.
-            // Never follow an alias or transfer a grant to a new inode.
-            let meta = match path.symlink_metadata() {
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                    ) =>
-                {
-                    continue;
-                }
-                result => result?,
-            };
-            if !meta.is_dir() || path.canonicalize()? != path || !workspace::allowed(&path)? {
-                continue;
-            }
-            let fingerprint = workspace::fingerprint(&path)?;
-            let (id, g) = (scope.clone(), generation.clone());
-            if !self
-                .store
+        // Only persisted picks for this generation can participate, even on a cache hit.
+        let mut rows = rows;
+        rows.sort_by_key(|row| {
+            cached
+                .iter()
+                .rev()
+                .position(|p| p == &row.canonical_path)
+                .unwrap_or(usize::MAX)
+        });
+        let active = active_skill_root(&scope, &generation, rows)?;
+        let path = active.canonical_path;
+        let fp = active.directory;
+        require(
+            self.store
                 .db
-                .call(move |db| workspace::selected(db, &id, &g, &fingerprint))?
-            {
-                continue;
-            }
-            let resolved = match crate::memory::WorkspaceScope::resolve(Some(&path)) {
-                Err(Error::Invalid) if missing_linked_repository(&path, &scope)? => continue,
-                result => result?,
-            };
-            if resolved.id().as_deref() == Some(scope.as_str()) {
-                valid.push(path);
-            }
-        }
-        Ok(valid)
+                .call(move |db| workspace::selected(db, &scope, &generation, &fp))?,
+        )?;
+        Ok(path)
     }
     pub(crate) fn directory(&self, id: &WorkspaceScopeId) -> Result<PathBuf> {
         let cached = self

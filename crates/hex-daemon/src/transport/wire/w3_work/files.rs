@@ -624,7 +624,7 @@ impl Root {
             }
             let digest = bound_sha.ok_or(Error::Invalid)?;
             let text = String::from_utf8(assembled).map_err(|_| Error::Invalid)?;
-            content(&text)?;
+            content_bounded_workspace_source(&text, LIMIT)?;
             valid(
                 max.is_none_or(|n| n > 0 && text.len() <= n as usize)
                     && json(&text)?.len() + path.len() < MAX_FRAME - 1024,
@@ -659,7 +659,7 @@ impl Root {
             self.check(db)?;
             context::writable(db, &self.session)?;
             turns::scope_activity(db, &self.scope)?.check(false)?;
-            content(&text)?;
+            content_bounded_workspace_source(&text, LIMIT)?;
             if path == ".hexignore" {
                 hex_core::PrivacyShield::from_hexignore_bytes(text.as_bytes())
                     .map_err(|_| Error::Invalid)?;
@@ -745,7 +745,7 @@ impl Root {
     fn stage(&self, path: &str, text: &str, expected: Option<&Locked>) -> Result<Staged> {
         let limit = expected.map_or(LIMIT, |old| old.limit);
         check_ide_path(&hex_core::PrivacyShield::absent(), path, false)?;
-        content_bounded(text, limit)?;
+        content_bounded_workspace_source(text, limit)?;
         let (dir, _) = self.parent(path)?;
         let temp = format!(".hex-write-{}", fresh());
         let file = open(&dir, &temp, OFlag::O_RDWR | OFlag::O_CREAT | OFlag::O_EXCL)?;
@@ -849,15 +849,6 @@ fn contents_bounded(mut file: &File, limit: usize) -> Result<String> {
     let mut bytes = Vec::new();
     (&mut file).take(limit as u64 + 1).read_to_end(&mut bytes)?;
     let text = String::from_utf8(bytes).map_err(|_| Error::Invalid)?;
-    content_bounded(&text, limit)?;
-    Ok(text)
-}
-fn contents_bounded_workspace_source(mut file: &File, limit: usize) -> Result<String> {
-    let meta = file.metadata()?;
-    valid(meta.is_file() && meta.nlink() == 1 && meta.len() <= limit as u64)?;
-    let mut bytes = Vec::new();
-    (&mut file).take(limit as u64 + 1).read_to_end(&mut bytes)?;
-    let text = String::from_utf8(bytes).map_err(|_| Error::Invalid)?;
     content_bounded_workspace_source(&text, limit)?;
     Ok(text)
 }
@@ -951,7 +942,7 @@ fn read_optional_file_pinned(
             if !meta.is_file() || meta.nlink() != 1 {
                 return Err(Error::Denied);
             }
-            let text = contents_bounded_workspace_source(&file, limit)?;
+            let text = contents_bounded(&file, limit)?;
             Ok(Some((text, meta.dev(), meta.ino())))
         }
         Err(Error::Rpc(ErrorCode::NotFound)) => Ok(None),
@@ -1814,7 +1805,9 @@ impl Root {
             return Err(Error::Invalid);
         }
         let full_text = std::str::from_utf8(&full).map_err(|_| Error::Invalid)?;
-        inspect(full_text)?;
+        hex_core::SecretRedactor::new()
+            .inspect_workspace_source(full_text)
+            .map_err(|_| Error::Rpc(ErrorCode::SecretRedactionBlocked))?;
         let digest = sha_bytes(&full);
         let start = usize::try_from(offset_bytes).map_err(|_| Error::Invalid)?;
         let end = (start.saturating_add(max_bytes as usize)).min(full.len());
@@ -2284,7 +2277,7 @@ impl ChunkedUploadStore {
             retire_invalid(self);
             return Err(Error::Invalid);
         };
-        if let Err(err) = content_bounded(&text, MAX_CHUNKED_FILE_BYTES as usize) {
+        if let Err(err) = content_bounded_workspace_source(&text, MAX_CHUNKED_FILE_BYTES as usize) {
             retire_invalid(self);
             return Err(err);
         }
@@ -2899,6 +2892,66 @@ mod ade_p0_files_tests {
         Ok(())
     }
 
+    #[test]
+    fn v414_chunked_source_before_lease() -> Result<()> {
+        let tmp = tempfile::tempdir_in("/tmp")?;
+        let ws = tmp.path().join("ws");
+        fs::create_dir(&ws)?;
+        let sid = SessionId::new(fresh());
+        let root = test_root(&ws, sid.clone())?;
+        let store = ChunkedUploadStore::new();
+        let text = format!(
+            "QA413-manual-pause-1798701560167\n{}\nfetch('/api/fail?token=secret123')",
+            sha("v414")
+        );
+        let save = |body: &str, expected: Option<Sha256Hex>| -> Result<_> {
+            let CommandResponse::WorkspaceFileWriteBegun { upload_id, .. } = store.begin(
+                sid.clone(),
+                &root,
+                "pause.txt",
+                body.len() as u64,
+                expected.clone(),
+                1000,
+            )?
+            else {
+                return Err(Error::Invalid);
+            };
+            store.append(
+                &sid,
+                &upload_id,
+                0,
+                &crate::assets::chunks::base64(body.as_bytes())?,
+                1001,
+            )?;
+            store.commit_with_conflict_dir(ChunkedCommitRequest {
+                session_id: &sid,
+                root: &root,
+                upload_id: &upload_id,
+                expected_sha256: expected,
+                content_sha256: &Sha256Hex::new(sha(body)),
+                conflict_dir: &tmp.path().join("conflicts"),
+                now_ms: 1002,
+            })
+        };
+        save(&text, None)?;
+        let path = ws.join("pause.txt");
+        let old = path.metadata()?;
+        let QueryResponse::WorkspaceFileChunk { sha256, .. } =
+            root.read_file_chunk("pause.txt", 0, MAX_FILE_CHUNK_BYTES)?
+        else {
+            return Err(Error::Invalid);
+        };
+        assert_eq!(sha256.as_str(), sha(&text));
+        assert!(matches!(
+            save("sk-test-marker", Some(sha256)),
+            Err(Error::Rpc(ErrorCode::SecretRedactionBlocked))
+        ));
+        let now = path.metadata()?;
+        assert_eq!((old.dev(), old.ino()), (now.dev(), now.ino()));
+        assert_eq!(fs::read_to_string(path)?, text);
+        assert_eq!(ws.read_dir()?.count(), 1);
+        Ok(())
+    }
     #[test]
     fn inv_ade_26_and_27_two_mib_chunked_roundtrip_bounds_and_cas_race() -> Result<()> {
         let tmp = tempfile::tempdir_in("/tmp")?;

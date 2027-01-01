@@ -126,53 +126,6 @@ impl NativeBinding {
             _ => Risk::ExternalSideEffect,
         }
     }
-
-    pub(in crate::live::native) fn targets_writable(
-        &self,
-        input: &Value,
-        locations: &Value,
-        risk: Risk,
-    ) -> bool {
-        if matches!(risk, Risk::ReadOnlyProbe | Risk::CommandExec) {
-            return true;
-        }
-        let mut targets = Self::PATH_KEYS
-            .split_ascii_whitespace()
-            .filter_map(|key| input.get(key))
-            .chain(
-                locations
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .map(|l| &l["path"]),
-            )
-            .filter(|v| !v.is_null())
-            .peekable();
-        (targets.peek().is_some() || self.may_mutate(risk, None))
-            && targets.all(|path| self.may_mutate(Risk::WorkspaceWrite, path.as_str()))
-    }
-
-    pub(in crate::live::native) fn scoped_reads<'a>(
-        &self,
-        value: &'a Value,
-    ) -> Option<&'a [Value]> {
-        let paths = Self::permission_reads(value)?;
-        for v in paths {
-            let path = Self::workspace_path(Path::new(Self::permission_path(v).as_str()?));
-            let inside = path.starts_with(&self.root)
-                || self.linked_roots.iter().any(|r| path.starts_with(&r.root));
-            if !self.workspace_bound
-                || !path.is_absolute()
-                || !inside
-                || path
-                    .components()
-                    .any(|c| c == std::path::Component::ParentDir)
-            {
-                return None;
-            }
-        }
-        Some(paths)
-    }
 }
 
 impl<H: NativeHost> Run<'_, H> {
@@ -197,10 +150,70 @@ impl<H: NativeHost> Run<'_, H> {
             }
             return Ok(json!({"fileSystem":{"read":paths,"write":null},"network":null}));
         }
-        self.host()
-            .on_acp_rejection(&AcpRejectionReason::PolicyDenied {
+        self.host().on_acp_rejection(
+            &AcpRejectionReason::PolicyDenied {
                 reason: "Only workspace reads can be granted",
-            })?;
+            },
+            None,
+        )?;
         Ok(json!({}))
     }
+}
+
+pub(in crate::live::native) fn unsupported(method: &str, id: &Value) -> Value {
+    let message = if method == "item/tool/requestUserInput" {
+        "Unsupported. Use mcp__ade__ask_question for structured user questions."
+    } else {
+        "Unsupported"
+    };
+    json!({"id":id,"error":{"code":-32601,"message":message}})
+}
+
+pub(in crate::live::native) fn safe_rejection_preview(
+    request: &Value,
+    red: &SecretRedactor,
+) -> Option<String> {
+    // Never project arbitrary operands, scripts, paths or environment values.
+    let raw = request.to_string();
+    red.inspect_workspace_source(&raw).ok()?;
+    if raw
+        .split(|c: char| !c.is_ascii_alphanumeric() && !".-_".contains(c))
+        .any(binding::protected_segment)
+    {
+        return None;
+    }
+    let preview = binding::command_preview(request, red)?;
+    red.inspect_workspace_source(&preview).ok()?;
+    Some(preview)
+}
+
+impl<H: NativeHost> Run<'_, H> {
+    pub(in crate::live::native) fn completed_message(&mut self, item: &Value) -> Result<bool> {
+        if item["type"] != "agentMessage" {
+            return Ok(false);
+        }
+        if let Some(questions) = item["questions"].as_array().filter(|qs| !qs.is_empty()) {
+            let clean = |v: &Value| {
+                v.as_str()
+                    .filter(|s| !s.chars().any(char::is_control) && self.guard().inspect(s).is_ok())
+                    .unwrap_or("[REDACTED]")
+                    .to_owned()
+            };
+            let mut text = String::new();
+            for q in questions {
+                text.push_str(&format!("\n\n{}", clean(&q["title"])));
+                if let Some(options) = q["options"].as_array() {
+                    for option in options {
+                        text.push_str(&format!("\n- {}", clean(option)));
+                    }
+                }
+            }
+            self.delta(&Value::String(text))?;
+        }
+        Ok(!self.text.is_empty())
+    }
+}
+
+pub(in crate::live::native) fn client_info() -> Value {
+    json!({"clientInfo":{"name":"hexagon","title":"Hexagon","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}})
 }

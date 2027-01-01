@@ -123,6 +123,24 @@ impl Lane {
                 db.execute_batch("ROLLBACK TO relay")?;
                 spend::notice(db, &self.active, "Group handoff unavailable.")?;
             }
+            Err(Error::Protocol(e))
+                if e.code == ErrorCode::PolicyHardRefusal
+                    && matches!(
+                        e.message.split_once(':'),
+                        Some(("SkillDigestChanged" | "SkillWorktreeDivergence", _))
+                    ) =>
+            {
+                db.execute_batch("ROLLBACK TO relay")?;
+                sessions::append(
+                    db,
+                    s,
+                    TimelineEntryKind::SystemNotice {
+                        code: Some(e.code),
+                        message: e.message,
+                        severity: NoticeSeverity::Warning,
+                    },
+                )?;
+            }
             Err(err) => return Err(err),
         }
         db.execute_batch("RELEASE relay")?;
