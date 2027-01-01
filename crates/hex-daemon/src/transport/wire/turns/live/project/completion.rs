@@ -125,7 +125,11 @@ pub(super) fn finish(
             {
                 sessions::complete_approval(db, &s.session_id, seq, t, fold)?;
             }
-            (seq, true)
+            // An engine may end immediately after accepting a steer, without further text.
+            let ends_on_steer=s.last_seq>seq && db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM wire_timeline WHERE session=? AND seq=? AND json_extract(body,'$.kind.steered_turn_id')=?)",
+                rusqlite::params![a.session_id.as_str(),s.last_seq.get() as i64,a.turn_id.as_str()],|r|r.get::<_,bool>(0))?;
+            (if ends_on_steer { s.last_seq } else { seq }, true)
         } else if confirmed
             || matches!(lane.tool_progress, ToolProgress::Question)
             || !a.effects(db)?.is_empty()
@@ -159,15 +163,14 @@ pub(super) fn finish(
     // turn, confirm the rebuilt history only with the committed response.
     // Do not claim a concurrent group member's intervening entries.
     if lane.state.epoch() == core::ExecutionEpoch::initial() {
-        let steered_count: i64 = db.query_row(
-            "SELECT count(*) FROM wire_timeline WHERE session=? AND seq>? AND seq<? AND json_extract(body,'$.kind.steered_turn_id')=?",
+        let own_count: i64 = db.query_row(
+            "SELECT count(*) FROM wire_timeline WHERE session=? AND seq>? AND seq<? AND (json_extract(body,'$.kind.steered_turn_id')=?4 OR (json_extract(body,'$.kind.kind')='assistant_message' AND json_extract(body,'$.kind.turn_id')=?4))",
             rusqlite::params![a.session_id.as_str(),through.get() as i64,committed_seq.get() as i64,a.turn_id.as_str()],|row|row.get(0))?;
-        let synced =
-            if owns_entry && committed_seq.get() == through.get() + 1 + steered_count as u64 {
-                committed_seq
-            } else {
-                through
-            };
+        let synced = if owns_entry && committed_seq.get() == through.get() + 1 + own_count as u64 {
+            committed_seq
+        } else {
+            through
+        };
         journal::synced(db, lane, synced)?;
     }
     if !lane.online || lane.resources.host.is_none() {

@@ -232,6 +232,7 @@ pub(crate) fn verify_staged_commit_safe(repo: &Path, shield: &PrivacyShield) -> 
         return Err(Error::Denied);
     }
     let mut records = names.stdout.split(|&b| b == 0).filter(|s| !s.is_empty());
+    let mut verified = std::collections::HashSet::new();
     let mut blocked = 0;
     while let Some(header) = records.next() {
         let raw = records.next().ok_or(Error::Denied)?;
@@ -259,7 +260,13 @@ pub(crate) fn verify_staged_commit_safe(repo: &Path, shield: &PrivacyShield) -> 
                 && std::str::from_utf8(&blob.stdout)
                     .is_ok_and(|text| SecretRedactor::new().inspect_workspace_source(text).is_ok());
         }
-        if !safe {
+        if safe {
+            verified.insert(
+                std::str::from_utf8(raw)
+                    .map_err(|_| Error::Denied)?
+                    .to_owned(),
+            );
+        } else {
             blocked += 1;
         }
     }
@@ -276,6 +283,8 @@ pub(crate) fn verify_staged_commit_safe(repo: &Path, shield: &PrivacyShield) -> 
         "--cached",
         "--no-ext-diff",
         "--no-textconv",
+        "--no-renames",
+        "--no-color",
         "--unified=0",
     ];
     let diff = run_git_bounded(repo, &args, None, GUARD_TIMEOUT)?;
@@ -283,7 +292,7 @@ pub(crate) fn verify_staged_commit_safe(repo: &Path, shield: &PrivacyShield) -> 
         return Err(Error::Denied);
     }
     SecretRedactor::new()
-        .inspect(&String::from_utf8_lossy(&diff.stdout))
+        .inspect(&staged::staged_content(&String::from_utf8_lossy(&diff.stdout), &verified)?)
         .map_err(|_| Error::Public(ErrorCode::SecretRedactionBlocked, "Sensitive data detected in the index. Remove it and stage the cleaned files before committing."))?;
     Ok(())
 }
@@ -367,6 +376,8 @@ pub(crate) fn verify_single_file_hunk_patch(patch: &str, rel_path: &str) -> Resu
         Err(Error::Invalid)
     }
 }
+
+mod staged;
 
 fn is_valid_regular_index_line(line: &str) -> bool {
     let mut parts = line.split(' ');

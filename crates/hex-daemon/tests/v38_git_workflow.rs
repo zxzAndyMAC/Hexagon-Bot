@@ -2402,3 +2402,73 @@ fn inv_v414_sec5_stash_ops_unborn_and_linked_worktree() -> Test {
     assert_eq!(fs::read_to_string(primary.join("note"))?, "primary");
     Ok(())
 }
+
+#[test]
+fn inv_v415_sec5_01_to_06_stash_dirty_only() -> Test {
+    use std::os::unix::fs::{MetadataExt, symlink};
+    let fx = Fixture::start()?;
+    let r = &fx.repo;
+    fs::write(r.join(".hexignore"), "排除.txt\n")?;
+    fs::write(r.join(".env.example"), "sample")?;
+    symlink("README.md", r.join("link"))?;
+    git_cmd(r, &["add", "-f", ".hexignore", ".env.example", "link"])?;
+    git_cmd(r, &["commit", "-m", "protected baseline"])?;
+    git_cmd(r, &["branch", "next"])?;
+    let mut c = fx.client()?;
+    let (session_id, scope, _) = fx.bind_repo(&mut c)?;
+    let push = || C::RunGitStashOp {
+        workspace_scope_id: scope.clone(),
+        stash_op: GitStashOp::Push {
+            message: None,
+            include_untracked: true,
+        },
+    };
+    for name in [".env", "排除.txt", "leaf", "rose", "sky"] {
+        fs::write(r.join(name), name)?;
+    }
+    let snapshot = || {
+        [".env", "排除.txt", ".hexignore", ".env.example", "link"].map(|name| {
+            let path = r.join(name);
+            (
+                path.symlink_metadata().map(|m| (m.dev(), m.ino())).ok(),
+                fs::read_link(&path)
+                    .map(|p| p.into_os_string().into_encoded_bytes())
+                    .or_else(|_| fs::read(path))
+                    .ok(),
+            )
+        })
+    };
+    let before = snapshot();
+    command(&mut c, push())?;
+    assert_eq!(
+        git_cmd(r, &["ls-tree", "--name-only", "stash@{0}^3"])?,
+        "leaf\nrose\nsky"
+    );
+    assert_eq!(
+        command_err(&mut c, push())?.code,
+        ErrorCode::ValidationFailed
+    );
+    fs::write(r.join("README.md"), "staged")?;
+    git_cmd(r, &["add", "README.md"])?;
+    fs::write(r.join("README.md"), "working")?;
+    fs::remove_file(r.join("orig_name.txt"))?;
+    command(
+        &mut c,
+        C::SwitchGitBranch {
+            session_id,
+            workspace_scope_id: scope.clone(),
+            branch_name: "next".into(),
+            stash_dirty: true,
+        },
+    )?;
+    assert_eq!(git_cmd(r, &["show", "stash@{0}:README.md"])?, "working");
+    assert_eq!(git_cmd(r, &["show", "stash@{0}^2:README.md"])?, "staged");
+    assert!(git_cmd(r, &["ls-tree", "stash@{0}", "orig_name.txt"])?.is_empty());
+    assert_eq!(snapshot(), before);
+    fs::write(r.join(".hexignore"), "extra\n")?;
+    assert_eq!(
+        command_err(&mut c, push())?.code,
+        ErrorCode::SecretRedactionBlocked
+    );
+    Ok(())
+}

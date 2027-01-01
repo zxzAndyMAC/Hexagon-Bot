@@ -688,6 +688,7 @@ impl Kernel {
                 limit,
                 include_archived,
             } => {
+                self.turns.schedule_idle_reclaim();
                 let runs = self.cua.global(self.epoch)?.1.active_runs;
                 self.store
                     .db
@@ -740,11 +741,14 @@ impl Kernel {
             | Q::GetShadowPrecompactStatus { .. }
             | Q::GetWorktreePoolStatus { .. }
             | Q::ListWorkspaceSets
-            | Q::ListUnifiedThreads { .. }
             | Q::RunDoctorChecks { .. }
             | Q::ListAccountProfiles { .. }
             | Q::PreviewAccountSwitch { .. }
             | Q::GetSecretProviderStatus => p2::query(self, s, q),
+            Q::ListUnifiedThreads { .. } => {
+                self.turns.schedule_idle_reclaim();
+                p2::query(self, s, q)
+            }
             Q::GetSessionDraft { session_id } => drafts::get(self, s, session_id),
             Q::GetActiveHiringSession => hiring::query(self, s, q),
             Q::GetSpeechConfig | Q::ListSttModels => voice::query(self, s, q),

@@ -256,9 +256,9 @@ fn v415_ack_before_consumer_cancel() -> Result<()> {
         let _held = (order != "none").then(|| native::held_ack(&mb, id.clone()));
         if order == "eof" {
             drop(_held);
-            mb.flush_confirmed(&rt, a)?;
+            mb.flush_confirmed(&rt, a, control, None)?;
             let _duplicate = native::held_ack(&mb, id);
-            mb.flush_confirmed(&rt, a)?;
+            mb.flush_confirmed(&rt, a, control, None)?;
         }
         workers.cancel(&rt, &a.session_id, &a.turn_id)?;
         let db = Connection::open(rt.store.db.db_path())?;
@@ -353,6 +353,49 @@ fn v415_group_retry_skips_interrupted_effect_owner() -> Result<()> {
             Ok(legacy)
         })?;
         assert_eq!(bots, [turns[1].summary.bot_id.clone()]);
+    }
+    Ok(())
+}
+
+#[test]
+fn inv_v415_sec4_01_04_06_two_boundaries_and_cancel() -> Result<()> {
+    for revoke in [true, false] {
+        let tmp = tempfile::tempdir()?;
+        let (rt, mut workers, turns) = fixture(tmp.path(), false)?;
+        let a = &turns[0];
+        let c = &workers.entries[&a.turn_id].control;
+        let token = c.token.lock().map_err(|_| Error::Stopped)?.clone();
+        let mb = c.steer();
+        for (text, command) in [("first", "steer one"), ("first\n\nsecond", "steer two")] {
+            c.partial.lock().map_err(|_| Error::Stopped)?.visible = Some((
+                project::VisibleOutput::fixture(text, b""),
+                SafeU64::ZERO,
+                safe(1)?,
+                token.clone(),
+            ));
+            mb.enqueue(command.into(), command.into(), true)?;
+            let id = mb.pop_next().ok_or(Error::Invalid)?.steer_id;
+            let _held = native::held_ack(&mb, id);
+            if command == "steer one" {
+                mb.flush_confirmed(&rt, a, c, None)?;
+            }
+        }
+        if revoke {
+            token.revoke_output();
+        }
+        workers.cancel(&rt, &a.session_id, &a.turn_id)?;
+        let db = Connection::open(rt.store.db.db_path())?;
+        let mut stmt =
+            db.prepare("SELECT json_extract(body,'$.kind.text') FROM wire_timeline ORDER BY seq")?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut expected = vec!["first", "steer one"];
+        if !revoke {
+            expected.push("second");
+        }
+        expected.push("steer two");
+        assert_eq!(rows, expected);
     }
     Ok(())
 }

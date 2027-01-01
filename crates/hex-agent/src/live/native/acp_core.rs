@@ -157,7 +157,7 @@ impl<H: NativeHost> Run<'_, H> {
                     }
                 }, if deadline.is_some() => {
                     wire.steer.expire_pending_into_settled();
-                    self.record_steer(wire.steer.drain_settled());
+                    self.record_steer(wire.steer.drain_settled())?;
                     deadline = None;
                     continue;
                 }
@@ -237,7 +237,7 @@ impl<H: NativeHost> Run<'_, H> {
                     }
                     v["id"] = json!(3);
                 } else if wire.steer.handle_response(&v) {
-                    self.record_steer(wire.steer.drain_settled());
+                    self.record_steer(wire.steer.drain_settled())?;
                     if !wire.steer.has_pending() {
                         deadline = None;
                     }
@@ -286,7 +286,7 @@ impl<H: NativeHost> Run<'_, H> {
                     }
                     Payload::Terminal(Stop::Failed(signal)) => return self.failed_signal(&signal),
                     Payload::Terminal(stop) => {
-                        self.record_steer(wire.steer.drain_settled());
+                        self.record_steer(wire.steer.drain_settled())?;
                         if stop == Stop::Completed {
                             return Ok(None);
                         }
@@ -308,7 +308,7 @@ impl<H: NativeHost> Run<'_, H> {
             self.push_delta(&Value::String(message), &mut separate)?;
         }
         wire.steer.expire_pending_into_settled();
-        self.record_steer(wire.steer.drain_settled());
+        self.record_steer(wire.steer.drain_settled())?;
         Ok(None)
     }
 }

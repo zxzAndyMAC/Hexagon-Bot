@@ -1235,3 +1235,30 @@ proptest! {
         prop_assert_eq!(tripped,same_turn && gap==1 && !empty && !changed);
     }
 }
+
+#[test]
+fn inv_v415_sec10_01_inline_cards_in_both_workspace_modes() {
+    for workspace_bound in [false, true] {
+        for ade_tools_enabled in [false, true] {
+            let prompt = compile_prompt(&PromptCompileInput {
+                workspace_bound,
+                ade_tools_enabled,
+                user_message: "hi".into(),
+                ..Default::default()
+            });
+            let text = prompt.system_instructions.as_deref().unwrap_or_default();
+            assert!(
+                text.contains("```html") && text.contains("```svg") && text.contains("offline")
+            );
+            assert!(SecretRedactor::new().inspect(text).is_ok());
+            assert_eq!(text.contains("mcp__ade__ask_question"), ade_tools_enabled);
+            assert!(text.len() <= 4000);
+            if !workspace_bound && ade_tools_enabled {
+                assert!(text.len().div_ceil(4) <= 150);
+            } else if !workspace_bound {
+                let rendered = hex_core::render_fallback_markdown(&prompt);
+                assert!(rendered.len().div_ceil(4) + 2048 <= 2130);
+            }
+        }
+    }
+}

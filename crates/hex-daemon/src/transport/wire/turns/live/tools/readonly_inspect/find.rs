@@ -158,8 +158,7 @@ pub(crate) fn parse(args: &[String]) -> Option<Find> {
                     .then_some(())?;
             }
             "-mindepth" => {
-                p.take()?.parse::<u32>().ok()?;
-                can_prune = false;
+                can_prune &= p.take()?.parse::<u32>().ok()? < 2;
             }
             _ => can_prune = false,
         }

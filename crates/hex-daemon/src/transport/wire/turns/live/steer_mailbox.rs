@@ -28,6 +28,7 @@ pub(super) struct InFlightSteer {
 }
 
 pub(super) struct Confirmed {
+    pub id: String,
     pub entry: InFlightSteer,
     pub redactor: core::SecretRedactor,
     pub secret: zeroize::Zeroizing<Vec<u8>>,
@@ -211,6 +212,7 @@ impl SteerMailbox {
             && let Some(entry) = inner.in_flight.remove(id)
         {
             inner.confirmed.push_back(Arc::new(Confirmed {
+                id: id.to_owned(),
                 entry,
                 redactor: redactor.clone(),
                 secret: secret.to_vec().into(),

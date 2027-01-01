@@ -3,6 +3,11 @@ use super::*;
 use serde_json::json;
 
 impl<H: NativeHost> Run<'_, H> {
+    pub(in crate::live::native) fn codex_failure<T>(&mut self, error: AgentError) -> Result<T> {
+        self.mark_denied(error, AcpDiagnostic::StopRefusal);
+        self.transport_failure(error)
+    }
+
     pub(in crate::live::native) fn mark_output_denied(&mut self) {
         if self.diagnostic.is_none() {
             self.diagnostic = Some(AcpDiagnostic::DeniedOutput);
@@ -1127,101 +1132,9 @@ pub(super) fn protected_segment(part: &str) -> bool {
             .is_some_and(|s| s.eq_ignore_ascii_case(".env"))
 }
 
-// Diagnostics only, after the host has denied the parsed command. Never echo a shell word.
-pub(super) fn command_preview(request: &Value, red: &SecretRedactor) -> Option<String> {
-    // A command alone cannot describe a rejected multi-target ACP request.
-    if let Some(input) = request.get("rawInput")
-        && (request.get("content").is_some()
-            || request.get("locations").is_some()
-            || input.as_object()?.keys().any(|k| {
-                k != "cwd"
-                    && !NativeBinding::COMMAND_KEYS
-                        .split_ascii_whitespace()
-                        .any(|name| k == name)
-            }))
-    {
-        return None;
-    }
-    let command = [
-        &request["request"]["params"],
-        &request["item"],
-        &request["rawInput"],
-        request,
-    ]
-    .into_iter()
-    .find_map(|input| {
-        NativeBinding::COMMAND_KEYS
-            .split_ascii_whitespace()
-            .find_map(|k| input[k].as_str())
-    })?;
-    red.inspect_workspace_source(command).ok()?;
-    // Parse only the static words needed for the label. Never interpret expansions.
-    fn word(input: &str) -> Option<(String, &str)> {
-        let mut quote = None;
-        let mut out = String::new();
-        let mut chars = input.trim_start().char_indices();
-        while let Some((i, c)) = chars.next() {
-            match (quote, c) {
-                (None, ' ' | '\t' | ';' | '&' | '|') => {
-                    return Some((out, &input.trim_start()[i..]));
-                }
-                (Some(q), _) if q == c => quote = None,
-                (None, '\'' | '"') => quote = Some(c),
-                (Some('\''), _) => out.push(c),
-                (_, '\\') => out.push(chars.next()?.1),
-                (_, '$' | '\x60' | '\n' | '\r') => return None,
-                _ => out.push(c),
-            }
-        }
-        quote.is_none().then_some((out, ""))
-    }
-    let (shell, rest) = word(command)?;
-    let inner;
-    let line = if matches!(shell.rsplit('/').next()?, "sh" | "bash" | "zsh") {
-        let (flag, tail) = word(rest)?;
-        if !matches!(flag.as_str(), "-c" | "-lc" | "-cl") {
-            return None;
-        }
-        let (script, extra) = word(tail)?;
-        if !extra.trim().is_empty() {
-            return None;
-        }
-        inner = script;
-        &inner
-    } else {
-        command
-    };
-    if line
-        .split(|c: char| !c.is_ascii_alphanumeric() && !".-_".contains(c))
-        .any(protected_segment)
-    {
-        return None;
-    }
-    let (mut name, mut tail) = word(line)?;
-    if name == "cd" {
-        let (_, rest) = word(tail)?;
-        let rest = rest.trim_start();
-        (name, tail) = word(rest.strip_prefix("&&").or_else(|| rest.strip_prefix(';'))?)?;
-    }
-    let bin = name.rsplit('/').next()?;
-    if !"python python3 node curl wget nc sudo ls cat rg grep find tree sort sed file du jq"
-        .split_ascii_whitespace()
-        .any(|name| name == bin)
-    {
-        return None;
-    }
-    let mut words = tail.split_whitespace();
-    let preview = match words.next() {
-        Some(
-            flag @ ("--files" | "-c" | "-lc" | "-e" | "--eval" | "-i" | "-L" | "-H" | "--pre"
-            | "-o"),
-        ) => {
-            format!("{bin} {flag}")
-        }
-        _ => bin.to_owned(),
-    };
-    Some(preview)
-}
+#[path = "preview.rs"]
+mod preview;
+pub(super) use preview::command_preview;
 
 fn command_rejection(input: &Value) -> AcpRejectionReason {
     let protected = NativeBinding::COMMAND_KEYS
@@ -1435,5 +1348,46 @@ fn inv_v414_sec2_preview() {
         "bash -c \"cat secret\"",
     ] {
         assert!(command_preview(&json!({"command":format!("sh -c '{cmd}'")}), &red).is_none());
+    }
+}
+
+#[test]
+fn inv_v415_sec1_07_to_09_preview_only_static_skeletons() {
+    let red = SecretRedactor::new();
+    let preview = |cmd: &str| {
+        engine_policy::safe_rejection_preview(
+            &json!({"item":{"command":cmd},"request":{"params":{"itemId":"aB12cD34eF56gH78iJ90kL12mN34oP56"}}}),
+            &red,
+        )
+    };
+    for (cmd, label) in [
+        ("ls -la && python3 -c \"print(1)\n\"", "ls && python3 -c"),
+        ("git add .; git commit -m hello", "git add && git commit"),
+        ("find . -name .git -prune -o -print | head", "find && head"),
+        ("grep -rn --exclude-dir=.git x . | wc -l", "grep && wc"),
+        ("rg -g '!.git/**' pattern", "rg"),
+    ] {
+        assert_eq!(preview(cmd).as_deref(), Some(label), "{cmd}");
+    }
+    assert!(preview("rg -e -g !.git/**").is_none());
+    assert!(command_preview(&json!({"command":"ls", "id":{"name":".env"}}), &red).is_none());
+    for arg in [
+        ".git/config",
+        ".env.local",
+        ".ssh/id",
+        ".hexagon/x",
+        "hooks.json",
+        ".mcp.json",
+        "sk-abcdefghijklmnopqrstuvwxyz123456",
+        ".g'it'/config",
+        ".git/HEAD",
+    ] {
+        assert!(
+            preview(&format!(
+                "ls && grep -r --exclude-dir=.git x . && cat {arg}"
+            ))
+            .is_none(),
+            "{arg}"
+        );
     }
 }

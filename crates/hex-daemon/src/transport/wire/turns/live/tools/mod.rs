@@ -840,7 +840,7 @@ fn requires_command_review(head: &str, args: &[String]) -> bool {
                 || option("--location")
                 || option("--eval")
         }
-        "npx" => short('c') || option("--call"),
+        "npx" => true,
         "go" => has("install") || option("-exec") || option("--exec"),
         "swift" => args.iter().any(|a| {
             a.strip_prefix("--configuration=")
@@ -885,15 +885,31 @@ pub(super) fn go_package_pattern(c: &shell_lex::StaticBucketCommand) -> bool {
         && c.args.iter().any(|a| a == "./...")
 }
 
+fn is_safe_interp_version_probe(bin: &str, flag: &str) -> bool {
+    match bin {
+        "node" | "bun" | "ruby" | "perl" | "php" | "ts-node" => matches!(flag, "--version" | "-v"),
+        "lua" => flag == "-v",
+        "swift" | "tsx" => flag == "--version",
+        "python" | "python2" | "python3" | "deno" => matches!(flag, "--version" | "-V"),
+        _ => {
+            bin.strip_prefix("python3.")
+                .is_some_and(readonly_inspect::digits)
+                && matches!(flag, "--version" | "-V")
+        }
+    }
+}
+
 fn is_safe_git_bucket_args(mut args: &[String]) -> bool {
     if args.iter().any(|a| a.starts_with("--config-env")) {
         return false;
     }
-    if !args.iter().any(|a| a.starts_with("-c")) {
-        return true;
-    }
+    let overrides = args.iter().any(|a| a.starts_with("-c"));
     while let [flag, value, rest @ ..] = args {
         match flag.as_str() {
+            "--no-pager" => {
+                args = &args[1..];
+                continue;
+            }
             "-C" if !value.is_empty() && !value.starts_with('-') => {}
             "-c" if matches!(
                 value.to_ascii_lowercase().as_str(),
@@ -916,26 +932,19 @@ fn is_safe_git_bucket_args(mut args: &[String]) -> bool {
     let Some((sub, rest)) = args.split_first() else {
         return false;
     };
-    // Git accepts abbreviated long options and combined flags. Require exact read forms.
-    let flags = match sub.as_str() {
-        "status" => {
-            "-s -b -sb -bs --short --branch --porcelain --porcelain=v1 --porcelain=v2 --untracked-files=no"
+    // Never upgrade a failed read proof to an automatic grant via a looser option parser.
+    match sub.as_str() {
+        "status" | "diff" | "log" | "show" | "branch" | "rev-parse" => {
+            readonly_inspect::git_args(sub, rest, &mut Vec::new()).is_some()
         }
-        "diff" | "log" | "show" => {
-            "--stat --shortstat --numstat --oneline --name-only --name-status --cached --staged --check --summary --no-patch --no-color --no-ext-diff --no-textconv -1 -p -s"
-        }
-        "branch" => {
-            "--list --show-current --all --remotes --verbose --no-color -a -r -v -vv -av -avv"
-        }
-        "rev-parse" => "--short --verify --abbrev-ref --show-toplevel --is-inside-work-tree",
-        "ls-files" => "--cached --modified --others --exclude-standard --stage -s -z",
-        _ => return false,
-    };
-    rest.iter().all(|arg| {
-        flags.split_ascii_whitespace().any(|flag| arg == flag)
-            || (sub != "branch" && !arg.is_empty() && !arg.starts_with('-'))
-            || (sub != "branch" && arg == "--")
-    })
+        "ls-files" if overrides => rest.iter().all(|arg| {
+            shell_risk::has_word(
+                "--cached --modified --others --exclude-standard --stage -s -z --",
+                arg,
+            ) || !arg.is_empty() && !arg.starts_with('-')
+        }),
+        _ => !overrides,
+    }
 }
 
 fn is_allowed_bucket_commands(cmds: &[shell_lex::StaticBucketCommand]) -> bool {
@@ -982,9 +991,33 @@ sh bash zsh dash ksh fish csh tcsh eval exec env xargs nohup sudo su doas osascr
                     || c.has_input_redir
                     || any_out_redir
                     || c.args.iter().any(|a| a == "-")
-                    || !(c.args.iter().any(|a| !a.is_empty() && !a.starts_with('-'))
-                        || h == "node" && c.args.as_slice() == ["--test"])
                 {
+                    return false;
+                }
+                if c.args.iter().any(|a| {
+                    (h.starts_with("python") || h == "swift") && a == "-v"
+                        || h == "perl" && a == "-V"
+                }) {
+                    return false;
+                }
+                if c.args.iter().any(|a| is_safe_interp_version_probe(&h, a)) {
+                    return c.env_assigns.is_empty() && c.args.len() == 1 && c.redirects.is_empty();
+                }
+                if h == "node"
+                    && c.args.first().is_some_and(|a| a == "--test")
+                    && c.args[1..].iter().all(|a| {
+                        matches!(
+                            a.as_str(),
+                            "--test-reporter=spec"
+                                | "--test-reporter=tap"
+                                | "--test-reporter=dot"
+                                | "--test-only"
+                        )
+                    })
+                {
+                    return c.env_assigns.is_empty();
+                }
+                if !c.args.iter().any(|a| !a.is_empty() && !a.starts_with('-')) {
                     return false;
                 }
                 return c.args.iter().enumerate().all(|(i, a)| {
@@ -1008,6 +1041,19 @@ sh bash zsh dash ksh fish csh tcsh eval exec env xargs nohup sudo su doas osascr
                         || matches!(a.as_str(), "--eval" | "--print")
                         || a.starts_with("--eval=")
                         || a.starts_with("--print=")
+                        || h == "node"
+                            && matches!(
+                                a.split('=').next(),
+                                Some(
+                                    "--require"
+                                        | "--import"
+                                        | "--loader"
+                                        | "--experimental-loader"
+                                        | "--experimental_loader"
+                                        | "--test-reporter"
+                                        | "--test-reporter-destination"
+                                )
+                            )
                         || (h == "deno" && a == "eval"))
                 });
             }

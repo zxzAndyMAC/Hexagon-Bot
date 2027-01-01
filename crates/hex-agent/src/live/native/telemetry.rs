@@ -18,12 +18,18 @@ impl<H: NativeHost> Run<'_, H> {
     pub(super) fn record_steer(
         &mut self,
         settled: impl IntoIterator<Item = (String, SteerDisposition)>,
-    ) {
+    ) -> crate::Result<()> {
+        let mut result = Ok(());
         for (id, disposition) in settled {
+            if result.is_ok() && disposition == SteerDisposition::Injected {
+                result = self.flush_at_steer_boundary();
+            }
+            // A rejected output suffix cannot undo an ACK already received from the engine.
             self.host()
                 .on_telemetry(SteerSettled(id.clone(), disposition));
             self.steering.push((id, disposition));
         }
+        result
     }
 }
 

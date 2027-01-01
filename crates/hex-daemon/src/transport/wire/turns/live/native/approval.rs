@@ -13,6 +13,24 @@ use std::path::PathBuf;
 use tools::{readonly_inspect::find, shell_lex, shell_risk};
 use w3_work::files::Root;
 
+// Cancellation and revocation win even at the exact unattended deadline.
+fn approval_open(current: bool, now: Instant, expires: Instant) -> Result<bool> {
+    if !current {
+        return Err(Error::Stale);
+    }
+    Ok(now < expires)
+}
+
+#[test]
+fn inv_v415_sec1_06_unattended_expiry_is_not_revocation() -> Result<()> {
+    let start = Instant::now();
+    let end = start + Duration::from_secs(300);
+    assert!(approval_open(true, start, end)?);
+    assert!(!approval_open(true, end, end)?);
+    assert!(matches!(approval_open(false, end, end), Err(Error::Stale)));
+    Ok(())
+}
+
 impl Operation {
     pub(super) fn risk(&self) -> Risk {
         match self {
@@ -591,23 +609,26 @@ impl NativeRun {
                     let key = id.clone();
                     let res = std::future::poll_fn(move |cx| {
                         use std::task::Poll;
-                        if Instant::now() >= expires
-                            || self.parent.is_cancelled()
-                            || !self.channel.current()
-                        {
-                            return Poll::Ready(None);
+                        match approval_open(
+                            !self.parent.is_cancelled() && self.channel.current(),
+                            Instant::now(),
+                            expires,
+                        ) {
+                            Err(e) => return Poll::Ready(Err(e)),
+                            Ok(false) => return Poll::Ready(Ok(None)),
+                            Ok(true) => (),
                         }
                         if self.approvals.recheck(&key, &mut last_check).is_err() {
-                            return Poll::Ready(None);
+                            return Poll::Ready(Err(Error::Stale));
                         }
                         match rx.try_recv() {
-                            Ok(v) => Poll::Ready(Some(v)),
+                            Ok(v) => Poll::Ready(Ok(Some(v))),
                             Err(mpsc::TryRecvError::Disconnected) => {
-                                Poll::Ready(Some(Res::Rejected))
+                                Poll::Ready(Ok(Some(Res::Rejected)))
                             }
                             Err(mpsc::TryRecvError::Empty) => {
                                 let Ok(mut w) = self.wake.lock() else {
-                                    return Poll::Ready(None);
+                                    return Poll::Ready(Err(Error::Stale));
                                 };
                                 *w = Some(cx.waker().clone());
                                 Poll::Pending
@@ -616,14 +637,19 @@ impl NativeRun {
                     })
                     .await;
                     drop(wait);
-                    if self.parent.is_cancelled() {
+                    if self.parent.is_cancelled() || !self.channel.current() {
                         self.approvals.retire(&id)?;
                         return Err(Error::Stale);
                     }
-                    let Some(resolution) = res else {
+                    let Ok(resolution) = res else {
                         self.guard.trigger();
                         self.approvals.retire(&id)?;
                         return Err(Error::Stale);
+                    };
+                    let Some(resolution) = resolution else {
+                        self.approvals.retire(&id)?;
+                        self.current()?;
+                        return Ok(Err(UserDeclined));
                     };
                     self.approvals.remove(&id)?;
                     expires = self
@@ -1583,36 +1609,19 @@ impl Walk {
         find: Option<&find::Find>,
     ) -> Result<()> {
         let bin = shell_risk::std_bin(&seg.command);
-        let listing = bin == "rg" && seg.args.first().is_some_and(|v| v == "--files");
-        let rg_tree = bin == "rg"
-            && (listing
-                || paths
-                    .iter()
-                    .any(|p| p.symlink_metadata().is_ok_and(|m| m.is_dir())));
-        if rg_tree {
-            // The general read parser also accepts globs and options that unhide entries.
-            require(
-                seg.env_assigns.is_empty()
-                    && seg.args.iter().all(|a| {
-                        !a.starts_with('-')
-                            || matches!(
-                                a.as_str(),
-                                "--files"
-                                    | "--color=never"
-                                    | "--"
-                                    | "-n"
-                                    | "-i"
-                                    | "-l"
-                                    | "-F"
-                                    | "-S"
-                                    | "--line-number"
-                                    | "--fixed-strings"
-                            )
-                    }),
-            )?;
+        let directory = paths
+            .iter()
+            .any(|p| p.symlink_metadata().is_ok_and(|m| m.is_dir()));
+        let rg_tree = bin == "rg" && (directory || seg.args.iter().any(|a| a == "--files"));
+        let grep_tree = bin == "grep" && directory && tools::readonly_inspect::grep_tree(seg);
+        if bin == "rg" {
             require(std::env::var_os("RIPGREP_CONFIG_PATH").is_none_or(|v| v.is_empty()))?;
+            // Explicit, verified file operands do not grant directory traversal.
+            if rg_tree || paths.is_empty() {
+                require(tools::readonly_inspect::is_safe_rg_tree_args(seg))?;
+            }
         }
-        if bin != "find" && !rg_tree {
+        if bin != "find" && !rg_tree && !grep_tree {
             // Native tools cannot be confined to a snapshot of directory contents.
             require(!paths.is_empty() || tools::readonly_inspect::stdin_search(seg))?;
             for path in paths {
@@ -1621,7 +1630,7 @@ impl Walk {
             return Ok(());
         }
         require(!paths.is_empty())?;
-        let prune = rg_tree || find.is_some_and(|f| f.prune);
+        let prune = rg_tree || grep_tree || find.is_some_and(|f| f.prune);
         let limit = find.and_then(|f| f.max_depth);
         let mut pending: Vec<_> = paths.iter().cloned().map(|path| (path, 0usize)).collect();
         while let Some((path, depth)) = pending.pop() {
@@ -1655,7 +1664,7 @@ impl Walk {
                     continue;
                 }
                 self.children += 1;
-                require(self.children <= 64)?;
+                require(self.children <= 256)?;
                 let child = path.join(name);
                 if rg_tree && matches!(name, ".ignore" | ".rgignore") {
                     return Err(Error::Denied);

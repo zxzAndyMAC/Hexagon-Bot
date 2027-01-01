@@ -97,7 +97,7 @@ pub fn append_ade_tool_if_enabled(tools: &mut Vec<Value>) {
     if global_ask_dispatcher().is_enabled() {
         tools.push(serde_json::json!({
             "name": TOOL_ASK_QUESTION,
-            "description": "Ask the user 1-4 structured questions in-turn",
+            "description": "Ask the user 1-4 structured questions in-turn. Only clarify or request decisions. Never simulate controls or counters. Output ```html for widgets.",
             "inputSchema": turns::live::tools::schema::question_schema()
         }));
     }

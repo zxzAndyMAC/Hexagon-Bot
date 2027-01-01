@@ -1312,6 +1312,99 @@ fn native_resume_requires_a_committed_watermark_and_unchanged_authority() -> Tes
 }
 
 #[test]
+fn inv_v415_sec4_01_ascii_before_ack_is_interrupted() -> Test {
+    codex_segment("pre-ack", false)
+}
+
+#[test]
+fn inv_v415_sec4_06_invalid_pending_cannot_erase_ack() -> Test {
+    codex_segment("aB3dE9fG2hJ5kL8mN1pQ4rS7tU0v-W3xY", true)
+}
+
+fn codex_segment(tail: &str, rejected: bool) -> Test {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let tmp = TempDir::new_in("/tmp")?;
+    let home = home(&tmp)?;
+    let dir = workspace(&home)?;
+    let pre_ack = r#"emit '{"method":"item/agentMessage/delta","params":{"threadId":"bound1","turnId":"t","delta":"pre-ack"}}'; recv turn/steer"#;
+    let script = CODEX.replace("recv turn/steer", &pre_ack.replace("pre-ack", tail));
+    let _events = fixture(&home, Agent::Codex, &script)?;
+    let d = daemon(&home)?;
+    let mut c = d.client()?;
+    let (bot, scope) = setup(&mut c, Agent::Codex, &dir)?;
+    let id = create(&mut c, bot, scope)?;
+    raise_autonomy_and_mode(
+        &mut c,
+        &id,
+        AutonomyTier::L1,
+        SessionPermissionMode::ReadOnlyPlan,
+    )?;
+    let turn = send_msg(&mut c, &id, "steer_me")?;
+    let start = Instant::now();
+    while backend(&mut c, Agent::Codex)?.steer_capability != SteerCapability::ActiveToolBoundary {
+        if start.elapsed() > Duration::from_secs(4) {
+            return Err("missing handshake".into());
+        }
+        wait_ms(10);
+    }
+    command(
+        &mut c,
+        C::SteerTurn {
+            session_id: id.clone(),
+            turn_id: turn.clone(),
+            text: "redirect".into(),
+            attachment_tokens: vec![],
+        },
+    )?;
+    wait_idle(&mut c, &id)?;
+    let ServerFrame::QueryResult {
+        result: R::SessionLoaded { snapshot },
+        ..
+    } = c.ping(query_frame(Q::LoadSession {
+        session_id: id,
+        since_seq: None,
+        limit: None,
+    }))?
+    else {
+        return Err("load".into());
+    };
+    use protocol::TimelineEntryKind::*;
+    let segments = snapshot
+        .entries
+        .iter()
+        .filter_map(|e| match &e.kind {
+            AssistantMessage {
+                turn_id,
+                text,
+                interrupted,
+                ..
+            } if turn_id == &turn => Some((text.as_str(), *interrupted)),
+            UserMessage {
+                steered_turn_id: Some(t),
+                text,
+                ..
+            } if t == &turn => Some((text.as_str(), false)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    if rejected {
+        assert_eq!(segments, [("redirect", false)]);
+        return d.stop();
+    }
+    assert_eq!(
+        segments,
+        [
+            ("pre-ack", true),
+            ("redirect", false),
+            ("sourceOK new denied", false)
+        ]
+    );
+    d.stop()
+}
+
+#[test]
 fn active_codex_steer_has_a_real_protocol_ack() -> Test {
     let _serial = SERIAL
         .lock()

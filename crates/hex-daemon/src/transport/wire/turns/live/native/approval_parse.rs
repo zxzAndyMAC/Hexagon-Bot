@@ -1503,6 +1503,111 @@ printf 'bytes=%s\n' "$(wc -c < i7.html)" && test -s i7.html"#;
     }
 
     #[test]
+    fn inv_v415_sec1_04_05_bucket_probes() -> Result<()> {
+        let (_temp, root) = fixture()?;
+        let safe = |cmd| {
+            tools::is_safe_workspace_shell_for_bucket(
+                &root,
+                None,
+                true,
+                &[],
+                hex_core::SessionPermissionMode::WorkspaceAuto,
+                cmd,
+                None,
+                Risk::CommandExec,
+                false,
+                false,
+            )
+        };
+        for cmd in [
+            "node --version",
+            "python3.12 -V",
+            "node --test --test-reporter=spec",
+            "git -c core.quotepath=false log -n 5",
+            "git -c color.ui=false log --oneline -5",
+            "git -c color.ui=false log --max-count=3",
+        ] {
+            assert!(safe(cmd), "{cmd}");
+        }
+        for cmd in [
+            "python3 -v",
+            "swift -v",
+            "perl -V",
+            "X=x node --version",
+            "node --version extra",
+            "node --version > out",
+            "node --require x",
+            "node --loader=x a",
+            "node --import x",
+            "npx -y pkg",
+            "git --no-pager log --output=x",
+            "git show --ext-diff",
+            "git branch topic",
+        ] {
+            assert!(!safe(cmd), "{cmd}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn inv_v415_sec3_01_to_08_read_only_commands() -> Result<()> {
+        unknown_in_pair(|a, _, parse| {
+            let ok = std::process::Command::new("/usr/bin/git")
+                .env_clear()
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .current_dir(a)
+                .args(["init", "-q"])
+                .status()?;
+            assert!(ok.success());
+            std::fs::write(a.join("note"), "text")?;
+            let read = |cmd: &str| matches!(parse(cmd), Ok(Operation::Read(_)));
+            for cmd in [
+                "git status -sb",
+                "git --no-pager log --oneline -5",
+                "git diff -- note",
+                "git show --stat HEAD",
+                "git rev-parse --short HEAD",
+                "git branch --show-current",
+                "rg word",
+                "rg --color=never --files",
+                "rg -g '*.js' -A 2 word .",
+                "rg -g '!.git/**' word .",
+                "cat note | rg word",
+                "grep -rn --exclude-dir=.git word .",
+                "grep -R --exclude-dir=.git word .",
+                "find . -mindepth 1 -name .git -prune -o -print",
+            ] {
+                assert!(read(cmd), "{cmd}");
+            }
+            for cmd in [
+                "git -c color.ui=false log",
+                "git diff --output=x",
+                "git show HEAD:.env",
+                "git log --ext-diff",
+                "git branch new",
+                "git diff -- .env",
+                "rg --files -g '*.env'",
+                "rg --files -g '*.pem'",
+                "rg --hidden word",
+                "rg -L word",
+                "rg -u word",
+                "rg --pre cat word",
+                "grep -r word .",
+                "grep -r -e --exclude-dir=.git .",
+                "find . -mindepth 2 -name .git -prune -o -print",
+            ] {
+                assert!(!read(cmd), "{cmd}");
+            }
+            std::fs::write(a.join(".env"), "private")?;
+            for cmd in ["rg word", "grep -rn --exclude-dir=.git word ."] {
+                assert!(parse(cmd).is_err(), "{cmd}");
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
     fn inv_v414_sec2_rg_git_walk() -> Result<()> {
         unknown_in_pair(|a, b, parse| {
             for dir in [a, b] {
@@ -1595,13 +1700,13 @@ printf 'bytes=%s\n' "$(wc -c < i7.html)" && test -s i7.html"#;
             };
             let read = |cmd: &str| matches!(parse(cmd), Ok(Operation::Read(_)));
             let full = a.join("full");
-            fill(&full, 64)?;
+            fill(&full, 256)?;
             assert!(read("find full"));
             std::fs::write(full.join("extra"), "match")?;
             assert!(parse("find full").is_err());
-            fill(&a.join("left"), 40)?;
-            fill(&b.join("right"), 40)?;
-            fill(&a.join("small"), 24)?;
+            fill(&a.join("left"), 160)?;
+            fill(&b.join("right"), 160)?;
+            fill(&a.join("small"), 96)?;
             let right = b.join("right");
             assert!(read(&format!(
                 "find small && rg --files {}",

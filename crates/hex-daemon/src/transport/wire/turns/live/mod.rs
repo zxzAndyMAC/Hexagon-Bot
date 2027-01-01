@@ -258,7 +258,6 @@ impl Workers {
         let ack = rt.store.db.write_transaction(move |tx| {
             let db = &tx;
             let mut partials = Vec::new();
-            let mut confirmed = Vec::new();
             let mut active = Active::get(db, &turn_id)?;
             require(
                 active.online
@@ -285,29 +284,25 @@ impl Workers {
                     {
                         if let Some(control) = controls.get(&id) {
                             control.cancel();
-                            confirmed
-                                .push((&control.steer, control.steer.stage_confirmed(db, &a)?));
-                            partials.push((a.clone(), control.take_partial()?));
+                            partials.push((a, control.take_partial()?, &control.steer));
+                        } else {
+                            a.cancelled(db)?;
                         }
-                        a.cancelled(db)?;
                         siblings.push(id);
                     }
                 }
             }
             if let Some(control) = controls.get(&turn_id) {
-                confirmed.push((&control.steer, control.steer.stage_confirmed(db, &active)?));
-                partials.push((active.clone(), control.take_partial()?));
+                partials.push((active, control.take_partial()?, &control.steer));
+            } else {
+                active.cancelled(db)?;
             }
-            active.cancelled(db)?;
             project::commit_cancel(
                 tx,
                 &partials,
                 #[cfg(test)]
                 controls.get(&turn_id),
             )?;
-            for (mailbox, outcomes) in confirmed {
-                mailbox.committed(outcomes);
-            }
             Ok(Some((
                 siblings,
                 A::TurnCancelAck {
@@ -406,6 +401,10 @@ impl Workers {
                     worker_error_message(&error).map(|message| FailureNotice {
                         message,
                         cause: None,
+                        protocol: match &error {
+                            Error::Protocol(err) if native_shield_refusal(err) => Some(err.clone()),
+                            _ => None,
+                        },
                     })
                 });
                 let cancellation = cancelled
@@ -463,7 +462,9 @@ impl Workers {
         }
     }
 }
+#[derive(Default)]
 pub(super) struct FailureNotice {
+    pub(super) protocol: Option<Box<ProtocolError>>,
     pub(super) message: String,
     pub(super) cause: Option<agent::live::AcpDiagnostic>,
 }
@@ -2793,13 +2794,12 @@ impl Host {
         backend.session_ready = ready;
         backend.protocol = protocol;
         self.through = safe(prompt.manifest.high_watermark.get())?;
-        let deadline_budget_ms = turn_deadline_budget_ms(regular);
         let spec = agent::OpenSpec {
             fence,
             backend,
             run: self.issuer.mint_run_ref(self.run, host),
             credential_ref: (!native).then(|| self.issuer.mint_secret_handle(&route.pool)),
-            deadline_ms: self.now().as_u64().saturating_add(deadline_budget_ms),
+            deadline_ms: 0, // Armed only after acquiring the workspace write guard.
             prompt,
         };
         let attr = agent::Attribution {
@@ -3095,7 +3095,7 @@ impl Host {
     fn run_request_within_shadow(
         &mut self,
         runtime: &mut agent::TurnRuntime,
-        spec: agent::OpenSpec,
+        mut spec: agent::OpenSpec,
         driver: Box<dyn agent::AgentDriver>,
         attr: agent::Attribution,
         native: bool,
@@ -3134,12 +3134,20 @@ impl Host {
         } else {
             Ok(None)
         };
-        // A failed plan still needs the serialized pre-launch abort checkpoint.
+        if let Err(Error::Protocol(e)) = &plan
+            && native_shield_refusal(e)
+        {
+            return Err(Error::Protocol(e.clone()));
+        }
+        // Other failed plans still need the serialized pre-launch abort checkpoint.
         if self.shadow_boundary.is_none()
             && !matches!(&plan, Ok(Some(p)) if p.sandboxed_read_only())
         {
             self.begin_turn_shadow_checkpoint(native)?;
         }
+        // Waiting for the worktree guard does not consume the runtime open budget.
+        let regular = self.lane.draft.is_none() && self.lane.utility.is_none();
+        spec.deadline_ms = open_deadline(self.now().as_u64(), regular);
         if let Some(plan) = plan? {
             let res = self.request_native(runtime, spec, driver.as_ref(), attr, plan);
             return match res {
@@ -3423,6 +3431,10 @@ fn pending_projection<'a>(
         |row| row.get::<_, String>(0),
     )? {
         let entry = sessions::history_entry(db, &active.session_id, body?)?;
+        if matches!(&entry.kind,TimelineEntryKind::UserMessage{steered_turn_id:Some(id),..} if id==&active.turn_id)
+        {
+            output = output.trim_start_matches('\n');
+        }
         if let TimelineEntryKind::AssistantMessage {
             turn_id,
             attempt_epoch,
@@ -3907,6 +3919,19 @@ fn bound_persisted_receipts(
     Ok(receipts)
 }
 
+fn open_deadline(admitted_ms: u64, regular: bool) -> u64 {
+    admitted_ms.saturating_add(turn_deadline_budget_ms(regular))
+}
+
+#[test]
+fn inv_v415_sec1_01_open_budget_starts_at_writer_admission() {
+    for admitted_ms in [0, 135_000, 200_000, 540_000] {
+        assert_eq!(open_deadline(admitted_ms, true) - admitted_ms, 300_000);
+    }
+    assert_eq!(open_deadline(540_000, false), 600_000);
+    assert_eq!(open_deadline(u64::MAX - 1, true), u64::MAX);
+}
+
 fn turn_deadline_budget_ms(regular: bool) -> u64 {
     if regular { 300_000 } else { 60_000 }
 }
@@ -3961,6 +3986,13 @@ fn terminal_stop_error(stop: &Result<agent::Stop>) -> Error {
         F::UnknownSideEffectInFlight => ErrorCode::UnknownSideEffectInFlight,
         F::Ambiguous | F::Unverified => ErrorCode::BackendAmbiguous,
     })
+}
+
+fn native_shield_refusal(err: &ProtocolError) -> bool {
+    err.code == ErrorCode::PolicyHardRefusal
+        && err.details.as_deref().is_some_and(|v| {
+            v.starts_with("native_hexignore_active:") || v.starts_with("native_hexignore_error:")
+        })
 }
 
 fn worker_error_code(error: &Error) -> ErrorCode {

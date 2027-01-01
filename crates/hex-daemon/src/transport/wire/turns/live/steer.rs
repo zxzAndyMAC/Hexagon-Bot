@@ -348,10 +348,11 @@ impl SteerMailbox {
         &self,
         db: &Connection,
         active: &Active,
+        limit: usize,
     ) -> Result<Vec<SteerDisposition>> {
         let confirmed = self.confirmed()?;
         let mut outcomes = Vec::with_capacity(confirmed.len());
-        for ack in &confirmed {
+        for ack in confirmed.iter().take(limit) {
             let entry = &ack.entry;
             if project::guard_visible(&ack.redactor, &ack.secret, &entry.full_text).is_err() {
                 outcomes.push(SteerDisposition::Unknown);
@@ -381,18 +382,50 @@ impl SteerMailbox {
         Ok(outcomes)
     }
 
-    pub(super) fn flush_confirmed(&self, rt: &Runtime, active: &Active) -> Result<()> {
+    pub(super) fn flush_confirmed(
+        &self,
+        rt: &Runtime,
+        active: &Active,
+        control: &Control,
+        flush: Option<coalesce::PendingFlush>,
+    ) -> Result<()> {
         if self.confirmed()?.is_empty() {
             return Ok(());
         }
         let mailbox = self.clone();
         let turn = active.turn_id.clone();
+        let epoch = active.summary.attempt_epoch;
+        let partial = control.partial.clone();
+        let output = control.token.lock().map_err(|_| Error::Stopped)?.clone();
         rt.store.db.write_transaction(move |tx| {
             let Some(active) = Active::find(&tx, &turn)? else {
                 return require(mailbox.confirmed()?.is_empty());
             };
-            let outcomes = mailbox.stage_confirmed(&tx, &active)?;
+            require(active.summary.attempt_epoch == epoch)?;
+            if mailbox.confirmed()?.is_empty() {
+                return Ok(());
+            }
+            let state = partial.lock().map_err(|_| Error::Stopped)?;
+            // Native ACKs can queue ahead of the host. Each event owns a single boundary.
+            let limit = if flush.is_some() { 1 } else { usize::MAX };
+            tx.execute_batch("SAVEPOINT segment")?;
+            let segment = state.append(&tx, &active)?;
+            let mut outputs = vec![&output];
+            outputs.extend(segment);
+            if let Some(batch) = flush
+                && !output.is_cancelled()
+                && (segment.is_some() || batch.text.is_none())
+            {
+                coalesce::emit_pending_flush(&tx, &active, batch)?;
+            }
+            let mut leases = state.channel.iter().map(|c| c.revocation()).collect();
+            let guards = TurnCancel::publication_guards(&mut outputs, &mut leases);
+            if guards.is_none() || state.channel.as_ref().is_some_and(|c| !c.current()) {
+                tx.execute_batch("ROLLBACK TO segment")?;
+            }
+            let outcomes = mailbox.stage_confirmed(&tx, &active, limit)?;
             tx.commit()?;
+            drop(guards);
             mailbox.committed(outcomes);
             Ok(())
         })?;

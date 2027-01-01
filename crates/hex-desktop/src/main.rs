@@ -714,6 +714,17 @@ fn main() -> tauri::Result<()> {
             let shortcut = Shortcut::new();
             let state = Desktop::new(host.clone(), shortcut);
             app.manage(state);
+            let main = app
+                .config()
+                .app
+                .windows
+                .iter()
+                .find(|w| w.label == "main")
+                .ok_or("Missing main window")?;
+            // Downloads must go through the host save panel, never WebKit's default destination.
+            tauri::WebviewWindowBuilder::from_config(app.handle(), main)?
+                .on_download(|_, _| false)
+                .build()?;
             tray::install(app)?;
             wake_monitor::spawn_observer(app.handle().clone(), host.clone());
             shortcut::install(app.handle().clone(), host);

@@ -1188,6 +1188,10 @@ impl Native {
     }
 
     fn terminal_events(&self) -> Test<(Vec<ToolReceiptSummary>, Option<ErrorCode>)> {
+        self.events_with_error()
+            .map(|(events, err)| (events, err.map(|e| e.code)))
+    }
+    fn events_with_error(&self) -> Test<(Vec<ToolReceiptSummary>, Option<ProtocolError>)> {
         let path = self.home.path().join(".hexagon/v2/run/daemon.sock");
         let mut since_seq = None;
         let mut receipts = Vec::new();
@@ -1212,7 +1216,7 @@ impl Native {
             match delta {
                 StreamDeltaEvent::ToolEvent { receipt, .. } => receipts.push(receipt),
                 StreamDeltaEvent::TurnFailed { error, .. } => {
-                    return Ok((receipts, Some(error.code)));
+                    return Ok((receipts, Some(error)));
                 }
                 StreamDeltaEvent::TurnCompleted { .. } | StreamDeltaEvent::TurnCancelled { .. } => {
                     return Ok((receipts, None));
@@ -1273,6 +1277,9 @@ for line in sys.stdin:
             send(method='turn/completed',params=dict(threadId='bound',turn=dict(id='active',status='completed')))
             continue
         cases=json.loads((home/'cases').read_text())
+        if cases[0][0]=='refusal':
+            send(method='turn/completed',params=dict(threadId='bound',turn=dict(id='active',status='failed',error=dict(code=403,message='fixture-only-private-detail'))))
+            continue
         if cases[0][0]=='settle':
             import signal,sqlite3
             db=sqlite3.connect(str(home/'.hexagon/v2/db/main.sqlite'))
@@ -2398,5 +2405,54 @@ fn inv_v49_sec8_04_06_invalid_grants_and_shield_fail_before_launch() -> Test {
         assert_eq!(native.terminal_events()?.1, Some(expected), "{case}");
         assert!(!native.home.path().join("native-started").try_exists()?);
     }
+    Ok(())
+}
+
+#[test]
+fn inv_v415_sec6_03_04_private_native_failure_before_launch() -> Test {
+    let _guard = PROBE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (rules, kind) in [(b"private/**\n".as_slice(), "active"), (&[0xff], "error")] {
+        let mut native = Native::new(false)?;
+        fs::write(native.home.path().join("capture"), "")?;
+        fs::write(native.home.path().join("repo/.hexignore"), rules)?;
+        native.start(&[("settle", "")])?;
+        wait_idle(&mut native.c, &native.sid)?;
+        let (events, error) = native.events_with_error()?;
+        let error = error.ok_or("unexpected success")?;
+        assert_eq!(error.code, ErrorCode::PolicyHardRefusal);
+        assert!(events.is_empty() && !native.home.path().join("native-started").try_exists()?);
+        assert_eq!(
+            error.details,
+            Some(format!("native_hexignore_{kind}:codex"))
+        );
+        assert_eq!(
+            error.recovery_action,
+            if kind == "active" {
+                ErrorRecoveryAction::SwitchBackend {
+                    session_id: native.sid.clone(),
+                }
+            } else {
+                ErrorRecoveryAction::None
+            }
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn inv_v415_sec1_03_codex_refusal_has_only_a_fixed_cause() -> Test {
+    let _guard = PROBE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut native = Native::new(false)?;
+    native.start(&[("refusal", "")])?;
+    wait_idle(&mut native.c, &native.sid)?;
+    let (_, error) = native.events_with_error()?;
+    let error = error.ok_or("refusal expected")?;
+    assert_eq!(error.code, ErrorCode::PolicyHardRefusal);
+    assert_eq!(error.details.as_deref(), Some("[cause=acp_stop:refusal]"));
+    assert!(!error.message.contains("fixture-only-private-detail"));
     Ok(())
 }

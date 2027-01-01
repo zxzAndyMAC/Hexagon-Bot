@@ -62,7 +62,6 @@ type SessionGuardMap = std::sync::Arc<std::sync::Mutex<HashMap<SessionId, Active
 pub(in crate::transport) struct Engine {
     #[cfg(test)]
     reclaims: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    #[cfg(test)]
     idle_deadline: std::sync::Arc<std::sync::Mutex<Option<Instant>>>,
     decisions: std::sync::Mutex<()>,
     turn_start: hex_core::lock_hierarchy::TurnStartMutex<()>,
@@ -206,12 +205,12 @@ impl Engine {
             }
         });
         store.db.on_activity(notify.clone());
+        ledger.actor().on_activity(notify.clone());
         let _ = store.scm.cat_file_pool().activity.set(notify.clone());
         #[cfg(test)]
         let reclaims = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         #[cfg(test)]
         let observed = reclaims.clone();
-        #[cfg(test)]
         let idle_deadline = idle.clone();
         let patrol_store = store.clone();
         let worker = thread::Builder::new()
@@ -269,12 +268,14 @@ impl Engine {
                                 if let Some(pool) = store.p2.terminals.get() {
                                     pool.reap_exited();
                                 }
-                                let _ = store.db.call(|db| {
-                                    db.flush_prepared_statement_cache();
-                                    let _ = db.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
-                                    db.execute_batch("PRAGMA shrink_memory;")?;
-                                    Ok(())
-                                });
+                                for actor in [&store.db, runtime.ledger.actor()] {
+                                    let _ = actor.call(|db| {
+                                        db.flush_prepared_statement_cache();
+                                        let _ = db.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+                                        db.execute_batch("PRAGMA shrink_memory;")?;
+                                        Ok(())
+                                    });
+                                }
                                 #[cfg(test)]
                                 observed.fetch_add(1, std::sync::atomic::Ordering::Release);
                             }
@@ -498,7 +499,6 @@ impl Engine {
         Ok(Self {
             #[cfg(test)]
             reclaims,
-            #[cfg(test)]
             idle_deadline,
             decisions: Default::default(),
             turn_start: hex_core::lock_hierarchy::TurnStartMutex::new(()),
@@ -512,6 +512,15 @@ impl Engine {
             queue: Some(tx),
             worker: Some(worker),
         })
+    }
+    pub(super) fn schedule_idle_reclaim(&self) {
+        if let Ok(mut deadline) = self.idle_deadline.lock()
+            && deadline.is_none()
+            && let Some(queue) = &self.queue
+        {
+            *deadline = Some(Instant::now() + Duration::from_secs(8));
+            let _ = queue.try_send(Job::Activity);
+        }
     }
     pub(super) fn wake_outbox(&self) {
         if let Some(q) = &self.queue
@@ -1476,6 +1485,13 @@ impl Lane {
             &self.active.session_id,
         );
         let redactor = core::SecretRedactor::new();
+        let (details, recovery_action) = custom_message
+            .as_ref()
+            .and_then(|n| n.protocol.as_deref())
+            .filter(|e| e.code == code)
+            .map_or((details, recovery_action), |e| {
+                (e.details.clone(), e.recovery_action.clone())
+            });
         let details = details.map(|v| redactor.redact_for_diagnostic(&v));
         let cause = custom_message.as_ref().and_then(|notice| notice.cause);
         let resolved_msg = custom_message
@@ -2105,6 +2121,19 @@ fn reserve_batch(
     wave.save(db)?;
     require(db.execute("UPDATE daemon_outbox SET state='completed',updated_at_ms=?,attempts=attempts+1 WHERE job_id=? AND state='queued'",rusqlite::params![now()?.get() as i64,job])?==1)?;
     Ok(next)
+}
+
+#[cfg(test)]
+#[test]
+fn inv_v415_sec8_01_03_warm_connection_settings() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let store = Store::open(home.path())?;
+    let db = super::p2::connect(&store)?;
+    for (key, expected) in [("cache_size", -512), ("mmap_size", 0), ("temp_store", 1)] {
+        let n: i64 = db.pragma_query_value(None, key, |row| row.get(0))?;
+        assert_eq!(n, expected, "{key}");
+    }
+    Ok(())
 }
 
 #[cfg(test)]

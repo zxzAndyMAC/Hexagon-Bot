@@ -1,5 +1,5 @@
 //! Fail-closed shell risk classifier and lexical analyzers (`<= 450L` prod).
-use super::readonly_inspect::{extract_tool, find, safe_printf_args};
+use super::readonly_inspect::{extract_tool, find, safe_printf_args, stdin_search};
 use super::shell_lex::{self, ShellTokenKind as Kind};
 use hex_core::ToolRiskClass;
 
@@ -171,7 +171,7 @@ pub(super) fn safe_sed(s: &str) -> bool {
 }
 pub(crate) fn is_safe_ro_sed_args(args: &[&str]) -> bool {
     let owned: Vec<String> = args.iter().map(|&s| s.to_owned()).collect();
-    extract_tool("sed", &owned, &mut Vec::new()).is_some()
+    extract_tool("sed", &owned, false, &mut Vec::new()).is_some()
 }
 /// Validates strictly side-effect-free POSIX `set` safety options (`-e`/`-u`/`-C` and
 /// `-o errexit|nounset|noclobber|pipefail`, including combined trailing `o` like `-euo pipefail`).
@@ -207,25 +207,13 @@ pub(crate) fn inspection_paths(seg: &shell_lex::StaticBucketCommand) -> Option<V
     let args = &seg.args;
     match bin {
         "find" => return Some(find::parse(args)?.paths),
-        "git" => {
-            (matches!(seg.command.as_str(), "git" | "/usr/bin/git")
-                && matches!(args.first()?.as_str(), "status" | "diff"))
-            .then_some(())?;
-            for a in &args[1..] {
-                if a.starts_with('-') {
-                    has_word("-- --stat --short -s --name-only --cached", a).then_some(())?;
-                } else {
-                    (!a.contains(':')).then_some(())?;
-                    paths.push(a.clone());
-                }
-            }
-        }
+        "git" => return super::readonly_inspect::extract_git_ro(seg),
         "echo" | "true" | "false" | "tr" => {}
         "basename" | "dirname" => {
             paths.extend(args.iter().filter(|a| !a.starts_with('-')).cloned())
         }
         "printf" => safe_printf_args(args, is_env).then_some(())?,
-        _ => extract_tool(bin, args, &mut paths)?,
+        _ => extract_tool(bin, args, stdin_search(seg), &mut paths)?,
     }
     Some(paths)
 }

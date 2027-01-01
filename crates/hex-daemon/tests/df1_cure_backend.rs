@@ -455,3 +455,64 @@ fn inv_df1_11_patrol_enable_from_default() -> Test {
     assert_eq!(ack["config"]["max_suggestions_per_run"], 3);
     Ok(())
 }
+
+#[test]
+fn inv_v415_sec7_01_to_07_numeric_skills_and_unborn_guards() -> Test {
+    let mut f = Fixture::start(None, 0)?;
+    let repo = f.home.path().join("repo");
+    let sid = f.session(false)?;
+    let sc = f.scope.scope_id();
+    let worktrees = query!(&mut f.client,{"op":"list_worktrees","workspace_scope_id":sc})?;
+    let wt = &worktrees["worktrees"][0]["worktree_id"];
+    for err in [
+        cmd!(&mut f.client,{"op":"create_git_branch","session_id":sid,"workspace_scope_id":sc,"branch_name":"other","checkout":false}),
+        cmd!(&mut f.client,{"op":"switch_worktree_branch","worktree_id":wt,"branch_name":"other"}),
+    ] {
+        let message = err.err().ok_or("unborn operation succeeded")?.to_string();
+        assert!(message.contains("ValidationFailed"), "{message}");
+    }
+    for key in ["user.name", "user.email"] {
+        git(&repo, &["config", "--unset", key])?;
+    }
+    git(&repo, &["config", "core.hooksPath", "/dev/null"])?;
+    let hook = repo.join(".git/hooks/pre-commit");
+    fs::write(&hook, "#!/bin/sh\nexit 1\n")?;
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755))?;
+    for name in ["ray415", "sun415"] {
+        let dir = repo.join(".hexagon/skills").join(name);
+        fs::create_dir(&dir)?;
+        fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: Style\n---\ntext\n"),
+        )?;
+    }
+    fs::write(repo.join("光谱.py"), "print(1)\n")?;
+    git(&repo, &["add", ".hexagon/skills", "光谱.py"])?;
+    let c = &mut f.client;
+    let mut commit = |amend: bool| cmd!(c,{"op":"create_git_commit","workspace_scope_id":sc,"message":"初始化光谱练习415","amend":amend,"skip_hooks":false});
+    assert!(
+        commit(true)
+            .err()
+            .ok_or("amended")?
+            .to_string()
+            .contains("ValidationFailed")
+    );
+    commit(false)?;
+    for line in [
+        "++ b/.hexagon/skills/ray415/SKILL.md",
+        "diff --git a/demo b/demo\nsk-live-abcdefghijklmnopqrstuvwxyz123456",
+        "-----BEGIN PRIVATE KEY-----\nabcdef\n-----END PRIVATE KEY-----",
+    ] {
+        fs::write(repo.join("source"), line)?;
+        git(&repo, &["add", "source"])?;
+        assert!(
+            commit(false)
+                .err()
+                .ok_or("sensitive commit")?
+                .to_string()
+                .contains("SecretRedactionBlocked")
+        );
+    }
+    assert_eq!(git(&repo, &["rev-list", "--count", "HEAD"])?.trim(), "1");
+    Ok(())
+}

@@ -3559,7 +3559,10 @@ fn acp_steering(overlap: bool, eof: bool) -> Test {
         let snapshot = c.load(&id)?;
         assert_eq!(snapshot.entries.len(), 3);
         assert!(
-            matches!(&snapshot.entries[1].kind,TimelineEntryKind::UserMessage{steered_turn_id:Some(tid),text,..} if tid==&turn_id && text=="check comments")
+            matches!(&snapshot.entries[1].kind,TimelineEntryKind::AssistantMessage{turn_id:tid,interrupted:true,text,..} if tid==&turn_id && text=="ok ")
+        );
+        assert!(
+            matches!(&snapshot.entries[2].kind,TimelineEntryKind::UserMessage{steered_turn_id:Some(tid),text,..} if tid==&turn_id && text=="check comments")
         );
         let db = rusqlite::Connection::open(h.path().join(".hexagon/v2/db/main.sqlite"))?;
         let through: i64 = db.query_row(
