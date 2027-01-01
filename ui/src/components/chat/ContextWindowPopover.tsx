@@ -370,7 +370,7 @@ export function ContextRingTrigger({
           title={isNativeCli ? t('contextSegment.nativeCliCompactTooltip') : t('contextWindow.compactTooltip')}
           disabled={compacting}
           onClick={() => void handleCompact()}
-          className="hx-focus inline-flex size-[26px] cursor-pointer items-center justify-center rounded-[7px] text-ink-2 transition-colors hover:bg-hover hover:text-ink disabled:opacity-45"
+          className="hx-focus hidden size-[26px] cursor-pointer items-center justify-center rounded-[7px] text-ink-2 transition-colors hover:bg-hover hover:text-ink disabled:opacity-45 @[360px]:inline-flex"
         >
           <Minimize2 className="size-3.5" />
         </button>

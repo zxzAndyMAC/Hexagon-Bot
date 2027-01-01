@@ -241,9 +241,16 @@ export interface WorkspaceBoundEventPayload {
 }
 
 export type CliInstallStatus = 'installed' | 'available' | 'blocked' | 'unavailable'
+export type CliDriftStatus = 'not_installed' | 'current' | 'stale_target' | 'missing_bundled_binary'
 
 export interface CliStatusResult {
   status: CliInstallStatus
+  drift_status?: CliDriftStatus
+  bundled_path?: string | null
+  installed_target?: string | null
+  manual_command?: string | null
+  ephemeral_bundle?: boolean | null
+  on_path?: boolean | null
 }
 
 export interface ConfirmBackendUpdateArgs {

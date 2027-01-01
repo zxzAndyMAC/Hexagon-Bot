@@ -31,6 +31,7 @@ export function ScrollToBottomPill({
         data-slot="scroll-to-bottom-pill"
         data-has-new-content={showNewBadge ? 'true' : 'false'}
         aria-label={showNewBadge ? t('chat.scrollToLatest') : t('chat.scrollToBottom')}
+        title={showNewBadge ? t('chat.scrollToLatest') : t('chat.scrollToBottom')}
         onClick={onClick}
         className="hx-focus hx-press animate-hx-jumpin pointer-events-auto inline-flex h-[30px] cursor-pointer items-center gap-1.5 rounded-full bg-surface px-3 text-[12px] font-medium text-ink shadow-[var(--shadow-overlay)] ring-1 ring-line transition-colors hover:bg-hover"
       >

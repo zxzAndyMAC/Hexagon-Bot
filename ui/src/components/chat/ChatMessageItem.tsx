@@ -15,6 +15,7 @@ import type {
 } from '@hexagon/protocol-ts'
 import type { EntryFullTextHydrationError } from '@/stores/sessionSnapshotLoader'
 import { stripLeadingEmoji } from '@/lib/grapheme'
+import { getSteeredTurnId, isInterruptedAssistant } from '@/lib/timelineEntryFlags'
 import { readableWorkspaceName } from '@/lib/workspaceScope'
 import {
   extractBotPrefixFromNotice,
@@ -555,15 +556,22 @@ export const ChatMessageItem = memo(function ChatMessageItem({
         setSubmittingEdit(false)
       }
     }
+    const steeredTurnId = getSteeredTurnId(k)
     return (
       <div
         data-entry-seq={entry.seq}
         data-entry-kind="user_message"
+        data-steered-turn-id={steeredTurnId ?? undefined}
         data-search-highlighted={isHighlighted ? 'true' : undefined}
         data-turn-spacing={spacingKind}
         className={`group/msg relative flex w-full flex-col items-end gap-1 ${spacingClass} ${highlightRing}`}
       >
         <div className="flex min-w-0 max-w-[82%] flex-col items-end gap-1.5">
+          {steeredTurnId && (
+            <Badge variant="neutral" data-slot="steered-message-badge">
+              {t('chat.steeredBadge')}
+            </Badge>
+          )}
           {editing ? (
             <div
               data-slot="inline-edit-regenerate"
@@ -838,6 +846,7 @@ export const ChatMessageItem = memo(function ChatMessageItem({
   const localizedRejection = localizeAssistantRejectionText(k.text, permissionHintCtx)
   const isRejectedActionSentinel = k.text.trim() === REJECTED_ACTION_SENTINEL || localizedRejection !== null
   const displayAssistantText = localizedRejection ?? k.text
+  const isInterrupted = isInterruptedAssistant(k)
   const resolvedBotLabel = botName(k.bot_id, k.backend_id)
   const triggerAssistantReply = (selectedText?: string | null) =>
     onReply(entry.seq, resolvedBotLabel, isRejectedActionSentinel ? null : selectedText, k.text)
@@ -847,6 +856,7 @@ export const ChatMessageItem = memo(function ChatMessageItem({
       data-entry-seq={entry.seq}
       data-entry-kind="assistant_message"
       data-turn-id={k.turn_id}
+      data-interrupted={isInterrupted ? 'true' : undefined}
       data-search-highlighted={isHighlighted ? 'true' : undefined}
       data-turn-spacing={spacingKind}
       data-group-chat={isGroupChat ? 'true' : 'false'}
@@ -880,6 +890,11 @@ export const ChatMessageItem = memo(function ChatMessageItem({
             {k.routing_rationale && (
               <Badge variant="neutral" data-routing-rationale>
                 {k.routing_rationale}
+              </Badge>
+            )}
+            {isInterrupted && (
+              <Badge variant="neutral" data-slot="interrupted-message-badge">
+                {t('chat.stoppedBadge')}
               </Badge>
             )}
             {switched ? (
@@ -916,6 +931,13 @@ export const ChatMessageItem = memo(function ChatMessageItem({
             isGroupChat ? 'hx-group-msg-surface' : '',
           ].join(' ')}
         >
+          {isGroupedContinuation && isInterrupted && (
+            <div className="flex items-center">
+              <Badge variant="neutral" data-slot="interrupted-message-badge">
+                {t('chat.stoppedBadge')}
+              </Badge>
+            </div>
+          )}
           {fold && (
             <ThinkingBlock summary={fold.summary_text} durationMs={fold.duration_ms} tokPerSec={fold.tok_per_sec} />
           )}

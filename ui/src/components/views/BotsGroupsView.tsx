@@ -13,6 +13,7 @@ import {
   type GroupId,
   type GroupTask,
   type GroupTaskStatus,
+  type WorkspaceScope,
 } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
 import { stripLeadingEmoji } from '@/lib/grapheme'
@@ -84,6 +85,8 @@ export function BotsGroupsView() {
   const snapshots = useAppStore((s) => s.snapshots)
   const sessions = useAppStore((s) => s.sessions)
   const activeSessionId = useAppStore((s) => s.activeSessionId)
+  const boundWorkspaces = useAppStore((s) => s.boundWorkspaces)
+  const projects = useAppStore((s) => s.projects)
 
   const selectedBotId = useAppStore((s) => s.selectedBotId)
   const selectedGroupId = useAppStore((s) => s.selectedGroupId)
@@ -160,6 +163,17 @@ export function BotsGroupsView() {
       sessions.find((s) => s.session_id === activeSessionId)?.workspace
     return ws && ws.kind !== 'unbound' ? ws : null
   }, [activeSessionId, snapshots, sessions])
+
+  const resolveBotStartWorkspace = (bot: Bot): WorkspaceScope => {
+    const scopeId = bot.default_workspace_id
+    if (!scopeId) return { kind: 'unbound' }
+    const bound = boundWorkspaces.find((w) => w.scope_id === scopeId)
+    if (bound) return bound
+    const projWs = projects.find(
+      (p) => !p.archived && p.workspace.kind !== 'unbound' && p.workspace.scope_id === scopeId,
+    )?.workspace
+    return projWs ?? { kind: 'unbound' }
+  }
 
   const startRename = (
     target: { kind: 'bot'; id: BotId } | { kind: 'group'; id: GroupId },
@@ -475,10 +489,11 @@ export function BotsGroupsView() {
                 <Button
                   size="sm"
                   variant="primary"
+                  data-bot-start-chat-btn
                   onClick={() =>
                     void createNewSession(
                       { kind: 'direct_bot', bot_id: selectedBot.bot_id },
-                      activeWorkspaceScope ?? { kind: 'unbound' },
+                      resolveBotStartWorkspace(selectedBot),
                       selectedBot.display_name,
                     )
                   }

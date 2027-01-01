@@ -334,7 +334,9 @@
     "systemNoticeAskWizardAnswered": "Questions answered. Continuing the task.",
     "toolOutcomeUnknownHintUnbound": "Native process group cleanup could not be confirmed. Automatic replay is blocked—verify no stray process remains before continuing.",
     "systemNoticeAssignmentChanged": "Assignment changed. Review the group tasks before continuing.",
-    "headerMoreActions": "More actions"
+    "headerMoreActions": "More actions",
+    "steeredBadge": "Steered",
+    "stoppedBadge": "Stopped"
   },
   "bots": {
     "composePlaceholder": "Describe the Bot or Group you want in one sentence…",
@@ -483,7 +485,16 @@
     "permissionSaved": "Permission profile saved.",
     "permissionSaveFailed": "Failed to save permission profile.",
     "defaultWorkspaceSaved": "Default workspace saved.",
-    "defaultWorkspaceSaveFailed": "Failed to save default workspace."
+    "defaultWorkspaceSaveFailed": "Failed to save default workspace.",
+    "createManualGroupTitle": "Create Group",
+    "createManualGroupDesc": "Select members and routing policy before saving the group.",
+    "createManualGroupNamePlaceholder": "e.g. Architecture Review Squad",
+    "createManualGroupMembersLabel": "Members ({{count}} selected)",
+    "createManualGroupSearchPlaceholder": "Search Bots…",
+    "createManualGroupNoBots": "No Bots available yet. Create or hire a Bot first before creating a group.",
+    "createManualGroupNoMatches": "No matching Bots",
+    "createManualGroupLeadPlaceholder": "Choose a Lead Bot from selected members",
+    "createManualGroupConfirm": "Create Group"
   },
   "engines": {
     "sectionBackends": "Engine Probe & Onboarding",
@@ -995,7 +1006,9 @@
     "branchSwitchAlreadyInWorktreeNamed": "Branch \"{{branch}}\" is already checked out in another worktree.",
     "switchWorktree": "Switch",
     "worktreeActiveSwitchedToast": "Switched active worktree to {{branch}}",
-    "worktreeSwitchDisabledActiveTurn": "Wait for the active task to finish before switching worktrees."
+    "worktreeSwitchDisabledActiveTurn": "Wait for the active task to finish before switching worktrees.",
+    "scStashPartialCleanupNotice": "Saved {{stashRef}}, but {{count}} untracked file(s) could not be removed from the working tree.",
+    "scStashPartialCleanupGeneric": "Saved {{stashRef}}, but some untracked files remain in the working tree."
   },
   "mcp": {
     "sectionTitle": "Centralized MCP Multiplexer",
@@ -2019,7 +2032,9 @@
     "failedPausedBadge": "Paused after previous error",
     "pausedBadge": "Paused · ready to send",
     "continueSending": "Continue sending",
-    "userStoppedPausedBadge": "Stopped manually · ready to send"
+    "userStoppedPausedBadge": "Stopped manually · ready to send",
+    "queueAction": "Queue",
+    "directSteerTooltip": "Steer immediately ({{shortcut}})"
   },
   "permissions": {
     "kind": {
@@ -2220,7 +2235,10 @@
     "copyExample": "Copy usage example",
     "copyManualCmd": "Copy manual install command",
     "exampleCopied": "CLI usage example copied",
-    "manualCmdCopied": "Manual install command copied"
+    "manualCmdCopied": "Manual install command copied",
+    "manualCmdUnavailable": "Bundled hex CLI binary is not available in this build.",
+    "ephemeralBundleHint": "Running from a read-only or temporary volume; this command installs an independent copy.",
+    "notOnPathHint": "~/.local/bin is not currently on your login PATH. Add it to your shell profile to run hex directly."
   },
   "storage": {
     "diskTitle": "Local Storage",
@@ -2384,7 +2402,8 @@
     "tiersCount_other": "{{count}} tiers",
     "unsupportedShort": "Fixed",
     "applyModelBtn": "Apply model",
-    "sectionDemo": "Offline demo"
+    "sectionDemo": "Offline demo",
+    "quickSwitchLabel": "Quick switch"
   },
   "activeRuns": {
     "cancelRun": "Cancel run",

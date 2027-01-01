@@ -36,8 +36,6 @@ export function HiringDrawer() {
   const fallbackChains = useAppStore((s) => s.fallbackChains)
   const boundWorkspaces = useAppStore((s) => s.boundWorkspaces)
   const projects = useAppStore((s) => s.projects)
-  const activeSessionId = useAppStore((s) => s.activeSessionId)
-  const sessions = useAppStore((s) => s.sessions)
 
   const hiringSession = useAppStore((s) => s.hiringSession)
   const hiringSubmitting = useAppStore((s) => s.hiringSubmitting)
@@ -112,11 +110,6 @@ export function HiringDrawer() {
     }
   }, [])
 
-  const activeSessionWorkspaceId = useMemo(() => {
-    const sess = sessions.find((s) => s.session_id === activeSessionId)
-    return sess && sess.workspace.kind !== 'unbound' ? sess.workspace.scope_id : null
-  }, [sessions, activeSessionId])
-
   const workspaceOptions = useMemo(() => {
     const seen = new Set<string>()
     const list: { value: string; label: string }[] = []
@@ -137,7 +130,7 @@ export function HiringDrawer() {
 
   const [roleIntent, setRoleIntent] = useState(hiringEntryContext?.roleIntent ?? '')
   const [selectedWorkspaceId, setSelectedWorkspaceId] = useState<string>(
-    hiringEntryContext?.workspaceScopeId ?? activeSessionWorkspaceId ?? HIRING_NO_PROJECT,
+    hiringEntryContext?.workspaceScopeId ?? HIRING_NO_PROJECT,
   )
   const [selectedGroupId, setSelectedGroupId] = useState<string>(
     hiringEntryContext?.targetGroupId ?? HIRING_STANDALONE_BOT,

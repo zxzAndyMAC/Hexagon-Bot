@@ -21,6 +21,7 @@ import type {
 import type { EntryFullTextHydrationError } from '@/stores/sessionSnapshotLoader'
 import type { CustomAvatarMeta } from '@/components/ui/BotAvatarWithPresence'
 import {
+  captureNonVirtualizedTopSeq,
   captureVirtualizedTopAnchor,
   clearUnclampedForwardHeight,
   getSessionScrollAnchor,
@@ -29,9 +30,11 @@ import {
   recordSessionScrollAnchor,
   syncScrollBottomOnLayout,
   type SessionScrollAnchor,
+  type StickToBottomResult,
 } from '@/hooks/useStickToBottom'
 import {
   captureLiveSettleBlockAnchor,
+  captureViewportBlockAnchor,
   restoreLiveSettleBlockAnchor,
   type LiveSettleBlockAnchor,
 } from '@/lib/liveSettleScrollAnchor'
@@ -242,6 +245,7 @@ export function ChatMessageList({
   hostIsAtBottom,
   onProgrammaticJumpStart,
   onJumpSettled,
+  onSyncSettledAnchor,
 }: {
   entries: TimelineEntry[]
   liveTurn?: LiveTurnViewModel
@@ -277,6 +281,7 @@ export function ChatMessageList({
   hostIsAtBottom?: boolean
   onProgrammaticJumpStart?: () => void
   onJumpSettled?: (sessionId: SessionId, seq: number) => void
+  onSyncSettledAnchor?: StickToBottomResult['syncSettledAnchor']
 }) {
   const { t } = useTranslation()
   const contextEpochBucket = useAppStore((s) => selectSessionContextEpochBucket(s.contextEpochsBySession, sessionId))
@@ -612,7 +617,36 @@ export function ChatMessageList({
       const restoredTop = restoreLiveSettleBlockAnchor(scroller, liveSettleAnchorRef.current)
       if (restoredTop !== null && scroller) {
         recordProgrammaticAnchorScrollTop(scroller, restoredTop)
-        prevScrollTopRef.current = restoredTop
+      }
+      if (scroller) {
+        prevScrollTopRef.current = scroller.scrollTop
+        const virtAnchor = hasRealVirtualizedItemGeometry(scroller)
+          ? captureVirtualizedTopAnchor(scroller)
+          : null
+        const settledSeq = virtAnchor ? null : captureNonVirtualizedTopSeq(scroller)
+        const settledBlock = virtAnchor ? null : captureViewportBlockAnchor(scroller)
+        const settledPatch = virtAnchor
+          ? {
+              scrollTop: scroller.scrollTop,
+              isAtBottom: false,
+              topIndex: virtAnchor.topIndex,
+              topSeq: virtAnchor.topSeq,
+              topSeqOffsetPx: virtAnchor.topSeqOffsetPx,
+              blockAnchor: null,
+            }
+          : {
+              scrollTop: scroller.scrollTop,
+              isAtBottom: false,
+              topIndex: null,
+              topSeq: settledSeq?.topSeq ?? null,
+              topSeqOffsetPx: settledSeq?.topSeqOffsetPx ?? null,
+              blockAnchor: settledBlock,
+            }
+        if (onSyncSettledAnchor) {
+          onSyncSettledAnchor(settledPatch)
+        } else if (sessionId) {
+          recordSessionScrollAnchor(sessionId, settledPatch)
+        }
       }
       liveSettleAnchorRef.current = null
     } else if (hasLiveTurn && liveTurnId && !follow) {
@@ -632,6 +666,8 @@ export function ChatMessageList({
     hostProvidesScrollPill,
     hostIsAtBottom,
     isAtBottom,
+    onSyncSettledAnchor,
+    sessionId,
   ])
 
   // Standalone scroll containers (e.g. SplitChatPane without ChatView's useStickToBottom) track
@@ -642,12 +678,24 @@ export function ChatMessageList({
     const recordStandaloneAnchor = (atBottom: boolean) => {
       const sid = currentSessionIdRef.current
       if (!sid || restoreModeRef.current !== 'none') return
+      if (atBottom) {
+        recordSessionScrollAnchor(sid, {
+          scrollTop: scrollParent.scrollTop,
+          isAtBottom: true,
+          topIndex: null,
+          topSeq: null,
+          topSeqOffsetPx: null,
+          blockAnchor: null,
+          hasNewContent: false,
+        })
+        return
+      }
       if (hasRealVirtualizedItemGeometry(scrollParent)) {
         const captured = captureVirtualizedTopAnchor(scrollParent)
         if (captured) {
           recordSessionScrollAnchor(sid, {
             scrollTop: scrollParent.scrollTop,
-            isAtBottom: atBottom,
+            isAtBottom: false,
             topIndex: captured.topIndex,
             topSeq: captured.topSeq,
             topSeqOffsetPx: captured.topSeqOffsetPx,
@@ -655,9 +703,15 @@ export function ChatMessageList({
           return
         }
       }
+      const capturedSeq = captureNonVirtualizedTopSeq(scrollParent)
+      const capturedBlock = captureViewportBlockAnchor(scrollParent)
       recordSessionScrollAnchor(sid, {
         scrollTop: scrollParent.scrollTop,
-        isAtBottom: atBottom,
+        isAtBottom: false,
+        topIndex: null,
+        topSeq: capturedSeq.topSeq,
+        topSeqOffsetPx: capturedSeq.topSeqOffsetPx,
+        blockAnchor: capturedBlock,
       })
     }
     const syncAtBottom = () => {
@@ -1309,6 +1363,41 @@ export function ChatMessageList({
       }
     }
 
+    const finishJumpSettle = () => {
+      const scroller = scrollParentRef.current
+      if (scroller) {
+        prevScrollTopRef.current = scroller.scrollTop
+        const virtAnchor = isVirtualized && hasRealVirtualizedItemGeometry(scroller)
+          ? captureVirtualizedTopAnchor(scroller)
+          : null
+        const settledSeq = virtAnchor ? null : captureNonVirtualizedTopSeq(scroller)
+        const settledBlock = virtAnchor ? null : captureViewportBlockAnchor(scroller)
+        const settledPatch = virtAnchor
+          ? {
+              scrollTop: scroller.scrollTop,
+              isAtBottom: false,
+              topIndex: virtAnchor.topIndex,
+              topSeq: virtAnchor.topSeq,
+              topSeqOffsetPx: virtAnchor.topSeqOffsetPx,
+              blockAnchor: null,
+            }
+          : {
+              scrollTop: scroller.scrollTop,
+              isAtBottom: false,
+              topIndex: null,
+              topSeq: settledSeq?.topSeq ?? highlightedSeq,
+              topSeqOffsetPx: settledSeq?.topSeqOffsetPx ?? null,
+              blockAnchor: settledBlock,
+            }
+        if (onSyncSettledAnchor) {
+          onSyncSettledAnchor(settledPatch)
+        } else {
+          recordSessionScrollAnchor(sessionId, settledPatch)
+        }
+      }
+      onJumpSettled?.(sessionId, highlightedSeq)
+    }
+
     alignTarget()
     if (typeof requestAnimationFrame === 'function') {
       let frame = 0
@@ -1319,12 +1408,12 @@ export function ChatMessageList({
         if (frame < 3) {
           rafIds.push(requestAnimationFrame(settle))
         } else {
-          onJumpSettled?.(sessionId, highlightedSeq)
+          finishJumpSettle()
         }
       }
       rafIds.push(requestAnimationFrame(settle))
     } else {
-      onJumpSettled?.(sessionId, highlightedSeq)
+      finishJumpSettle()
     }
 
     return () => {
@@ -1344,6 +1433,7 @@ export function ChatMessageList({
     expandContextEpochForSeq,
     onProgrammaticJumpStart,
     onJumpSettled,
+    onSyncSettledAnchor,
   ])
 
   const switchoverTurnIds = useMemo(() => {

@@ -334,7 +334,9 @@
     "systemNoticeAskWizardAnswered": "已提交问卷回答，继续当前任务。",
     "toolOutcomeUnknownHintUnbound": "原生引擎进程组清理未确认，已阻断自动重放，请确认无残留进程后再决定。",
     "systemNoticeAssignmentChanged": "任务分配已变更，请在继续前检查群组任务。",
-    "headerMoreActions": "更多操作"
+    "headerMoreActions": "更多操作",
+    "steeredBadge": "热纠偏",
+    "stoppedBadge": "已停止"
   },
   "bots": {
     "composePlaceholder": "用一句话描述想要的 Bot 或协作群组…",
@@ -483,7 +485,16 @@
     "permissionSaved": "权限模式已保存。",
     "permissionSaveFailed": "保存权限模式失败，请稍后重试。",
     "defaultWorkspaceSaved": "默认工作区已保存。",
-    "defaultWorkspaceSaveFailed": "保存默认工作区失败。"
+    "defaultWorkspaceSaveFailed": "保存默认工作区失败。",
+    "createManualGroupTitle": "手动建群",
+    "createManualGroupDesc": "请先选择成员与路由策略，确认后再保存群组。",
+    "createManualGroupNamePlaceholder": "例如：架构评审小组",
+    "createManualGroupMembersLabel": "选择成员（已选 {{count}} 位）",
+    "createManualGroupSearchPlaceholder": "搜索 Bot…",
+    "createManualGroupNoBots": "暂无可用 Bot，请先创建或招聘 Bot 后再建群。",
+    "createManualGroupNoMatches": "没有匹配的 Bot",
+    "createManualGroupLeadPlaceholder": "从已选成员中选择主控 Bot",
+    "createManualGroupConfirm": "确认建群"
   },
   "engines": {
     "sectionBackends": "统一引擎探活与引导",
@@ -924,15 +935,15 @@
     "branchCreatedToast": "已创建分支 {{branch}}",
     "branchDirtyDiscardGuidance": "如需丢弃本地更改，请前往源代码管理执行。",
     "branchDirtyPromptTitle": "切换到 {{branch}} 前存在未提交更改",
-    "branchDirtyStashAndSwitch": "先暂存 (Stash) 并切换",
+    "branchDirtyStashAndSwitch": "先储藏 (Stash) 并切换",
     "branchDirtyTryDirect": "尝试直接切换（带走无冲突变更，有冲突则中止）",
     "branchSaveDraftsContinue": "保存并继续",
     "branchSearchPlaceholder": "搜索 Worktree 与分支…",
     "branchSwitchConflictAborted": "存在冲突更改，已安全中止切换并保留本地文件。",
     "branchSwitchDisabledActiveTurn": "等待当前任务结束后再切换分支。",
-    "branchSwitchFailedStashKept": "暂存后切换分支失败，本地更改已安全保留在 {{stashRef}} 中。",
+    "branchSwitchFailedStashKept": "储藏后切换分支失败，本地更改已安全保留在 {{stashRef}} 中。",
     "branchSwitchedToast": "已切换至分支 {{branch}}",
-    "branchSwitchedWithStashToast": "已切换至 {{branch}}（改动已暂存至 {{stashRef}}）",
+    "branchSwitchedWithStashToast": "已切换至 {{branch}}（改动已储藏至 {{stashRef}}）",
     "branchUnsavedDraftsTitle": "切换到 {{branch}} 前是否保存未保存的编辑草稿？",
     "dirtyIndicator": "存在未提交更改",
     "newBranchPlaceholder": "新分支名称…",
@@ -962,13 +973,13 @@
     "scStagedBadge": "已暂存",
     "scStagedChanges": "已暂存更改",
     "scStashApply": "应用",
-    "scStashDoneToast": "暂存操作已完成",
+    "scStashDoneToast": "储藏操作已完成",
     "scStashDrop": "删除",
-    "scStashPlaceholder": "可选暂存备注…",
+    "scStashPlaceholder": "可选储藏备注…",
     "scStashPop": "弹出",
-    "scStashPush": "暂存",
-    "scStashes": "暂存列表",
-    "scStashesEmpty": "暂无暂存记录",
+    "scStashPush": "储藏",
+    "scStashes": "储藏列表",
+    "scStashesEmpty": "暂无储藏记录",
     "scStatusTruncated": "仅显示前 2,000 条变更路径",
     "scSyncDoneToast": "仓库同步已完成",
     "scUnstageAll": "全部取消暂存",
@@ -995,7 +1006,9 @@
     "branchSwitchAlreadyInWorktreeNamed": "分支「{{branch}}」已在其他工作树中检出，请改选其他分支或先切换对应工作树。",
     "switchWorktree": "切换",
     "worktreeActiveSwitchedToast": "已切换活动工作树至 {{branch}}",
-    "worktreeSwitchDisabledActiveTurn": "等待当前任务结束后再切换工作树。"
+    "worktreeSwitchDisabledActiveTurn": "等待当前任务结束后再切换工作树。",
+    "scStashPartialCleanupNotice": "已保存储藏 {{stashRef}}，但仍有 {{count}} 个未跟踪文件未能从工作区清理。",
+    "scStashPartialCleanupGeneric": "已保存储藏 {{stashRef}}，但工作区仍有部分未跟踪文件残留。"
   },
   "mcp": {
     "sectionTitle": "集中式 MCP 复用器",
@@ -2019,7 +2032,9 @@
     "failedPausedBadge": "上轮失败 · 已暂停",
     "pausedBadge": "已暂停 · 待发送",
     "continueSending": "继续发送",
-    "userStoppedPausedBadge": "已手动停止 · 待发送"
+    "userStoppedPausedBadge": "已手动停止 · 待发送",
+    "queueAction": "排队",
+    "directSteerTooltip": "立即热纠偏（{{shortcut}}）"
   },
   "permissions": {
     "kind": {
@@ -2220,7 +2235,10 @@
     "copyExample": "复制调用示例",
     "copyManualCmd": "复制手动安装命令",
     "exampleCopied": "已复制调用示例",
-    "manualCmdCopied": "已复制手动安装命令"
+    "manualCmdCopied": "已复制手动安装命令",
+    "manualCmdUnavailable": "当前运行版本未检测到内置 hex CLI，暂无法生成手动安装命令。",
+    "ephemeralBundleHint": "当前运行于只读或临时卷，该命令将复制独立可执行文件到用户目录。",
+    "notOnPathHint": "~/.local/bin 尚未加入登录 PATH，请将其添加到 Shell 配置后直接运行 hex。"
   },
   "storage": {
     "diskTitle": "本地存储",
@@ -2384,7 +2402,8 @@
     "tiersCount_other": "{{count}} 档",
     "unsupportedShort": "固定",
     "applyModelBtn": "应用此模型",
-    "sectionDemo": "离线演示（Offline demo）"
+    "sectionDemo": "离线演示（Offline demo）",
+    "quickSwitchLabel": "快捷切换"
   },
   "activeRuns": {
     "cancelRun": "取消运行",

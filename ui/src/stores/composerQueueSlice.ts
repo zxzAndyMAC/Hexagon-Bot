@@ -509,6 +509,7 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
       })
       if (outcome === 'cancelled') {
         void get().refreshNeedsYou(null).catch(() => {})
+        void get().refreshSessionSnapshot(sessionId).catch(() => {})
       }
       const waveHadFailure = Boolean(waveHadFailureBySession.get(sessionId))
       const waveWasCancelled = Boolean(waveWasCancelledBySession.get(sessionId))
@@ -1110,6 +1111,9 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
           },
         } as Partial<T>
       })
+      if (delta.disposition === 'injected') {
+        void get().refreshSessionSnapshot(delta.session_id).catch(() => {})
+      }
     },
 
     dismissSteerOutcome: (sessionId: SessionId) => {

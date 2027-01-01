@@ -51,13 +51,13 @@ export function ShadowPrecompactBadge({ sessionId }: { sessionId: SessionId | nu
           className="cursor-default"
         >
           {phase === 'promoted' ? (
-            <Sparkles className="size-3" />
+            <Sparkles className="size-3 shrink-0" />
           ) : (
-            <Flame className="size-3" />
+            <Flame className="size-3 shrink-0" />
           )}
-          <span>{profileLabel}</span>
-          <span aria-hidden="true">·</span>
-          <span>{phaseLabel}</span>
+          <span className="hidden @[460px]:inline">{profileLabel}</span>
+          <span aria-hidden="true" className="hidden @[560px]:inline">·</span>
+          <span className="hidden @[560px]:inline">{phaseLabel}</span>
         </Badge>
       </TooltipTrigger>
       <TooltipContent side="bottom">

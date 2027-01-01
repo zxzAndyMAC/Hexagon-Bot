@@ -817,6 +817,7 @@ export function handleDemoGitSearchCommand(
       const op = req.stash_op
       if (op.kind === 'push') {
         const workingCopyByPath = new Map<string, string>()
+        const stashedUntrackedPaths = new Set<string>()
         for (const f of ctx.workspaceFiles) {
           const baseline = ctx.baselineByPath.get(f.rel_path)
           if (baseline === undefined && !op.include_untracked) continue
@@ -826,6 +827,15 @@ export function handleDemoGitSearchCommand(
               f.content_utf8 = baseline
               f.sha256 = sha256HexBytes(utf8Encoder.encode(baseline))
               f.git_status = null
+            } else if (op.include_untracked) {
+              stashedUntrackedPaths.add(f.rel_path)
+            }
+          }
+        }
+        if (stashedUntrackedPaths.size > 0) {
+          for (let i = ctx.workspaceFiles.length - 1; i >= 0; i -= 1) {
+            if (stashedUntrackedPaths.has(ctx.workspaceFiles[i].rel_path)) {
+              ctx.workspaceFiles.splice(i, 1)
             }
           }
         }

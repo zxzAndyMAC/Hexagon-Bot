@@ -86,6 +86,7 @@ import type {
 } from '@hexagon/protocol-ts'
 import type {
   CliInstallStatus,
+  CliStatusResult,
   DesktopAttachmentBatch,
   DesktopPickedAttachment,
   HexClient,
@@ -247,6 +248,7 @@ export interface ServicesSlice {
   backendUpdateLogs: Record<BackendId, string[]>
   backendUpdatingId: BackendId | null
   cliStatus: CliInstallStatus
+  cliStatusDetail: CliStatusResult | null
   notificationsEnabled: boolean
   agentOptionsByBot: Record<BotId, BotAgentOptionsSnapshot | null>
   activeModelSelectionBySession: Record<SessionId, ResolvedModelSelection | null>
