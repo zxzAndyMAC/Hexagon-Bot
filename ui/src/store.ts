@@ -2944,7 +2944,7 @@ export const useAppStore = create<AppState>((set, get) => {
               snap.entries.some(
                 (e) =>
                   (delta.committed_seq != null && e.seq === delta.committed_seq) ||
-                  (e.kind.kind === 'assistant_message' && e.kind.turn_id === delta.turn_id),
+                  (delta.committed_seq == null && e.kind.kind === 'assistant_message' && e.kind.turn_id === delta.turn_id),
               )
             const missingCommittedTurn =
               snap != null &&

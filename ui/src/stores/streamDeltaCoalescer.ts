@@ -56,6 +56,33 @@ export function setStreamCoalescerRafModeForTest(enabled: boolean | null): void 
   forceRafModeForTest = enabled
 }
 
+// V415 §4 (INV-V415-SEC4): Tracks active steered turns awaiting their first non-newline post-steer
+// text delta so synthetic `\n\n` separators from native streams are stripped without bloating `store.ts`.
+const postSteerTrimLeadingNewlinesKeys = new Set<string>()
+
+function postSteerKey(sessionId: SessionId, turnId: TurnId): string {
+  return `${sessionId}\0${turnId}`
+}
+
+export function markTurnPostSteerTrimLeadingNewlines(sessionId: SessionId, turnId: TurnId): void {
+  postSteerTrimLeadingNewlinesKeys.add(postSteerKey(sessionId, turnId))
+}
+
+export function clearTurnPostSteerTrimLeadingNewlines(sessionId?: SessionId, turnId?: TurnId): void {
+  if (sessionId === undefined) {
+    postSteerTrimLeadingNewlinesKeys.clear()
+    return
+  }
+  if (turnId !== undefined) {
+    postSteerTrimLeadingNewlinesKeys.delete(postSteerKey(sessionId, turnId))
+    return
+  }
+  const prefix = `${sessionId}\0`
+  for (const key of postSteerTrimLeadingNewlinesKeys) {
+    if (key.startsWith(prefix)) postSteerTrimLeadingNewlinesKeys.delete(key)
+  }
+}
+
 function shouldBatchWithRaf(): boolean {
   if (forceRafModeForTest !== null) return forceRafModeForTest
   if (typeof requestAnimationFrame !== 'function') return false
@@ -136,7 +163,14 @@ export function createStreamDeltaCoalescer(
       next.attemptEpoch = delta.attempt_epoch
       next.lastSeq = delta.seq
       if (delta.kind === 'text_delta') {
-        if (delta.delta.length > 0) {
+        let chunk = delta.delta
+        if (postSteerTrimLeadingNewlinesKeys.has(key)) {
+          chunk = chunk.replace(/^\n+/, '')
+          if (chunk.length > 0) {
+            postSteerTrimLeadingNewlinesKeys.delete(key)
+          }
+        }
+        if (chunk.length > 0) {
           if (next.firstTextAtMs === null) next.firstTextAtMs = Date.now()
           if (
             next.authoritativeTtftMs === null &&
@@ -147,7 +181,7 @@ export function createStreamDeltaCoalescer(
             next.authoritativeTtftMs = delta.ttft_ms
           }
         }
-        next.textDelta += delta.delta
+        next.textDelta += chunk
       } else {
         next.reasoningDelta += delta.delta
         next.reasoningElapsedMs = delta.elapsed_ms
@@ -159,6 +193,7 @@ export function createStreamDeltaCoalescer(
     },
     flush,
     clear: (sessionId) => {
+      clearTurnPostSteerTrimLeadingNewlines(sessionId)
       if (sessionId !== undefined) {
         for (const [k, item] of pending.entries()) {
           if (item.sessionId === sessionId) pending.delete(k)
@@ -170,6 +205,7 @@ export function createStreamDeltaCoalescer(
       }
     },
     dispose: () => {
+      clearTurnPostSteerTrimLeadingNewlines()
       pending.clear()
       cancelScheduled()
     },

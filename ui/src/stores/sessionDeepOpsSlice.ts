@@ -13,8 +13,9 @@ import {
 import i18n from '@/i18n'
 import { revokeAttachmentObjectUrls } from '@/lib/attachments'
 import { clearVerifiedFullTextCacheForSession } from './sessionSnapshotLoader'
+import { deleteSessionScrollAnchor } from '@/hooks/useStickToBottom'
 import { formatProtocolErrorMessage } from '@/lib/formatProtocolError'
-import { normalizeProtocolError } from '@/transport'
+import { normalizeProtocolError, ProtocolErrorException } from '@/transport'
 import { writeW3Storage } from './storage'
 import type { W3Slice, W3SliceHost } from './w3Types'
 
@@ -208,6 +209,7 @@ export function createSessionDeepOpsSlice<T extends W3Slice & W3SliceHost>(
           get().clearSessionDraftPersistence(sessionId)
           get().clearCompletedWhileSteering(sessionId)
           clearVerifiedFullTextCacheForSession(sessionId)
+          deleteSessionScrollAnchor(sessionId)
           set((s) => {
             const remaining = s.sessions.filter((x) => x.session_id !== sessionId)
             wasActive = s.activeSessionId === sessionId
@@ -371,6 +373,33 @@ export function createSessionDeepOpsSlice<T extends W3Slice & W3SliceHost>(
       try {
         const exported = await get().exportSessionMarkdown(sessionId, opts)
         if (get().client !== client) return null
+        if (client.mode === 'tauri') {
+          if (!client.exportArtifact) {
+            pushErr(
+              new ProtocolErrorException({
+                code: 'unsupported',
+                message: i18n.t('artifacts.exportBridgeUnavailable'),
+                retryable: false,
+                recovery_action: { kind: 'none' },
+              }),
+            )
+            return null
+          }
+          const res = await client.exportArtifact({
+            kind: 'md',
+            filenameSuggested: exported.filename,
+            content: exported.markdown,
+            encoding: 'utf8',
+          })
+          if (get().client !== client) return null
+          if (!res.saved) return null
+          const savedFilename = res.file_name?.trim() || exported.filename
+          get().pushToast({
+            tone: 'ok',
+            text: i18n.t('sessions.exportSuccess', { filename: savedFilename }),
+          })
+          return exported
+        }
         if (typeof document !== 'undefined' && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
           const blob = new Blob([exported.markdown], { type: 'text/markdown;charset=utf-8' })
           const url = URL.createObjectURL(blob)

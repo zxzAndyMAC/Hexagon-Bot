@@ -60,6 +60,10 @@ const OUTPUT_TRUNCATED_OVERFLOW_RE =
   /max\s+token\s+limit|output\s+reached\s+max\s+token|output\s+truncat|continuing\s+in\s+a\s+follow-up\s+turn/i
 
 const REJECTED_ACTION_RE = /requested\s+action\s+was\s+rejected\.?/i
+const NATIVE_HEXIGNORE_ACTIVE_RE = /\bnative_hexignore_active(?::([^\s:,;]+))?/i
+const NATIVE_HEXIGNORE_ERROR_RE = /\bnative_hexignore_error(?::([^\s:,;]+))?/i
+const GIT_STAGED_SECRET_REDACTION_RE =
+  /staged\s+file\(s\)\s+blocked\s+by\s+privacyshield|sensitive\s+data\s+detected\s+in\s+the\s+index|(?:\bstash\b|\bindex\b|\bstaged\b).*(?:privacyshield|protected|sensitive)|(?:privacyshield|protected|sensitive).*(?:\bstash\b|\bindex\b|\bstaged\b)/i
 const CURRENT_PERMISSIONS_DENIED_RE =
   /\bthe\s+current\s+permissions\s+do\s+not\s+allow\s+this\s+operation\.?/i
 const TURN_NOT_COMPLETED_RE = /^the\s+turn\s+could\s+not\s+be\s+completed\.?$/i
@@ -1281,6 +1285,8 @@ export function isStructuredSystemNoticeError(
   if (!msg) return false
   if (
     /^(?:backend_blocked|cli_unauthenticated|workspace_required|backend_transient)\b/i.test(msg) ||
+    NATIVE_HEXIGNORE_ACTIVE_RE.test(msg) ||
+    NATIVE_HEXIGNORE_ERROR_RE.test(msg) ||
     READ_ONLY_PLAN_DENIED_RE.test(msg) ||
     /protected[_\s-]?path[_\s-]?denied|protected\s+path\b/i.test(msg) ||
     COMMAND_POLICY_DENIED_RE.test(msg) ||
@@ -1386,6 +1392,24 @@ export function matchSystemRejectionMessage(
         : i18n.t('errors.schemaRejectedGenericTitle'),
       reason: i18n.t('errors.schemaRejectedHint'),
       rawCode: 'validation_failed',
+    }
+  }
+  const hexignoreActiveMatch = NATIVE_HEXIGNORE_ACTIVE_RE.exec(matchTarget)
+  if (hexignoreActiveMatch) {
+    const engine = lookupEngineLabel(hexignoreActiveMatch[1])
+    return {
+      title: i18n.t('chat.structuredErrors.nativeHexignoreActiveTitle', { engine }),
+      reason: i18n.t('chat.structuredErrors.nativeHexignoreActiveDesc'),
+      rawCode: 'policy_hard_refusal',
+    }
+  }
+  const hexignoreErrorMatch = NATIVE_HEXIGNORE_ERROR_RE.exec(matchTarget)
+  if (hexignoreErrorMatch) {
+    const engine = lookupEngineLabel(hexignoreErrorMatch[1])
+    return {
+      title: i18n.t('chat.structuredErrors.nativeHexignoreErrorTitle', { engine }),
+      reason: i18n.t('chat.structuredErrors.nativeHexignoreErrorDesc'),
+      rawCode: 'policy_hard_refusal',
     }
   }
   if (CURRENT_PERMISSIONS_DENIED_RE.test(matchTarget)) {
@@ -1798,6 +1822,39 @@ export function parseStructuredChatError(input: {
     }
   }
 
+  const hexignoreActiveMatch = NATIVE_HEXIGNORE_ACTIVE_RE.exec(combined)
+  if (hexignoreActiveMatch) {
+    const engine = lookupEngineLabel(hexignoreActiveMatch[1], input.backends)
+    return {
+      category: 'generic',
+      title: i18n.t('chat.structuredErrors.nativeHexignoreActiveTitle', { engine }),
+      reason: i18n.t('chat.structuredErrors.nativeHexignoreActiveDesc'),
+      primaryAction: input.hideSwitchBackend
+        ? null
+        : {
+            kind: 'switch_backend',
+            label: i18n.t('chat.structuredErrors.actionSwitchToApiEngine'),
+          },
+      secondaryAction: null,
+      rawCode: code ?? 'policy_hard_refusal',
+      rawDetails,
+    }
+  }
+
+  const hexignoreErrorMatch = NATIVE_HEXIGNORE_ERROR_RE.exec(combined)
+  if (hexignoreErrorMatch) {
+    const engine = lookupEngineLabel(hexignoreErrorMatch[1], input.backends)
+    return {
+      category: 'generic',
+      title: i18n.t('chat.structuredErrors.nativeHexignoreErrorTitle', { engine }),
+      reason: i18n.t('chat.structuredErrors.nativeHexignoreErrorDesc'),
+      primaryAction: null,
+      secondaryAction: null,
+      rawCode: code ?? 'policy_hard_refusal',
+      rawDetails,
+    }
+  }
+
   const transientMatch = /backend_transient(?::([^\s:,;]*))?(?::([^\s:,;]+))?/i.exec(combined)
   const committedToolsMatch = /committed_tools:(\d+)/i.exec(combined)
   const committedTools =
@@ -2105,6 +2162,20 @@ export function formatProtocolErrorMessage(error: ProtocolError): string {
     return i18n.t('git.branchSwitchNotFound')
   }
 
+  const hexignoreActiveToast = NATIVE_HEXIGNORE_ACTIVE_RE.exec(raw)
+  if (hexignoreActiveToast) {
+    return i18n.t('chat.structuredErrors.nativeHexignoreActiveTitle', {
+      engine: lookupEngineLabel(hexignoreActiveToast[1]),
+    })
+  }
+
+  const hexignoreErrorToast = NATIVE_HEXIGNORE_ERROR_RE.exec(raw)
+  if (hexignoreErrorToast) {
+    return i18n.t('chat.structuredErrors.nativeHexignoreErrorTitle', {
+      engine: lookupEngineLabel(hexignoreErrorToast[1]),
+    })
+  }
+
   if (/keychain\s+storage\s+unavailable/i.test(raw)) {
     return i18n.t('errors.keychainUnavailable')
   }
@@ -2265,7 +2336,9 @@ export function formatProtocolErrorMessage(error: ProtocolError): string {
     case 'unbound_workspace_memory_denied':
       return i18n.t('errors.unboundWorkspaceMemory')
     case 'secret_redaction_blocked':
-      return i18n.t('errors.secretRedactionBlocked')
+      return GIT_STAGED_SECRET_REDACTION_RE.test(raw)
+        ? i18n.t('errors.secretRedactionStagedBlocked')
+        : i18n.t('errors.secretRedactionBlocked')
     case 'max_bot_hops_reached':
       return i18n.t('errors.maxBotHops')
     case 'cua_unsupported':

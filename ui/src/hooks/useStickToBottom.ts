@@ -10,6 +10,14 @@ import {
   restoreViewportBlockAnchor,
   type ContentBlockAnchor,
 } from '@/lib/liveSettleScrollAnchor'
+import {
+  cancelPendingScrollAnchorPersist,
+  clearPersistedScrollAnchorsStorage,
+  flushPersistedScrollAnchorsNow,
+  loadPersistedScrollAnchors,
+  registerScrollAnchorPersistenceSource,
+  schedulePersistScrollAnchors,
+} from '@/lib/scrollAnchorPersistence'
 
 export interface StickToBottomResult {
   scrollRef: React.RefObject<HTMLDivElement | null>
@@ -41,14 +49,34 @@ export interface SessionScrollAnchor {
 
 export const SESSION_SCROLL_ANCHOR_LRU_CAP = 64
 const NON_VIRT_RESTORE_MAX_MS = 3000
+const NON_VIRT_RESTORE_OUTER_MAX_MS = 15_000
 const NON_VIRT_STABLE_FRAMES_REQUIRED = 2
 const VIRTUALIZED_RESTORE_MAX_MS = 1500
 
-// Bounded 64-slot LRU scroll anchor cache keyed by sessionId (INV-V44-13).
+// Bounded 64-slot LRU scroll anchor cache keyed by sessionId (INV-V44-13 + INV-V415-SEC9).
 const sessionScrollAnchorById = new Map<string, SessionScrollAnchor>()
+let sessionScrollAnchorsHydrated = false
+
+function ensureSessionScrollAnchorsHydrated(): void {
+  if (sessionScrollAnchorsHydrated) return
+  sessionScrollAnchorsHydrated = true
+  registerScrollAnchorPersistenceSource(() => sessionScrollAnchorById)
+  const persisted = loadPersistedScrollAnchors()
+  for (const [sid, anchor] of persisted.entries()) {
+    if (!sessionScrollAnchorById.has(sid)) {
+      sessionScrollAnchorById.set(sid, anchor)
+    }
+  }
+  while (sessionScrollAnchorById.size > SESSION_SCROLL_ANCHOR_LRU_CAP) {
+    const oldestKey = sessionScrollAnchorById.keys().next().value
+    if (oldestKey === undefined) break
+    sessionScrollAnchorById.delete(oldestKey)
+  }
+}
 
 export function getSessionScrollAnchor(sessionId: string | null | undefined): SessionScrollAnchor | null {
   if (!sessionId) return null
+  ensureSessionScrollAnchorsHydrated()
   const existing = sessionScrollAnchorById.get(sessionId)
   if (!existing) return null
   // Touch LRU entry.
@@ -60,8 +88,10 @@ export function getSessionScrollAnchor(sessionId: string | null | undefined): Se
 export function recordSessionScrollAnchor(
   sessionId: string | null | undefined,
   patch: Partial<SessionScrollAnchor>,
+  opts?: { immediate?: boolean },
 ): void {
   if (!sessionId) return
+  ensureSessionScrollAnchorsHydrated()
   const prev = sessionScrollAnchorById.get(sessionId)
   const nextIsAtBottom = patch.isAtBottom !== undefined ? patch.isAtBottom : (prev?.isAtBottom ?? true)
   const nextScrollTop = patch.scrollTop !== undefined ? Math.max(0, patch.scrollTop) : (prev?.scrollTop ?? 0)
@@ -100,13 +130,40 @@ export function recordSessionScrollAnchor(
     const oldestKey = sessionScrollAnchorById.keys().next().value
     if (oldestKey !== undefined) sessionScrollAnchorById.delete(oldestKey)
   }
+  if (opts?.immediate) {
+    flushPersistedScrollAnchorsNow(sessionScrollAnchorById)
+  } else {
+    schedulePersistScrollAnchors(sessionScrollAnchorById)
+  }
 }
 
+export function deleteSessionScrollAnchor(sessionId: string | null | undefined): void {
+  if (!sessionId) return
+  ensureSessionScrollAnchorsHydrated()
+  if (sessionScrollAnchorById.delete(sessionId)) {
+    flushPersistedScrollAnchorsNow(sessionScrollAnchorById)
+  }
+}
+
+/**
+ * Clears ONLY the in-memory scroll anchor Map and resets lazy hydration (NEVER erases localStorage),
+ * so `disposeTransport()` preserves warm-restart anchors across sessions/restarts.
+ */
 export function clearSessionScrollAnchors(): void {
+  cancelPendingScrollAnchorPersist()
   sessionScrollAnchorById.clear()
+  sessionScrollAnchorsHydrated = false
+}
+
+/** Explicitly clears BOTH in-memory anchors AND persisted localStorage anchors (logout / test isolation). */
+export function clearPersistedSessionScrollAnchors(): void {
+  sessionScrollAnchorById.clear()
+  sessionScrollAnchorsHydrated = false
+  clearPersistedScrollAnchorsStorage()
 }
 
 export function getSessionScrollAnchorCount(): number {
+  ensureSessionScrollAnchorsHydrated()
   return sessionScrollAnchorById.size
 }
 
@@ -285,10 +342,12 @@ export function useStickToBottom(
   const pendingRestoreAnchorRef = useRef<SessionScrollAnchor | null>(null)
   const restoreExpectedKeyRef = useRef<unknown>(resetKey)
   const restoreStartedAtRef = useRef<number>(0)
+  const restoreLeftParkedRef = useRef<boolean>(false)
   const restoreStableFramesRef = useRef<number>(0)
   const restoreLastHeightRef = useRef<number>(0)
   const restoreRafRef = useRef<number | null>(null)
   const restoreTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const restoreOuterTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const pinnedPendingRef = useRef(false)
   const pinTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const rafRef = useRef<number | null>(null)
@@ -297,6 +356,7 @@ export function useStickToBottom(
   const prevDepSigRef = useRef<string>('')
   const prevResetKeyRef = useRef<unknown>(resetKey)
   const lastObservedScrollHeightRef = useRef<number>(0)
+  const lastObservedClientHeightRef = useRef<number>(0)
   const initialHasNew = Boolean(!suppressAutoBottom && initialScrolledUp && initialAnchor?.hasNewContent)
   const hasNewContentRef = useRef(initialHasNew)
   const [isAtBottom, setIsAtBottom] = useState(() => !suppressAutoBottom && !initialScrolledUp)
@@ -351,6 +411,8 @@ export function useStickToBottom(
     restoreActiveRef.current = false
     virtualizedRestoreActiveRef.current = false
     pendingRestoreAnchorRef.current = null
+    restoreLeftParkedRef.current = false
+    restoreStartedAtRef.current = 0
     restoreStableFramesRef.current = 0
     programmaticRestoreTopRef.current = null
     if (restoreRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
@@ -360,6 +422,10 @@ export function useStickToBottom(
     if (restoreTimerRef.current !== null) {
       clearTimeout(restoreTimerRef.current)
       restoreTimerRef.current = null
+    }
+    if (restoreOuterTimerRef.current !== null) {
+      clearTimeout(restoreOuterTimerRef.current)
+      restoreOuterTimerRef.current = null
     }
   }, [])
 
@@ -406,11 +472,27 @@ export function useStickToBottom(
         }
       }
       // Phase B priority 2: topSeq.
+      const isNodeFullTextPending = (el: HTMLElement | null): boolean =>
+        Boolean(
+          el &&
+            (el.getAttribute('data-full-text-pending') === 'true' ||
+              el.closest('[data-full-text-pending="true"]') !== null),
+        )
+      const targetSeq = anchor.topSeq ?? anchor.blockAnchor?.seq ?? null
+      const pendingNode =
+        targetSeq != null
+          ? target.querySelector<HTMLElement>(
+              `[data-row-seq="${targetSeq}"][data-full-text-pending="true"], [data-entry-seq="${targetSeq}"][data-full-text-pending="true"]`,
+            )
+          : null
+      const fullTextPending =
+        pendingNode !== null || Boolean(target.querySelector('[data-full-text-pending="true"]'))
       if (anchor.topSeq != null) {
         const node =
           target.querySelector<HTMLElement>(`[data-message-seq="${anchor.topSeq}"]`) ??
           target.querySelector<HTMLElement>(`[data-entry-seq="${anchor.topSeq}"]`)
         if (node) {
+          const nodePending = fullTextPending || isNodeFullTextPending(node)
           const sRect = target.getBoundingClientRect()
           const nRect = node.getBoundingClientRect()
           if (sRect.height > 0 && (nRect.height > 0 || nRect.top !== 0)) {
@@ -429,7 +511,10 @@ export function useStickToBottom(
             prevTopSeqRef.current = anchor.topSeq
             prevTopSeqOffsetPxRef.current = anchor.topSeqOffsetPx ?? null
             const drift = Math.abs(rawNext - target.scrollTop)
-            return { phase: drift <= 2 ? 'matched' : 'restoring', driftPx: drift }
+            return {
+              phase: !nodePending && drift <= 2 ? 'matched' : 'restoring',
+              driftPx: nodePending ? Math.max(drift, 3) : drift,
+            }
           }
           if (node.offsetHeight > 0) {
             const desiredOffset = anchor.topSeqOffsetPx ?? 0
@@ -444,7 +529,10 @@ export function useStickToBottom(
             prevTopSeqRef.current = anchor.topSeq
             prevTopSeqOffsetPxRef.current = anchor.topSeqOffsetPx ?? null
             const drift = Math.abs(rawNext - target.scrollTop)
-            return { phase: drift <= 2 ? 'matched' : 'restoring', driftPx: drift }
+            return {
+              phase: !nodePending && drift <= 2 ? 'matched' : 'restoring',
+              driftPx: nodePending ? Math.max(drift, 3) : drift,
+            }
           }
         }
       }
@@ -459,13 +547,36 @@ export function useStickToBottom(
       prevTopSeqRef.current = anchor.topSeq
       prevTopSeqOffsetPxRef.current = anchor.topSeqOffsetPx ?? null
       const drift = Math.abs(anchor.scrollTop - target.scrollTop)
-      // If content is still hydrating (Phase-1 < anchor.scrollTop), stay in restoring phase.
+      // If content is still hydrating (Phase-1 < anchor.scrollTop or pending full-text), stay in restoring phase.
+      if (fullTextPending) {
+        return { phase: 'restoring', driftPx: Math.max(drift, 3) }
+      }
       if (anchor.scrollTop > 0 && maxTop > 0 && maxTop + 2 < anchor.scrollTop) {
         return { phase: 'restoring', driftPx: anchor.scrollTop - maxTop }
       }
       return { phase: drift <= 2 ? 'matched' : 'restoring', driftPx: drift }
     },
     [],
+  )
+
+  const finalizeTimedOutNonVirtRestore = useCallback(
+    (expectedResetKey: unknown) => {
+      if (!restoreActiveRef.current || !Object.is(prevResetKeyRef.current, expectedResetKey)) return
+      const curEl = scrollRef.current
+      if (curEl && !isVirtualizedScrollContainer(curEl) && curEl.scrollHeight > curEl.clientHeight + 1) {
+        const settledSeq = captureNonVirtualizedTopSeq(curEl)
+        const settledBlock = captureViewportBlockAnchor(curEl)
+        prevScrollTopRef.current = curEl.scrollTop
+        prevTopIndexRef.current = null
+        prevTopSeqRef.current = settledSeq.topSeq
+        prevTopSeqOffsetPxRef.current = settledSeq.topSeqOffsetPx
+        prevBlockAnchorRef.current = settledBlock
+        lastObservedScrollHeightRef.current = curEl.scrollHeight
+        lastObservedClientHeightRef.current = curEl.clientHeight
+      }
+      cancelRestoreStabilize()
+    },
+    [cancelRestoreStabilize],
   )
 
   const driveNonVirtualizedRestore = useCallback(
@@ -486,27 +597,33 @@ export function useStickToBottom(
         cancelRestoreStabilize()
         return
       }
-      if (Date.now() - restoreStartedAtRef.current >= NON_VIRT_RESTORE_MAX_MS) {
-        if (curEl.scrollHeight > curEl.clientHeight + 1) {
-          const settledSeq = captureNonVirtualizedTopSeq(curEl)
-          const settledBlock = captureViewportBlockAnchor(curEl)
-          prevScrollTopRef.current = curEl.scrollTop
-          prevTopIndexRef.current = null
-          prevTopSeqRef.current = settledSeq.topSeq
-          prevTopSeqOffsetPxRef.current = settledSeq.topSeqOffsetPx
-          prevBlockAnchorRef.current = settledBlock
-          lastObservedScrollHeightRef.current = curEl.scrollHeight
-        }
-        cancelRestoreStabilize()
+      if (
+        restoreLeftParkedRef.current &&
+        restoreStartedAtRef.current > 0 &&
+        Date.now() - restoreStartedAtRef.current >= NON_VIRT_RESTORE_MAX_MS
+      ) {
+        finalizeTimedOutNonVirtRestore(expectedKey)
         return
       }
       const res = applyNonVirtualizedAnchor(curEl, anchor)
       const curHeight = curEl.scrollHeight
       lastObservedScrollHeightRef.current = curHeight
+      lastObservedClientHeightRef.current = curEl.clientHeight
       if (res.phase === 'parked') {
         restoreStableFramesRef.current = 0
         restoreLastHeightRef.current = curHeight
         return
+      }
+      // V415 §9: Start the 3000ms stabilize timer ONLY AFTER first leaving 'parked'.
+      if (!restoreLeftParkedRef.current) {
+        restoreLeftParkedRef.current = true
+        restoreStartedAtRef.current = Date.now()
+        if (restoreTimerRef.current !== null) {
+          clearTimeout(restoreTimerRef.current)
+        }
+        restoreTimerRef.current = setTimeout(() => {
+          finalizeTimedOutNonVirtRestore(expectedKey)
+        }, NON_VIRT_RESTORE_MAX_MS)
       }
       if (res.phase === 'matched') {
         if (fromRaf && curHeight === restoreLastHeightRef.current && res.driftPx <= 2) {
@@ -542,7 +659,7 @@ export function useStickToBottom(
         })
       }
     },
-    [applyNonVirtualizedAnchor, cancelRestoreStabilize],
+    [applyNonVirtualizedAnchor, cancelRestoreStabilize, finalizeTimedOutNonVirtRestore],
   )
 
   const startRestoreStabilize = useCallback(
@@ -553,28 +670,17 @@ export function useStickToBottom(
       restoreActiveRef.current = true
       pendingRestoreAnchorRef.current = anchor
       restoreExpectedKeyRef.current = expectedResetKey
-      restoreStartedAtRef.current = Date.now()
+      restoreLeftParkedRef.current = false
+      restoreStartedAtRef.current = 0
       restoreStableFramesRef.current = 0
       restoreLastHeightRef.current = initialEl.scrollHeight
-      restoreTimerRef.current = setTimeout(() => {
-        if (restoreActiveRef.current && Object.is(prevResetKeyRef.current, expectedResetKey)) {
-          const curEl = scrollRef.current
-          if (curEl && !isVirtualizedScrollContainer(curEl) && curEl.scrollHeight > curEl.clientHeight + 1) {
-            const settledSeq = captureNonVirtualizedTopSeq(curEl)
-            const settledBlock = captureViewportBlockAnchor(curEl)
-            prevScrollTopRef.current = curEl.scrollTop
-            prevTopIndexRef.current = null
-            prevTopSeqRef.current = settledSeq.topSeq
-            prevTopSeqOffsetPxRef.current = settledSeq.topSeqOffsetPx
-            prevBlockAnchorRef.current = settledBlock
-            lastObservedScrollHeightRef.current = curEl.scrollHeight
-          }
-          cancelRestoreStabilize()
-        }
-      }, NON_VIRT_RESTORE_MAX_MS)
+      // Outer 15s hard cap in case session never leaves 'parked'.
+      restoreOuterTimerRef.current = setTimeout(() => {
+        finalizeTimedOutNonVirtRestore(expectedResetKey)
+      }, NON_VIRT_RESTORE_OUTER_MAX_MS)
       driveNonVirtualizedRestore(false)
     },
-    [cancelRestoreStabilize, driveNonVirtualizedRestore],
+    [cancelRestoreStabilize, driveNonVirtualizedRestore, finalizeTimedOutNonVirtRestore],
   )
 
   const syncSettledAnchor = useCallback(
@@ -600,15 +706,19 @@ export function useStickToBottom(
         lastObservedScrollHeightRef.current = el.scrollHeight
       }
       if (typeof key === 'string' && key) {
-        recordSessionScrollAnchor(key, {
-          scrollTop: anchor.scrollTop,
-          isAtBottom: anchor.isAtBottom,
-          topIndex: anchor.isAtBottom ? null : (anchor.topIndex ?? null),
-          topSeq: anchor.isAtBottom ? null : (anchor.topSeq ?? null),
-          topSeqOffsetPx: anchor.isAtBottom ? null : (anchor.topSeqOffsetPx ?? null),
-          blockAnchor: anchor.isAtBottom ? null : (anchor.blockAnchor ?? null),
-          hasNewContent: anchor.isAtBottom ? false : (anchor.hasNewContent ?? hasNewContentRef.current),
-        })
+        recordSessionScrollAnchor(
+          key,
+          {
+            scrollTop: anchor.scrollTop,
+            isAtBottom: anchor.isAtBottom,
+            topIndex: anchor.isAtBottom ? null : (anchor.topIndex ?? null),
+            topSeq: anchor.isAtBottom ? null : (anchor.topSeq ?? null),
+            topSeqOffsetPx: anchor.isAtBottom ? null : (anchor.topSeqOffsetPx ?? null),
+            blockAnchor: anchor.isAtBottom ? null : (anchor.blockAnchor ?? null),
+            hasNewContent: anchor.isAtBottom ? false : (anchor.hasNewContent ?? hasNewContentRef.current),
+          },
+          { immediate: true },
+        )
       }
     },
     [],
@@ -919,15 +1029,19 @@ export function useStickToBottom(
     prevBlockAnchorRef.current = null
     lastObservedScrollHeightRef.current = el.scrollHeight
     if (typeof resetKey === 'string' && resetKey) {
-      recordSessionScrollAnchor(resetKey, {
-        scrollTop: el.scrollTop,
-        isAtBottom: true,
-        topIndex: null,
-        topSeq: null,
-        topSeqOffsetPx: null,
-        blockAnchor: null,
-        hasNewContent: false,
-      })
+      recordSessionScrollAnchor(
+        resetKey,
+        {
+          scrollTop: el.scrollTop,
+          isAtBottom: true,
+          topIndex: null,
+          topSeq: null,
+          topSeqOffsetPx: null,
+          blockAnchor: null,
+          hasNewContent: false,
+        },
+        { immediate: true },
+      )
     }
   }, [cancelRestoreStabilize, scheduleFollowUpClamp, resetKey])
 
@@ -965,27 +1079,35 @@ export function useStickToBottom(
       if (typeof unmountKey === 'string' && unmountKey) {
         const atBottom = isAtBottomRef.current && !userScrolledUpRef.current
         if (prevWasVirtualizedRef.current) {
-          recordSessionScrollAnchor(unmountKey, {
-            scrollTop: prevScrollTopRef.current,
-            isAtBottom: atBottom,
-            ...(prevTopIndexRef.current !== null
-              ? {
-                  topIndex: prevTopIndexRef.current,
-                  topSeq: prevTopSeqRef.current,
-                  topSeqOffsetPx: prevTopSeqOffsetPxRef.current,
-                }
-              : {}),
-          })
+          recordSessionScrollAnchor(
+            unmountKey,
+            {
+              scrollTop: prevScrollTopRef.current,
+              isAtBottom: atBottom,
+              ...(prevTopIndexRef.current !== null
+                ? {
+                    topIndex: prevTopIndexRef.current,
+                    topSeq: prevTopSeqRef.current,
+                    topSeqOffsetPx: prevTopSeqOffsetPxRef.current,
+                  }
+                : {}),
+            },
+            { immediate: true },
+          )
         } else {
-          recordSessionScrollAnchor(unmountKey, {
-            scrollTop: prevScrollTopRef.current,
-            isAtBottom: atBottom,
-            topIndex: null,
-            topSeq: atBottom ? null : prevTopSeqRef.current,
-            topSeqOffsetPx: atBottom ? null : prevTopSeqOffsetPxRef.current,
-            blockAnchor: atBottom ? null : prevBlockAnchorRef.current,
-            hasNewContent: atBottom ? false : hasNewContentRef.current,
-          })
+          recordSessionScrollAnchor(
+            unmountKey,
+            {
+              scrollTop: prevScrollTopRef.current,
+              isAtBottom: atBottom,
+              topIndex: null,
+              topSeq: atBottom ? null : prevTopSeqRef.current,
+              topSeqOffsetPx: atBottom ? null : prevTopSeqOffsetPxRef.current,
+              blockAnchor: atBottom ? null : prevBlockAnchorRef.current,
+              hasNewContent: atBottom ? false : hasNewContentRef.current,
+            },
+            { immediate: true },
+          )
         }
       }
       cancelPin()
@@ -1028,23 +1150,30 @@ export function useStickToBottom(
     }
   }, [cancelRestoreStabilize, cancelPin, cancelClampRaf])
 
-  // Observe both growth AND shrinkage (e.g. live turn collapse) so WKWebView never overshoots into blank space,
-  // while preserving user scroll-up position when in bounds.
+  // Observe BOTH scroller `el` (clientHeight shrinkage e.g. ComposerQueueBar) AND `contentNode`
+  // (scrollHeight growth/shrinkage e.g. live turn collapse or Phase-2 hydration).
   useEffect(() => {
     const el = scrollRef.current
     if (!el || typeof ResizeObserver === 'undefined') return
     const contentNode = el.firstElementChild
-    if (!contentNode) return
     if (isAtBottomRef.current && !userScrolledUpRef.current && !restoreActiveRef.current) {
       prevScrollTopRef.current = el.scrollTop
     }
     lastObservedScrollHeightRef.current = el.scrollHeight
+    lastObservedClientHeightRef.current = el.clientHeight
     const observer = new ResizeObserver(() => {
       const scroller = scrollRef.current
       if (!scroller) return
       const nextHeight = scroller.scrollHeight
-      if (nextHeight === lastObservedScrollHeightRef.current) return
+      const nextClientHeight = scroller.clientHeight
+      if (
+        nextHeight === lastObservedScrollHeightRef.current &&
+        nextClientHeight === lastObservedClientHeightRef.current
+      ) {
+        return
+      }
       lastObservedScrollHeightRef.current = nextHeight
+      lastObservedClientHeightRef.current = nextClientHeight
       if (virtualizedRestoreActiveRef.current) return
       if (restoreActiveRef.current) {
         driveNonVirtualizedRestore(false)
@@ -1066,7 +1195,8 @@ export function useStickToBottom(
         prevScrollTopRef.current = scroller.scrollTop
       }
     })
-    observer.observe(contentNode)
+    observer.observe(el)
+    if (contentNode) observer.observe(contentNode)
     return () => observer.disconnect()
   }, [scheduleFollowUpClamp, driveNonVirtualizedRestore])
 
@@ -1091,27 +1221,35 @@ export function useStickToBottom(
       if (resetChanged && typeof prevKey === 'string' && prevKey) {
         const atBottom = isAtBottomRef.current && !userScrolledUpRef.current
         if (wasVirtualized) {
-          recordSessionScrollAnchor(prevKey, {
-            scrollTop: prevScrollTopRef.current,
-            isAtBottom: atBottom,
-            ...(prevTopIndexRef.current !== null
-              ? {
-                  topIndex: prevTopIndexRef.current,
-                  topSeq: prevTopSeqRef.current,
-                  topSeqOffsetPx: prevTopSeqOffsetPxRef.current,
-                }
-              : {}),
-          })
+          recordSessionScrollAnchor(
+            prevKey,
+            {
+              scrollTop: prevScrollTopRef.current,
+              isAtBottom: atBottom,
+              ...(prevTopIndexRef.current !== null
+                ? {
+                    topIndex: prevTopIndexRef.current,
+                    topSeq: prevTopSeqRef.current,
+                    topSeqOffsetPx: prevTopSeqOffsetPxRef.current,
+                  }
+                : {}),
+            },
+            { immediate: true },
+          )
         } else {
-          recordSessionScrollAnchor(prevKey, {
-            scrollTop: prevScrollTopRef.current,
-            isAtBottom: atBottom,
-            topIndex: null,
-            topSeq: atBottom ? null : prevTopSeqRef.current,
-            topSeqOffsetPx: atBottom ? null : prevTopSeqOffsetPxRef.current,
-            blockAnchor: atBottom ? null : prevBlockAnchorRef.current,
-            hasNewContent: atBottom ? false : hasNewContentRef.current,
-          })
+          recordSessionScrollAnchor(
+            prevKey,
+            {
+              scrollTop: prevScrollTopRef.current,
+              isAtBottom: atBottom,
+              topIndex: null,
+              topSeq: atBottom ? null : prevTopSeqRef.current,
+              topSeqOffsetPx: atBottom ? null : prevTopSeqOffsetPxRef.current,
+              blockAnchor: atBottom ? null : prevBlockAnchorRef.current,
+              hasNewContent: atBottom ? false : hasNewContentRef.current,
+            },
+            { immediate: true },
+          )
         }
       }
       cancelPin()

@@ -181,6 +181,16 @@ export function restoreViewportBlockAnchor(
   if (!article) {
     return { applied: false, scrollTop: scroller.scrollTop, targetFound: false, driftPx: Number.POSITIVE_INFINITY }
   }
+  const fullTextPending =
+    article.getAttribute('data-full-text-pending') === 'true' ||
+    article.closest('[data-full-text-pending="true"]') !== null
+  if (fullTextPending) {
+    return { applied: false, scrollTop: scroller.scrollTop, targetFound: false, driftPx: Number.POSITIVE_INFINITY }
+  }
+  const blocks = getReadableBlocks(article)
+  if (anchor.blockIndex >= 0 && anchor.blockIndex >= blocks.length) {
+    return { applied: false, scrollTop: scroller.scrollTop, targetFound: false, driftPx: Number.POSITIVE_INFINITY }
+  }
   const target = findMatchingBlock(article, anchor)
   const targetRect = target.getBoundingClientRect()
   const delta = targetRect.top - scrollerRect.top - anchor.offsetTopPx

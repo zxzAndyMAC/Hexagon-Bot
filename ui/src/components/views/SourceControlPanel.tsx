@@ -28,6 +28,7 @@ import {
   SlidersHorizontal,
   Sparkles,
   Trash2,
+  X,
 } from 'lucide-react'
 import type { DiffHunk, GitFileStatusKind, GitStatusEntry, WorkspaceScope } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
@@ -89,6 +90,7 @@ export function SourceControlPanel({
   const draftGitCommitIntent = useAppStore((s) => s.draftGitCommitIntent)
   const setGitCommitDraftMessage = useAppStore((s) => s.setGitCommitDraftMessage)
   const setGitCommitAmend = useAppStore((s) => s.setGitCommitAmend)
+  const clearGitOpError = useAppStore((s) => s.clearGitOpError)
 
   const bucket = selectGitSearchBucket(gitSearchByScope, scopeId)
   const status = bucket.gitStatus
@@ -147,9 +149,12 @@ export function SourceControlPanel({
     }
   }
 
+  const isUnbornRepo = status?.head_oid == null
+  const effectiveAmend = !isUnbornRepo && bucket.commitAmend
+
   const handleCommit = async () => {
     if (!bucket.commitDraftMessage.trim() || isBusy) return
-    await runWrite('commit', () => createGitCommit(scopeId, bucket.commitDraftMessage, bucket.commitAmend, skipHooks))
+    await runWrite('commit', () => createGitCommit(scopeId, bucket.commitDraftMessage, effectiveAmend, skipHooks))
   }
 
   const handleSync = async (kind: 'fetch' | 'pull' | 'push') => {
@@ -195,8 +200,9 @@ export function SourceControlPanel({
 
   const repoState = status?.repo_state ?? 'clean'
   const branchLabel = status?.branch ?? workspace.branch ?? status?.head_oid?.slice(0, 7) ?? 'HEAD'
+  const inlineError = bucket.gitOpError?.message ?? bucket.gitStatusError ?? null
   const canCommit =
-    bucket.commitDraftMessage.trim().length > 0 && (stagedEntries.length > 0 || bucket.commitAmend) && !isBusy
+    bucket.commitDraftMessage.trim().length > 0 && (stagedEntries.length > 0 || effectiveAmend) && !isBusy
 
   return (
     <section
@@ -277,6 +283,30 @@ export function SourceControlPanel({
         </div>
       </div>
 
+      {/* V415 §5 + §7: Persistent dismissible inline error banner for Git write & status failures */}
+      {inlineError && (
+        <div
+          role="alert"
+          data-sc-error-banner=""
+          data-sc-error-code={bucket.gitOpError?.code ?? undefined}
+          className="flex items-start justify-between gap-2 rounded-[var(--r-sm)] border-l-2 border-l-[var(--red)] bg-inset px-2.5 py-2 text-[11.5px] text-ink ring-1 ring-line"
+        >
+          <div className="flex min-w-0 flex-1 items-start gap-1.5">
+            <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-red-ink" aria-hidden="true" />
+            <span className="min-w-0 break-words leading-snug">{inlineError}</span>
+          </div>
+          <IconButton
+            size="sm"
+            data-sc-error-dismiss=""
+            label={t('common.dismiss')}
+            onClick={() => clearGitOpError(scopeId)}
+            className="size-5 shrink-0"
+          >
+            <X className="size-3" />
+          </IconButton>
+        </div>
+      )}
+
       {/* B6: Inline Two-Step Destructive Confirmation (Discard / Stash Drop, Esc cancels) */}
       {pendingConfirm && (
         <div
@@ -342,12 +372,18 @@ export function SourceControlPanel({
 
         <div className="flex flex-wrap items-center justify-between gap-1.5">
           <div className="flex flex-wrap items-center gap-2">
-            <label className="inline-flex cursor-pointer items-center gap-1 text-[11px] text-ink-2 select-none">
+            <label
+              title={isUnbornRepo ? t('git.scAmendUnbornDisabled') : undefined}
+              className={[
+                'inline-flex items-center gap-1 text-[11px] text-ink-2 select-none',
+                isUnbornRepo ? 'cursor-not-allowed opacity-55' : 'cursor-pointer',
+              ].join(' ')}
+            >
               <input
                 type="checkbox"
                 data-sc-amend-checkbox
-                disabled={isBusy}
-                checked={bucket.commitAmend}
+                disabled={isBusy || isUnbornRepo}
+                checked={effectiveAmend}
                 onChange={(e) => setGitCommitAmend(scopeId, e.target.checked)}
                 className="accent-[var(--accent-strong)]"
               />

@@ -37,6 +37,11 @@ export function fmtTime(ms: number): string {
 }
 
 export function triggerFileDownload(filename: string, mimeType: string, content: string): void {
+  // V415 §2 (INV-V415-SEC2): Fail-closed in Tauri desktop — <a download> triggers WKDownload on the
+  // macOS main thread and blocks CFRunLoop inside __mac_syscall TCC; callers must use exportArtifactFile.
+  if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+    return
+  }
   if (typeof document === 'undefined' || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') {
     return
   }

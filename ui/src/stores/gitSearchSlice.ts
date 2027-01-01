@@ -47,10 +47,17 @@ export interface BranchSwitchNotice {
   stashRef?: string | null
 }
 
+export interface GitOpErrorRecord {
+  op: string
+  message: string
+  code?: string | null
+}
+
 export interface GitSearchScopeBucket {
   gitStatus: GitWorkingStatus | null
   gitStatusLoading: boolean
   gitStatusError: string | null
+  gitOpError: GitOpErrorRecord | null
   gitOpBusy: boolean
   gitBusyOp: string | null
   workingDiffByKey: Record<string, DiffFileEntry | null>
@@ -153,6 +160,7 @@ export interface GitSearchSlice {
   setGitCommitDraftMessage: (scopeId: WorkspaceScopeId, message: string) => void
   setGitCommitAmend: (scopeId: WorkspaceScopeId, amend: boolean) => void
   clearBranchSwitchNotice: (scopeId: WorkspaceScopeId) => void
+  clearGitOpError: (scopeId: WorkspaceScopeId) => void
 
   quickOpenFiles: (
     scopeId: WorkspaceScopeId,
@@ -192,6 +200,7 @@ export function createEmptyGitSearchBucket(): GitSearchScopeBucket {
     gitStatus: null,
     gitStatusLoading: false,
     gitStatusError: null,
+    gitOpError: null,
     gitOpBusy: false,
     gitBusyOp: null,
     workingDiffByKey: {},
@@ -336,7 +345,7 @@ export function createGitSearchSlice<T extends GitSearchSliceHost>(
   ): Promise<R> => {
     if (busyScopes.has(scopeId)) return fallback
     busyScopes.add(scopeId)
-    patchBucket(scopeId, (b) => ({ ...b, gitOpBusy: true, gitBusyOp: opLabel }))
+    patchBucket(scopeId, (b) => ({ ...b, gitOpBusy: true, gitBusyOp: opLabel, gitOpError: null }))
     try {
       return await fn()
     } finally {
@@ -372,6 +381,18 @@ export function createGitSearchSlice<T extends GitSearchSliceHost>(
     const pe = normalizeProtocolError(err)
     if (pe.code === 'user_cancelled') return pe
     get().pushToast({ tone: 'err', text: formatProtocolErrorMessage(pe), code: pe.code })
+    return pe
+  }
+
+  const notifyWriteErr = (scopeId: WorkspaceScopeId, op: string, err: unknown) => {
+    const pe = normalizeProtocolError(err)
+    if (pe.code === 'user_cancelled') return pe
+    const message = formatProtocolErrorMessage(pe)
+    patchBucket(scopeId, (b) => ({
+      ...b,
+      gitOpError: { op, message, code: pe.code },
+    }))
+    get().pushToast({ tone: 'err', text: message, code: pe.code })
     return pe
   }
 
@@ -595,7 +616,7 @@ export function createGitSearchSlice<T extends GitSearchSliceHost>(
           ])
           return true
         } catch (err) {
-          if (get().client === client) notifyErr(err)
+          if (get().client === client) notifyWriteErr(scopeId, 'stage', err)
           return false
         }
       })
@@ -618,7 +639,7 @@ export function createGitSearchSlice<T extends GitSearchSliceHost>(
           ])
           return true
         } catch (err) {
-          if (get().client === client) notifyErr(err)
+          if (get().client === client) notifyWriteErr(scopeId, 'unstage', err)
           return false
         }
       })
@@ -645,7 +666,7 @@ export function createGitSearchSlice<T extends GitSearchSliceHost>(
           return true
         } catch (err) {
           if (get().client === client) {
-            const pe = notifyErr(err)
+            const pe = notifyWriteErr(scopeId, reverse ? 'unstage_hunk' : 'stage_hunk', err)
             // B6: On CAS conflict, immediately refresh status & both diffs so stale SHA is replaced.
             if (pe.code === 'conflict') {
               await Promise.all([
@@ -689,7 +710,7 @@ export function createGitSearchSlice<T extends GitSearchSliceHost>(
           get().pushToast({ tone: 'ok', text: i18n.t('git.scDiscardedToast', { count: relPaths.length }) })
           return true
         } catch (err) {
-          if (get().client === client) notifyErr(err)
+          if (get().client === client) notifyWriteErr(scopeId, 'discard', err)
           return false
         } finally {
           if (acquiredPrompt) get().endNativePrompt()
@@ -732,7 +753,7 @@ export function createGitSearchSlice<T extends GitSearchSliceHost>(
           get().pushToast({ tone: 'ok', text: i18n.t('git.scCommitCreatedToast', { sha: res.commit.short_oid }) })
           return res.commit
         } catch (err) {
-          if (get().client === client) notifyErr(err)
+          if (get().client === client) notifyWriteErr(scopeId, 'commit', err)
           return null
         } finally {
           if (useNative) get().endNativePrompt()
@@ -799,7 +820,7 @@ export function createGitSearchSlice<T extends GitSearchSliceHost>(
                     : i18n.t('git.scStashPartialCleanupGeneric', { stashRef }),
               })
             } else {
-              notifyErr(err)
+              notifyWriteErr(scopeId, `stash:${op.kind}`, err)
             }
           }
           return false
@@ -847,7 +868,7 @@ export function createGitSearchSlice<T extends GitSearchSliceHost>(
           get().pushToast({ tone: 'ok', text: res.summary || i18n.t('git.scSyncDoneToast') })
           return true
         } catch (err) {
-          if (get().client === client) notifyErr(err)
+          if (get().client === client) notifyWriteErr(scopeId, `sync:${op.kind}`, err)
           return false
         } finally {
           if (acquiredPrompt) get().endNativePrompt()
@@ -928,13 +949,15 @@ export function createGitSearchSlice<T extends GitSearchSliceHost>(
           const pe = normalizeProtocolError(err)
           const stashRef = stashDirty ? extractStashRef(pe.details, pe.message) : null
           if (stashDirty && stashRef) {
+            const keptMsg = i18n.t('git.branchSwitchFailedStashKept', { stashRef })
             patchBucket(scopeId, (b) => ({
               ...b,
               branchSwitchNotice: {
                 kind: 'stash_kept',
-                message: i18n.t('git.branchSwitchFailedStashKept', { stashRef }),
+                message: keptMsg,
                 stashRef,
               },
+              gitOpError: { op: 'switch_branch', message: keptMsg, code: pe.code },
             }))
             void get().listGitStashes(scopeId)
             return { ok: false, stashRef, errorMessage: pe.message }
@@ -944,6 +967,7 @@ export function createGitSearchSlice<T extends GitSearchSliceHost>(
             patchBucket(scopeId, (b) => ({
               ...b,
               branchSwitchNotice: { kind: 'conflict', message: msg },
+              gitOpError: { op: 'switch_branch', message: msg, code: pe.code },
             }))
             get().pushToast({ tone: 'err', text: msg, code: pe.code })
             return { ok: false, conflict: true, errorMessage: msg }
@@ -953,6 +977,7 @@ export function createGitSearchSlice<T extends GitSearchSliceHost>(
             patchBucket(scopeId, (b) => ({
               ...b,
               branchSwitchNotice: { kind: 'conflict', message: msg },
+              gitOpError: { op: 'switch_branch', message: msg, code: pe.code },
             }))
             return { ok: false, conflict: true, errorMessage: msg }
           }
@@ -960,6 +985,9 @@ export function createGitSearchSlice<T extends GitSearchSliceHost>(
           patchBucket(scopeId, (b) => ({
             ...b,
             branchSwitchNotice: { kind: 'error', message: localizedMessage },
+            ...(pe.code !== 'user_cancelled'
+              ? { gitOpError: { op: 'switch_branch', message: localizedMessage, code: pe.code } }
+              : {}),
           }))
           if (pe.code !== 'user_cancelled') {
             get().pushToast({ tone: 'err', text: localizedMessage, code: pe.code })
@@ -996,7 +1024,7 @@ export function createGitSearchSlice<T extends GitSearchSliceHost>(
           get().pushToast({ tone: 'ok', text: i18n.t('git.branchCreatedToast', { branch: res.branch.name }) })
           return res.branch
         } catch (err) {
-          if (get().client === client) notifyErr(err)
+          if (get().client === client) notifyWriteErr(scopeId, 'create_branch', err)
           return null
         }
       }),
@@ -1011,6 +1039,10 @@ export function createGitSearchSlice<T extends GitSearchSliceHost>(
 
     clearBranchSwitchNotice: (scopeId) => {
       patchBucket(scopeId, (b) => ({ ...b, branchSwitchNotice: null }))
+    },
+
+    clearGitOpError: (scopeId) => {
+      patchBucket(scopeId, (b) => ({ ...b, gitOpError: null, gitStatusError: null }))
     },
 
     quickOpenFiles: async (scopeId, query, activeSessionId = null, limit = 40) => {

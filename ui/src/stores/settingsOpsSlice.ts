@@ -70,7 +70,7 @@ export interface SettingsOpsSlice {
   cleanStorage: (targets: StorageCleanupTarget[]) => Promise<boolean>
   loadAuditLog: (opts?: { filter?: AuditLogFilter; append?: boolean; limit?: number }) => Promise<void>
   setAuditFilter: (filter: AuditLogFilter) => void
-  exportConfigBackup: () => Promise<ConfigBackupExport | null>
+  exportConfigBackup: (opts?: { silentToast?: boolean }) => Promise<ConfigBackupExport | null>
   previewConfigBackupImport: (payloadJson: string, mode: ConfigImportMode) => Promise<ConfigImportPreview | null>
   applyConfigBackupImport: (payloadJson: string, mode: ConfigImportMode) => Promise<boolean>
   clearConfigBackupPreview: () => void
@@ -223,7 +223,7 @@ export function createSettingsOpsSlice<T extends W3Slice & W3SliceHost>(
       set({ auditFilter: filter } as Partial<T>)
     },
 
-    exportConfigBackup: async () => {
+    exportConfigBackup: async (opts) => {
       const client = get().client
       set({ configBackupBusy: true } as Partial<T>)
       try {
@@ -232,7 +232,9 @@ export function createSettingsOpsSlice<T extends W3Slice & W3SliceHost>(
         set({ configBackupBusy: false } as Partial<T>)
         if (res.op === 'config_backup_exported') {
           set({ configBackupExport: res.backup } as Partial<T>)
-          get().pushToast({ tone: 'ok', text: i18n.t('storage.backupExportedToast') })
+          if (!opts?.silentToast) {
+            get().pushToast({ tone: 'ok', text: i18n.t('storage.backupExportedToast') })
+          }
           return res.backup
         }
         return null

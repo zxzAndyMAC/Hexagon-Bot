@@ -897,15 +897,15 @@ describe('V415 Group 6 (V414 §7): Sidebar Hover Overlays, Narrow Layout, 1-Clic
 // =============================================================================
 // Group 7 — 4.15.0 Version Parity, 7-Locale 3,224-Key Symmetry & store.ts Cap
 // =============================================================================
-describe('V415 Group 7: 4.15.0 Version Parity, 7-Locale 3,224-Key Symmetry & Governance', () => {
-  it('enforces 4.15.0 version parity, 7-locale 3,224-key symmetry, placeholder parity, 0 FORBIDDEN_RE, 0 Latin CJK leaks, and store.ts <= 4276L', async () => {
-    expect(DEFAULT_APP_VERSION).toBe('4.15.0')
-    expect(APP_VERSION).toBe('4.15.0')
-    expect(uiPackageJson.version).toBe('4.15.0')
+describe('V415 Group 7: 4.16.0 Version Parity, 7-Locale 3,231-Key Symmetry & Governance', () => {
+  it('enforces 4.16.0 version parity, 7-locale 3,231-key symmetry, placeholder parity, 0 FORBIDDEN_RE, 0 Latin CJK leaks, and store.ts <= 4276L', async () => {
+    expect(DEFAULT_APP_VERSION).toBe('4.16.0')
+    expect(APP_VERSION).toBe('4.16.0')
+    expect(uiPackageJson.version).toBe('4.16.0')
 
     const enFlat = flattenKeys(enLocale)
     const enKeys = Object.keys(enFlat).sort()
-    expect(enKeys).toHaveLength(3224)
+    expect(enKeys).toHaveLength(3231)
 
     const v415Keys = [
       'bots.createManualGroupTitle',
@@ -932,7 +932,7 @@ describe('V415 Group 7: 4.15.0 Version Parity, 7-Locale 3,224-Key Symmetry & Gov
     for (const [locale, data] of Object.entries(ALL_LOCALES)) {
       const flat = flattenKeys(data)
       const keys = Object.keys(flat).sort()
-      expect(keys, `${locale} key count`).toHaveLength(3224)
+      expect(keys, `${locale} key count`).toHaveLength(3231)
       expect(keys, `${locale} exact key parity`).toEqual(enKeys)
       for (const k of v415Keys) {
         const v = flat[k]

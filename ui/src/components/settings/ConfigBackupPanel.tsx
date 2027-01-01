@@ -5,7 +5,6 @@ import { Copy, Download, Lock, Upload } from 'lucide-react'
 import type { ConfigImportMode } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
 import { toastOk } from '@/toast'
-import { triggerFileDownload } from '@/components/engines/enginesHelpers'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Textarea } from '@/components/ui/input'
@@ -17,6 +16,7 @@ export function ConfigBackupPanel() {
   const configBackupPreview = useAppStore((s) => s.configBackupPreview)
   const configBackupBusy = useAppStore((s) => s.configBackupBusy)
   const exportConfigBackup = useAppStore((s) => s.exportConfigBackup)
+  const exportArtifactFile = useAppStore((s) => s.exportArtifactFile)
   const previewConfigBackupImport = useAppStore((s) => s.previewConfigBackupImport)
   const applyConfigBackupImport = useAppStore((s) => s.applyConfigBackupImport)
   const clearConfigBackupPreview = useAppStore((s) => s.clearConfigBackupPreview)
@@ -26,13 +26,14 @@ export function ConfigBackupPanel() {
   const [payloadText, setPayloadText] = useState('')
 
   const handleExport = async () => {
-    const exported = await exportConfigBackup()
+    const exported = await exportConfigBackup({ silentToast: true })
     if (!exported) return
-    triggerFileDownload(
-      `hexagon-config-backup-${new Date(exported.exported_at_ms).toISOString().slice(0, 10)}.json`,
-      'application/json',
-      exported.payload_json,
-    )
+    await exportArtifactFile({
+      kind: 'json',
+      filenameSuggested: `hexagon-config-backup-${new Date(exported.exported_at_ms).toISOString().slice(0, 10)}.json`,
+      content: exported.payload_json,
+      encoding: 'utf8',
+    })
   }
 
   const handleCopyExport = () => {

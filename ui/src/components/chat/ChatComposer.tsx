@@ -1272,18 +1272,18 @@ export function ChatComposer(props: ChatComposerProps) {
                     data-composer-interrupt-steer-btn=""
                     data-steer-action="cancel_and_requeue"
                     disabled={steerInFlight}
-                    aria-label={t('composerQueue.interruptAndSend')}
+                    aria-label={t('composerQueue.interruptAndRequeue')}
                     title={
                       sendShortcutMode === 'enter'
                         ? t('composerQueue.directSteerTooltip', { shortcut: mac ? '⌘↩' : 'Ctrl+↩' })
-                        : t('composerQueue.interruptAndSend')
+                        : t('composerQueue.interruptAndRequeue')
                     }
                     onClick={() => void handleDirectSteerOrQueue('cancel_and_requeue')}
                     className="hx-focus hx-press inline-flex size-8 shrink-0 cursor-pointer items-center justify-center gap-1 rounded-full bg-hover-2 text-[12px] font-medium text-ink ring-1 ring-line-strong transition-colors hover:bg-hover disabled:cursor-default disabled:opacity-45 @[380px]:w-auto @[380px]:px-2.5"
                   >
                     <CornerDownLeft className="size-3.5 shrink-0" aria-hidden="true" />
                     <span className="hidden whitespace-nowrap @[380px]:inline">
-                      {t('composerQueue.interruptAndSend')}
+                      {t('composerQueue.interruptAndRequeue')}
                     </span>
                   </button>
                 )}
