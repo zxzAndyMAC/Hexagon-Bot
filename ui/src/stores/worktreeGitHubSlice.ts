@@ -94,6 +94,7 @@ export interface WorktreeGitHubHostState extends WorktreeGitHubSlice {
   reconcileIdeTabsForCheckout?: IdeWorkspaceSlice['reconcileIdeTabsForCheckout']
   onLinkedWorktreeBound?: (scopeId: WorkspaceScopeId) => Promise<void>
   bumpWorkspaceTreeVersion?: (scopeId: WorkspaceScopeId) => void
+  refreshSkills?: (workspaceScopeId?: WorkspaceScopeId | null, botId?: string | null) => Promise<unknown>
 }
 
 export function checkLogCacheKey(repository: string, runId: SafeU64): string {
@@ -335,6 +336,7 @@ export function createWorktreeGitHubSlice<T extends WorktreeGitHubHostState>(
         ])
         if (get().client !== client) return selected
         get().bumpWorkspaceTreeVersion?.(workspaceScopeId)
+        void get().refreshSkills?.(null, null)
         get().pushToast({
           tone: 'ok',
           text: i18n.t('git.worktreeActiveSwitchedToast', { branch: selected.branch_name }),

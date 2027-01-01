@@ -1065,6 +1065,9 @@ export function createIdeWorkspaceSlice<T extends IdeWorkspaceSliceHost>(
             : {}),
         } as Partial<T>
       })
+      ;(
+        get() as unknown as { onWorkspaceUnbound?: (workspaceScopeId: WorkspaceScopeId) => void }
+      ).onWorkspaceUnbound?.(scopeId)
     },
 
     setIdeExpandedDirs: (next) =>

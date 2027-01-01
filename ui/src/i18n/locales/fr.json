@@ -331,7 +331,10 @@
     "systemNoticeGroupHandoffUnavailable": "Le transfert de groupe n'est pas disponible.",
     "systemNoticeSpendLimitStopped": "La limite de dépenses ou un tarif inconnu a arrêté cette requête.",
     "systemNoticeMemoryRollbackConflict": "Conflits de restauration mémoire pour le tour {{turnId}} : conservé [{{details}}]",
-    "systemNoticeAskWizardAnswered": "Questions répondues. Poursuite de la tâche."
+    "systemNoticeAskWizardAnswered": "Questions répondues. Poursuite de la tâche.",
+    "toolOutcomeUnknownHintUnbound": "Le nettoyage du groupe de processus natifs n’a pas pu être confirmé. La relance automatique est bloquée ; vérifiez qu’aucun processus ne subsiste avant de continuer.",
+    "systemNoticeAssignmentChanged": "L’attribution a changé. Vérifiez les tâches du groupe avant de continuer.",
+    "headerMoreActions": "Plus d’actions"
   },
   "bots": {
     "composePlaceholder": "Décrivez en une phrase le Bot ou le groupe souhaité…",
@@ -1046,10 +1049,11 @@
     "deleteConflictBound": "Impossible de supprimer « {{name}} » tant qu’elle reste active sur un bot. Détachez-la d’abord.",
     "deleteNotFound": "Impossible de supprimer « {{name}} » ici (introuvable ou découverte sur disque).",
     "confirmDeleteBtn": "Confirmer la suppression",
-    "createFormatHint": "Utilisez des minuscules, chiffres, '_' ou '-' (1–128 caractères). Déclencheur max. 512 octets ; les instructions ne peuvent pas être vides.",
+    "createFormatHint": "Utilisez des lettres minuscules, des chiffres, '_' ou '-' (1–128 caractères). Description de déclenchement max 512 octets ; les instructions ne peuvent pas être vides. Les compétences créées sont enregistrées dans les données locales de Hexagon et ne modifient pas les fichiers du projet.",
     "validationNameInvalid": "Le nom de la compétence doit contenir 1 à 128 caractères en minuscules, chiffres, '_' ou '-' uniquement.",
     "validationTriggerInvalid": "La description de déclenchement ne doit pas dépasser 512 octets ni contenir de caractères de contrôle.",
-    "validationBodyInvalid": "Les instructions de la compétence ne peuvent pas être vides ni contenir de caractères NUL."
+    "validationBodyInvalid": "Les instructions de la compétence ne peuvent pas être vides ni contenir de caractères NUL.",
+    "reconfirmChangedBadge": "Modifiée · Reconfirmer"
   },
   "pty": {
     "title": "Terminal géré",
@@ -1088,7 +1092,9 @@
     "abandon": "Abandonner",
     "bannerTitleLive": "Une opération active interrompue attend votre confirmation",
     "bannerUnknownWriteLive": "Une écriture externe a été interrompue en cours d’exécution et son résultat n’a pas pu être vérifié automatiquement.",
-    "bannerPendingApprovalLive": "Une action mise en pause en cours d’exécution attend votre décision."
+    "bannerPendingApprovalLive": "Une action mise en pause en cours d’exécution attend votre décision.",
+    "bannerUnknownProcessUnbound": "Le nettoyage du groupe de processus du moteur natif n’a pas pu être confirmé pendant l’exécution. Vérifiez qu’aucun processus ne subsiste avant de déverrouiller.",
+    "bannerUnknownProcessRestartUnbound": "Une session du moteur natif a été interrompue lors du redémarrage et le nettoyage des processus n’a pas pu être confirmé automatiquement."
   },
   "updates": {
     "title": "Version et mises à jour",
@@ -1168,7 +1174,7 @@
     "userCancelled": "Opération annulée.",
     "staleAttempt": "Cette requête a expiré car une tentative plus récente l’a remplacée.",
     "unboundWorkspaceMemory": "Liez d’abord un dossier de travail avant de modifier la mémoire de l’espace.",
-    "secretRedactionBlocked": "L’anonymisation des données sensibles a échoué ; l’export a été bloqué pour protéger vos secrets.",
+    "secretRedactionBlocked": "Des informations potentiellement sensibles ont été détectées ; cette opération a été bloquée pour protéger vos identifiants.",
     "maxBotHops": "La discussion de groupe a atteint le nombre maximal de relais entre Bots.",
     "cuaUnsupported": "L’automatisation en arrière-plan n’est pas prise en charge dans cet environnement.",
     "cuaPermissionMissing": "Les autorisations macOS d’Accessibilité ou d’Enregistrement d’écran sont manquantes.",
@@ -1228,7 +1234,7 @@
     "policyDeniedUnboundWorkspace": "Aucun espace n’est encore lié à cette conversation. Liez d’abord le dossier de l’espace cible, puis réessayez.",
     "policyDeniedWorkspaceBoundaryReadOnly": "Cette conversation est actuellement en mode Lecture seule, qui bloque les écritures et les commandes. Passez le niveau d’autorisation sur Approbation contrôlée ou Automatique dans l’espace, puis réessayez.",
     "policyDeniedWorkspaceBoundaryControlled": "Cette action vise un chemin hors de l’espace lié, des métadonnées protégées de l’espace ou une commande restreinte par la politique de sécurité. Ajustez la cible pour rester dans l’espace autorisé et réessayez avec une opération standard.",
-    "policyDeniedWorkspaceBoundaryAuto": "Même avec les autorisations automatiques de l’espace, cette action a été bloquée car elle accède à un chemin hors de l’espace, à des métadonnées protégées, demande une élévation de privilèges ou utilise une commande restreinte. Limitez les opérations à l’espace lié et réessayez avec les outils intégrés ou des commandes sûres.",
+    "policyDeniedWorkspaceBoundaryAuto": "Même avec les autorisations automatiques de l’espace de travail, cette action a été bloquée car elle accède à un chemin externe, à des métadonnées protégées, à une élévation de privilèges ou à une commande restreinte. Limitez les opérations à l’espace lié et réessayez avec des commandes sûres en lecture seule ou des outils d’édition de fichiers.",
     "policyDeniedReadOnlyLinkedWorkspace": "La cible appartient à un espace lié en lecture seule où les modifications sont bloquées. Modifiez l’autorisation d’écriture de cet espace lié dans les paramètres d’espaces du projet, ou effectuez l’opération dans l’espace principal puis réessayez.",
     "policyDeniedUnverifiedNativeAction": "Cette action native n’a pas pu être vérifiée par rapport aux limites de l’espace actif et a été bloquée. Vérifiez l’état de l’espace et de la session du moteur, puis réessayez avec une demande explicite dans l’espace.",
     "policyDeniedUncorrelatedToolResult": "Un résultat d’outil est arrivé sans requête active correspondante et a été bloqué par la politique de sécurité. Renvoyez votre demande afin que l’assistant lance un nouvel appel corrélé.",
@@ -1237,7 +1243,13 @@
     "policyDeniedInvalidScopeEscalationOrReadOnly": "Cette action dépasse le périmètre autorisé de l’espace, demande une élévation de privilèges ou est bloquée en mode lecture seule. Passez le niveau d’autorisation sur Approbation contrôlée ou Automatique dans l’espace, puis réessayez avec une action standard dans l’espace.",
     "policyDeniedOnlyWorkspaceReads": "La politique actuelle n’autorise que la lecture dans l’espace lié et a bloqué cette écriture ou commande. Ajustez le niveau d’autorisation de la session si vous souhaitez autoriser des modifications, puis réessayez.",
     "policyDeniedHookDenied": "Une règle de crochet de sécurité de l’espace a rejeté cette action. Vérifiez les règles et conditions configurées dans le projet, puis ajustez la demande ou mettez à jour la configuration avant de réessayer.",
-    "policyDeniedApprovalExpired": "La demande d’approbation pour cette action a expiré avant confirmation, aucune modification n’a donc été appliquée. Renvoyez votre demande et confirmez rapidement sur la carte d’approbation."
+    "policyDeniedApprovalExpired": "La demande d’approbation pour cette action a expiré avant confirmation, aucune modification n’a donc été appliquée. Renvoyez votre demande et confirmez rapidement sur la carte d’approbation.",
+    "codexWorkspaceApprovalsUnverified": "Impossible de vérifier les approbations Codex pour l’espace de travail. Utilisez le mode lecture seule ou un moteur pris en charge.",
+    "unknownSideEffectUnbound": "Le nettoyage du groupe de processus natifs n’a pas pu être confirmé ; cette session est isolée. Vérifiez qu’aucun processus ne reste actif avant de continuer.",
+    "skillDigestChangedTitle": "La compétence montée « {{name}} » a changé sur le disque",
+    "skillDigestChangedHint": "L’injection a été suspendue pour éviter des modifications non confirmées d’instructions ou de hooks. Ouvrez les Capacités du Bot pour vérifier et reconfirmer, ou dissociez la compétence avant de réessayer.",
+    "skillWorktreeDivergenceTitle": "La compétence montée « {{name}} » diffère selon les arbres de travail",
+    "skillWorktreeDivergenceHint": "Ouvrez les Capacités du Bot pour vérifier la version de l’arbre de travail actif et reconfirmer, ou dissociez la compétence avant de réessayer."
   },
   "attachments": {
     "clickPreviewIde": "Cliquer pour prévisualiser dans l’IDE",
@@ -1375,7 +1387,13 @@
     "annotationLimitError": "Jusqu’à {{max}} commentaires de diff par message",
     "annotationInvalidPathError": "Chemin relatif invalide pour l’annotation",
     "annotationInvalidLineError": "Plage de lignes invalide pour l’annotation",
-    "annotationInvalidCharsError": "Le commentaire contient des caractères de contrôle non pris en charge"
+    "annotationInvalidCharsError": "Le commentaire contient des caractères de contrôle non pris en charge",
+    "viewChangesAction": "Voir les modifications",
+    "revertTurnAction": "Annuler le tour",
+    "revertTurnConfirmTitle": "Annuler toutes les modifications de ce tour ?",
+    "revertTurnConfirmDesc": "Cela restaurera les fichiers modifiés pendant ce tour au point de contrôle précédent.",
+    "revertTurnConfirmAction": "Confirmer l’annulation",
+    "revertHunkAria": "Annuler le bloc {{index}} dans {{path}}"
   },
   "group": {
     "memberCount_zero": "{{count}} membre",
@@ -1605,7 +1623,9 @@
     "aiStreamingBusyActionHint": "Suspendu pendant que l’IA génère une réponse dans cet espace de travail",
     "aiStreamingBusySaveHint": "Impossible d’enregistrer pendant que l’IA génère une réponse dans cet espace de travail. Vos modifications non enregistrées sont conservées dans l’éditeur.",
     "aiSiblingBusyWhileApprovalBanner": "Cette conversation attend votre approbation, mais une autre session ou un autre spécialiste s’exécute encore dans cet espace de travail. La création, le renommage, la suppression et l’enregistrement des fichiers seront déverrouillés dès qu’il se mettra en pause ou terminera.",
-    "aiSiblingBusyWhileApprovalBannerNamed": "Cette conversation attend votre approbation, mais une autre session ({{sessions}}) s’exécute encore dans cet espace de travail. La création, le renommage, la suppression et l’enregistrement des fichiers seront déverrouillés dès qu’elle se mettra en pause ou terminera."
+    "aiSiblingBusyWhileApprovalBannerNamed": "Cette conversation attend votre approbation, mais une autre session ({{sessions}}) s’exécute encore dans cet espace de travail. La création, le renommage, la suppression et l’enregistrement des fichiers seront déverrouillés dès qu’elle se mettra en pause ou terminera.",
+    "saveSecretRedactionBlocked": "Des informations potentiellement sensibles ont été détectées ; l’enregistrement a été bloqué et le fichier local n’a pas été modifié.",
+    "diffCheckpointHunksTitle": "Blocs du point de contrôle du tour ({{count}})"
   },
   "keepAwake": {
     "title": "Empêcher la veille",
@@ -1653,7 +1673,9 @@
     "haltOptionReviewLimits": "Vérifier les limites avant de réessayer",
     "liveExternalWriteReconciliationSummary": "Écriture externe interrompue en cours d’exécution — vérification manuelle requise",
     "separateApprovalRequiredSummary": "Approbation manuelle distincte requise",
-    "localProjectionSummary": "Point de contrôle d’état local"
+    "localProjectionSummary": "Point de contrôle d’état local",
+    "liveProcessCleanupReconciliationSummaryUnbound": "Nettoyage des processus de la session native à vérifier avant le déverrouillage",
+    "unknownProcessCleanupWarnUnbound": "L’état du nettoyage du processus natif n’a pas pu être vérifié. Vérifiez attentivement avant de reprendre."
   },
   "permission": {
     "title": "Mode d’autorisation",
@@ -2137,7 +2159,11 @@
     "guardianNoteUnavailableOrTimedOut": "La vérification de sécurité est indisponible ou a expiré.",
     "guardianNoteTimeout": "La vérification de sécurité a expiré ; bascule vers approbation manuelle.",
     "guardianNoteMalformedReply": "La réponse de vérification de sécurité est invalide ; bascule vers approbation manuelle.",
-    "guardianNoteApprovalReview": "En attente de vérification d’approbation."
+    "guardianNoteApprovalReview": "En attente de vérification d’approbation.",
+    "summaryUnverifiedEffect": "Effet non vérifié : vérification en lecture seule requise",
+    "summaryWorkspaceChanges": "Modifications de l’espace de travail : {{target}}",
+    "summaryProcessCleanupUnconfirmedUnbound": "Nettoyage du groupe de processus du moteur natif non confirmé ; session isolée jusqu’à vérification",
+    "summaryReconciliationRequiredUnbound": "Vérification de l’état du processus natif requise avant de continuer"
   },
   "shell": {
     "nativePromptWaiting": "En attente de confirmation système…",
@@ -2633,7 +2659,10 @@
     "conflictContinueBtn": "Continuer l’entretien initial",
     "conflictReplaceBtn": "Abandonner le brouillon et démarrer",
     "conflictCancelBtn": "Annuler",
-    "prestudyCompletedSummary": "{{files}} fichiers analysés en lecture seule (~{{tokens}} jetons)"
+    "prestudyCompletedSummary": "{{files}} fichiers analysés en lecture seule (~{{tokens}} jetons)",
+    "nativeCliOnlyNoticeTitle": "L’entretien en direct nécessite un fournisseur de modèle HTTP",
+    "nativeCliOnlyNoticeDesc": "Les moteurs CLI natifs locaux sont prêts pour le chat, mais les entretiens de recrutement fonctionnent en mode brouillon hors ligne tant qu’un fournisseur HTTP n’est pas configuré.",
+    "configureHttpProviderBtn": "Configurer le fournisseur"
   },
   "speech": {
     "diag": {

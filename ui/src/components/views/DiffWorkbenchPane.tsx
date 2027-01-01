@@ -1,5 +1,5 @@
 // Wave 3 + W33A Turn Diff, Single-Hunk CAS Revert & Inline @diff-comment Workbench Pane.
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { ExternalLink, RefreshCw, RotateCcw } from 'lucide-react'
 import { useAppStore } from '@/store'
@@ -33,10 +33,18 @@ export function DiffWorkbenchPane() {
   const openWorkspaceFile = useAppStore((s) => s.openWorkspaceFile)
 
   const diff = activeSessionId ? turnDiffBySession[activeSessionId] : null
+  const [revertConfirmOpen, setRevertConfirmOpen] = useState(false)
+  const [revertingCheckpoint, setRevertingCheckpoint] = useState(false)
+  const cancelRevertRef = useRef<HTMLButtonElement | null>(null)
   const workspace = activeSessionId
     ? snapshots[activeSessionId]?.summary.workspace ?? { kind: 'unbound' as const }
     : { kind: 'unbound' as const }
   const scopeId = workspace.kind !== 'unbound' ? workspace.scope_id : null
+
+  useEffect(() => {
+    if (!revertConfirmOpen) return
+    cancelRevertRef.current?.focus()
+  }, [revertConfirmOpen])
 
   const lastLoadTriggerRef = useRef<{
     sessionId: string | null
@@ -89,8 +97,10 @@ export function DiffWorkbenchPane() {
               size="xs"
               variant="ghost"
               className="text-red-ink"
-              disabled={isLiveTurnRunning || revertingHunkKey !== null}
-              onClick={() => void revertTurnCheckpoint(activeSessionId, diff.turn_id!)}
+              data-revert-turn-checkpoint-btn
+              loading={revertingCheckpoint}
+              disabled={isLiveTurnRunning || revertingHunkKey !== null || revertingCheckpoint}
+              onClick={() => setRevertConfirmOpen(true)}
             >
               <RotateCcw className="size-3" />
               {t('diff.revertCheckpoint')}
@@ -101,6 +111,57 @@ export function DiffWorkbenchPane() {
           </Button>
         </div>
       </div>
+
+      {revertConfirmOpen && diff?.checkpoint_available && diff.turn_id && (
+        <div
+          role="alertdialog"
+          aria-modal="false"
+          aria-label={t('diff.revertTurnConfirmTitle')}
+          data-slot="revert-turn-confirm-dialog"
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') {
+              e.preventDefault()
+              e.stopPropagation()
+              setRevertConfirmOpen(false)
+            }
+          }}
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-line bg-inset px-3 py-2 text-[12px]"
+        >
+          <div className="min-w-0 flex-1">
+            <div className="font-medium text-ink">{t('diff.revertTurnConfirmTitle')}</div>
+            <div className="text-[11.5px] text-ink-2">{t('diff.revertTurnConfirmDesc')}</div>
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <Button
+              ref={cancelRevertRef}
+              size="xs"
+              variant="ghost"
+              data-revert-turn-cancel-btn
+              onClick={() => setRevertConfirmOpen(false)}
+            >
+              {t('common.cancel')}
+            </Button>
+            <Button
+              size="xs"
+              variant="danger"
+              loading={revertingCheckpoint}
+              disabled={revertingCheckpoint}
+              data-revert-turn-confirm-btn
+              onClick={async () => {
+                setRevertConfirmOpen(false)
+                setRevertingCheckpoint(true)
+                try {
+                  await revertTurnCheckpoint(activeSessionId, diff.turn_id!)
+                } finally {
+                  setRevertingCheckpoint(false)
+                }
+              }}
+            >
+              {t('diff.revertTurnConfirmAction')}
+            </Button>
+          </div>
+        </div>
+      )}
 
       <div className="min-h-0 flex-1 overflow-y-auto p-3">
         {!diff || diff.files.length === 0 ? (

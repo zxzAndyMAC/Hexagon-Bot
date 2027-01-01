@@ -1,7 +1,7 @@
 // D58 UX §3.2 Structured human-readable error card (<= 180L, D37 neutral surface + 2px left --red stripe).
 import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { AlertCircle, Check, ChevronDown, ChevronUp, Copy } from 'lucide-react'
+import { AlertCircle, Check, ChevronDown, ChevronUp, Copy, RotateCcw } from 'lucide-react'
 import type { StructuredErrorActionKind, StructuredErrorModel } from '@/lib/formatProtocolError'
 import { toastOk } from '@/toast'
 import { Badge } from '@/components/ui/badge'
@@ -45,6 +45,8 @@ export interface StructuredErrorCardProps {
   resolved?: boolean
   canRetryTurn?: boolean
   canResendDraft?: boolean
+  canRevertTurnCheckpoint?: boolean
+  revertingTurnCheckpoint?: boolean
   hideSwitchBackend?: boolean
   retrying?: boolean
   continuing?: boolean
@@ -52,21 +54,30 @@ export interface StructuredErrorCardProps {
   onRetryTurn?: () => void
   onResendDraft?: () => void
   onContinueTruncatedTurn?: () => void
+  onRevertTurnCheckpoint?: () => Promise<boolean> | void
   className?: string
 }
 
 export function StructuredErrorCard({
   model, slotName = 'structured-error-card', botLabel = null, resolved = false, canRetryTurn = false, canResendDraft = false,
-  hideSwitchBackend = false, retrying = false, continuing = false, onAction, onRetryTurn, onResendDraft, onContinueTruncatedTurn, className,
+  canRevertTurnCheckpoint = false, revertingTurnCheckpoint = false,
+  hideSwitchBackend = false, retrying = false, continuing = false, onAction, onRetryTurn, onResendDraft, onContinueTruncatedTurn, onRevertTurnCheckpoint, className,
 }: StructuredErrorCardProps) {
   const { t } = useTranslation()
   const [detailsOpen, setDetailsOpen] = useState(false)
   const [copied, setCopied] = useState(false)
+  const [revertConfirmOpen, setRevertConfirmOpen] = useState(false)
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const cancelRevertBtnRef = useRef<HTMLButtonElement | null>(null)
 
   useEffect(() => () => {
     if (timerRef.current) clearTimeout(timerRef.current)
   }, [])
+
+  useEffect(() => {
+    if (!revertConfirmOpen) return
+    cancelRevertBtnRef.current?.focus()
+  }, [revertConfirmOpen])
 
   const { causeText, remainingDetails } = splitCauseDiagnosticDetails(model.rawDetails)
   const hasTechnicalDetails = Boolean(model.rawCode || model.rawDetails)
@@ -104,7 +115,9 @@ export function StructuredErrorCard({
     hideSwitchBackend && model.secondaryAction?.kind === 'switch_backend'
       ? null
       : model.secondaryAction
-  const showActions = showPrimary || effectiveSecondary != null || showExtraTurnRetry || showExtraDraftRetry
+  const showRevertTurn = Boolean(canRevertTurnCheckpoint && onRevertTurnCheckpoint)
+  const showActions =
+    showPrimary || effectiveSecondary != null || showExtraTurnRetry || showExtraDraftRetry || showRevertTurn
   const displayReason = !isRetryVisible && model.noRetryReason ? model.noRetryReason : model.reason
 
   return (
@@ -198,6 +211,64 @@ export function StructuredErrorCard({
               {t('common.retry')}
             </Button>
           )}
+          {showRevertTurn && !revertConfirmOpen && (
+            <Button
+              size="xs"
+              variant="ghost"
+              className="text-red-ink"
+              loading={revertingTurnCheckpoint}
+              disabled={revertingTurnCheckpoint}
+              data-revert-turn-checkpoint-btn
+              onClick={() => setRevertConfirmOpen(true)}
+            >
+              <RotateCcw className="size-3" />
+              {t('diff.revertTurnAction')}
+            </Button>
+          )}
+        </div>
+      )}
+
+      {showRevertTurn && revertConfirmOpen && (
+        <div
+          role="alertdialog"
+          aria-modal="false"
+          aria-label={t('diff.revertTurnConfirmTitle')}
+          data-slot="revert-turn-confirm-dialog"
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') {
+              e.preventDefault()
+              e.stopPropagation()
+              setRevertConfirmOpen(false)
+            }
+          }}
+          className="mt-2 ml-6 flex flex-col gap-2 rounded-[var(--r-sm)] bg-surface p-2.5 text-[12px] text-ink ring-1 ring-line"
+        >
+          <div className="font-medium text-ink">{t('diff.revertTurnConfirmTitle')}</div>
+          <p className="m-0 text-[11.5px] text-ink-2">{t('diff.revertTurnConfirmDesc')}</p>
+          <div className="flex flex-wrap items-center justify-end gap-1.5">
+            <Button
+              ref={cancelRevertBtnRef}
+              size="xs"
+              variant="ghost"
+              data-revert-turn-cancel-btn
+              onClick={() => setRevertConfirmOpen(false)}
+            >
+              {t('common.cancel')}
+            </Button>
+            <Button
+              size="xs"
+              variant="danger"
+              loading={revertingTurnCheckpoint}
+              disabled={revertingTurnCheckpoint}
+              data-revert-turn-confirm-btn
+              onClick={() => {
+                setRevertConfirmOpen(false)
+                void onRevertTurnCheckpoint?.()
+              }}
+            >
+              {t('diff.revertTurnConfirmAction')}
+            </Button>
+          </div>
         </div>
       )}
 

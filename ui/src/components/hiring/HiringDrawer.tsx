@@ -64,6 +64,7 @@ export function HiringDrawer() {
   const cancelHiringSession = useAppStore((s) => s.cancelHiringSession)
   const setHiringPeerReviewOpen = useAppStore((s) => s.setHiringPeerReviewOpen)
   const setActiveView = useAppStore((s) => s.setActiveView)
+  const openSettingsOnTab = useAppStore((s) => s.openSettingsOnTab)
   const createNewSession = useAppStore((s) => s.createNewSession)
   const pickAndBindWorkspace = useAppStore((s) => s.pickAndBindWorkspace)
   const setCustomAvatar = useAppStore((s) => s.setCustomAvatar)
@@ -176,7 +177,14 @@ export function HiringDrawer() {
     }
   }, [discardOpen])
 
-  const hasReadyEngine = backends.some((b) => b.ui_status.primary === 'ready')
+  const hasReadyHttpProvider = backends.some(
+    (b) => b.kind === 'direct_llm' && b.ui_status.primary === 'ready',
+  )
+  const hasReadyNativeCli = backends.some(
+    (b) => b.kind !== 'direct_llm' && b.ui_status.primary === 'ready',
+  )
+  const isNativeCliOnly = !hasReadyHttpProvider && hasReadyNativeCli
+  const hasReadyEngine = hasReadyHttpProvider || hasReadyNativeCli
   const hasUnfinishedDraft = Boolean(hiringSession && isHiringDraftUnfinished(hiringSession.state))
   const hasPendingNewIntent = Boolean(pendingConflictCtx?.roleIntent?.trim())
   const awaitingHydrationForConflict = hasPendingNewIntent && !hasUnfinishedDraft && !refreshSettled
@@ -408,6 +416,8 @@ export function HiringDrawer() {
         <CandidateInterviewStage
           session={hiringSession}
           effectivePersona={effectivePersona}
+          isNativeCliOnly={isNativeCliOnly}
+          onOpenProvidersSettings={() => openSettingsOnTab('providers')}
           onInterviewPersonaChange={(next) => {
             const cid = hiringSession.current_candidate?.candidate_id
             if (!cid) return
@@ -435,6 +445,8 @@ export function HiringDrawer() {
       ) : (
         <HiringDraftStage
           hasReadyEngine={hasReadyEngine}
+          isNativeCliOnly={isNativeCliOnly}
+          onOpenProvidersSettings={() => openSettingsOnTab('providers')}
           workspaceOptions={workspaceOptions}
           groups={groups}
           roleIntent={roleIntent}

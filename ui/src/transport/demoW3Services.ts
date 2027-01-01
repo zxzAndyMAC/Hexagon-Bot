@@ -67,6 +67,29 @@ function fail(code: 'not_found' | 'validation_failed' | 'conflict', message: str
   throw new ProtocolErrorException({ code, message, retryable: false, recovery_action: { kind: 'none' } })
 }
 
+/** Mirrors daemon `w3_bots::unbind` cascade for DemoTransport services state. */
+export function cascadeDemoWorkspaceUnbind(
+  ctx: Pick<DemoW3ServicesContext, 'projects' | 'bots' | 'lookAroundSuggestions'>,
+  workspaceScopeId: string,
+): void {
+  for (let i = ctx.projects.length - 1; i >= 0; i -= 1) {
+    const ws = ctx.projects[i].workspace
+    if (ws.kind !== 'unbound' && ws.scope_id === workspaceScopeId) {
+      ctx.projects.splice(i, 1)
+    }
+  }
+  for (const bot of ctx.bots) {
+    if (bot.default_workspace_id === workspaceScopeId) {
+      bot.default_workspace_id = null
+    }
+  }
+  for (let i = ctx.lookAroundSuggestions.length - 1; i >= 0; i -= 1) {
+    if (ctx.lookAroundSuggestions[i].workspace_scope_id === workspaceScopeId) {
+      ctx.lookAroundSuggestions.splice(i, 1)
+    }
+  }
+}
+
 export function handleDemoW3ServiceQuery(ctx: DemoW3ServicesContext, req: QueryRequest): QueryResponse | null {
   switch (req.op) {
     case 'list_provider_presets':
@@ -420,6 +443,9 @@ export function handleDemoW3ServiceCommand(
       const idx = ctx.projects.findIndex((p) => p.project_id === req.project_id)
       if (idx < 0) fail('not_found', `Project ${req.project_id} not found`)
       const prev = ctx.projects[idx]
+      if (req.expected_rev !== prev.rev) {
+        fail('conflict', `Project ${req.project_id} revision conflict`)
+      }
       const next: ProjectEntry = {
         ...prev,
         display_name: req.display_name ?? prev.display_name,
@@ -436,7 +462,11 @@ export function handleDemoW3ServiceCommand(
 
     case 'remove_project': {
       const idx = ctx.projects.findIndex((p) => p.project_id === req.project_id)
-      if (idx >= 0) ctx.projects.splice(idx, 1)
+      if (idx < 0) fail('not_found', `Project ${req.project_id} not found`)
+      if (req.expected_rev !== ctx.projects[idx].rev) {
+        fail('conflict', `Project ${req.project_id} revision conflict`)
+      }
+      ctx.projects.splice(idx, 1)
       return { op: 'project_removed', project_id: req.project_id }
     }
 

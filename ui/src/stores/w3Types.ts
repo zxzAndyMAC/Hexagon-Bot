@@ -291,6 +291,7 @@ export interface ProjectsNeedsYouSlice {
   addProject: (workspace: WorkspaceScope, opts?: { display_name?: string | null; default_bot_id?: BotId | null; rules_markdown?: string | null; pinned?: boolean }) => Promise<ProjectEntry | null>
   updateProject: (projectId: ProjectId, expectedRev: SafeU64, patch: { display_name?: string | null; default_bot_id?: BotId | null; rules_markdown?: string | null; pinned?: boolean | null; archived?: boolean | null }) => Promise<ProjectEntry | null>
   removeProject: (projectId: ProjectId, expectedRev: SafeU64) => Promise<boolean>
+  onWorkspaceUnbound: (workspaceScopeId: WorkspaceScopeId) => void
   refreshNeedsYou: (workspaceScopeId?: WorkspaceScopeId | null) => Promise<void>
   resolveNeedsYou: (entry: NeedsYouEntry, decision: NeedsYouDecision, note?: string | null) => Promise<'resolved' | 'cancelled' | 'failed'>
   resolveToolApproval: (args: {

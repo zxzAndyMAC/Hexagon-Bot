@@ -404,6 +404,7 @@ describe('Defect 3: Sidebar Projects section & unified bound workspace managemen
 
   it('keeps Projects (0) collapsible header in empty sidebar and avoids empty-state contradiction when unsaved bound workspaces exist', async () => {
     await setupDemoStore()
+    vi.spyOn(useAppStore.getState(), 'refreshProjects').mockResolvedValue(undefined)
     const ws = useAppStore.getState().boundWorkspaces[0]!
     await act(async () => {
       useAppStore.setState({ projects: [], boundWorkspaces: [], activeView: 'projects' })

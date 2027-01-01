@@ -253,6 +253,7 @@ describe('W34A-v3.4.1 Req 2: <= 1-Click Open Project in IDE Across All 3 Entry P
       })
     })
 
+    vi.spyOn(useAppStore.getState(), 'refreshProjects').mockResolvedValue(undefined)
     await renderNode(<ProjectsView />)
     await flush()
 

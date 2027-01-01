@@ -33,10 +33,179 @@ export interface LoadFullSessionSnapshotOptions {
   onHydrationErrors?: (errors: Record<number, EntryFullTextHydrationError>) => void
 }
 
+export interface LiveTurnLengthHint {
+  turn_id: string
+  text: string
+}
+
 const DEFAULT_MAX_PAGES = 64
 const MAX_TEXT_CHUNK_ITERATIONS = 32
+const MAX_VERIFIED_FULL_TEXT_ENTRIES = 24
+const MAX_VERIFIED_FULL_TEXT_BYTES = 4 * 1024 * 1024
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/i
 const utf8Encoder = new TextEncoder()
+
+interface VerifiedFullTextCacheEntry {
+  sessionId: SessionId
+  seq: number
+  sha256: string
+  text: string
+  byteLength: number
+}
+
+const verifiedFullTextLru = new Map<string, VerifiedFullTextCacheEntry>()
+let verifiedFullTextTotalBytes = 0
+
+function makeVerifiedCacheKey(sessionId: SessionId, seq: number, sha256Lower: string): string {
+  return `${sessionId}:${seq}:${sha256Lower}`
+}
+
+function putVerifiedFullTextCache(
+  sessionId: SessionId,
+  seq: number,
+  sha256Lower: string,
+  text: string,
+  byteLength: number,
+): void {
+  if (byteLength <= 0 || byteLength > MAX_VERIFIED_FULL_TEXT_BYTES) return
+  const key = makeVerifiedCacheKey(sessionId, seq, sha256Lower)
+  const prev = verifiedFullTextLru.get(key)
+  if (prev) {
+    verifiedFullTextTotalBytes -= prev.byteLength
+    verifiedFullTextLru.delete(key)
+  }
+  while (
+    verifiedFullTextLru.size >= MAX_VERIFIED_FULL_TEXT_ENTRIES ||
+    verifiedFullTextTotalBytes + byteLength > MAX_VERIFIED_FULL_TEXT_BYTES
+  ) {
+    const oldest = verifiedFullTextLru.entries().next().value as
+      | [string, VerifiedFullTextCacheEntry]
+      | undefined
+    if (!oldest) break
+    verifiedFullTextTotalBytes -= oldest[1].byteLength
+    verifiedFullTextLru.delete(oldest[0])
+  }
+  verifiedFullTextLru.set(key, { sessionId, seq, sha256: sha256Lower, text, byteLength })
+  verifiedFullTextTotalBytes += byteLength
+}
+
+function getVerifiedFullTextCache(
+  sessionId: SessionId,
+  seq: number,
+  sha256Lower: string,
+  expectedBytes: number,
+): string | null {
+  const key = makeVerifiedCacheKey(sessionId, seq, sha256Lower)
+  const found = verifiedFullTextLru.get(key)
+  if (!found || found.byteLength !== expectedBytes) return null
+  verifiedFullTextLru.delete(key)
+  verifiedFullTextLru.set(key, found)
+  return found.text
+}
+
+export function clearVerifiedFullTextCacheForSession(sessionId: SessionId): void {
+  for (const [key, item] of verifiedFullTextLru.entries()) {
+    if (item.sessionId === sessionId) {
+      verifiedFullTextTotalBytes -= item.byteLength
+      verifiedFullTextLru.delete(key)
+    }
+  }
+}
+
+export function clearAllVerifiedFullTextCache(): void {
+  verifiedFullTextLru.clear()
+  verifiedFullTextTotalBytes = 0
+}
+
+export function getVerifiedFullTextCacheStats(): { entries: number; bytes: number } {
+  return { entries: verifiedFullTextLru.size, bytes: verifiedFullTextTotalBytes }
+}
+
+/**
+ * Shallow-clones a base snapshot and backfills any truncated assistant entries whose SHA-256
+ * verified full text is already present in the bounded LRU, WITHOUT mutating `snapshot`.
+ */
+function backfillBaseSnapshotFromVerifiedCache(
+  sessionId: SessionId,
+  snapshot: CanonicalSessionSnapshot,
+): CanonicalSessionSnapshot {
+  let changed = false
+  const nextEntries = snapshot.entries.map((entry) => {
+    if (entry.kind.kind !== 'assistant_message') return entry
+    const fullBytes = entry.kind.full_text_bytes
+    const expectedShaRaw = entry.kind.full_text_sha256 ?? null
+    if (
+      fullBytes == null ||
+      !expectedShaRaw ||
+      !SHA256_HEX_RE.test(expectedShaRaw) ||
+      utf8ByteLength(entry.kind.text) >= fullBytes
+    ) {
+      return entry
+    }
+    const cachedText = getVerifiedFullTextCache(
+      sessionId,
+      entry.seq,
+      expectedShaRaw.toLowerCase(),
+      fullBytes,
+    )
+    if (cachedText === null) return entry
+    changed = true
+    return {
+      ...entry,
+      kind: {
+        ...entry.kind,
+        text: cachedText,
+      },
+    }
+  })
+  return changed ? { ...snapshot, entries: nextEntries } : snapshot
+}
+
+/**
+ * Returns true when `baseSnap` contains a truncated `>32 KiB` assistant prefix that would shrink
+ * an already-rendered fuller persisted entry in `prevSnap` or an active `liveTurn` bubble.
+ */
+export function hasShrinkingTruncatedEntry(
+  baseSnap: CanonicalSessionSnapshot,
+  prevSnap: CanonicalSessionSnapshot | null | undefined,
+  activeLiveTurns?: readonly LiveTurnLengthHint[] | LiveTurnLengthHint | null,
+): boolean {
+  const liveList: readonly LiveTurnLengthHint[] = !activeLiveTurns
+    ? []
+    : Array.isArray(activeLiveTurns)
+      ? activeLiveTurns
+      : [activeLiveTurns]
+
+  for (const entry of baseSnap.entries) {
+    if (entry.kind.kind !== 'assistant_message') continue
+    const fullBytes = entry.kind.full_text_bytes
+    if (fullBytes == null) continue
+    const baseBytes = utf8ByteLength(entry.kind.text)
+    if (baseBytes >= fullBytes) continue
+
+    if (prevSnap) {
+      const prevEntry = prevSnap.entries.find(
+        (e) => e.seq === entry.seq && e.kind.kind === 'assistant_message',
+      )
+      if (
+        prevEntry &&
+        prevEntry.kind.kind === 'assistant_message' &&
+        utf8ByteLength(prevEntry.kind.text) > baseBytes
+      ) {
+        return true
+      }
+    }
+
+    if (entry.kind.turn_id && liveList.length > 0) {
+      for (const live of liveList) {
+        if (live.turn_id === entry.kind.turn_id && utf8ByteLength(live.text) > baseBytes) {
+          return true
+        }
+      }
+    }
+  }
+  return false
+}
 
 function utf8ByteLength(text: string): number {
   return utf8Encoder.encode(text).length
@@ -186,6 +355,7 @@ export async function hydrateSingleAssistantFullTextEntry(
       if (actualSha256 !== targetSha256) {
         return fail('sha256_mismatch', 'Reassembled full-text SHA-256 verification failed')
       }
+      putVerifiedFullTextCache(sessionId, entry.seq, targetSha256, assembled, assembledBytes.length)
     }
 
     return {
@@ -263,7 +433,7 @@ export async function loadFullSessionSnapshot(
     return firstPage
   }
   if (!firstPage.truncated) {
-    opts?.onBaseSnapshot?.(firstPage)
+    opts?.onBaseSnapshot?.(backfillBaseSnapshotFromVerifiedCache(sessionId, firstPage))
     return hydrateSnapshotEntries(client, sessionId, firstPage, opts)
   }
 
@@ -331,6 +501,6 @@ export async function loadFullSessionSnapshot(
     ...(proposedPlans !== undefined ? { proposed_plans: proposedPlans } : {}),
   }
   if (opts?.isStale?.()) return mergedSnapshot
-  opts?.onBaseSnapshot?.(mergedSnapshot)
+  opts?.onBaseSnapshot?.(backfillBaseSnapshotFromVerifiedCache(sessionId, mergedSnapshot))
   return hydrateSnapshotEntries(client, sessionId, mergedSnapshot, opts)
 }

@@ -205,12 +205,17 @@ export function BotCapabilitiesTab({
           ) : (
             <div className="flex flex-wrap gap-1.5">
               {visibleSkillManifests.map((sk) => {
-                const isBound = effectiveSkillBindings.some(
+                const matchingBinding = effectiveSkillBindings.find(
                   (b) =>
                     b.target.kind === 'bot' &&
                     b.target.bot_id === bot.bot_id &&
-                    b.skill_name === sk.name &&
-                    b.enabled,
+                    b.skill_name === sk.name,
+                )
+                const isBound = Boolean(matchingBinding?.enabled)
+                const needsReconfirm = Boolean(
+                  matchingBinding &&
+                    !matchingBinding.enabled &&
+                    matchingBinding.content_digest !== sk.content_digest,
                 )
                 const busy = skillUpdatingKey === `${bot.bot_id}:${sk.name}`
                 const wsScopeId =
@@ -227,6 +232,7 @@ export function BotCapabilitiesTab({
                     aria-pressed={isBound}
                     data-bot-skill={sk.name}
                     data-skill-bound={isBound ? 'true' : 'false'}
+                    data-skill-reconfirm={needsReconfirm ? sk.name : undefined}
                     onClick={() => {
                       if (isBound) {
                         void unbindBotSkill(bot.bot_id, sk.name, wsScopeId)
@@ -237,6 +243,16 @@ export function BotCapabilitiesTab({
                   >
                     {isBound && <Icon name="check" size={11} />}
                     <span className="font-mono">{sk.name}</span>
+                    {needsReconfirm && (
+                      <Badge
+                        variant="neutral"
+                        data-skill-reconfirm-badge={sk.name}
+                        className="ml-1 h-[18px] px-1.5 text-[10px] text-orange-ink"
+                      >
+                        <Dot tone="warn" />
+                        <span>{t('skills.reconfirmChangedBadge')}</span>
+                      </Badge>
+                    )}
                   </Button>
                 )
               })}

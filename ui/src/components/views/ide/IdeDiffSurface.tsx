@@ -3,11 +3,11 @@
 // dual source switch (Working-Tree vs HEAD / Turn Shadow Checkpoint), hunk nav, and AI Review/Fix.
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { ArrowDown, ArrowUp, Columns2, GitCompareArrows, Rows2, Sparkles } from 'lucide-react'
+import { ArrowDown, ArrowUp, Columns2, GitCompareArrows, RotateCcw, Rows2, Sparkles } from 'lucide-react'
 import { EditorState } from '@codemirror/state'
 import { EditorView, lineNumbers } from '@codemirror/view'
 import { MergeView, goToNextChunk, goToPreviousChunk, unifiedMergeView } from '@codemirror/merge'
-import type { DiffFileEntry } from '@hexagon/protocol-ts'
+import type { DiffFileEntry, Sha256Hex, TurnId } from '@hexagon/protocol-ts'
 import { Button } from '@/components/ui/button'
 import { ExpandableIconButton } from '@/components/ui/expandable-icon-button'
 import { IconButton } from '@/components/ui/icon-button'
@@ -23,9 +23,14 @@ export interface IdeDiffSurfaceProps {
   modifiedContent: string
   gitDiffEntry: DiffFileEntry | null
   checkpointDiffEntry: DiffFileEntry | null
+  turnId?: TurnId | null
+  checkpointAvailable?: boolean
+  isLiveTurnRunning?: boolean
+  revertingHunkKey?: string | null
   loading?: boolean
   errorMessage?: string | null
   onRetry?: () => void
+  onRevertHunk?: (relPath: string, hunkIndex: number, expectedSha256: Sha256Hex) => void
   onAskAiReview: (diffSummary: string) => void
   onClose: () => void
   onOpenGitPanel?: () => void
@@ -130,9 +135,14 @@ export function IdeDiffSurface({
   modifiedContent,
   gitDiffEntry,
   checkpointDiffEntry,
+  turnId = null,
+  checkpointAvailable = false,
+  isLiveTurnRunning = false,
+  revertingHunkKey = null,
   loading = false,
   errorMessage = null,
   onRetry,
+  onRevertHunk,
   onAskAiReview,
   onClose,
   onOpenGitPanel,
@@ -143,14 +153,24 @@ export function IdeDiffSurface({
   const unifiedViewRef = useRef<EditorView | null>(null)
   const splitViewRef = useRef<MergeView | null>(null)
 
-  const [source, setSource] = useState<IdeDiffSource>(gitDiffEntry ? 'git' : checkpointDiffEntry ? 'checkpoint' : 'git')
+  const hasGitHunks = Boolean(gitDiffEntry && gitDiffEntry.hunks.length > 0)
+  const hasCheckpoint = Boolean(checkpointDiffEntry && checkpointDiffEntry.hunks.length > 0)
+  const [source, setSource] = useState<IdeDiffSource>(hasGitHunks ? 'git' : hasCheckpoint ? 'checkpoint' : 'git')
   const [requestedLayout, setRequestedLayout] = useState<IdeDiffLayout>('inline')
   const [containerWidth, setContainerWidth] = useState<number>(960)
 
-  const hasCheckpoint = Boolean(checkpointDiffEntry && checkpointDiffEntry.hunks.length > 0)
   const effectiveSource: IdeDiffSource =
-    source === 'checkpoint' && !hasCheckpoint ? 'git' : source
+    source === 'checkpoint' && !hasCheckpoint
+      ? 'git'
+      : source === 'git' && !hasGitHunks && hasCheckpoint
+        ? 'checkpoint'
+        : source
   const activeEntry = effectiveSource === 'checkpoint' ? checkpointDiffEntry : gitDiffEntry
+  const checkpointHunks = checkpointDiffEntry?.hunks ?? []
+  const checkpointSha = checkpointDiffEntry?.current_sha256 ?? null
+  const showCheckpointHunkBar = Boolean(
+    hasCheckpoint && checkpointAvailable && turnId && onRevertHunk && checkpointHunks.length > 0,
+  )
   const splitDisabled = containerWidth < DIFF_SPLIT_MIN_WIDTH_PX
   const effectiveLayout: IdeDiffLayout = splitDisabled ? 'inline' : requestedLayout
 
@@ -384,6 +404,49 @@ export function IdeDiffSurface({
           />
         </div>
       </div>
+
+      {/* Per-hunk CAS revert bar for Turn Shadow Checkpoint hunks (INV-V413-SEC12A-02) */}
+      {showCheckpointHunkBar && (
+        <div
+          data-slot="ide-diff-checkpoint-hunks"
+          className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-line-soft bg-canvas/70 px-2.5 py-1.5 text-[11px]"
+        >
+          <span className="font-medium text-ink-2">
+            {t('ide.diffCheckpointHunksTitle', { count: checkpointHunks.length })}
+          </span>
+          {checkpointHunks.map((hunk, hunkIdx) => {
+            const hunkKey = `${relPath}:${hunkIdx}`
+            const isRevertingThis = revertingHunkKey === hunkKey
+            const canRevert =
+              Boolean(checkpointSha) && !isLiveTurnRunning && revertingHunkKey === null
+            const title = isLiveTurnRunning
+              ? t('diff.revertHunkDisabledRunning')
+              : !checkpointSha
+                ? t('diff.revertHunkDisabledNoSha')
+                : `${t('diff.revertHunk')} (${hunk.header})`
+            return (
+              <Button
+                key={`${hunk.hunk_id}:${hunkIdx}`}
+                size="xs"
+                variant="ghost"
+                data-revert-hunk-btn={hunkKey}
+                aria-label={t('diff.revertHunkAria', { path: relPath, index: hunkIdx + 1 })}
+                disabled={!canRevert}
+                loading={isRevertingThis}
+                title={title}
+                onClick={() => {
+                  if (checkpointSha && onRevertHunk) {
+                    onRevertHunk(relPath, hunkIdx, checkpointSha)
+                  }
+                }}
+              >
+                <RotateCcw className="size-3" />
+                <span className="font-mono">{hunk.header}</span>
+              </Button>
+            )
+          })}
+        </div>
+      )}
 
       {/* Diff Content or Honest Error / Empty State */}
       {loading ? (

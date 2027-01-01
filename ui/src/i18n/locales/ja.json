@@ -331,7 +331,10 @@
     "systemNoticeGroupHandoffUnavailable": "グループの引き継ぎは現在利用できません。",
     "systemNoticeSpendLimitStopped": "利用上限または不明な価格設定のため、このリクエストを停止しました。",
     "systemNoticeMemoryRollbackConflict": "ターン {{turnId}} でメモリロールバックの競合が発生しました：保持済み [{{details}}]",
-    "systemNoticeAskWizardAnswered": "質問に回答しました。作業を続けます。"
+    "systemNoticeAskWizardAnswered": "質問に回答しました。作業を続けます。",
+    "toolOutcomeUnknownHintUnbound": "ネイティブプロセスの終了が確認できないため自動再実行を遮断しました。残留プロセスがないことを確認してから続行してください。",
+    "systemNoticeAssignmentChanged": "担当割り当てが変更されました。続行する前にグループタスクを確認してください。",
+    "headerMoreActions": "その他の操作"
   },
   "bots": {
     "composePlaceholder": "作りたい Bot やグループを一文で説明してください…",
@@ -1046,10 +1049,11 @@
     "deleteConflictBound": "「{{name}}」はボットで有効なため削除できません。先にバインドを解除してください。",
     "deleteNotFound": "スキル「{{name}}」はここでは削除できません（未登録またはディスク検出）。",
     "confirmDeleteBtn": "削除を確定",
-    "createFormatHint": "スキル名は小文字英数字・'_'・'-'（1〜128文字）。トリガー説明は512バイト以内、本文は必須です。",
+    "createFormatHint": "小文字英数字・'_'・'-'（1〜128文字）のみ使用できます。トリガー説明は最大512バイト、本文は必須です。作成したスキルは Hexagon のローカルデータに保存され、プロジェクトディレクトリ内のファイルは変更されません。",
     "validationNameInvalid": "スキル名は1〜128文字の小文字英数字・'_'・'-'のみで指定してください。",
     "validationTriggerInvalid": "トリガー説明は512バイト以内で、制御文字を含めないでください。",
-    "validationBodyInvalid": "スキル本文は空にできず、NUL文字を含めることもできません。"
+    "validationBodyInvalid": "スキル本文は空にできず、NUL文字を含めることもできません。",
+    "reconfirmChangedBadge": "変更あり・再確認が必要"
   },
   "pty": {
     "title": "管理ターミナル",
@@ -1088,7 +1092,9 @@
     "abandon": "破棄する",
     "bannerTitleLive": "実行中に中断された操作の確認が必要です",
     "bannerUnknownWriteLive": "実行中に外部書き込みが中断され、結果を自動確認できませんでした。",
-    "bannerPendingApprovalLive": "実行中に一時停止した操作があなたの判断を待っています。"
+    "bannerPendingApprovalLive": "実行中に一時停止した操作があなたの判断を待っています。",
+    "bannerUnknownProcessUnbound": "実行中のネイティブエンジンのプロセスグループ終了を確認できませんでした。残留プロセスがないことを確認してからロックを解除してください。",
+    "bannerUnknownProcessRestartUnbound": "再起動中にネイティブエンジンのセッションが中断され、プロセスの終了を自動確認できませんでした。"
   },
   "updates": {
     "title": "バージョンとアップデート",
@@ -1168,7 +1174,7 @@
     "userCancelled": "操作はキャンセルされました。",
     "staleAttempt": "新しい試行またはセッション状態に置き換わったため、このリクエストは期限切れになりました。",
     "unboundWorkspaceMemory": "ワークスペースメモリを編集する前に作業ディレクトリを紐づけてください。",
-    "secretRedactionBlocked": "機密情報のマスク処理に失敗したため、保護のためエクスポートを中止しました。",
+    "secretRedactionBlocked": "機密情報が含まれている可能性があるため、認証情報を保護するためにこの操作を中止しました。",
     "maxBotHops": "グループ会話の Bot 連携上限に達しました。",
     "cuaUnsupported": "現在の環境ではバックグラウンド自動操作はサポートされていません。",
     "cuaPermissionMissing": "macOS のアクセシビリティまたは画面収録の権限が不足しています。",
@@ -1228,7 +1234,7 @@
     "policyDeniedUnboundWorkspace": "この会話にはまだワークスペースがバインドされていません。先に対象ワークスペースフォルダをバインドしてから再試行してください。",
     "policyDeniedWorkspaceBoundaryReadOnly": "この会話は現在「読み取り専用」モードのため、書き込みやコマンド実行がブロックされています。権限レベルを「承認制御」または「ワークスペース自動」に切り替えて再試行してください。",
     "policyDeniedWorkspaceBoundaryControlled": "この操作はバインド済みワークスペース外のパス、保護されたワークスペースメタデータ、またはセキュリティポリシーで制限されたコマンドを対象としています。許可されたワークスペース内の対象に調整し、通常の操作で再試行してください。",
-    "policyDeniedWorkspaceBoundaryAuto": "自動権限レベルであっても、ワークスペース外のパス、保護されたメタデータ、権限昇格、または制限付きコマンドに該当するためブロックされました。バインド済みワークスペース内の対象に留め、組み込みファイルツールや安全なコマンドで再試行してください。",
+    "policyDeniedWorkspaceBoundaryAuto": "自動権限レベルであっても、ワークスペース外のパス、保護されたメタデータ、権限昇格、または制限付きコマンドに該当するためブロックされました。バインド済みワークスペース内の対象に留め、安全な読み取り専用コマンドやファイル編集ツールで再試行してください。",
     "policyDeniedReadOnlyLinkedWorkspace": "対象は読み取り専用の連携ワークスペースにあり、直接変更できません。プロジェクトのワークスペース設定で該当連携ワークスペースの書き込み権限を調整するか、メインワークスペースで操作して再試行してください。",
     "policyDeniedUnverifiedNativeAction": "このネイティブツール操作は現在のワークスペース境界に対して検証できなかったためブロックされました。ワークスペースとエンジンセッションの状態を確認し、ワークスペース内の明示的な操作として再試行してください。",
     "policyDeniedUncorrelatedToolResult": "進行中の呼び出しと対応しないツール結果が返されたため、安全ポリシーによりブロックされました。リクエストを再送信して、アシスタントから新しくツール呼び出しを実行してください。",
@@ -1237,7 +1243,13 @@
     "policyDeniedInvalidScopeEscalationOrReadOnly": "この操作は許可されたワークスペース範囲を超えているか、権限昇格を要求しているか、読み取り専用モードでブロックされています。権限レベルを「承認制御」または「ワークスペース自動」に切り替え、ワークスペース内の通常操作として再試行してください。",
     "policyDeniedOnlyWorkspaceReads": "現在のポリシーではバインド済みワークスペース内の読み取り専用アクセスのみ許可されており、この書き込みまたはコマンドはブロックされました。変更を許可する場合はセッションの権限レベルを調整して再試行してください。",
     "policyDeniedHookDenied": "ワークスペースの安全フックルールによりこの操作は拒否されました。プロジェクトのフック設定と条件を確認し、操作内容を調整するかルールを更新してから再試行してください。",
-    "policyDeniedApprovalExpired": "この操作の承認リクエストは確認前に期限切れとなったため、変更は適用されていません。リクエストを再送信し、承認カードが表示されたら速やかに確認してください。"
+    "policyDeniedApprovalExpired": "この操作の承認リクエストは確認前に期限切れとなったため、変更は適用されていません。リクエストを再送信し、承認カードが表示されたら速やかに確認してください。",
+    "codexWorkspaceApprovalsUnverified": "Codex のワークスペース承認を検証できません。読み取り専用モードまたは対応エンジンを使用してください。",
+    "unknownSideEffectUnbound": "ネイティブエンジンのプロセスグループ終了を確認できないためセッションを隔離しました。残留プロセスがないことを確認してから再開してください。",
+    "skillDigestChangedTitle": "マウント済みスキル「{{name}}」のディスク上のファイルが変更されました",
+    "skillDigestChangedHint": "未確認のプロンプトやフックの変更を防ぐため注入を一時停止しました。Bot の能力ページで確認して再承認するか、解除してから再試行してください。",
+    "skillWorktreeDivergenceTitle": "マウント済みスキル「{{name}}」の内容がワークツリー間で一致しません",
+    "skillWorktreeDivergenceHint": "Bot の能力ページで現在のアクティブなワークツリー版を確認して再承認するか、解除してから再試行してください。"
   },
   "attachments": {
     "clickPreviewIde": "クリックして IDE でプレビュー",
@@ -1375,7 +1387,13 @@
     "annotationLimitError": "1 メッセージあたり最大 {{max}} 件の差分コメントを添付できます",
     "annotationInvalidPathError": "注釈の相対ファイルパスが無効です",
     "annotationInvalidLineError": "注釈の行番号範囲が無効です",
-    "annotationInvalidCharsError": "コメントに利用できない制御文字が含まれています"
+    "annotationInvalidCharsError": "コメントに利用できない制御文字が含まれています",
+    "viewChangesAction": "変更を表示",
+    "revertTurnAction": "ターン全体を戻す",
+    "revertTurnConfirmTitle": "このターンの変更をすべて元に戻しますか？",
+    "revertTurnConfirmDesc": "このターンで変更されたファイルをターン実行前のチェックポイント状態へ復元します。",
+    "revertTurnConfirmAction": "元に戻す",
+    "revertHunkAria": "{{path}} の変更ブロック {{index}} を元に戻す"
   },
   "group": {
     "memberCount_zero": "{{count}} 名",
@@ -1605,7 +1623,9 @@
     "aiStreamingBusyActionHint": "AI の出力中は作成・名前変更・削除できません",
     "aiStreamingBusySaveHint": "AI の出力中は保存できません。未保存の編集内容はエディタに保持されています。",
     "aiSiblingBusyWhileApprovalBanner": "このチャットは承認待ちですが、同じワークスペースで別のセッションまたは担当が実行中です。ファイルの作成・名前変更・削除・保存は一時停止または完了後に再開できます。",
-    "aiSiblingBusyWhileApprovalBannerNamed": "このチャットは承認待ちですが、同じワークスペースで別のセッション（{{sessions}}）が実行中です。ファイルの作成・名前変更・削除・保存は一時停止または完了後に再開できます。"
+    "aiSiblingBusyWhileApprovalBannerNamed": "このチャットは承認待ちですが、同じワークスペースで別のセッション（{{sessions}}）が実行中です。ファイルの作成・名前変更・削除・保存は一時停止または完了後に再開できます。",
+    "saveSecretRedactionBlocked": "機密情報が含まれている可能性があるため保存を中止しました。ローカルファイルは変更されていません。",
+    "diffCheckpointHunksTitle": "ターンチェックポイントの変更ブロック（{{count}}）"
   },
   "keepAwake": {
     "title": "スリープ防止",
@@ -1653,7 +1673,9 @@
     "haltOptionReviewLimits": "上限を確認してから再試行",
     "liveExternalWriteReconciliationSummary": "実行中に中断された外部書き込みの手動確認が必要です",
     "separateApprovalRequiredSummary": "別途の手動承認が必要です",
-    "localProjectionSummary": "ローカル状態のチェックポイント"
+    "localProjectionSummary": "ローカル状態のチェックポイント",
+    "liveProcessCleanupReconciliationSummaryUnbound": "ネイティブセッションのプロセス終了確認待ちです。残留プロセスがないことを確認してから解除してください",
+    "unknownProcessCleanupWarnUnbound": "ネイティブプロセスの終了状態が未確認です。再開前に慎重に確認してください。"
   },
   "permission": {
     "title": "セッション権限モード",
@@ -2137,7 +2159,11 @@
     "guardianNoteUnavailableOrTimedOut": "安全審査が利用できないかタイムアウトしました。",
     "guardianNoteTimeout": "安全審査がタイムアウトしたため手動承認へ移行しました。",
     "guardianNoteMalformedReply": "安全審査の応答形式が不正なため手動承認へ移行しました。",
-    "guardianNoteApprovalReview": "承認レビュー待ちです。"
+    "guardianNoteApprovalReview": "承認レビュー待ちです。",
+    "summaryUnverifiedEffect": "実行結果が未確認のため、読み取り専用の確認が必要です",
+    "summaryWorkspaceChanges": "ワークスペースの変更: {{target}}",
+    "summaryProcessCleanupUnconfirmedUnbound": "ネイティブエンジンのプロセスグループ終了が未確認のため、確認までセッションを隔離しました",
+    "summaryReconciliationRequiredUnbound": "続行前にネイティブプロセスの状態確認が必要です"
   },
   "shell": {
     "nativePromptWaiting": "システム確認を待機中…",
@@ -2633,7 +2659,10 @@
     "conflictContinueBtn": "元の面接を続ける",
     "conflictReplaceBtn": "旧下書きを破棄して新規開始",
     "conflictCancelBtn": "キャンセル",
-    "prestudyCompletedSummary": "{{files}} 件のファイルを読み取り専用で事前確認しました（約 {{tokens}} トークン）"
+    "prestudyCompletedSummary": "{{files}} 件のファイルを読み取り専用で事前確認しました（約 {{tokens}} トークン）",
+    "nativeCliOnlyNoticeTitle": "リアルタイム面接には HTTP モデルプロバイダーが必要です",
+    "nativeCliOnlyNoticeDesc": "ローカルのネイティブ CLI エンジンは通常チャットで利用可能ですが、採用面接は HTTP モデルプロバイダーを設定するまでオフライン下書きモードで動作します。",
+    "configureHttpProviderBtn": "プロバイダーを設定"
   },
   "speech": {
     "diag": {

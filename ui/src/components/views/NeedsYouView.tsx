@@ -197,12 +197,24 @@ export function NeedsYouView() {
     return localizePatrolText(raw)
   }
 
-  const localizeEntrySummary = (raw: string): string => {
-    const recoveryMapped = localizeRecoverySummary(raw, t)
+  const isRecoveryEntryWorkspaceBound = (entry: NeedsYouEntry): boolean => {
+    if (entry.workspace_scope_id != null) return true
+    const sid =
+      entry.detail.kind === 'recovery_checkpoint' ? entry.detail.entry.session_id : null
+    if (!sid) return false
+    const snapWs = snapshots[sid]?.summary.workspace
+    if (snapWs) return snapWs.kind !== 'unbound'
+    const sessWs = sessions.find((s) => s.session_id === sid)?.workspace
+    if (sessWs) return sessWs.kind !== 'unbound'
+    return false
+  }
+
+  const localizeEntrySummary = (raw: string, opts?: { workspaceBound?: boolean }): string => {
+    const recoveryMapped = localizeRecoverySummary(raw, t, opts)
     if (recoveryMapped !== raw) return recoveryMapped
     const daemonMapped = localizeDaemonPromptText(raw, t)
     if (daemonMapped !== raw) return daemonMapped
-    const receiptMapped = localizeToolReceiptSummary(raw)
+    const receiptMapped = localizeToolReceiptSummary(raw, { workspaceBound: opts?.workspaceBound })
     if (receiptMapped !== raw) return receiptMapped
     return localizePatrolText(raw)
   }
@@ -442,8 +454,17 @@ export function NeedsYouView() {
                     ? entry.detail.entry.session_id
                     : null
               const workspaceBadge = resolveWorkspaceBadge(entry.workspace_scope_id, entrySessionId)
+              const recoveryWorkspaceBound =
+                entry.detail.kind === 'recovery_checkpoint'
+                  ? isRecoveryEntryWorkspaceBound(entry)
+                  : undefined
               const displayTitle = localizeEntryTitle(entry.title)
-              const displaySummary = localizeEntrySummary(entry.summary)
+              const displaySummary = localizeEntrySummary(
+                entry.summary,
+                recoveryWorkspaceBound !== undefined
+                  ? { workspaceBound: recoveryWorkspaceBound }
+                  : undefined,
+              )
               const noteVal = notesById[entry.item_id] ?? ''
               const selectedOpts = selectedOptionsById[entry.item_id] ?? []
 
@@ -524,6 +545,7 @@ export function NeedsYouView() {
                   {entry.detail.kind === 'recovery_checkpoint' && (() => {
                     const cp = entry.detail.entry
                     const isLiveCp = isLiveRecoverySummary(cp.summary)
+                    const wsBound = recoveryWorkspaceBound !== false
                     const detailReason =
                       cp.disposition.kind === 'pending_human_approval_review' || cp.has_pending_human_approval
                         ? isLiveCp
@@ -531,18 +553,23 @@ export function NeedsYouView() {
                           : t('recovery.bannerPendingApproval')
                         : cp.disposition.kind === 'halted_max_attempts'
                           ? t('recovery.bannerHalted')
-                          : isLiveCp
-                            ? t('recovery.bannerUnknownWriteLive')
-                            : cp.summary.trim() === 'External write requires reconciliation'
-                              ? t('recovery.bannerUnknownWrite')
-                              : null
+                          : !wsBound
+                            ? isLiveCp
+                              ? t('recovery.bannerUnknownProcessUnbound')
+                              : t('recovery.bannerUnknownProcessRestartUnbound')
+                            : isLiveCp
+                              ? t('recovery.bannerUnknownWriteLive')
+                              : cp.summary.trim() === 'External write requires reconciliation'
+                                ? t('recovery.bannerUnknownWrite')
+                                : null
                     return (
                       <div
                         data-recovery-mode={isLiveCp ? 'live' : 'restart'}
+                        data-recovery-workspace-bound={wsBound ? 'true' : 'false'}
                         className="min-w-0 overflow-hidden rounded-[var(--r-sm)] bg-inset p-3 text-[12px] text-ink-2 ring-1 ring-line-soft"
                       >
                         <div className="min-w-0 break-words [overflow-wrap:anywhere] font-medium text-ink">
-                          {localizeEntrySummary(cp.summary)}
+                          {localizeEntrySummary(cp.summary, { workspaceBound: wsBound })}
                         </div>
                         {detailReason && (
                           <div className="mt-1 min-w-0 break-words [overflow-wrap:anywhere] text-[11.5px] text-ink-2">
@@ -552,7 +579,13 @@ export function NeedsYouView() {
                         {cp.has_unknown_external_write && (
                           <div className="mt-1.5 flex items-center gap-1.5 text-[11.5px] text-orange-ink">
                             <Icon name="warn" size={12} className="shrink-0" />
-                            <span className="min-w-0 break-words">{t('needsYou.unknownExternalWriteWarn')}</span>
+                            <span className="min-w-0 break-words">
+                              {t(
+                                wsBound
+                                  ? 'needsYou.unknownExternalWriteWarn'
+                                  : 'needsYou.unknownProcessCleanupWarnUnbound',
+                              )}
+                            </span>
                           </div>
                         )}
                       </div>

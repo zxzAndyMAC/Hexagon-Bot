@@ -6,7 +6,7 @@
 // - SEC13-05: UnifiedThreadsView roving tabIndex, onFocus sync, FocusScope recovery guard, Enter atomicity during loading/stale filter
 // - SEC13-06: Agy 5h quota on-demand refresh on popover open (false -> true) & UsageAnalyticsTab mount (StrictMode-safe, 0 timers)
 // - SEC13-07: D9.4 WorkspaceSet hydration in refreshW3Core + ChatHeaderPopovers badge/strip + WorktreeGitHubPanel section
-// - SEC13-08: Governance parity (7 locales 3,176 keys each, 0 FORBIDDEN_RE, 0 Latin CJK leaks, version 4.13.0)
+// - SEC13-08: Governance parity (7 locales 3,205 keys each, 0 FORBIDDEN_RE, 0 Latin CJK leaks, version 4.14.0)
 // @vitest-environment happy-dom
 import { StrictMode, act, type ReactElement } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
@@ -729,18 +729,18 @@ describe('V412 §13E: Agy 5h Quota On-Demand Refresh & D9.4 WorkspaceSet Visibil
     expect(gitSection!.textContent).toContain('shared:// · 读写')
   })
 
-  it('INV-V412-SEC13-08: enforces 7-locale 3,176-key parity, 0 FORBIDDEN_RE, 0 Latin CJK leaks, and version 4.13.0', () => {
-    expect(APP_VERSION).toBe('4.13.0')
-    expect(uiPackageJson.version).toBe('4.13.0')
+  it('INV-V412-SEC13-08: enforces 7-locale 3,205-key parity, 0 FORBIDDEN_RE, 0 Latin CJK leaks, and version 4.14.0', () => {
+    expect(APP_VERSION).toBe('4.14.0')
+    expect(uiPackageJson.version).toBe('4.14.0')
 
     const enFlat = flattenKeys(enLocale)
     const enKeys = Object.keys(enFlat).sort()
-    expect(enKeys).toHaveLength(3176)
+    expect(enKeys).toHaveLength(3205)
 
     for (const [locale, data] of Object.entries(ALL_LOCALES) as Array<[LocaleCode, typeof enLocale]>) {
       const flat = flattenKeys(data)
       const keys = Object.keys(flat).sort()
-      expect(keys, `${locale} key count`).toHaveLength(3176)
+      expect(keys, `${locale} key count`).toHaveLength(3205)
       expect(keys, `${locale} key set`).toEqual(enKeys)
       for (const k of ['p2b.workspaceSetManage', 'p2b.workspaceSetBadgeAria', 'search.hitCount_zero', 'search.hitCount_one', 'search.hitCount_other'] as const) {
         const val = flat[k]

@@ -117,6 +117,10 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
   const editAndRegenerate = useAppStore((s) => s.editAndRegenerate)
   const forkSession = useAppStore((s) => s.forkSession)
   const retryLastTurn = useAppStore((s) => s.retryLastTurn)
+  const turnDiffBySession = useAppStore((s) => s.turnDiffBySession)
+  const loadTurnDiff = useAppStore((s) => s.loadTurnDiff)
+  const revertTurnCheckpoint = useAppStore((s) => s.revertTurnCheckpoint)
+  const openWorkbenchTab = useAppStore((s) => s.openWorkbenchTab)
   const reviewProposedPlan = useAppStore((s) => s.reviewProposedPlan)
   const openHiringWithContext = useAppStore((s) => s.openHiringWithContext)
   const dismissHiringSuggestion = useAppStore((s) => s.dismissHiringSuggestion)
@@ -143,6 +147,7 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
   const resolveAvatar = useAvatarResolver(avatarHashes)
 
   const [dragOver, setDragOver] = useState(false)
+  const [revertingInlineTurn, setRevertingInlineTurn] = useState(false)
   const dragCounterRef = useRef(0)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const folderInputRef = useRef<HTMLInputElement>(null)
@@ -404,6 +409,15 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
       (hasModifiedWorkspaceFailure(inlineError.error.message) ||
         hasModifiedWorkspaceFailure(inlineError.error.details)),
   )
+  const activeTurnDiff = activeSessionId ? (turnDiffBySession[activeSessionId] ?? null) : null
+  const inlineRevertTurnId = activeTurnDiff?.checkpoint_available
+    ? (activeTurnDiff.turn_id ?? inlineError?.turn_id ?? null)
+    : null
+
+  useEffect(() => {
+    if (!hasModifiedWorkspaceInlineError || !activeSessionId || activeTurnDiff !== null) return
+    void loadTurnDiff(activeSessionId, inlineError?.turn_id ?? null, { silent: true })
+  }, [hasModifiedWorkspaceInlineError, activeSessionId, activeTurnDiff, inlineError?.turn_id, loadTurnDiff])
   const canRetryInlineTurn = Boolean(
     inlineError &&
       inlineErrorModel &&
@@ -804,6 +818,12 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
       case 'inspect_unknown_side_effect':
         inspectUnknownSideEffect(turnId)
         break
+      case 'open_turn_diff':
+        if (activeSessionId) {
+          void loadTurnDiff(activeSessionId, turnId ?? inlineError?.turn_id ?? null, { silent: true })
+          openWorkbenchTab('diff')
+        }
+        break
       case 'retry_last_turn':
         if (activeSessionId && canRetryLastTurn) void retryLastTurn(activeSessionId)
         else void handleSend()
@@ -1156,6 +1176,7 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
                           roleIntent: suggestion.roleIntent,
                           roleTitle: suggestion.customTitle?.trim() || t(suggestion.roleTitleKey),
                           sourceSessionId: activeSessionId,
+                          sourceSeq: suggestion.sourceSeq ?? null,
                           source: 'passive_suggestion',
                           workspaceScopeId: workspace.kind !== 'unbound' ? workspace.scope_id : null,
                           targetGroupId: activeGroup?.group_id ?? null,
@@ -1178,6 +1199,15 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
                         : null
                     }
                     canRetryTurn={canRetryInlineTurn}
+                    canRevertTurnCheckpoint={Boolean(
+                      hasModifiedWorkspaceInlineError &&
+                        activeSessionId &&
+                        inlineRevertTurnId &&
+                        activeTurnDiff?.checkpoint_available &&
+                        !liveTurn &&
+                        !isSessionArchived,
+                    )}
+                    revertingTurnCheckpoint={revertingInlineTurn}
                     canResendDraft={Boolean(
                       !isTurnFailureError &&
                         !hasModifiedWorkspaceInlineError &&
@@ -1192,6 +1222,21 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
                     onAction={handleStructuredErrorAction}
                     onRetryTurn={
                       activeSessionId ? () => void retryLastTurn(activeSessionId) : undefined
+                    }
+                    onRevertTurnCheckpoint={
+                      hasModifiedWorkspaceInlineError &&
+                      activeSessionId &&
+                      inlineRevertTurnId &&
+                      activeTurnDiff?.checkpoint_available
+                        ? async () => {
+                            setRevertingInlineTurn(true)
+                            try {
+                              return await revertTurnCheckpoint(activeSessionId, inlineRevertTurnId)
+                            } finally {
+                              setRevertingInlineTurn(false)
+                            }
+                          }
+                        : undefined
                     }
                     onResendDraft={() => void handleSend()}
                     onContinueTruncatedTurn={

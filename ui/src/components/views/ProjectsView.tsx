@@ -109,6 +109,7 @@ export function ProjectsView() {
   const projects = useAppStore((s) => s.projects)
   const boundWorkspaces = useAppStore((s) => s.boundWorkspaces)
   const workspaceSets = useAppStore((s) => s.workspaceSets ?? EMPTY_WORKSPACE_SETS)
+  const refreshProjects = useAppStore((s) => s.refreshProjects)
   const refreshWorkspaceSets = useAppStore((s) => s.refreshWorkspaceSets)
   const bots = useAppStore((s) => s.bots)
   const sessions = useAppStore((s) => s.sessions)
@@ -152,8 +153,9 @@ export function ProjectsView() {
   const [nowMs] = useState(() => Date.now())
 
   useEffect(() => {
+    void refreshProjects()
     void refreshWorkspaceSets()
-  }, [refreshWorkspaceSets])
+  }, [refreshProjects, refreshWorkspaceSets])
 
   const boundByScope = useMemo(() => {
     const map = new Map<string, BoundWorkspaceScope>()

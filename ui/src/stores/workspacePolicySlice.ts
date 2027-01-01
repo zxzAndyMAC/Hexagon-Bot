@@ -1,6 +1,7 @@
 // Wave 3.2B-1 On-Demand Workspace Context Policy & .hexignore Privacy Shield Slice (<= 110 lines, D40).
 // Strictly on-demand read-only query (`GetWorkspaceContextPolicy`); NEVER background polls.
 import type { SessionId, WorkspaceContextPolicySnapshot } from '@hexagon/protocol-ts'
+import { formatProtocolErrorMessage } from '@/lib/formatProtocolError'
 import { normalizeProtocolError } from '@/transport'
 import type { W3Slice, W3SliceHost } from './w3Types'
 
@@ -61,7 +62,10 @@ export function createWorkspacePolicySlice<T extends W3Slice & W3SliceHost>(
         const pe = normalizeProtocolError(err)
         set((s) => ({
           workspacePolicyLoadingBySession: { ...s.workspacePolicyLoadingBySession, [sessionId]: false },
-          workspacePolicyErrorBySession: { ...s.workspacePolicyErrorBySession, [sessionId]: pe.message },
+          workspacePolicyErrorBySession: {
+            ...s.workspacePolicyErrorBySession,
+            [sessionId]: formatProtocolErrorMessage(pe),
+          },
         }) as Partial<T>)
         return null
       }

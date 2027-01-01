@@ -153,7 +153,7 @@ describe('Defect 1: RightWorkbench close button stays fixed in narrow containers
     const main = el.querySelector<HTMLElement>('[data-slot="main-workspace"]')!
     const pane = el.querySelector<HTMLElement>('[data-slot="right-workbench-pane"]')!
 
-    expect(main.className).toContain('min-w-[260px]')
+    expect(main.className).toContain('min-w-[320px]')
     expect(main.className).not.toContain('min-w-[480px]')
     expect(pane.className).toContain('shrink')
     expect(pane.className).not.toContain('shrink-0')

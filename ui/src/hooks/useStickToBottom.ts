@@ -83,6 +83,17 @@ export function getSessionScrollAnchorCount(): number {
 // native `scrollTop` clamps to `maxScrollTop` synchronously on assignment.
 const unclampedForwardHeight = new WeakMap<HTMLElement, number>()
 
+// V413 §4 (INV-V413-SEC4-02): Tracks programmatic live->persisted block-anchor `scrollTop` writes
+// so `onScroll` does not misinterpret anchor compensation as user scroll-to-bottom.
+const programmaticAnchorScrollTop = new WeakMap<HTMLElement, number>()
+
+export function recordProgrammaticAnchorScrollTop(
+  el: HTMLElement | null | undefined,
+  scrollTop: number,
+): void {
+  if (el) programmaticAnchorScrollTop.set(el, scrollTop)
+}
+
 export function clearUnclampedForwardHeight(el: HTMLElement | null | undefined): void {
   if (el) unclampedForwardHeight.delete(el)
 }
@@ -233,6 +244,8 @@ export function useStickToBottom(
   const prevWasVirtualizedRef = useRef(false)
   const didMountRef = useRef(false)
   const programmaticClampTopRef = useRef<number | null>(null)
+  const programmaticFollowTopRef = useRef<number | null>(null)
+  const wheelDetachGuardRef = useRef<number>(0)
   const programmaticRestoreTopRef = useRef<number | null>(null)
   const restoreActiveRef = useRef(false)
   const virtualizedRestoreActiveRef = useRef(false)
@@ -437,6 +450,8 @@ export function useStickToBottom(
       const outcome = syncScrollBottomOnLayout(target, follow)
       if (outcome === 'clamped' && userScrolledUpRef.current) {
         programmaticClampTopRef.current = target.scrollTop
+      } else if (outcome === 'followed') {
+        programmaticFollowTopRef.current = target.scrollTop
       }
       if (outcome !== 'noop') {
         prevScrollTopRef.current = target.scrollTop
@@ -472,12 +487,17 @@ export function useStickToBottom(
   const onWheel = useCallback(
     (e: React.WheelEvent<HTMLElement>) => {
       cancelPin()
+      cancelClampRaf()
       cancelRestoreStabilize()
       programmaticJumpActiveRef.current = false
       programmaticClampTopRef.current = null
       const el = scrollRef.current
       clearUnclampedForwardHeight(el)
+      if (e.deltaY > 0) {
+        wheelDetachGuardRef.current = 0
+      }
       if (e.deltaY < 0 && el && el.scrollHeight > el.clientHeight + 1) {
+        wheelDetachGuardRef.current = Date.now() + 250
         prevScrollTopRef.current = el.scrollTop
         userScrolledUpRef.current = true
         isAtBottomRef.current = false
@@ -518,13 +538,21 @@ export function useStickToBottom(
         }
       }
     },
-    [cancelPin, cancelRestoreStabilize, resetKey],
+    [cancelPin, cancelClampRaf, cancelRestoreStabilize, resetKey],
   )
 
   const onScroll = useCallback(() => {
     if (virtualizedRestoreActiveRef.current) return
     const el = scrollRef.current
     if (!el) return
+    const anchorTop = programmaticAnchorScrollTop.get(el)
+    if (anchorTop !== undefined) {
+      programmaticAnchorScrollTop.delete(el)
+      if (userScrolledUpRef.current && Math.abs(el.scrollTop - anchorTop) <= 2) {
+        prevScrollTopRef.current = el.scrollTop
+        return
+      }
+    }
     if (restoreActiveRef.current && programmaticRestoreTopRef.current !== null) {
       if (Math.abs(el.scrollTop - programmaticRestoreTopRef.current) <= 1) {
         prevScrollTopRef.current = el.scrollTop
@@ -535,6 +563,14 @@ export function useStickToBottom(
       const clampedTop = programmaticClampTopRef.current
       programmaticClampTopRef.current = null
       if (userScrolledUpRef.current && Math.abs(el.scrollTop - clampedTop) <= 1) {
+        prevScrollTopRef.current = el.scrollTop
+        return
+      }
+    }
+    if (programmaticFollowTopRef.current !== null) {
+      const followTop = programmaticFollowTopRef.current
+      programmaticFollowTopRef.current = null
+      if (userScrolledUpRef.current && Math.abs(el.scrollTop - followTop) <= 2) {
         prevScrollTopRef.current = el.scrollTop
         return
       }
@@ -621,11 +657,13 @@ export function useStickToBottom(
       }
     }
     if (userScrolledUpRef.current) {
-      const scrolledDownToBottom = el.scrollTop > prevScrollTopRef.current && checkNearBottom(el)
-      const notScrollable = !virtualized && el.scrollHeight <= el.clientHeight + 1
-      const reachedExactBottom =
-        notScrollable || (distance <= 2 && el.scrollTop >= prevScrollTopRef.current)
+      const inWheelDetachGuard = Date.now() < wheelDetachGuardRef.current
+      const movedDown = el.scrollTop > prevScrollTopRef.current + 1
+      const scrolledDownToBottom = movedDown && checkNearBottom(el)
+      const notScrollable = !inWheelDetachGuard && !virtualized && el.scrollHeight <= el.clientHeight + 1
+      const reachedExactBottom = notScrollable || (distance <= 2 && movedDown)
       if (scrolledDownToBottom || reachedExactBottom) {
+        wheelDetachGuardRef.current = 0
         userScrolledUpRef.current = false
         isAtBottomRef.current = true
         setIsAtBottom(true)
@@ -636,6 +674,14 @@ export function useStickToBottom(
       }
       prevScrollTopRef.current = el.scrollTop
       captureAndRecord(isAtBottomRef.current)
+      return
+    }
+    if (el.scrollTop < prevScrollTopRef.current - 1 && el.scrollHeight > el.clientHeight + 1) {
+      userScrolledUpRef.current = true
+      isAtBottomRef.current = false
+      setIsAtBottom(false)
+      prevScrollTopRef.current = el.scrollTop
+      captureAndRecord(false)
       return
     }
     const near = checkNearBottom(el)
@@ -740,10 +786,24 @@ export function useStickToBottom(
   useEffect(() => {
     const el = scrollRef.current
     if (!el) return
-    const onUserInteraction = () => {
+    const onUserInteraction = (e: Event) => {
       cancelRestoreStabilize()
       programmaticClampTopRef.current = null
       clearUnclampedForwardHeight(el)
+      if (
+        e.type === 'keydown' &&
+        'key' in e &&
+        (e.key === 'PageUp' || e.key === 'ArrowUp' || e.key === 'Home') &&
+        el.scrollHeight > el.clientHeight + 1
+      ) {
+        cancelPin()
+        cancelClampRaf()
+        programmaticJumpActiveRef.current = false
+        prevScrollTopRef.current = el.scrollTop
+        userScrolledUpRef.current = true
+        isAtBottomRef.current = false
+        setIsAtBottom(false)
+      }
     }
     el.addEventListener('pointerdown', onUserInteraction, { passive: true })
     el.addEventListener('touchstart', onUserInteraction, { passive: true })
@@ -753,7 +813,7 @@ export function useStickToBottom(
       el.removeEventListener('touchstart', onUserInteraction)
       el.removeEventListener('keydown', onUserInteraction)
     }
-  }, [cancelRestoreStabilize])
+  }, [cancelRestoreStabilize, cancelPin, cancelClampRaf])
 
   // Observe both growth AND shrinkage (e.g. live turn collapse) so WKWebView never overshoots into blank space,
   // while preserving user scroll-up position when in bounds.
@@ -785,6 +845,7 @@ export function useStickToBottom(
         scheduleFollowUpClamp()
         prevScrollTopRef.current = scroller.scrollTop
       } else if (outcome === 'followed') {
+        programmaticFollowTopRef.current = scroller.scrollTop
         prevScrollTopRef.current = scroller.scrollTop
       }
     })
@@ -937,6 +998,8 @@ export function useStickToBottom(
       if (outcome === 'clamped') {
         if (userScrolledUpRef.current) programmaticClampTopRef.current = el.scrollTop
         scheduleFollowUpClamp()
+      } else if (outcome === 'followed') {
+        programmaticFollowTopRef.current = el.scrollTop
       }
       prevScrollTopRef.current = el.scrollTop
       lastObservedScrollHeightRef.current = el.scrollHeight
@@ -955,6 +1018,7 @@ export function useStickToBottom(
           if (target && (isAtBottomRef.current || pinnedPendingRef.current) && !userScrolledUpRef.current) {
             const rafOutcome = syncScrollBottomOnLayout(target, true)
             if (rafOutcome === 'clamped') scheduleFollowUpClamp()
+            else if (rafOutcome === 'followed') programmaticFollowTopRef.current = target.scrollTop
             prevScrollTopRef.current = target.scrollTop
             lastObservedScrollHeightRef.current = target.scrollHeight
           }

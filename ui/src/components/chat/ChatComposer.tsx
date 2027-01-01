@@ -480,6 +480,25 @@ export function ChatComposer(props: ChatComposerProps) {
     await rotateContextEpoch({ sessionId: targetSessionId, scope, inheritMode, focusHint, triggerSource: 'slash_command' })
   }
 
+  const completeSlashCommand = (entry: SlashCommandEntry) => {
+    if (!sessionId) return
+    const currentDraft = useAppStore.getState().draftsBySession[sessionId] ?? draft
+    const triggerRe = /(^|\s)\/([^\s]*)$/
+    const match = triggerRe.exec(currentDraft)
+    const preservedPrefix = match
+      ? currentDraft.slice(0, match.index + match[1].length)
+      : currentDraft
+    const nextValue = `${preservedPrefix}${entry.command} `
+    setSlashQuery(null)
+    setPopoverIndexState({ key: '', index: 0 })
+    restoreFocusRef.current = true
+    pendingSelRef.current = { start: nextValue.length, end: nextValue.length }
+    savedSelRef.current = { start: nextValue.length, end: nextValue.length }
+    updateDraft(nextValue)
+    setSelectionSeq((n) => n + 1)
+    textareaRef.current?.focus()
+  }
+
   const pickSlashCommand = async (entry: SlashCommandEntry) => {
     if (!sessionId) return
     const targetSessionId = sessionId
@@ -590,17 +609,26 @@ export function ChatComposer(props: ChatComposerProps) {
   const submitSend = async () => {
     const composedText =
       pastedSnippets.length > 0 ? composeOutgoingMessage(draft, pastedSnippets) : draft.trim()
-    if (sessionId && /^\/clear(?:\s+[\s\S]*)?$/i.test(draft.trim())) {
-      const hasExtraContent =
-        /^\/clear\s+\S/i.test(draft.trim()) ||
+    const clearSlashMatch = /^\/clear(?:\s+([\s\S]*))?$/i.exec(draft.trim())
+    if (sessionId && clearSlashMatch) {
+      const rawClearArgs = (clearSlashMatch[1] ?? '').trim()
+      const isCleanArg = /^clean$/i.test(rawClearArgs)
+      const isMemoryArg = /^memory$/i.test(rawClearArgs)
+      const hasUnsupportedExtra =
+        (rawClearArgs.length > 0 && !isCleanArg && !isMemoryArg) ||
         attachments.length > 0 ||
         hasSendableRichAttachments ||
         pastedSnippets.length > 0
       setSlashQuery(null)
       setPopoverIndexState({ key: '', index: 0 })
       updateDraft('')
-      if (!hasExtraContent) {
-        await rotateContextEpoch({ sessionId, scope: defaultEpochScope(), inheritMode: 'handoff_capsule', triggerSource: 'slash_command' })
+      if (!hasUnsupportedExtra) {
+        const inheritMode = isCleanArg
+          ? 'clean_slate'
+          : isMemoryArg
+            ? 'memory_only'
+            : 'handoff_capsule'
+        await rotateContextEpoch({ sessionId, scope: defaultEpochScope(), inheritMode, triggerSource: 'slash_command' })
       }
       textareaRef.current?.focus()
       return
@@ -1004,7 +1032,17 @@ export function ChatComposer(props: ChatComposerProps) {
               if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); setSlashQuery(null); textareaRef.current?.focus(); return }
               if (e.key === 'ArrowDown') { e.preventDefault(); if (filteredSlashCommands.length) setPopoverActiveIndex((i) => (i + 1) % filteredSlashCommands.length); return }
               if (e.key === 'ArrowUp') { e.preventDefault(); if (filteredSlashCommands.length) setPopoverActiveIndex((i) => (i - 1 + filteredSlashCommands.length) % filteredSlashCommands.length); return }
-              if (e.key === 'Enter' || e.key === 'Tab') {
+              if (e.key === 'Tab') {
+                const picked = activeSlashIdx >= 0 ? filteredSlashCommands[activeSlashIdx] : null
+                e.preventDefault()
+                if (picked) {
+                  completeSlashCommand(picked)
+                } else {
+                  setSlashQuery(null)
+                }
+                return
+              }
+              if (e.key === 'Enter') {
                 const picked = activeSlashIdx >= 0 ? filteredSlashCommands[activeSlashIdx] : null
                 if (picked) {
                   e.preventDefault()
@@ -1012,7 +1050,6 @@ export function ChatComposer(props: ChatComposerProps) {
                   return
                 }
                 setSlashQuery(null)
-                if (e.key === 'Tab') { e.preventDefault(); return }
               }
             }
             if (sessionId && (e.key === 'ArrowUp' || e.key === 'ArrowDown') && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey) {
@@ -1072,8 +1109,8 @@ export function ChatComposer(props: ChatComposerProps) {
         />
 
         {/* Strict 1:1 Single-Row Bottom Toolbar */}
-        <div className="flex min-h-[34px] flex-wrap items-center justify-between gap-1.5 border-t border-line-soft/80 pt-1.5" data-slot="composer-bottom-bar">
-          <div className="flex flex-wrap items-center gap-1">
+        <div className="flex min-h-[34px] flex-nowrap items-center justify-between gap-1.5 border-t border-line-soft/80 pt-1.5" data-slot="composer-bottom-bar">
+          <div className="flex min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-hidden">
             <button
               type="button"
               data-slot="icon-button"

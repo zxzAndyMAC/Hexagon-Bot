@@ -47,6 +47,7 @@ export interface HiringEntryContext {
   roleIntent?: string
   roleTitle?: string
   sourceSessionId?: string | null
+  sourceSeq?: number | null
   source?: 'passive_suggestion' | 'manual'
   workspaceScopeId?: WorkspaceScopeId | null
   targetGroupId?: GroupId | null
@@ -77,6 +78,7 @@ export function makeInitialHiringSliceData() {
     hiringDraftBannerDismissed: false,
     hiringLastOfferedBot: null as Bot | null,
     hiringEntryContext: null as HiringEntryContext | null,
+    hiringSourceSuggestionKey: null as string | null,
     hiringTtsState: { ...INITIAL_HIRING_TTS_STATE },
     speechConfig: null as SpeechConfigView | null,
     speechConfigLoading: false,
@@ -101,6 +103,7 @@ export interface HiringSlice {
   hiringDraftBannerDismissed: boolean
   hiringLastOfferedBot: Bot | null
   hiringEntryContext: HiringEntryContext | null
+  hiringSourceSuggestionKey: string | null
   hiringTtsState: HiringTtsUiState
   speechConfig: SpeechConfigView | null
   speechConfigLoading: boolean

@@ -25,10 +25,16 @@ import {
   clearUnclampedForwardHeight,
   getSessionScrollAnchor,
   hasRealVirtualizedItemGeometry,
+  recordProgrammaticAnchorScrollTop,
   recordSessionScrollAnchor,
   syncScrollBottomOnLayout,
   type SessionScrollAnchor,
 } from '@/hooks/useStickToBottom'
+import {
+  captureLiveSettleBlockAnchor,
+  restoreLiveSettleBlockAnchor,
+  type LiveSettleBlockAnchor,
+} from '@/lib/liveSettleScrollAnchor'
 import {
   hasModifiedWorkspaceFailure,
   isStructuredSystemNoticeError,
@@ -559,14 +565,74 @@ export function ChatMessageList({
   const visibleLiveTurn = isLiveTurnPersisted ? undefined : liveTurn
 
   const hasLiveTurn = Boolean(visibleLiveTurn)
+  const liveTurnId = visibleLiveTurn?.turn_id ?? null
   const liveTurnText = visibleLiveTurn?.text
   const liveTurnReasoning = visibleLiveTurn?.reasoning
   const liveTurnReceiptsLen = visibleLiveTurn?.tool_receipts.length ?? 0
+  const liveSettleAnchorRef = useRef<LiveSettleBlockAnchor | null>(null)
+  const prevLiveTurnStateRef = useRef<{ hadLive: boolean; turnId: string | null }>({
+    hadLive: false,
+    turnId: null,
+  })
+  const wheelDetachGuardRef = useRef<number>(0)
 
   useLayoutEffect(() => {
     hostIsAtBottomRef.current = hostIsAtBottom
     currentSessionIdRef.current = sessionId
   }, [hostIsAtBottom, sessionId])
+
+  // V413 §4 (INV-V413-SEC4-02): Track live first-visible block while detached and restore
+  // synchronously on live->persisted settle so viewport never shifts across height deltas.
+  useEffect(() => {
+    if (!scrollParent || !hasLiveTurn || !liveTurnId) return
+    const captureOnScroll = () => {
+      const follow = hostProvidesScrollPill
+        ? Boolean(hostIsAtBottomRef.current)
+        : isAtBottomRef.current && !userScrolledUpRef.current
+      if (follow) {
+        liveSettleAnchorRef.current = null
+        return
+      }
+      const captured = captureLiveSettleBlockAnchor(scrollParent, liveTurnId)
+      if (captured) liveSettleAnchorRef.current = captured
+    }
+    scrollParent.addEventListener('scroll', captureOnScroll, { passive: true })
+    return () => {
+      scrollParent.removeEventListener('scroll', captureOnScroll)
+    }
+  }, [scrollParent, hasLiveTurn, liveTurnId, hostProvidesScrollPill])
+
+  useLayoutEffect(() => {
+    const scroller = scrollParentRef.current
+    const follow = hostProvidesScrollPill
+      ? Boolean(hostIsAtBottomRef.current)
+      : isAtBottomRef.current && !userScrolledUpRef.current
+    const prev = prevLiveTurnStateRef.current
+    if (prev.hadLive && !hasLiveTurn && !follow) {
+      const restoredTop = restoreLiveSettleBlockAnchor(scroller, liveSettleAnchorRef.current)
+      if (restoredTop !== null && scroller) {
+        recordProgrammaticAnchorScrollTop(scroller, restoredTop)
+        prevScrollTopRef.current = restoredTop
+      }
+      liveSettleAnchorRef.current = null
+    } else if (hasLiveTurn && liveTurnId && !follow) {
+      const captured = captureLiveSettleBlockAnchor(scroller, liveTurnId)
+      if (captured) liveSettleAnchorRef.current = captured
+    } else if (!hasLiveTurn || follow) {
+      liveSettleAnchorRef.current = null
+    }
+    prevLiveTurnStateRef.current = { hadLive: hasLiveTurn, turnId: liveTurnId }
+  }, [
+    hasLiveTurn,
+    liveTurnId,
+    liveTurnText,
+    liveTurnReasoning,
+    liveTurnReceiptsLen,
+    entries.length,
+    hostProvidesScrollPill,
+    hostIsAtBottom,
+    isAtBottom,
+  ])
 
   // Standalone scroll containers (e.g. SplitChatPane without ChatView's useStickToBottom) track
   // at-bottom state directly with directional upward-wheel protection and zero smooth-scroll loops.
@@ -608,12 +674,14 @@ export function ChatMessageList({
       const distance = scrollParent.scrollHeight - scrollParent.scrollTop - scrollParent.clientHeight
       const containerVirtualized = Boolean(scrollParent.querySelector('[data-virtualized="true"]'))
       if (userScrolledUpRef.current) {
-        const scrolledDownToBottom =
-          scrollParent.scrollTop > prevScrollTopRef.current && distance <= AT_BOTTOM_THRESHOLD_PX
-        const notScrollable = !containerVirtualized && scrollParent.scrollHeight <= scrollParent.clientHeight + 1
-        const reachedExactBottom =
-          notScrollable || (distance <= 2 && scrollParent.scrollTop >= prevScrollTopRef.current)
+        const inWheelDetachGuard = Date.now() < wheelDetachGuardRef.current
+        const movedDown = scrollParent.scrollTop > prevScrollTopRef.current + 1
+        const scrolledDownToBottom = movedDown && distance <= AT_BOTTOM_THRESHOLD_PX
+        const notScrollable =
+          !inWheelDetachGuard && !containerVirtualized && scrollParent.scrollHeight <= scrollParent.clientHeight + 1
+        const reachedExactBottom = notScrollable || (distance <= 2 && movedDown)
         if (scrolledDownToBottom || reachedExactBottom) {
+          wheelDetachGuardRef.current = 0
           userScrolledUpRef.current = false
           isAtBottomRef.current = true
           setIsAtBottom(true)
@@ -625,6 +693,17 @@ export function ChatMessageList({
         recordStandaloneAnchor(isAtBottomRef.current)
         return
       }
+      if (
+        scrollParent.scrollTop < prevScrollTopRef.current - 1 &&
+        scrollParent.scrollHeight > scrollParent.clientHeight + 1
+      ) {
+        userScrolledUpRef.current = true
+        isAtBottomRef.current = false
+        setIsAtBottom(false)
+        prevScrollTopRef.current = scrollParent.scrollTop
+        recordStandaloneAnchor(false)
+        return
+      }
       const near = distance <= AT_BOTTOM_THRESHOLD_PX
       isAtBottomRef.current = near
       setIsAtBottom(near)
@@ -634,7 +713,11 @@ export function ChatMessageList({
     const handleWheel = (e: WheelEvent) => {
       programmaticClampTopRef.current = null
       clearUnclampedForwardHeight(scrollParent)
+      if (e.deltaY > 0) {
+        wheelDetachGuardRef.current = 0
+      }
       if (e.deltaY < 0 && scrollParent.scrollHeight > scrollParent.clientHeight + 1) {
+        wheelDetachGuardRef.current = Date.now() + 250
         prevScrollTopRef.current = scrollParent.scrollTop
         userScrolledUpRef.current = true
         isAtBottomRef.current = false
@@ -642,9 +725,21 @@ export function ChatMessageList({
         recordStandaloneAnchor(false)
       }
     }
-    const clearProgrammatic = () => {
+    const clearProgrammatic = (e: Event) => {
       programmaticClampTopRef.current = null
       clearUnclampedForwardHeight(scrollParent)
+      if (
+        e.type === 'keydown' &&
+        'key' in e &&
+        (e.key === 'PageUp' || e.key === 'ArrowUp' || e.key === 'Home') &&
+        scrollParent.scrollHeight > scrollParent.clientHeight + 1
+      ) {
+        prevScrollTopRef.current = scrollParent.scrollTop
+        userScrolledUpRef.current = true
+        isAtBottomRef.current = false
+        setIsAtBottom(false)
+        recordStandaloneAnchor(false)
+      }
     }
     syncAtBottom()
     scrollParent.addEventListener('scroll', syncAtBottom, { passive: true })

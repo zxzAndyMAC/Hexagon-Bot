@@ -331,7 +331,10 @@
     "systemNoticeGroupHandoffUnavailable": "Group handoff unavailable.",
     "systemNoticeSpendLimitStopped": "The spend limit or an unknown price stopped this request.",
     "systemNoticeMemoryRollbackConflict": "Memory rollback conflicts for turn {{turnId}}: preserved [{{details}}]",
-    "systemNoticeAskWizardAnswered": "Questions answered. Continuing the task."
+    "systemNoticeAskWizardAnswered": "Questions answered. Continuing the task.",
+    "toolOutcomeUnknownHintUnbound": "Native process group cleanup could not be confirmed. Automatic replay is blocked—verify no stray process remains before continuing.",
+    "systemNoticeAssignmentChanged": "Assignment changed. Review the group tasks before continuing.",
+    "headerMoreActions": "More actions"
   },
   "bots": {
     "composePlaceholder": "Describe the Bot or Group you want in one sentence…",
@@ -1046,10 +1049,11 @@
     "deleteConflictBound": "Cannot delete \"{{name}}\" while it is still enabled on a bot. Unbind it first.",
     "deleteNotFound": "Skill \"{{name}}\" cannot be deleted here (not found or discovered from disk).",
     "confirmDeleteBtn": "Confirm Delete",
-    "createFormatHint": "Use lowercase letters, digits, '_' or '-' (1–128 chars). Trigger description max 512 bytes; instructions cannot be blank.",
+    "createFormatHint": "Use lowercase letters, digits, '_' or '-' (1–128 chars). Trigger description max 512 bytes; instructions cannot be blank. Created skills are saved in Hexagon's local data and do not modify project directory files.",
     "validationNameInvalid": "Skill name must be 1–128 characters using only lowercase letters, digits, '_' or '-'.",
     "validationTriggerInvalid": "Trigger description must be 512 bytes or fewer and contain no control characters.",
-    "validationBodyInvalid": "Skill instructions cannot be empty or contain NUL characters."
+    "validationBodyInvalid": "Skill instructions cannot be empty or contain NUL characters.",
+    "reconfirmChangedBadge": "Changed · Reconfirm"
   },
   "pty": {
     "title": "Managed Terminal",
@@ -1088,7 +1092,9 @@
     "abandon": "Abandon",
     "bannerTitleLive": "Interrupted active operation needs your confirmation",
     "bannerUnknownWriteLive": "An external write was interrupted during an active run and its result could not be verified automatically.",
-    "bannerPendingApprovalLive": "An action paused during an active run is waiting for your decision."
+    "bannerPendingApprovalLive": "An action paused during an active run is waiting for your decision.",
+    "bannerUnknownProcessUnbound": "Native engine process group cleanup could not be confirmed during an active run. Verify no stray process remains before unlocking.",
+    "bannerUnknownProcessRestartUnbound": "A native engine session was interrupted during restart and process cleanup could not be confirmed automatically."
   },
   "updates": {
     "title": "Version & Updates",
@@ -1168,7 +1174,7 @@
     "userCancelled": "Operation was cancelled.",
     "staleAttempt": "This request expired because a newer turn or session state took over.",
     "unboundWorkspaceMemory": "Bind a working directory first before editing workspace memory.",
-    "secretRedactionBlocked": "Sensitive data redaction failed; export was blocked to protect your secrets.",
+    "secretRedactionBlocked": "Suspected sensitive secret detected; this operation was blocked to protect your credentials.",
     "maxBotHops": "Group conversation reached the maximum Bot handoff limit.",
     "cuaUnsupported": "Background automation is not supported in the current environment.",
     "cuaPermissionMissing": "Required macOS Accessibility or Screen Recording permission is missing.",
@@ -1228,7 +1234,7 @@
     "policyDeniedUnboundWorkspace": "No workspace is bound to this conversation yet. Bind the target workspace folder first, then retry.",
     "policyDeniedWorkspaceBoundaryReadOnly": "This conversation is currently in Read-Only mode, which blocks writes and commands. Switch the permission level to Controlled Approval or Workspace Auto, then retry.",
     "policyDeniedWorkspaceBoundaryControlled": "This action targets a path outside the bound workspace, protected workspace metadata, or a command restricted by security policy. Adjust the target to stay inside the authorized workspace and retry with a standard operation.",
-    "policyDeniedWorkspaceBoundaryAuto": "Even under automatic workspace permissions, this action was blocked because it accesses a path outside the workspace, protected metadata, privilege escalation, or a restricted command. Keep operations inside the bound workspace and retry with built-in file tools or safe read commands.",
+    "policyDeniedWorkspaceBoundaryAuto": "Even under automatic workspace permissions, this action was blocked because it accesses a path outside the workspace, protected metadata, privilege escalation, or a restricted command. Keep operations inside the bound workspace and retry with safe read-only commands or file editing tools.",
     "policyDeniedReadOnlyLinkedWorkspace": "The target belongs to a read-only linked workspace where modifications are blocked. Update that linked workspace’s write permission in project workspace settings, or run the change in the primary workspace and retry.",
     "policyDeniedUnverifiedNativeAction": "This native tool action could not be verified against the active workspace boundary and was blocked. Check the workspace and engine session status, then retry with an explicit in-workspace request.",
     "policyDeniedUncorrelatedToolResult": "A tool result arrived without a matching active request and was blocked by safety policy. Resend your request so the assistant can issue a fresh, correlated tool call.",
@@ -1237,7 +1243,13 @@
     "policyDeniedInvalidScopeEscalationOrReadOnly": "This action exceeds the allowed workspace scope, requests elevated privileges, or is blocked in read-only mode. Switch the permission level to Controlled Approval or Workspace Auto and retry with a standard in-workspace action.",
     "policyDeniedOnlyWorkspaceReads": "The current policy only allows read-only access inside the bound workspace and blocked this write or command. Adjust the session permission level if you want to allow changes, then retry.",
     "policyDeniedHookDenied": "A workspace safety hook rejected this action. Review your project hook rules and conditions, then adjust the request or update the hook configuration before retrying.",
-    "policyDeniedApprovalExpired": "The approval request for this action expired before confirmation, so no changes were made. Resend your request and confirm promptly on the approval card."
+    "policyDeniedApprovalExpired": "The approval request for this action expired before confirmation, so no changes were made. Resend your request and confirm promptly on the approval card.",
+    "codexWorkspaceApprovalsUnverified": "Cannot verify Codex workspace approvals. Use read-only mode or a supported engine.",
+    "unknownSideEffectUnbound": "Native engine process group cleanup could not be confirmed, so this session is isolated. Verify no stray process remains before continuing.",
+    "skillDigestChangedTitle": "Mounted skill \"{{name}}\" changed on disk",
+    "skillDigestChangedHint": "Injection was paused to prevent unconfirmed prompt or hook changes. Open Bot Capabilities to review and reconfirm, or unbind the skill before retrying.",
+    "skillWorktreeDivergenceTitle": "Mounted skill \"{{name}}\" differs across worktrees",
+    "skillWorktreeDivergenceHint": "Open Bot Capabilities to review the active worktree version and reconfirm, or unbind the skill before retrying."
   },
   "attachments": {
     "clickPreviewIde": "Click to preview in IDE",
@@ -1375,7 +1387,13 @@
     "annotationLimitError": "Up to {{max}} diff comments per message",
     "annotationInvalidPathError": "Invalid relative file path for annotation",
     "annotationInvalidLineError": "Invalid line range for annotation",
-    "annotationInvalidCharsError": "Comment contains unsupported control characters"
+    "annotationInvalidCharsError": "Comment contains unsupported control characters",
+    "viewChangesAction": "View changes",
+    "revertTurnAction": "Revert turn",
+    "revertTurnConfirmTitle": "Revert all changes from this turn?",
+    "revertTurnConfirmDesc": "This restores files modified during this turn back to the checkpoint taken before the turn ran.",
+    "revertTurnConfirmAction": "Confirm revert",
+    "revertHunkAria": "Revert hunk {{index}} in {{path}}"
   },
   "group": {
     "memberCount_zero": "{{count}} members",
@@ -1605,7 +1623,9 @@
     "aiStreamingBusyActionHint": "Paused while AI is streaming output in this workspace",
     "aiStreamingBusySaveHint": "Cannot save while AI is actively streaming in this workspace. Your unsaved edits are kept in the editor.",
     "aiSiblingBusyWhileApprovalBanner": "This chat is waiting for your approval, while another session or specialist is still running in this workspace. Creating, renaming, deleting, and saving files will unlock once it pauses or finishes.",
-    "aiSiblingBusyWhileApprovalBannerNamed": "This chat is waiting for your approval, while another session ({{sessions}}) is still running in this workspace. Creating, renaming, deleting, and saving files will unlock once it pauses or finishes."
+    "aiSiblingBusyWhileApprovalBannerNamed": "This chat is waiting for your approval, while another session ({{sessions}}) is still running in this workspace. Creating, renaming, deleting, and saving files will unlock once it pauses or finishes.",
+    "saveSecretRedactionBlocked": "Suspected sensitive secret detected; save was blocked and the local file was not modified.",
+    "diffCheckpointHunksTitle": "Turn checkpoint hunks ({{count}})"
   },
   "keepAwake": {
     "title": "Keep Awake",
@@ -1653,7 +1673,9 @@
     "haltOptionReviewLimits": "Review limits before retrying",
     "liveExternalWriteReconciliationSummary": "External write interrupted during active run — reconciliation required",
     "separateApprovalRequiredSummary": "Separate human approval required",
-    "localProjectionSummary": "Local state checkpoint"
+    "localProjectionSummary": "Local state checkpoint",
+    "liveProcessCleanupReconciliationSummaryUnbound": "Native session process cleanup pending review — verify no stray process remains before unlocking",
+    "unknownProcessCleanupWarnUnbound": "Native process cleanup state could not be verified. Confirm carefully before resuming."
   },
   "permission": {
     "title": "Session Permission Mode",
@@ -2137,7 +2159,11 @@
     "guardianNoteUnavailableOrTimedOut": "Safety reviewer was unavailable or timed out.",
     "guardianNoteTimeout": "Safety review timed out; escalated to manual approval.",
     "guardianNoteMalformedReply": "Safety review response was invalid; escalated to manual approval.",
-    "guardianNoteApprovalReview": "Pending approval review."
+    "guardianNoteApprovalReview": "Pending approval review.",
+    "summaryUnverifiedEffect": "Unverified effect — read-only check required",
+    "summaryWorkspaceChanges": "Workspace changes: {{target}}",
+    "summaryProcessCleanupUnconfirmedUnbound": "Native engine process group cleanup unconfirmed — session isolated until verified",
+    "summaryReconciliationRequiredUnbound": "Native process state verification required before continuing"
   },
   "shell": {
     "nativePromptWaiting": "Waiting for macOS confirmation…",
@@ -2633,7 +2659,10 @@
     "conflictContinueBtn": "Continue original interview",
     "conflictReplaceBtn": "Discard old draft & start new",
     "conflictCancelBtn": "Cancel",
-    "prestudyCompletedSummary": "Studied {{files}} files (~{{tokens}} tokens)"
+    "prestudyCompletedSummary": "Studied {{files}} files (~{{tokens}} tokens)",
+    "nativeCliOnlyNoticeTitle": "Live LLM interview requires an HTTP model provider",
+    "nativeCliOnlyNoticeDesc": "Local native CLI engines are ready for chat, but background hiring interviews run in offline draft mode until an HTTP model provider is configured.",
+    "configureHttpProviderBtn": "Configure provider"
   },
   "speech": {
     "diag": {

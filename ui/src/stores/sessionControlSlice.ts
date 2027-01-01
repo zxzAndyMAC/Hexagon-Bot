@@ -20,9 +20,12 @@ import {
   type HexClient,
 } from '@/transport'
 import {
+  clearAllVerifiedFullTextCache,
+  hasShrinkingTruncatedEntry,
   hydrateSingleAssistantFullTextEntry,
   loadFullSessionSnapshot,
   type EntryFullTextHydrationError,
+  type LiveTurnLengthHint,
 } from './sessionSnapshotLoader'
 import { pickPreferredDefaultBot, upsertSnapshotWithLru } from './streamDeltaCoalescer'
 import type { SessionControlSlice, W3Slice, W3SliceHost } from './w3Types'
@@ -185,6 +188,7 @@ export function createSessionControlSlice<T extends W3Slice & W3SliceHost>(
     clearInFlightSessionRefreshes: () => {
       inFlightSnapshotRefreshes.clear()
       inFlightFullTextRetries.clear()
+      clearAllVerifiedFullTextCache()
       set({ loadingSessionId: null, hydrationErrorsBySession: {} } as Partial<T>)
     },
 
@@ -228,7 +232,31 @@ export function createSessionControlSlice<T extends W3Slice & W3SliceHost>(
           const snap = await loadFullSessionSnapshot(client, sessionId, {
             isStale: () => get().client !== client,
             onBaseSnapshot: (baseSnap) => {
-              if (get().client === client) commitSnapshot(baseSnap)
+              if (get().client !== client) return
+              const state = get()
+              const liveHints: LiveTurnLengthHint[] = []
+              const mainLive = state.liveTurns[sessionId] as Partial<LiveTurnLengthHint> | undefined
+              if (mainLive && typeof mainLive.turn_id === 'string' && typeof mainLive.text === 'string') {
+                liveHints.push({ turn_id: mainLive.turn_id, text: mainLive.text })
+              }
+              const bySession = (
+                state as unknown as {
+                  liveTurnsBySession?: Record<string, Record<string, Partial<LiveTurnLengthHint>> | undefined>
+                }
+              ).liveTurnsBySession?.[sessionId]
+              if (bySession) {
+                for (const lt of Object.values(bySession)) {
+                  if (lt && lt !== mainLive && typeof lt.turn_id === 'string' && typeof lt.text === 'string') {
+                    liveHints.push({ turn_id: lt.turn_id, text: lt.text })
+                  }
+                }
+              }
+              if (hasShrinkingTruncatedEntry(baseSnap, state.snapshots[sessionId], liveHints)) {
+                // Defer Phase-1 truncated prefix commit until Phase-2 full-text hydration finishes
+                // (or fails cleanly) so scrollHeight never collapses mid-handoff (INV-V413-SEC4-01).
+                return
+              }
+              commitSnapshot(baseSnap)
             },
             onHydrationErrors: (errs) => {
               if (get().client === client) get().setSessionHydrationErrors(sessionId, errs)

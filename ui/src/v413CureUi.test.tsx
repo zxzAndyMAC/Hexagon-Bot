@@ -1438,10 +1438,10 @@ describe('V412 §6 Track 1 (INV-V412-SEC6-01..08): PtyDrawer Manual Size Persist
     }
   })
 
-  it('INV-V412-SEC4-12, SEC5-13, SEC6-08: enforces 7-locale 3,176-key symmetry, 0 FORBIDDEN_RE, 0 Latin CJK leaks for all V413 keys', () => {
+  it('INV-V412-SEC4-12, SEC5-13, SEC6-08: enforces 7-locale 3,205-key symmetry, 0 FORBIDDEN_RE, 0 Latin CJK leaks for all V413 keys', () => {
     const enFlat = flattenKeys(enLocale)
     const enKeys = Object.keys(enFlat).sort()
-    expect(enKeys).toHaveLength(3176)
+    expect(enKeys).toHaveLength(3205)
 
     const v413Keys = [
       'chat.loadingSession',
@@ -1457,7 +1457,7 @@ describe('V412 §6 Track 1 (INV-V412-SEC6-01..08): PtyDrawer Manual Size Persist
     for (const [locale, data] of Object.entries(ALL_LOCALES) as Array<[LocaleCode, typeof enLocale]>) {
       const flat = flattenKeys(data)
       const keys = Object.keys(flat).sort()
-      expect(keys, `${locale} key count`).toHaveLength(3176)
+      expect(keys, `${locale} key count`).toHaveLength(3205)
       expect(keys, `${locale} key set`).toEqual(enKeys)
       for (const k of v413Keys) {
         const val = flat[k]
