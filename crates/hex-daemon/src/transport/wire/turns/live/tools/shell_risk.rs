@@ -1,5 +1,5 @@
 //! Fail-closed shell risk classifier and lexical analyzers (`<= 450L` prod).
-use super::readonly_inspect::{extract_find, extract_tool, safe_printf_args};
+use super::readonly_inspect::{extract_tool, find, safe_printf_args};
 use super::shell_lex::{self, ShellTokenKind as Kind};
 use hex_core::ToolRiskClass;
 
@@ -206,7 +206,7 @@ pub(crate) fn inspection_paths(seg: &shell_lex::StaticBucketCommand) -> Option<V
     let bin = std_bin(&seg.command);
     let args = &seg.args;
     match bin {
-        "find" => extract_find(args, &mut paths)?,
+        "find" => return Some(find::parse(args)?.paths),
         "git" => {
             (matches!(seg.command.as_str(), "git" | "/usr/bin/git")
                 && matches!(args.first()?.as_str(), "status" | "diff"))

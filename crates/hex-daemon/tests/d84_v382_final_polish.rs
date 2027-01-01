@@ -1284,13 +1284,15 @@ fn d84_02_agy_reject_once_preserves_settled_commands() -> Test {
     let dir = home()?;
     let ws = private_dir(dir.path(), "repo")?;
     fs::write(ws.join("test.js"), "demo")?;
+    // Keep the settled traversal in a clean cwd and exercise the symlink root separately.
+    fs::write(private_dir(&ws, "clean")?.join("note"), "match")?;
     std::os::unix::fs::symlink(dir.path(), ws.join("escape"))?;
     let alias = ws.to_string_lossy().replacen("/private/tmp/", "/tmp/", 1);
     let log = dir.path().join("responses");
     let opts = json!([{"kind":"allow_once","optionId":"yes"},{"kind":"reject_always","optionId":"never"},{"kind":"reject_once","optionId":"no"}]);
     let mut probes = vec![
         (
-            json!({"kind":"execute","rawInput":{"cmd":"find . -maxdepth 4 -type f | sort"}}),
+            json!({"kind":"execute","rawInput":{"cmd":"find . -maxdepth 4 -type f | sort","cwd":"clean"}}),
             "yes",
         ),
         (
@@ -3061,6 +3063,61 @@ fn r6_eof_preserves_valid_pending_body_under_a_nonempty_binding() -> Test {
         })
         .collect::<Vec<_>>();
     assert_eq!(bodies, ["start valid pending body"]);
+    Ok(())
+}
+
+#[test]
+fn v414_fix5_pending_preserves_each_frame_boundary() -> Test {
+    let _lock = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for complete in [false, true] {
+        for split in [true, false] {
+            let mut frames = vec![r6_text("x1")];
+            if split {
+                frames.extend([r6_text("AKI"), r6_text("AIOSFODNN7EXAMPLE")]);
+            } else {
+                frames.push(r6_text("AKIAIOSFODNN7EXAMPLE"));
+            }
+            frames.push(Value::Null);
+            if complete {
+                frames.push(r6_complete());
+            }
+            r6_rejected_output(frames, complete, "")?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn v414_fix5_pending_wire_partitions() -> Test {
+    use proptest::{
+        prelude::*,
+        test_runner::{RngSeed, TestRunner},
+    };
+    let _lock = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut runner = TestRunner::new(ProptestConfig {
+        cases: 16,
+        rng_seed: RngSeed::Fixed(0x4140_0505),
+        failure_persistence: None,
+        ..Default::default()
+    });
+    let marker = "AKIAIOSFODNN7EXAMPLE";
+    runner.run(
+        &(1..marker.len(), 1..marker.len(), 1..100u32, any::<bool>()),
+        |(a, b, n, complete)| {
+            let (lo, hi) = (a.min(b), a.max(b));
+            let mut frames = vec![r6_text(&format!("x{n}"))];
+            for part in [&marker[..lo], &marker[lo..hi], &marker[hi..]] {
+                if !part.is_empty() {
+                    frames.push(r6_text(part));
+                }
+            }
+            if complete {
+                frames.push(r6_complete());
+            }
+            r6_rejected_output(frames, complete, "")
+                .map_err(|err| TestCaseError::fail(err.to_string()))
+        },
+    )?;
     Ok(())
 }
 

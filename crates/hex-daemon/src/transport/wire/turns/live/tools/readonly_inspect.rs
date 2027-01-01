@@ -2,33 +2,18 @@
 use super::shell_lex::{self, StaticBucketCommand};
 use super::shell_risk::{has_word, inspection_paths, safe_sed, std_bin};
 
-pub(super) fn extract_find(args: &[String], paths: &mut Vec<String>) -> Option<()> {
-    let mut it = args.iter().peekable();
-    while it.next_if(|a| has_word("-P -E -x", a)).is_some() {}
-    while let Some(path) =
-        it.next_if(|a| !a.starts_with('-') && !matches!(a.as_str(), "!" | "(" | ")"))
-    {
-        paths.push(path.clone());
-    }
-    if paths.is_empty() {
-        paths.push(".".into());
-    }
-    if paths.iter().any(|p| super::skill_discovery_operand(p)) {
-        return super::is_safe_skill_discovery_find(args).then_some(());
-    }
-    while let Some(arg) = it.next() {
-        match arg.as_str() {
-            "(" | ")" | "-ls" | "-depth" | "-not" | "!" | "-and" | "-or" | "-o" | "-a"
-            | "-print" | "-print0" | "-prune" | "-empty" => {}
-            "-name" | "-iname" | "-path" | "-ipath" | "-regex" | "-iregex" | "-type"
-            | "-maxdepth" | "-mindepth" | "-size" | "-mtime" => {
-                it.next()?;
-            }
-            _ => return None,
-        }
-    }
-    Some(())
+pub(in crate::transport::wire::turns::live) mod find;
+
+// Only short, non-recursive grep switches preserve the pipe as the sole input.
+pub(in crate::transport::wire::turns::live) fn stdin_search(seg: &StaticBucketCommand) -> bool {
+    seg.after_pipe
+        && std_bin(&seg.command) == "grep"
+        && seg.args.iter().all(|arg| {
+            arg.strip_prefix('-')
+                .is_none_or(|flags| flags.chars().all(|c| "ainvHhFwxloqscIE".contains(c)))
+        })
 }
+
 // Only known switches can consume a non-path operand. Everything after -- is positional.
 pub(super) fn extract_tool(bin: &str, args: &[String], paths: &mut Vec<String>) -> Option<()> {
     let (flags, vals) = match bin {
@@ -220,26 +205,6 @@ pub(in crate::transport::wire::turns::live) fn is_safe_exclude_arg(
     }
     let prev = before.last().map(String::as_str);
     match std_bin(&seg.command) {
-        "find" if a.contains(".git") => {
-            // Only complete expressions can prove the exclusion governs every output.
-            let args = seg.args.iter().map(String::as_str);
-            let expr: Vec<_> = args
-                .skip_while(|s| !s.starts_with('-') && !matches!(*s, "!" | "("))
-                .collect();
-            let at = i.checked_sub(seg.args.len() - expr.len());
-            match expr.as_slice() {
-                ["-name", ".git", "-prune", "-o" | "-or", out] => {
-                    at == Some(1) && has_word("-print -print0 -ls", out)
-                }
-                [
-                    "-not" | "!",
-                    "-path",
-                    "*/.git/*" | "*/.git" | ".git" | "./.git/*",
-                    tail @ ..,
-                ] => at == Some(2) && matches!(tail, [] | ["-print" | "-print0" | "-ls"]),
-                _ => false,
-            }
-        }
         "rg" => {
             matches!(prev, Some("-g" | "--glob"))
                 && matches!(a, "!.git/**" | "!**/.git/**" | "!.git")

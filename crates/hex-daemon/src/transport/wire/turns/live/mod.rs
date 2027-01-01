@@ -491,6 +491,7 @@ struct Host {
     last_guard_error: std::cell::Cell<Option<ErrorCode>>,
     redaction_blocked: std::cell::Cell<bool>,
     pending_text: zeroize::Zeroizing<String>,
+    frame_starts: Vec<usize>,
     output: String,
     reasoning: String,
     meter: Generation,
@@ -2109,6 +2110,7 @@ impl Host {
             last_guard_error: std::cell::Cell::new(None),
             redaction_blocked: std::cell::Cell::new(false),
             pending_text: Default::default(),
+            frame_starts: Vec::new(),
             output: String::new(),
             reasoning: String::new(),
             meter: Generation::new(0),
@@ -2196,6 +2198,7 @@ impl Host {
             self.last_guard_error.set(None);
             self.redaction_blocked.set(false);
             self.pending_text = Default::default();
+            self.frame_starts.clear();
             self.reasoning.clear();
             self.counts = Default::default();
             self.coalescer.reset();

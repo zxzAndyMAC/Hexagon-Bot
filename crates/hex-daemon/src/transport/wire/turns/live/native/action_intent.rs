@@ -1,10 +1,6 @@
 //! Extract authority-bearing signals. Presentation data never grants access.
-use super::{
-    approval::*,
-    approval_parse::{MAX_PAYLOAD, format_batch_approval_paths, parse_unbound_session_control_mcp},
-    *,
-};
-use hex_core::{SecretRedactor as Red, ToolRiskClass as Risk};
+use super::{approval::*, approval_parse::*, *};
+use hex_core::SecretRedactor as Red;
 use serde_json::Value;
 use w3_work::files::Root;
 
@@ -12,13 +8,6 @@ const COMMAND: &str = NativeBinding::COMMAND_KEYS;
 const TO: &str = "to To destination Destination new_path NewPath movePath move_path";
 const FROM: &str = "source Source from From";
 const PATHS: &str = NativeBinding::PATH_KEYS;
-
-pub(super) enum Operation {
-    Read(Vec<String>),
-    DirectWrite(Vec<String>, String, bool),
-    DirectCommand(String, String, Option<String>, Risk, bool),
-    UnknownMutating(Vec<String>, String, Option<String>, Option<String>),
-}
 
 fn fields<'a>(v: &'a Value, keys: &'a str) -> impl Iterator<Item = &'a Value> + Clone {
     keys.split_ascii_whitespace().filter_map(move |k| v.get(k))
@@ -32,16 +21,6 @@ fn one<'a>(v: &'a Value, keys: &'static str) -> Result<Option<&'a str>> {
         result = Some(s);
     }
     Ok(result)
-}
-
-pub(super) fn array(v: &Value) -> Result<&[Value]> {
-    if v.is_null() {
-        return Ok(&[]);
-    }
-    v.as_array()
-        .filter(|a| a.len() <= 64)
-        .map(Vec::as_slice)
-        .ok_or(Error::Invalid)
 }
 
 pub(super) struct ParseCtx<'a> {
@@ -160,7 +139,7 @@ impl ParseCtx<'_> {
         Ok(target)
     }
 
-    pub(super) fn parse(&self, r: &Value, direct: bool) -> Result<Operation> {
+    pub(super) fn intent(&self, r: &Value, direct: bool, walk: &mut Walk) -> Result<Operation> {
         if let Some(op) = parse_unbound_session_control_mcp(r, self.red)? {
             return Ok(op);
         }
@@ -179,7 +158,7 @@ impl ParseCtx<'_> {
         if let Some(item) = r.get("item") {
             require(direct && r.get("toolCall").is_none() && r.get("tool_name").is_none())?;
             let kind = item["type"].as_str().ok_or(Error::Invalid)?;
-            return self.parse_codex(kind, item, &r["request"]["params"]);
+            return self.codex_checked(kind, item, &r["request"]["params"], walk);
         }
         let tc = &r["toolCall"];
         let acp = tc.is_object();
@@ -241,11 +220,11 @@ impl ParseCtx<'_> {
         }
         if execute {
             require(direct && loc.is_empty() && fields(input, PATHS).next().is_none())?;
-            return self.command(cmd.ok_or(Error::Invalid)?, cwd, None);
+            return self.command(cmd.ok_or(Error::Invalid)?, cwd, None, walk);
         }
         if let Some(command) = cmd {
             require(!known && !read && self.shell)?;
-            recheck_direct_command_inner(command, cwd, self.root, self.linked_roots)?;
+            self.command(command, cwd, None, walk)?;
         }
         let from = fields(input, FROM);
         let to = fields(input, TO);
@@ -329,7 +308,13 @@ impl ParseCtx<'_> {
         Ok(Operation::DirectWrite(paths, summary, kind == "delete"))
     }
 
-    pub(super) fn parse_codex(&self, kind: &str, item: &Value, p: &Value) -> Result<Operation> {
+    pub(super) fn codex_checked(
+        &self,
+        kind: &str,
+        item: &Value,
+        p: &Value,
+        walk: &mut Walk,
+    ) -> Result<Operation> {
         if kind == "commandExecution" {
             let cwd = one(p, "cwd")?.or(one(item, "cwd")?);
             let base = |d| check_cwd_path(d, self.root, self.linked_roots, false).map(|v| v.0);
@@ -343,9 +328,9 @@ impl ParseCtx<'_> {
                 .ok_or(Error::Invalid)?;
             if let Some(original) = item["command"].as_str().filter(|s| *s != cmd) {
                 require(p["approvalId"].as_str().is_some_and(|s| !s.is_empty()))?;
-                recheck_direct_command_inner(original, cwd, self.root, self.linked_roots)?;
+                self.command(original, cwd, None, walk)?;
             }
-            return self.command(cmd, cwd, Some((item, p)));
+            return self.command(cmd, cwd, Some((item, p)), walk);
         }
         valid(kind == "fileChange")?;
         valid(

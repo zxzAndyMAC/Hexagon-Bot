@@ -361,21 +361,27 @@ impl SecretRedactor {
 
     /// Inspects UTF-8 text and returns `Err(SecretFinding)` if any secret pattern or canary is detected.
     pub fn inspect(&self, text: &str) -> Result<(), SecretFinding> {
+        self.inspect_framed(text, &[])
+    }
+
+    /// Sorted byte offsets of original frames also delimit credential introducers.
+    /// Entropy and file names still use complete words across those boundaries.
+    pub fn inspect_framed(&self, text: &str, starts: &[usize]) -> Result<(), SecretFinding> {
         self.inspect_canaries(text)?;
 
         if contains_pem_private_key(text) {
             return Err(SecretFinding::PemPrivateKey);
         }
 
-        if let Some(prefix) = detect_known_key_prefix(text) {
+        if let Some(prefix) = detect_known_key_prefix(text, starts) {
             return Err(SecretFinding::KnownKeyPrefix(prefix));
         }
 
-        if contains_jwt_token(text) {
+        if contains_jwt_token(text, starts) {
             return Err(SecretFinding::JwtToken);
         }
 
-        if contains_bearer_token(text) {
+        if contains_bearer_token(text, starts) {
             return Err(SecretFinding::BearerToken);
         }
 
@@ -383,7 +389,7 @@ impl SecretRedactor {
             return Err(SecretFinding::UrlCredential);
         }
 
-        if let Some(field) = detect_credential_assignment(text) {
+        if let Some(field) = detect_credential_assignment(text, starts) {
             return Err(SecretFinding::CredentialAssignment(field));
         }
 
@@ -409,15 +415,15 @@ impl SecretRedactor {
             return Err(SecretFinding::PemPrivateKey);
         }
 
-        if let Some(prefix) = detect_known_key_prefix(text) {
+        if let Some(prefix) = detect_known_key_prefix(text, &[]) {
             return Err(SecretFinding::KnownKeyPrefix(prefix));
         }
 
-        if contains_jwt_token(text) {
+        if contains_jwt_token(text, &[]) {
             return Err(SecretFinding::JwtToken);
         }
 
-        if contains_bearer_token(text) {
+        if contains_bearer_token(text, &[]) {
             return Err(SecretFinding::BearerToken);
         }
 
@@ -509,12 +515,18 @@ const KEY_PREFIXES: &[&str] = &[
     "ASIA",
 ];
 
-fn detect_known_key_prefix(text: &str) -> Option<&'static str> {
+fn credential_boundary(text: &str, pos: usize, starts: &[usize]) -> bool {
+    pos == 0
+        || !text.as_bytes()[pos - 1].is_ascii_alphanumeric()
+        || starts.binary_search(&pos).is_ok()
+}
+
+fn detect_known_key_prefix(text: &str, starts: &[usize]) -> Option<&'static str> {
     for &prefix in KEY_PREFIXES {
         let mut start = 0usize;
         while let Some(rel) = text[start..].find(prefix) {
             let pos = start + rel;
-            let boundary_ok = pos == 0 || !text.as_bytes()[pos - 1].is_ascii_alphanumeric();
+            let boundary_ok = credential_boundary(text, pos, starts);
             let tail = &text[pos + prefix.len()..];
             let token_chars = tail
                 .bytes()
@@ -529,11 +541,11 @@ fn detect_known_key_prefix(text: &str) -> Option<&'static str> {
     None
 }
 
-fn contains_jwt_token(text: &str) -> bool {
+fn contains_jwt_token(text: &str, starts: &[usize]) -> bool {
     let mut start = 0usize;
     while let Some(rel) = text[start..].find("eyJ") {
         let pos = start + rel;
-        let boundary_ok = pos == 0 || !text.as_bytes()[pos - 1].is_ascii_alphanumeric();
+        let boundary_ok = credential_boundary(text, pos, starts);
         if boundary_ok {
             let candidate: String = text[pos..]
                 .chars()
@@ -554,14 +566,14 @@ fn contains_jwt_token(text: &str) -> bool {
     false
 }
 
-fn contains_bearer_token(text: &str) -> bool {
+fn contains_bearer_token(text: &str, starts: &[usize]) -> bool {
     let lower = text.to_ascii_lowercase();
 
     // 1. Bearer\s+<token> (one or more ASCII whitespace characters: ' ', '\t', '\r', '\n')
     let mut start = 0usize;
     while let Some(rel) = lower[start..].find("bearer") {
         let pos = start + rel;
-        let boundary_ok = pos == 0 || !lower.as_bytes()[pos - 1].is_ascii_alphanumeric();
+        let boundary_ok = credential_boundary(text, pos, starts);
         let after_kw = &text[pos + "bearer".len()..];
         let has_ws = after_kw
             .as_bytes()
@@ -586,7 +598,7 @@ fn contains_bearer_token(text: &str) -> bool {
     let mut basic_start = 0usize;
     while let Some(rel) = lower[basic_start..].find("basic") {
         let pos = basic_start + rel;
-        let boundary_ok = pos == 0 || !lower.as_bytes()[pos - 1].is_ascii_alphanumeric();
+        let boundary_ok = credential_boundary(text, pos, starts);
         let after_kw = &text[pos + "basic".len()..];
         let has_ws = after_kw
             .as_bytes()
@@ -1271,7 +1283,7 @@ fn cookie_line_has_credential(line: &str) -> bool {
     false
 }
 
-fn detect_credential_assignment(text: &str) -> Option<&'static str> {
+fn detect_credential_assignment(text: &str, starts: &[usize]) -> Option<&'static str> {
     // Ordered longest/most-specific first so returned key is maximally descriptive.
     const KEYS: &[&str] = &[
         "aws_secret_access_key",
@@ -1322,7 +1334,7 @@ fn detect_credential_assignment(text: &str) -> Option<&'static str> {
         let mut start = 0usize;
         while let Some(rel) = lower[start..].find(key) {
             let pos = start + rel;
-            let boundary_ok = pos == 0 || !lower.as_bytes()[pos - 1].is_ascii_alphanumeric();
+            let boundary_ok = credential_boundary(text, pos, starts);
             let key_quoted = pos > 0 && matches!(text.as_bytes()[pos - 1], b'"' | b'\'');
             let orig_key_starts_lower = text.as_bytes()[pos].is_ascii_lowercase();
             let after_key = &text[pos + key.len()..];
@@ -1646,8 +1658,8 @@ fn is_benign_slash_identifier_list(token: &str) -> bool {
         || token.starts_with('/')
         || token.ends_with('/')
         || token.contains("//")
-        || detect_known_key_prefix(token).is_some()
-        || contains_jwt_token(token)
+        || detect_known_key_prefix(token, &[]).is_some()
+        || contains_jwt_token(token, &[])
     {
         return false;
     }
@@ -1667,8 +1679,8 @@ fn is_benign_slash_identifier_list(token: &str) -> bool {
             || !b
                 .iter()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-'))
-            || detect_known_key_prefix(seg).is_some()
-            || contains_jwt_token(seg)
+            || detect_known_key_prefix(seg, &[]).is_some()
+            || contains_jwt_token(seg, &[])
             || is_high_entropy_candidate(seg, 16, true)
         {
             return false;
@@ -1710,8 +1722,8 @@ fn is_benign_slash_identifier_list(token: &str) -> bool {
 fn is_benign_delimited_identifier(token: &str) -> bool {
     if !token.contains(['-', '_'])
         || token.contains(['/', '+', '=', '%'])
-        || detect_known_key_prefix(token).is_some()
-        || contains_jwt_token(token)
+        || detect_known_key_prefix(token, &[]).is_some()
+        || contains_jwt_token(token, &[])
     {
         return false;
     }
@@ -2227,6 +2239,34 @@ mod tests {
         let dir_a = WorkspaceScope::from_directory("/root-a/app", "app");
         let dir_b = WorkspaceScope::from_directory("/root-b/app", "app");
         assert_ne!(dir_a.scope_id(), dir_b.scope_id());
+    }
+
+    #[test]
+    fn v414_fix5_frame_starts_are_not_word_cuts() {
+        let redactor = SecretRedactor::new();
+        for marker in [
+            "AKIAIOSFODNN7EXAMPLE",
+            "ghp_fixture",
+            "password=fixturecredential",
+            "Bearer fixturecredential",
+            "Basic dXNlcjpwYXNz",
+            "eyJhbGci.eyJzdWIi.c2lnbmF0dXJl",
+        ] {
+            let expected = redactor.inspect(marker);
+            assert!(expected.is_err(), "{marker}");
+            for cut in 1..marker.len() {
+                assert_eq!(
+                    redactor.inspect_framed(&format!("x1{marker}"), &[0, 2, 2 + cut]),
+                    expected
+                );
+            }
+        }
+        let name = "Hexagon-v2.0.1-darwin-arm64.tar.gz";
+        assert!(
+            redactor
+                .inspect_framed(name, &(0..name.len()).collect::<Vec<_>>())
+                .is_ok()
+        );
     }
 
     #[test]

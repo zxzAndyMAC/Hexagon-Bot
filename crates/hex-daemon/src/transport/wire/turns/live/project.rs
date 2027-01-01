@@ -295,17 +295,19 @@ impl Host {
     fn publishable(&mut self, text: &str, finish: bool) -> Result<Option<String>> {
         let mut next = std::mem::take(&mut self.pending_text);
         next.push_str(text);
-        if self.cwd.is_none() && !finish {
+        if self.cwd.is_none() {
             require((self.output.len() + next.len()) as u64 <= MAX_ASSISTANT_FULL_TEXT_BYTES)?;
             let mut candidate = zeroize::Zeroizing::new(self.output.clone());
             candidate.push_str(&next);
-            // Check pending bytes in isolation too. Prior ordinary text must
-            // never hide a key at the start of a newly assembled frame.
+            // Keep frame boundaries for hard markers without splitting entropy tokens.
             let mut partial = false;
-            for raw in [next.as_str(), candidate.as_str()] {
-                match self.redactor.inspect(raw) {
-                    Ok(()) => {}
-                    Err(core::SecretFinding::HighEntropyToken) => partial = true,
+            for result in [
+                self.redactor.inspect_framed(&candidate, &self.frame_starts),
+                self.redactor.inspect(&next),
+            ] {
+                match result {
+                    Ok(()) => (),
+                    Err(core::SecretFinding::HighEntropyToken) if !finish => partial = true,
                     Err(_) => return Err(Error::Rpc(ErrorCode::SecretRedactionBlocked)),
                 }
             }
@@ -317,14 +319,15 @@ impl Host {
                 .unwrap_or_default();
             // Short plain words can stream immediately. Mixed identifiers and
             // incomplete credentials wait for a delimiter or the final scan.
-            if partial
-                || self.redactor.pending_secret_prefix(tail)
-                || !tail.is_empty() && self.secret.starts_with(tail.as_bytes())
-                || tail.len() > 16
-                || !tail
-                    .bytes()
-                    .enumerate()
-                    .all(|(i, b)| b.is_ascii_lowercase() || i == 0 && b.is_ascii_uppercase())
+            if !finish
+                && (partial
+                    || self.redactor.pending_secret_prefix(tail)
+                    || !tail.is_empty() && self.secret.starts_with(tail.as_bytes())
+                    || tail.len() > 16
+                    || !tail
+                        .bytes()
+                        .enumerate()
+                        .all(|(i, b)| b.is_ascii_lowercase() || i == 0 && b.is_ascii_uppercase()))
             {
                 self.pending_text = next;
                 return Ok(None);
@@ -338,6 +341,7 @@ impl Host {
         use zeroize::Zeroize;
         self.token.revoke_output();
         self.pending_text.zeroize();
+        self.frame_starts.clear();
         self.output.zeroize();
     }
 
@@ -345,6 +349,7 @@ impl Host {
         if self.token.output_revoked() {
             self.discard_output();
         }
+        self.frame_starts.clear();
         VisibleOutput {
             text: std::mem::take(&mut self.output),
             redactor: self.redactor.clone(),
@@ -518,6 +523,10 @@ impl Host {
         for effect in effects {
             match effect {
                 Effect::EmitVisibleText { text, .. } => {
+                    if self.cwd.is_none() && !text.is_empty() {
+                        self.frame_starts
+                            .push(self.output.len() + self.pending_text.len() + incoming.len());
+                    }
                     incoming.push_str(text);
                     require(!self.token.output_revoked())?;
                     self.meter.effect(clock, effect);
