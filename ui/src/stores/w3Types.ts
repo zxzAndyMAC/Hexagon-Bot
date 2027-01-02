@@ -216,6 +216,7 @@ export interface W3SliceHost {
   setSettingsOpen: (open: boolean) => void
   setSessionDraft: (sessionId: SessionId, text: string) => void
   selectSession: (sessionId: SessionId) => Promise<void>
+  detachSessionSubscription?: (sessionId: SessionId) => Promise<boolean>
   clearPastedSnippets?: (sessionId: SessionId) => void
   sendMessage: (
     sessionId: SessionId,

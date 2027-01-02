@@ -1071,7 +1071,7 @@ describe('V411 §9 (INV-V411-SEC9-10) + §4 + §2: AskWizard SystemNotice locali
     const rawNotice = 'Ask wizard 0195f1a2-3b4c-7d8e-9f0a-1b2c3d4e5f6a answered'
     const enFlat = flattenKeys(enLocale)
     const enKeys = Object.keys(enFlat).sort()
-    expect(enKeys).toHaveLength(3233)
+    expect(enKeys).toHaveLength(3234)
 
     for (const [locale, data] of Object.entries(ALL_LOCALES) as Array<[LocaleCode, typeof enLocale]>) {
       const flat = flattenKeys(data)

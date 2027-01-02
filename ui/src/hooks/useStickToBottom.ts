@@ -316,6 +316,7 @@ export function useStickToBottom(
   thresholdPx = 48,
   resetKey?: unknown,
   suppressAutoBottom = false,
+  awaitingLiveHydration = false,
 ): StickToBottomResult {
   const [initialAnchor] = useState<SessionScrollAnchor | null>(() =>
     typeof resetKey === 'string' && resetKey ? getSessionScrollAnchor(resetKey) : null,
@@ -325,6 +326,10 @@ export function useStickToBottom(
   const isAtBottomRef = useRef(!suppressAutoBottom && !initialScrolledUp)
   const userScrolledUpRef = useRef(suppressAutoBottom || initialScrolledUp)
   const suppressAutoBottomRef = useRef(suppressAutoBottom)
+  const awaitingLiveHydrationRef = useRef(awaitingLiveHydration)
+  const userInteractedSinceMountRef = useRef(false)
+  const wasNonScrollableSinceMountRef = useRef(false)
+  const awaitingLiveHydrationTimedOutRef = useRef(false)
   const programmaticJumpActiveRef = useRef(suppressAutoBottom)
   const prevScrollTopRef = useRef(initialAnchor?.scrollTop ?? 0)
   const prevTopIndexRef = useRef<number | null>(initialAnchor?.topIndex ?? null)
@@ -374,6 +379,10 @@ export function useStickToBottom(
     setIsAtBottom(nextAtBottom)
     setHasNewContent(nextHasNew)
   }
+
+  useLayoutEffect(() => {
+    awaitingLiveHydrationRef.current = awaitingLiveHydration
+  }, [awaitingLiveHydration])
 
   useLayoutEffect(() => {
     suppressAutoBottomRef.current = suppressAutoBottom
@@ -563,7 +572,9 @@ export function useStickToBottom(
     (expectedResetKey: unknown) => {
       if (!restoreActiveRef.current || !Object.is(prevResetKeyRef.current, expectedResetKey)) return
       const curEl = scrollRef.current
-      if (curEl && !isVirtualizedScrollContainer(curEl) && curEl.scrollHeight > curEl.clientHeight + 1) {
+      if (awaitingLiveHydrationRef.current) {
+        awaitingLiveHydrationTimedOutRef.current = true
+      } else if (curEl && !isVirtualizedScrollContainer(curEl) && curEl.scrollHeight > curEl.clientHeight + 1) {
         const settledSeq = captureNonVirtualizedTopSeq(curEl)
         const settledBlock = captureViewportBlockAnchor(curEl)
         prevScrollTopRef.current = curEl.scrollTop
@@ -610,6 +621,7 @@ export function useStickToBottom(
       lastObservedScrollHeightRef.current = curHeight
       lastObservedClientHeightRef.current = curEl.clientHeight
       if (res.phase === 'parked') {
+        wasNonScrollableSinceMountRef.current = true
         restoreStableFramesRef.current = 0
         restoreLastHeightRef.current = curHeight
         return
@@ -681,6 +693,43 @@ export function useStickToBottom(
       driveNonVirtualizedRestore(false)
     },
     [cancelRestoreStabilize, driveNonVirtualizedRestore, finalizeTimedOutNonVirtRestore],
+  )
+
+  const maybeRearmDelayedHydrationRestore = useCallback(
+    (scroller: HTMLElement): boolean => {
+      if (
+        restoreActiveRef.current ||
+        virtualizedRestoreActiveRef.current ||
+        suppressAutoBottomRef.current ||
+        programmaticJumpActiveRef.current ||
+        userInteractedSinceMountRef.current ||
+        !userScrolledUpRef.current ||
+        isVirtualizedScrollContainer(scroller)
+      ) {
+        return false
+      }
+      const key = prevResetKeyRef.current
+      if (typeof key !== 'string' || !key) return false
+      const hasMeasuredViewport = scroller.clientHeight > 0 || scroller.scrollHeight > 0
+      const isNowScrollable = hasMeasuredViewport && scroller.scrollHeight > scroller.clientHeight + 1
+      if (!isNowScrollable) {
+        if (hasMeasuredViewport) wasNonScrollableSinceMountRef.current = true
+        return false
+      }
+      const transitionedToScrollable = wasNonScrollableSinceMountRef.current
+      const hydratedAfterAwaitingLive =
+        awaitingLiveHydrationTimedOutRef.current && !awaitingLiveHydrationRef.current
+      if (!transitionedToScrollable && !hydratedAfterAwaitingLive) return false
+      if (!hydratedAfterAwaitingLive && scroller.scrollTop > 1) return false
+      const savedAnchor = getSessionScrollAnchor(key)
+      if (!savedAnchor || savedAnchor.isAtBottom) return false
+      if (savedAnchor.scrollTop <= 0 && !savedAnchor.blockAnchor) return false
+      wasNonScrollableSinceMountRef.current = false
+      awaitingLiveHydrationTimedOutRef.current = false
+      startRestoreStabilize(savedAnchor, key)
+      return true
+    },
+    [startRestoreStabilize],
   )
 
   const syncSettledAnchor = useCallback(
@@ -776,6 +825,9 @@ export function useStickToBottom(
 
   const onWheel = useCallback(
     (e: React.WheelEvent<HTMLElement>) => {
+      userInteractedSinceMountRef.current = true
+      wasNonScrollableSinceMountRef.current = false
+      awaitingLiveHydrationTimedOutRef.current = false
       cancelPin()
       cancelClampRaf()
       cancelRestoreStabilize()
@@ -879,6 +931,11 @@ export function useStickToBottom(
     clearUnclampedForwardHeight(el)
     const virtualized = isVirtualizedScrollContainer(el)
     prevWasVirtualizedRef.current = virtualized
+    if (el.scrollHeight > el.clientHeight + 1) {
+      userInteractedSinceMountRef.current = true
+      wasNonScrollableSinceMountRef.current = false
+      awaitingLiveHydrationTimedOutRef.current = false
+    }
     const distance = el.scrollHeight - el.scrollTop - el.clientHeight
     if (programmaticJumpActiveRef.current || suppressAutoBottomRef.current) {
       const near = checkNearBottom(el)
@@ -973,7 +1030,11 @@ export function useStickToBottom(
       const inWheelDetachGuard = Date.now() < wheelDetachGuardRef.current
       const movedDown = el.scrollTop > prevScrollTopRef.current + 1
       const scrolledDownToBottom = movedDown && checkNearBottom(el)
-      const notScrollable = !inWheelDetachGuard && !virtualized && el.scrollHeight <= el.clientHeight + 1
+      const notScrollable =
+        !inWheelDetachGuard &&
+        !virtualized &&
+        !awaitingLiveHydrationRef.current &&
+        el.scrollHeight <= el.clientHeight + 1
       const reachedExactBottom = notScrollable || (distance <= 2 && movedDown)
       if (scrolledDownToBottom || reachedExactBottom) {
         wheelDetachGuardRef.current = 0
@@ -1011,6 +1072,9 @@ export function useStickToBottom(
 
   const scrollToBottom = useCallback(() => {
     const el = scrollRef.current
+    userInteractedSinceMountRef.current = true
+    wasNonScrollableSinceMountRef.current = false
+    awaitingLiveHydrationTimedOutRef.current = false
     cancelRestoreStabilize()
     programmaticClampTopRef.current = null
     programmaticJumpActiveRef.current = false
@@ -1046,6 +1110,9 @@ export function useStickToBottom(
   }, [cancelRestoreStabilize, scheduleFollowUpClamp, resetKey])
 
   const pinToBottom = useCallback(() => {
+    userInteractedSinceMountRef.current = true
+    wasNonScrollableSinceMountRef.current = false
+    awaitingLiveHydrationTimedOutRef.current = false
     cancelRestoreStabilize()
     programmaticClampTopRef.current = null
     programmaticJumpActiveRef.current = false
@@ -1122,6 +1189,9 @@ export function useStickToBottom(
     const el = scrollRef.current
     if (!el) return
     const onUserInteraction = (e: Event) => {
+      userInteractedSinceMountRef.current = true
+      wasNonScrollableSinceMountRef.current = false
+      awaitingLiveHydrationTimedOutRef.current = false
       cancelRestoreStabilize()
       programmaticClampTopRef.current = null
       clearUnclampedForwardHeight(el)
@@ -1179,6 +1249,9 @@ export function useStickToBottom(
         driveNonVirtualizedRestore(false)
         return
       }
+      if (maybeRearmDelayedHydrationRestore(scroller)) {
+        return
+      }
       const follow =
         (isAtBottomRef.current || pinnedPendingRef.current) &&
         !userScrolledUpRef.current &&
@@ -1198,7 +1271,7 @@ export function useStickToBottom(
     observer.observe(el)
     if (contentNode) observer.observe(contentNode)
     return () => observer.disconnect()
-  }, [scheduleFollowUpClamp, driveNonVirtualizedRestore])
+  }, [scheduleFollowUpClamp, driveNonVirtualizedRestore, maybeRearmDelayedHydrationRestore])
 
   const depSig = deps.map((d) => String(d ?? '')).join('|')
 
@@ -1256,6 +1329,11 @@ export function useStickToBottom(
       cancelClampRaf()
       cancelCaptureRaf()
       cancelRestoreStabilize()
+      userInteractedSinceMountRef.current = false
+      awaitingLiveHydrationTimedOutRef.current = false
+      wasNonScrollableSinceMountRef.current = Boolean(
+        el && (el.clientHeight > 0 || el.scrollHeight > 0) && el.scrollHeight <= el.clientHeight + 1,
+      )
       programmaticClampTopRef.current = null
       clearUnclampedForwardHeight(el)
       if (suppressAutoBottomRef.current) {
@@ -1353,6 +1431,9 @@ export function useStickToBottom(
       driveNonVirtualizedRestore(false)
       return
     }
+    if (maybeRearmDelayedHydrationRestore(el)) {
+      return
+    }
     if (
       (isAtBottomRef.current || pinnedPendingRef.current) &&
       !suppressAutoBottomRef.current &&
@@ -1415,8 +1496,10 @@ export function useStickToBottom(
     cancelRestoreStabilize,
     startRestoreStabilize,
     driveNonVirtualizedRestore,
+    maybeRearmDelayedHydrationRestore,
     startVirtualizedRestoreGuard,
     scheduleFollowUpClamp,
+    awaitingLiveHydration,
   ])
 
   return {

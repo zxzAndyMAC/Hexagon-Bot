@@ -23,6 +23,7 @@ import { rollbackBotChainMutation, saveBotFallbackSlots } from '@/lib/botRoutePe
 import { dedupeFallbackSlots } from '@/lib/fallbackSlotHelpers'
 import { resolveEffectivePermissionMode } from '@/lib/effectivePermission'
 import { hasPersistedLiveTurnFinalEntry, isInterruptedAssistant } from '@/lib/timelineEntryFlags'
+import { isSessionActivelyRunning } from '@/lib/runningTurnTruth'
 import {
   hasModifiedWorkspaceFailure,
   isInlineSessionErrorVisibleInChat,
@@ -83,6 +84,8 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
   const permissionModeBySession = useAppStore((s) => s.permissionModeBySession)
   const globalAutonomyCeiling = useAppStore((s) => s.appSettings.default_autonomy_tier ?? 'l1')
   const liveTurns = useAppStore((s) => s.liveTurns)
+  const liveTurnsBySession = useAppStore((s) => s.liveTurnsBySession)
+  const activeRuns = useAppStore((s) => s.activeRuns)
   const sessionErrors = useAppStore((s) => s.sessionErrors)
   const recoveryQueue = useAppStore((s) => s.recoveryQueue)
   const richAttachmentsBySession = useAppStore((s) => s.richAttachmentsBySession)
@@ -187,6 +190,14 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
 
   const snapshot = activeSessionId ? snapshots[activeSessionId] : undefined
   const liveTurn = activeSessionId ? (liveTurns[activeSessionId] as LiveTurnViewModel | undefined) : undefined
+  const isSessionRunning = useMemo(
+    () =>
+      isSessionActivelyRunning(
+        { liveTurns, liveTurnsBySession, activeRuns, snapshots },
+        activeSessionId,
+      ),
+    [liveTurns, liveTurnsBySession, activeRuns, snapshots, activeSessionId],
+  )
   const rawInlineError = activeSessionId ? sessionErrors[activeSessionId] ?? null : null
   const richAttachments = useMemo(
     () => (activeSessionId ? richAttachmentsBySession[activeSessionId] ?? [] : []),
@@ -422,7 +433,7 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
       inlineErrorModel &&
       isTurnFailureError &&
       activeSessionId &&
-      !liveTurn &&
+      !isSessionRunning &&
       !isSessionArchived &&
       !hasModifiedWorkspaceInlineError &&
       !hasModifiedWorkspaceTrailingNotice &&
@@ -431,7 +442,7 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
   )
   const canRetryLastTurn =
     Boolean(activeSessionId) &&
-    !liveTurn &&
+    !isSessionRunning &&
     !isSessionArchived &&
     hasUnansweredLastUser &&
     !hasModifiedWorkspaceInlineError &&
@@ -460,6 +471,7 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
       activeSessionId,
       sendSeq,
       entries.length,
+      isSessionRunning,
       Boolean(liveTurn),
       liveTurn?.text.length ?? 0,
       liveTurn?.reasoning.length ?? 0,
@@ -468,6 +480,7 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
     48,
     activeSessionId,
     highlightedSeq != null,
+    Boolean(isSessionRunning && !liveTurn),
   )
 
   useEffect(() => {
@@ -1096,6 +1109,7 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
                 <ChatMessageList
                   entries={entries}
                   liveTurn={liveTurn}
+                  sessionRunning={isSessionRunning}
                   sessionId={activeSessionId}
                   isGroupChat={Boolean(activeGroup)}
                   bots={bots}
@@ -1205,7 +1219,7 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
                         activeSessionId &&
                         inlineRevertTurnId &&
                         activeTurnDiff?.checkpoint_available &&
-                        !liveTurn &&
+                        !isSessionRunning &&
                         !isSessionArchived,
                     )}
                     revertingTurnCheckpoint={revertingInlineTurn}
@@ -1215,7 +1229,7 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
                         !hasModifiedWorkspaceTrailingNotice &&
                         inlineError.error.retryable &&
                         !isNonRetryableErrorCode(inlineError.error.code) &&
-                        !liveTurn &&
+                        !isSessionRunning &&
                         !isSessionArchived,
                     )}
                     retrying={sessionDeepOpPending === `retry:${activeSessionId}`}
@@ -1241,7 +1255,7 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
                     }
                     onResendDraft={() => void handleSend()}
                     onContinueTruncatedTurn={
-                      activeSessionId && !liveTurn && !isSessionArchived
+                      activeSessionId && !isSessionRunning && !isSessionArchived
                         ? () => void handleContinueTruncatedTurn()
                         : undefined
                     }
@@ -1274,13 +1288,13 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
             <div className="mx-auto mb-2 max-w-[var(--col-w)]">
               <VerifyPulseCard sessionId={activeSessionId} />
             </div>
-            <ScrollToBottomPill visible={showScrollButton && !isColdStart} hasNewContent={hasNewContent} isStreaming={Boolean(liveTurn)} onClick={scrollToBottom} />
+            <ScrollToBottomPill visible={showScrollButton && !isColdStart} hasNewContent={hasNewContent} isStreaming={isSessionRunning} onClick={scrollToBottom} />
             <ChatComposer
               sessionId={activeSessionId}
               mac={mac}
               isTauriMode={isTauriMode}
               isColdStart={isColdStart}
-              liveTurnActive={Boolean(liveTurn)}
+              liveTurnActive={isSessionRunning}
               workspace={workspace}
               observedWorkspacePaths={observedWorkspacePaths}
               activeGroup={activeGroup}

@@ -1195,6 +1195,7 @@
     "unboundWorkspaceMemory": "Liez d’abord un dossier de travail avant de modifier la mémoire de l’espace.",
     "secretRedactionBlocked": "Des informations potentiellement sensibles ont été détectées ; cette opération a été bloquée pour protéger vos identifiants.",
     "secretRedactionStagedBlocked": "Des informations sensibles ont été détectées dans la zone de transit Git ou dans des fichiers protégés de l’espace de travail. Supprimez ou retirez de l’index le contenu sensible avant de valider ou de remiser.",
+    "stashProtectedTrackedBlocked": "Le remisage a été bloqué car un fichier suivi protégé ou non pris en charge (comme .hexignore, .env* ou .gitattributes) comporte des modifications non validées et est masqué dans Contrôle de code source. Validez-le, annulez-le ou traitez-le dans un terminal avant de réessayer. Aucun stash n’a été créé.",
     "maxBotHops": "La discussion de groupe a atteint le nombre maximal de relais entre Bots.",
     "cuaUnsupported": "L’automatisation en arrière-plan n’est pas prise en charge dans cet environnement.",
     "cuaPermissionMissing": "Les autorisations macOS d’Accessibilité ou d’Enregistrement d’écran sont manquantes.",

@@ -1195,6 +1195,7 @@
     "unboundWorkspaceMemory": "Vincule primeiro um diretório de trabalho antes de editar a memória do espaço.",
     "secretRedactionBlocked": "Informações potencialmente sensíveis foram detectadas; esta operação foi bloqueada para proteger suas credenciais.",
     "secretRedactionStagedBlocked": "Informações sensíveis foram detectadas na área de stage do Git ou em arquivos protegidos do workspace. Remova ou retire do stage o conteúdo sensível antes de fazer commit ou stash.",
+    "stashProtectedTrackedBlocked": "O stash foi bloqueado porque um arquivo rastreado protegido ou não suportado (como .hexignore, .env* ou .gitattributes) tem alterações não confirmadas e fica oculto no Controle do código-fonte. Faça commit, reverta ou trate-o no terminal antes de tentar novamente. Nenhum stash foi criado.",
     "maxBotHops": "A conversa em grupo atingiu o limite máximo de repasses entre Bots.",
     "cuaUnsupported": "A automação em segundo plano não é compatível com o ambiente atual.",
     "cuaPermissionMissing": "Faltam permissões de Acessibilidade ou Gravação de Tela no macOS.",

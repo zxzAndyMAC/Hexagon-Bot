@@ -1195,6 +1195,7 @@
     "unboundWorkspaceMemory": "Bind a working directory first before editing workspace memory.",
     "secretRedactionBlocked": "Suspected sensitive secret detected; this operation was blocked to protect your credentials.",
     "secretRedactionStagedBlocked": "Sensitive information was detected in the Git staged area or protected workspace files. Remove or unstage the sensitive content before committing or stashing.",
+    "stashProtectedTrackedBlocked": "Stash was blocked because a tracked protected or unsupported file (such as .hexignore, .env*, or .gitattributes) has uncommitted changes and is hidden from Source Control. Commit, revert, or handle it in a terminal before stashing. Nothing was stashed.",
     "maxBotHops": "Group conversation reached the maximum Bot handoff limit.",
     "cuaUnsupported": "Background automation is not supported in the current environment.",
     "cuaPermissionMissing": "Required macOS Accessibility or Screen Recording permission is missing.",

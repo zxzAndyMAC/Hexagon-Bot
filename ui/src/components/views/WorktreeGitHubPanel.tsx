@@ -379,7 +379,7 @@ export function WorktreeGitHubPanel({
             <IconButton
               size="sm"
               data-worktree-error-dismiss=""
-              label={t('common.dismiss')}
+              label={t('common.close')}
               onClick={() => clearGitOpError(scopeId)}
               className="size-5 shrink-0"
             >

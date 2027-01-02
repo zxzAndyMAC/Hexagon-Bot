@@ -1391,12 +1391,12 @@ describe('INV-V46-Q-01..06: Queue lifecycle & wire_log replay protection', () =>
       },
     })
     transport.setResyncHandler(async () => {})
-    await transport.subscribe(
+    const runsSub = await transport.subscribe(
       { kind: 'active_runs' },
       { onEvent: () => {} },
       { subscriptionId: 'sub_runs_1', sinceSeq: 5 },
     )
-    await transport.subscribe(
+    const timelineSub = await transport.subscribe(
       { kind: 'session_timeline', session_id: 'sess-sibling' },
       { onEvent: () => {} },
       { subscriptionId: 'sub_timeline_1', sinceSeq: 42 },
@@ -1410,11 +1410,19 @@ describe('INV-V46-Q-01..06: Queue lifecycle & wire_log replay protection', () =>
       },
     })
     await transport.waitForIdle()
+    // V418 (§3): Scoped ResyncRequired isolates sibling session_timeline completely (0 teardown/resubscribe, lastSeq preserved)
     const timelineResub = subCalls.filter(
       (c) => (c.topic as { kind?: string } | undefined)?.kind === 'session_timeline',
     )
-    expect(timelineResub).toHaveLength(2)
-    expect(timelineResub[1].sinceSeq).toBe(42)
+    const runsResub = subCalls.filter(
+      (c) => (c.topic as { kind?: string } | undefined)?.kind === 'active_runs',
+    )
+    expect(timelineResub).toHaveLength(1)
+    expect(timelineSub.getCurrentSubscriptionId()).toBe('sub_timeline_1')
+    expect(timelineSub.getLastSeq()).toBe(42)
+    expect(runsResub).toHaveLength(2)
+    expect(runsResub[1].sinceSeq).toBe(18)
+    expect(runsSub.getCurrentSubscriptionId()).not.toBe('sub_runs_1')
     await transport.dispose()
 
     // Part B: Fast reply completing WHILE relayNextQueuedMessage awaits load_session still drains #2,
