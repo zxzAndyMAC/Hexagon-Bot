@@ -2098,8 +2098,8 @@ pub(super) fn summary(
         sequence: safe(sequences.next().ok_or(Error::Invalid)?)?,
     };
     let viewport_box = ViewportBbox {
-        x: 0.,
-        y: 0.,
+        x: shot.scroll_offset.0,
+        y: shot.scroll_offset.1,
         width: f64::from(shot.viewport.width),
         height: f64::from(shot.viewport.height),
     };

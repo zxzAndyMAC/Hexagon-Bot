@@ -1347,7 +1347,7 @@ fn confirmed_patch(
     );
     // The broker settles only after consuming the host receipt for this chat decision.
     ctx.rt.store.db.call(move |db| {
-        require(approval_broker::settled_receipts_for_turn(db, &sid, &tid)?.into_iter().any(|r|
+        require(approval_broker::write_authorizations(db, &sid, &tid)?.into_iter().any(|r|
             r.call_id == key && matches!(r.payload,Some(ToolReceiptPayload::Approval{
                 approval_id, tool_name, target: shown, requires_host_approval_receipt: true,
                 resolution:Some(ToolApprovalResolution::ApprovedOnce | ToolApprovalResolution::ApprovedSession), ..
@@ -2071,6 +2071,7 @@ pub(super) fn dispatch_coding_tool(
             let bucket = (!review && !parsed.has_delete())
                 .then_some(SessionGrantBucket::WorkspaceWriteNonDestructive);
             let mut spec = ApprovalRequestSpec {
+                receipt_target: None,
                 active: ctx.active,
                 scope_id: Some(&ctx.root.scope),
                 generation: Some(&ctx.root.generation),
@@ -2231,7 +2232,14 @@ pub(super) fn dispatch_coding_tool(
                     outcome.annotation.verdict == GuardianVerdictKind::DenyPolicy,
                 ))
             .then_some(SessionGrantBucket::WorkspaceSafeCommand);
+            let red = redactor_with_canary(ctx.secret);
+            let display = |text: &str| {
+                hex_agent::live::NativeBinding::shell_receipt_text(text, &red, ctx.root.path())
+            };
+            let mut annotation = outcome.annotation;
+            annotation.risk_note = display(&annotation.risk_note);
             let spec = ApprovalRequestSpec {
+                receipt_target: Some(display(&target)),
                 active: ctx.active,
                 scope_id: Some(&ctx.root.scope),
                 generation: Some(&ctx.root.generation),
@@ -2243,8 +2251,8 @@ pub(super) fn dispatch_coding_tool(
                 high_severity: requires_host_approval_receipt
                     || risk == Risk::DestructiveMutation
                     || is_push_or_hook
-                    || outcome.annotation.verdict == GuardianVerdictKind::DenyPolicy,
-                guardian: Some(outcome.annotation),
+                    || annotation.verdict == GuardianVerdictKind::DenyPolicy,
+                guardian: Some(annotation),
                 mcp_min_autonomy: None,
             };
             if try_reuse_grant(&ctx, &spec, bucket)? {
@@ -2332,6 +2340,7 @@ pub(super) fn dispatch_coding_tool(
             let (approval_id, approval_rx) = approvals.register(
                 ctx.rt,
                 ApprovalRequestSpec {
+                    receipt_target: None,
                     active: ctx.active,
                     scope_id: Some(&ctx.root.scope),
                     generation: Some(&ctx.root.generation),

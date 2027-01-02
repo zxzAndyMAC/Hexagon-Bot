@@ -242,3 +242,41 @@ impl Logs {
         );
     }
 }
+
+#[cfg(test)]
+#[test]
+fn fix15_resync_topics_reopen_and_export() -> Result<()> {
+    use hex_protocol::CommandResponse;
+    let dir = tempfile::tempdir()?;
+    let store = crate::store::Store::open(dir.path())?;
+    let logs = Logs::new(dir.path(), true, store)?;
+    let path = dir.path().join("logs/global/current.jsonl");
+    let kinds = "session_timeline compose_draft backend_status usage_micro_card cua_status cua_global_status browser_status pty_output service_events model_selection quota_windows keep_awake backend_update group_tasks app_update stt_model_download active_runs hiring workspace_diagnostics";
+    for kind in kinds.split_whitespace() {
+        logs.event(|| {
+            Some(DebugEvent::StreamResync {
+                topic_kind: serde_json::from_value(kind.into()).ok()?,
+                subscription_id: sid_hash("fixture"),
+                cursor: 1.into(),
+                head: 2.into(),
+                reason: Tag::LagBudgetExceeded,
+            })
+        });
+    }
+    let raw = std::fs::read_to_string(&path)?;
+    assert_eq!(raw.lines().count(), 19);
+    logs.reopen()?;
+    let CommandResponse::DebugBundleExported { archive_path, .. } = logs.export(None)? else {
+        return Err(Error::Invalid);
+    };
+    assert_eq!(std::fs::read_to_string(archive_path)?, raw);
+    std::fs::write(&path, raw.replace("usage_micro_card", "private_free_text"))?;
+    assert!(matches!(logs.export(None), Err(Error::Denied)));
+    logs.reopen()?;
+    assert!(!path.exists());
+    let CommandResponse::DebugBundleExported { archive_path, .. } = logs.export(None)? else {
+        return Err(Error::Invalid);
+    };
+    assert!(std::fs::read(archive_path)?.is_empty());
+    Ok(())
+}

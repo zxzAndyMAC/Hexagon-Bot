@@ -445,7 +445,9 @@ fn symbolic_output(raw: &str, red: &SecretRedactor, mut paths: Vec<(&Path, Strin
     ] {
         while let Some(i) = clean.find(prefix) {
             let rest = &clean[i + prefix.len()..];
-            let end = rest.find(['\n', '\'', '"', ':', ' ']).unwrap_or(rest.len());
+            let end = rest
+                .find(|c| c == '\n' || (depth != 1 && matches!(c, '\'' | '"' | ':' | ' ')))
+                .unwrap_or(rest.len());
             let n = rest[..end]
                 .match_indices('/')
                 .nth(depth - 1)
@@ -1469,7 +1471,7 @@ fn inv_v418_sec1_01_to_03_receipts() {
     binding.root = "/Volumes/d/repo".into();
     binding.private_home = "/private/p".into();
     binding.linked_roots[0].root = "/Volumes/d/repo/docs".into();
-    let raw = "DARWIN_USER_CACHE_DIR\nNSPOSIXErrorDomain Code=5\nfatal: /Volumes/d/repo/file /Volumes/d/repo/docs/x /private/p/y /private/var/folders/ab/uuid/T/foo /Users/tester/test";
+    let raw = "DARWIN_USER_CACHE_DIR\nNSPOSIXErrorDomain Code=5\nfatal: /Volumes/d/repo/file /Volumes/d/repo/docs/x /private/p/y /private/var/folders/ab/uuid/T/foo /Users/tester/test /Volumes/QA Drive/out /Users/enduser\n/home/lastuser";
     let direct = NativeBinding::shell_receipt_text(raw, &red, &binding.root);
     assert!(
         direct.contains("<workspace>/file")
@@ -1487,6 +1489,9 @@ fn inv_v418_sec1_01_to_03_receipts() {
             "{msg}"
         );
         assert!(!msg.contains("DARWIN") && !msg.contains("NSPOSIX"));
+        for forbidden in ["QA Drive", "Drive/", "enduser", "lastuser"] {
+            assert!(!msg.contains(forbidden), "{msg}");
+        }
     }
     assert!(
         binding

@@ -118,6 +118,7 @@ fn inv_v418_sec2_02_to_04_unattended_resumption() -> Result<()> {
         let (id, _rx) = broker.register(
             &rt,
             tools::approval_broker::ApprovalRequestSpec {
+                receipt_target: None,
                 active: &lane.active,
                 scope_id: None,
                 generation: None,

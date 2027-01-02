@@ -56,7 +56,7 @@ struct Fake {
 }
 
 fn frame(n: u32, data: &str) -> Value {
-    json!({"sessionId":"tab","method":"Page.screencastFrame","params":{"sessionId":n,"data":data}})
+    json!({"sessionId":"tab","method":"Page.screencastFrame","params":{"sessionId":n,"data":data,"metadata":{"scrollOffsetX":0,"scrollOffsetY":0}}})
 }
 
 impl DevCdpTransport for Fake {
@@ -372,6 +372,34 @@ fn lost_key_up_is_terminal() -> Test {
     );
     assert!(trace.lock().map_err(|_| "trace")?.closed);
     assert_eq!(browser.key_press(id, NavKey::Tab), Err(Error::Disconnected));
+    Ok(())
+}
+
+#[test]
+fn fix15_coalesced_scroll_and_missing_metadata_invalidate_input() -> Test {
+    let mut f = open()?;
+    // Both startup frames can notify before start returns. Coalesce pending wakes.
+    let (wake, ready) = mpsc::sync_channel(1);
+    f.browser.start_screencast(move || {
+        let _ = wake.try_send(());
+    })?;
+    ready.recv_timeout(WAIT)?;
+    let a = f.browser.take_latest_screencast()?.ok_or("start")?;
+    let mut b = frame(31, "/9j//9k=");
+    b["params"]["metadata"]["scrollOffsetX"] = json!(2.5);
+    f.damage.send(b)?;
+    f.damage.send(frame(32, "/9j/Af/Z"))?;
+    ready.recv_timeout(WAIT)?;
+    let latest = f.browser.take_latest_screencast()?.ok_or("latest")?;
+    assert_eq!(a.scroll_offset, latest.scroll_offset);
+    assert_ne!(a.id.scroll_revision(), latest.id.scroll_revision());
+    let mut missing = frame(33, "/9j//9k=");
+    missing["params"]["metadata"] = Value::Null;
+    f.damage.send(missing)?;
+    assert!(ready.recv_timeout(Duration::from_millis(200)).is_err());
+    assert!(f.browser.take_latest_screencast()?.is_none());
+    assert_eq!(f.browser.validate_frame(latest.id), Err(Error::StaleFrame));
+    f.browser.close()?;
     Ok(())
 }
 

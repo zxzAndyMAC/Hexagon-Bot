@@ -34,6 +34,9 @@ pub(crate) enum SessionGrantBucket {
 #[derive(Serialize, Deserialize)]
 struct LiveTicket {
     entry: NeedsYouEntry,
+    // Keep the attested entry intact. Only the display copy may enter the timeline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    receipt_target: Option<String>,
     generation: Option<String>,
     turn: TurnSummary,
     args: [u8; 32],
@@ -75,6 +78,7 @@ pub(in crate::transport::wire::turns::live) struct ApprovalRequestSpec<'a> {
     pub call_id: &'a str,
     pub tool_name: &'a str,
     pub target: &'a str,
+    pub receipt_target: Option<String>,
     pub tier: AutonomyTier,
     pub requires_host_approval_receipt: bool,
     pub high_severity: bool,
@@ -145,7 +149,7 @@ impl ApprovalBroker {
         let entry = NeedsYouEntry {
             item_id: fresh().into(),
             title: "Tool permission".into(),
-            summary: summary.clone(),
+            summary,
             severity: if spec.high_severity {
                 NeedsYouSeverity::High
             } else {
@@ -166,18 +170,19 @@ impl ApprovalBroker {
             rev: 1.into(),
             created_at_ms: now()?,
         };
+        let shown = spec.receipt_target.as_ref().unwrap_or(&target_bounded);
         let receipt = ToolReceiptSummary {
             call_id: spec.call_id.to_owned(),
             tool_name: spec.tool_name.to_owned(),
             tier: ToolExecutionTier::WriteOrCommandCard,
             status: ToolExecutionStatus::Running,
-            summary,
+            summary: format!("{} — {}", spec.tool_name, shown),
             digest: None,
-            affected_target: Some(target_bounded.clone()),
+            affected_target: Some(shown.clone()),
             payload: Some(ToolReceiptPayload::Approval {
                 approval_id: approval_id.clone(),
                 tool_name: spec.tool_name.to_owned(),
-                target: target_bounded.clone(),
+                target: shown.clone(),
                 tier: spec.tier,
                 requires_host_approval_receipt: spec.requires_host_approval_receipt,
                 resolution: None,
@@ -247,6 +252,7 @@ impl ApprovalBroker {
                 )?;
                 let ticket = LiveTicket {
                     entry,
+                    receipt_target: spec.receipt_target,
                     generation,
                     turn: active.summary.clone(),
                     args,
@@ -626,6 +632,17 @@ fn build_settled_receipt(
     else {
         return None;
     };
+    let target = match ticket.receipt_target.as_deref() {
+        Some(shown) => shown,
+        None if matches!(
+            tool_name.as_str(),
+            "native_command" | "native_unknown" | "run_shell"
+        ) =>
+        {
+            "<command>"
+        }
+        None => target,
+    };
     let rejected = resolution == ToolApprovalResolution::Rejected;
     Some(ToolReceiptSummary {
         call_id: ticket.call.clone(),
@@ -642,11 +659,11 @@ fn build_settled_receipt(
             format!("{tool_name} approved")
         },
         digest: None,
-        affected_target: Some(target.clone()),
+        affected_target: Some(target.to_owned()),
         payload: Some(ToolReceiptPayload::Approval {
             approval_id: approval_id.clone(),
             tool_name: tool_name.clone(),
-            target: target.clone(),
+            target: target.to_owned(),
             tier: *tier,
             requires_host_approval_receipt: *requires_host_approval_receipt
                 || ticket.entry.requires_host_approval_receipt,
@@ -663,6 +680,24 @@ pub(in crate::transport::wire::turns::live) fn settled_receipts_for_turn(
     session_id: &SessionId,
     turn_id: &TurnId,
 ) -> Result<Vec<ToolReceiptSummary>> {
+    settled_for_turn(db, session_id, turn_id, false)
+}
+
+// Skill checks must compare exact authorized paths, never shortened display strings.
+pub(in crate::transport::wire::turns::live) fn write_authorizations(
+    db: &Connection,
+    session_id: &SessionId,
+    turn_id: &TurnId,
+) -> Result<Vec<ToolReceiptSummary>> {
+    settled_for_turn(db, session_id, turn_id, true)
+}
+
+fn settled_for_turn(
+    db: &Connection,
+    session_id: &SessionId,
+    turn_id: &TurnId,
+    writes_only: bool,
+) -> Result<Vec<ToolReceiptSummary>> {
     let mut stmt = db.prepare(
         "SELECT body, resolution FROM tool_approvals
          WHERE session=? AND json_extract(body,'$.turn.turn_id')=?
@@ -677,7 +712,14 @@ pub(in crate::transport::wire::turns::live) fn settled_receipts_for_turn(
         let Ok(resolution) = serde_json::from_str::<ToolApprovalResolution>(&raw_res) else {
             continue;
         };
-        let ticket: LiveTicket = decode(raw_body)?;
+        let mut ticket: LiveTicket = decode(raw_body)?;
+        if writes_only {
+            if !matches!(&ticket.entry.detail,NeedsYouDetail::ToolApproval{tool_name,..} if matches!(tool_name.as_str(),"native_write"|"apply_patch"))
+            {
+                continue;
+            }
+            ticket.receipt_target = None;
+        }
         if ticket.turn.turn_id != *turn_id {
             continue;
         }
@@ -775,7 +817,7 @@ pub(in crate::transport::wire::turns::live) fn publish_reused_session_grant(
     call_id: String,
     approval_id: ToolApprovalId,
 ) -> ToolReceiptSummary {
-    let target_bounded = truncate_utf8(spec.target, 512);
+    let target_bounded = truncate_utf8(spec.receipt_target.as_deref().unwrap_or(spec.target), 512);
     let receipt = ToolReceiptSummary {
         call_id,
         tool_name: spec.tool_name.to_owned(),
@@ -825,6 +867,7 @@ mod tests {
         guardian: Option<StoredGuardian>,
     ) -> LiveTicket {
         LiveTicket {
+            receipt_target: None,
             entry: NeedsYouEntry {
                 item_id: fresh().into(),
                 title: "Tool permission".into(),
@@ -966,6 +1009,23 @@ mod tests {
             }
             other => return Err(format!("unexpected payload: {other:?}").into()),
         }
+        Ok(())
+    }
+
+    #[test]
+    fn fix15_legacy_command_never_replays_authorization_text() -> TestRes {
+        let ticket = sample_ticket(
+            &SessionId::new("s"),
+            &TurnId::new("t"),
+            "ap",
+            "call",
+            "native_command",
+            "cat /Volumes/QA Drive/private",
+            None,
+        );
+        let rejected =
+            build_settled_receipt(&ticket, ToolApprovalResolution::Rejected).ok_or("receipt")?;
+        assert!(!serde_json::to_string(&rejected)?.contains("QA Drive"));
         Ok(())
     }
 

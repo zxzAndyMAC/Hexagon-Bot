@@ -339,9 +339,10 @@ fn send_resync(
 ) -> Result<()> {
     k.logs.event(|| {
         Some(DebugEvent::StreamResync {
-            topic_kind: serde_json::to_value(&sub.topic).ok()?["kind"]
-                .as_str()?
-                .to_owned(),
+            topic_kind: serde_json::from_value(
+                serde_json::to_value(&sub.topic).ok()?["kind"].take(),
+            )
+            .ok()?,
             subscription_id: sid_hash(sub.id.as_str()),
             cursor: sub.cursor,
             head,

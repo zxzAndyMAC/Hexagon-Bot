@@ -125,6 +125,7 @@ pub struct FrameId {
     target_generation: u64,
     document_epoch: u64,
     sequence: u64,
+    scroll_revision: Option<u64>,
 }
 
 impl FrameId {
@@ -136,6 +137,9 @@ impl FrameId {
     }
     pub fn document_epoch(self) -> u64 {
         self.document_epoch
+    }
+    pub fn scroll_revision(self) -> Option<u64> {
+        self.scroll_revision
     }
     pub fn sequence(self) -> u64 {
         self.sequence
@@ -168,6 +172,7 @@ pub struct Snapshot {
     pub id: FrameId,
     pub viewport: Viewport,
     pub format: FrameFormat,
+    pub scroll_offset: (f64, f64),
     pixels: Vec<u8>,
 }
 impl Snapshot {
@@ -193,6 +198,7 @@ impl Snapshot {
             id: self.id,
             viewport: self.viewport,
             format: self.format,
+            scroll_offset: self.scroll_offset,
             pixels,
         })
     }

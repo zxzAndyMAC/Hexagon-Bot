@@ -1316,6 +1316,9 @@ for line in sys.stdin:
                     send(method='item/completed',params=dict(ctx,turnId='foreign',item=dict(item,status='completed',exitCode=0)))
                 sys.exit(1)
             item.update(status='declined' if kind=='reject' else 'completed',exitCode=0)
+            if kind=='receipt':
+                detail=f"NSPOSIXErrorDomain Code=5\nfatal: {root}/README.md {root.parent}/constituent-atlas/README.md /private/var/folders/ab/opaqueid/T/error /Volumes/QA Drive/foo /Users/enduser"
+                item.update(exitCode=128,aggregatedOutput=detail)
             if kind=='failure': item.update(exitCode=128,aggregatedOutput='fatal: real detail')
             send(method='item/completed',params=dict(ctx,item=item))
         if (home/'interrupted').exists(): continue
@@ -1496,6 +1499,115 @@ fn inv_v49_sec3_05_only_proven_unchanged_local_commands_avoid_review() -> Test {
         }
         fs::set_permissions(bin, fs::Permissions::from_mode(0o700))?;
     }
+    Ok(())
+}
+
+#[test]
+fn fix15_failed_native_receipt_stays_symbolic() -> Test {
+    let _guard = PROBE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut native = Native::new(true)?;
+    let dir = native.home.path().canonicalize()?;
+    let cmd = format!("node -p 42 {}/repo/README.md", dir.display());
+    native.start(&[("receipt", &cmd)])?;
+    let approval_id = native.pending()?;
+    let R::NeedsYouList { entries } = query(
+        &mut native.c,
+        Q::ListNeedsYou {
+            workspace_scope_id: None,
+            include_resolved: false,
+        },
+    )?
+    else {
+        return Err("inbox".into());
+    };
+    let e=entries.iter().find(|e|matches!(&e.detail,NeedsYouDetail::ToolApproval{approval_id:id,target,..} if id==&approval_id && target==&cmd)).ok_or("authorization must retain exact command")?;
+    let resolution = ToolApprovalResolution::ApprovedOnce;
+    let k = "ResolveToolApproval";
+    let mut ctl = Client::connect(
+        &dir.join(".hexagon/v2/run/daemon.sock"),
+        &AppKey::new([42; 32]),
+    )?;
+    let receipt = attest(
+        &mut ctl,
+        k,
+        approval_id.as_str(),
+        e.rev.get().to_string(),
+        digest(e)?,
+        &(k, &native.sid, &approval_id, resolution, None::<&String>),
+    )?;
+    command(
+        &mut native.c,
+        C::ResolveToolApproval {
+            session_id: native.sid.clone(),
+            approval_id,
+            resolution,
+            note: None,
+            host_approval_receipt_id: Some(receipt),
+        },
+    )?;
+    let loaded = native.transcript()?;
+    let (events, error) = native.terminal_events()?;
+    assert_eq!(error, None);
+    let failed = events
+        .iter()
+        .find(|r| r.status == ToolExecutionStatus::Failed)
+        .ok_or("missing failure")?;
+    assert!(
+        failed.summary.contains("exit_code=128")
+            && failed.summary.contains("<linked:constituent-atlas>"),
+        "{failed:?}"
+    );
+    let R::SessionMarkdownChunk {
+        markdown_chunk,
+        done: true,
+        ..
+    } = query(
+        &mut native.c,
+        Q::ExportSessionMarkdown {
+            session_id: native.sid.clone(),
+            include_tool_summaries: true,
+            offset: None,
+            max_bytes: None,
+        },
+    )?
+    else {
+        return Err("export".into());
+    };
+    let db = Connection::open(dir.join(".hexagon/v2/db/main.sqlite"))?;
+    let bodies = |table: &str| {
+        db.query_row(
+            &format!("SELECT group_concat(body) FROM {table} WHERE body LIKE '%native_command%'"),
+            [],
+            |row| row.get::<_, String>(0),
+        )
+    };
+    for text in [
+        bodies("wire_log")?,
+        bodies("wire_timeline")?,
+        loaded,
+        markdown_chunk,
+        serde_json::to_string(&events)?,
+    ] {
+        assert!(text.contains("exit_code=128"), "{text}");
+        for forbidden in [
+            dir.to_str().ok_or("path")?,
+            "opaqueid",
+            "/private/var/folders/",
+            "/Volumes/",
+            "Drive/",
+            "enduser",
+            "NSPOSIXErrorDomain",
+        ] {
+            assert!(!text.contains(forbidden), "leaked {forbidden}");
+        }
+    }
+    let shown = "node -p 42 <workspace>/README.md";
+    assert_eq!(failed.affected_target.as_deref(), Some(shown));
+    assert!(
+        matches!(&failed.payload,Some(ToolReceiptPayload::Approval{target,..}) if target==shown)
+    );
     Ok(())
 }
 

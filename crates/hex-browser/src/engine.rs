@@ -50,6 +50,7 @@ struct Observation {
     epoch: u64,
     x: i64,
     y: i64,
+    scroll: (f64, f64),
 }
 
 enum Navigation<'a> {
@@ -606,6 +607,10 @@ impl BrowserSession {
             epoch,
             x,
             y,
+            scroll: (
+                visual["pageX"].as_f64().unwrap_or(x as f64),
+                visual["pageY"].as_f64().unwrap_or(y as f64),
+            ),
         })
     }
 
@@ -651,7 +656,8 @@ impl BrowserSession {
             epoch,
             on_screencast_frame: Arc::new(on_screencast_frame),
             next_delivery: Instant::now(),
-            frames: [None, None],
+            frame: None,
+            scroll: None,
         });
         let result = self.link.call(
             "Page.startScreencast",
@@ -676,7 +682,7 @@ impl BrowserSession {
 
     pub fn take_latest_screencast(&mut self) -> Result<Option<Snapshot>> {
         self.link.check()?;
-        let (epoch, pixels) = {
+        let (epoch, pixels, scroll, revision) = {
             let mut events = self.link.shared.events()?;
             let Some(cast) = events.cast.as_mut() else {
                 return Ok(None);
@@ -686,21 +692,35 @@ impl BrowserSession {
             if Instant::now() < cast.next_delivery {
                 return Ok(None);
             }
-            let Some(bytes) = cast.frames[0].take() else {
+            let Some(bytes) = cast.frame.take() else {
                 return Ok(None);
             };
             cast.next_delivery = Instant::now() + Duration::from_millis(72);
-            (cast.epoch, bytes)
+            (
+                cast.epoch,
+                bytes,
+                cast.scroll.ok_or(Error::StaleFrame)?,
+                events.scroll_revision,
+            )
         };
-        let observation = match &self.current {
+        let mut observation = match &self.current {
             Some((_, obs)) if obs.epoch == epoch => obs.clone(),
             _ => self.observe()?,
         };
         if observation.epoch != epoch || self.epoch()? != epoch {
             return Err(Error::StaleFrame);
         }
-        self.snapshot(observation, FrameFormat::Jpeg, pixels, self.live_viewport)
-            .map(Some)
+        observation.scroll = scroll;
+        observation.x = scroll.0.round() as i64;
+        observation.y = scroll.1.round() as i64;
+        self.snapshot(
+            observation,
+            FrameFormat::Jpeg,
+            pixels,
+            self.live_viewport,
+            Some(revision),
+        )
+        .map(Some)
     }
 
     /// Immutable host reads only. Mutations still require validate() on the latest ID.
@@ -767,7 +787,7 @@ impl BrowserSession {
         if before != self.observe()? {
             return Err(Error::StaleFrame);
         }
-        self.snapshot(before, FrameFormat::Png, pixels, output)
+        self.snapshot(before, FrameFormat::Png, pixels, output, None)
     }
 
     fn snapshot(
@@ -776,6 +796,7 @@ impl BrowserSession {
         format: FrameFormat,
         pixels: Vec<u8>,
         viewport: Viewport,
+        scroll_revision: Option<u64>,
     ) -> Result<Snapshot> {
         self.sequence = self.sequence.checked_add(1).ok_or(Error::Protocol)?;
         let id = FrameId {
@@ -783,11 +804,14 @@ impl BrowserSession {
             target_generation: self.generation,
             document_epoch: before.epoch,
             sequence: self.sequence,
+            scroll_revision,
         };
         self.viewport = viewport;
         let origin = before.document.origin.clone();
+        let scroll_offset = before.scroll;
         self.current = Some((id, before));
         Ok(Snapshot {
+            scroll_offset,
             origin,
             id,
             viewport,
@@ -809,7 +833,9 @@ impl BrowserSession {
             return Err(Error::StaleFrame);
         }
         let before = before.clone();
-        if self.observe()? != before {
+        if self.observe()? != before
+            || matches!(id.scroll_revision, Some(r) if r != self.link.shared.events()?.scroll_revision)
+        {
             self.current = None;
             return Err(Error::StaleFrame);
         }

@@ -519,6 +519,18 @@ fn serve(listener: std::net::TcpListener, stop: UnixStream) -> std::io::Result<V
                     body,
                 )
             }
+            "/scroll" => ("text/html","default-src 'none'; script-src 'nonce-draw'; style-src 'nonce-draw'",r#"<!doctype html>
+<style nonce="draw">body{height:2000px}canvas{position:fixed;top:0;left:0}</style>
+<canvas role="img" aria-label="untouched" width="400" height="100"></canvas>
+<script nonce="draw">
+const c=document.querySelector("canvas"), p=c.getContext("2d");
+document.onpointerdown=()=>c.setAttribute("aria-label","dispatched");
+function tick(t){
+ scrollTo(0,t%1000<800?0:300);
+ p.fillStyle="hsl("+(t%360)+" 100% 50%)";p.fillRect(0,0,400,100);requestAnimationFrame(tick)
+}
+requestAnimationFrame(tick);
+</script>"#.to_owned()),
             "/sliders" => ("text/html","default-src 'none'; script-src 'nonce-draw'; style-src 'nonce-draw'",r#"<!doctype html>
 <style nonce="draw">body{margin:0}input{display:block;width:416px;height:40px;margin:0;appearance:auto}
 #custom{appearance:none}#custom::-webkit-slider-thumb{appearance:none;background:blue;width:16px;height:30px}</style>
@@ -1319,6 +1331,16 @@ fn inv_v418_sec4_01_to_03_live_sliders() -> Test {
             session_id: id.clone(),
             action: click,
         })?;
+        let previous = next()?;
+        assert_eq!(
+            d.client()?.call(C::AnnotateBrowserElement {
+                session_id: id.clone(),
+                frame_id: previous,
+                point: point(40., 120.),
+                user_note: "stale".into(),
+            })?,
+            Err(ErrorCode::Conflict)
+        );
         let old = next()?;
         let frame_id = capture(&d, &id)?.frame_id;
         let A::BrowserElementAnnotated { draft } = d.client()?.cmd(C::AnnotateBrowserElement {
@@ -1361,5 +1383,114 @@ fn inv_v418_sec4_01_to_03_live_sliders() -> Test {
     d.stop()?;
     check?;
     assert_eq!(served.map_err(|_| "http")??, ["/sliders"]);
+    Ok(())
+}
+
+#[test]
+fn fix15_live_scroll_history() -> Test {
+    let Some(app) = std::env::var_os("HEX_WAVE_BROWSER") else {
+        return Ok(());
+    };
+    let _slot = cold_browser_slot()?;
+    let h = tempfile::tempdir()?;
+    let d = installed(&h, &app)?;
+    let id = session(&d, WorkspaceScope::Unbound)?;
+    open(&d, &id, VIEW)?;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let (done, stop) = UnixStream::pair()?;
+    let server = std::thread::spawn(move || serve(listener, stop));
+    let check = (|| -> Test {
+        d.client()?.cmd(C::NavigateBrowser {
+            session_id: id.clone(),
+            action: BrowserNavigationAction::Navigate {
+                url: format!("http://{addr}/scroll"),
+            },
+        })?;
+
+        let mut client = d.client()?;
+        let point = ImagePoint {
+            x: 40.,
+            y: 40.,
+            width: 1280.,
+            height: 750.,
+        };
+        for request_b in [false, true] {
+            // Annotation freezes the previous trial. Start a fresh live history.
+            client.cmd(C::SetBrowserScreencast {
+                session_id: id.clone(),
+                active: true,
+            })?;
+            let until = Instant::now() + Duration::from_secs(5);
+            let (mut a, mut b) = (None, None);
+            let old = loop {
+                assert!(Instant::now() < until, "no A-B-A JPEG sequence");
+                std::thread::sleep(Duration::from_millis(15));
+                let R::BrowserFrameSummary { frame: Some(f), .. } =
+                    client.query(Q::GetBrowserFrameSummary {
+                        session_id: id.clone(),
+                    })?
+                else {
+                    continue;
+                };
+                let key = f.frame_id;
+                if !matches!(client.query(chunk(&id,key.sequence,0,1)?)?, R::BrowserFrameChunk{mime_type,..} if mime_type=="image/jpeg")
+                {
+                    continue;
+                }
+                match f.viewport_box.y {
+                    300. if a.is_some() => b = Some(key),
+                    0. if b.is_some() => {
+                        let a: FrameId = a.ok_or("missing A")?;
+                        let b: FrameId = b.ok_or("missing B")?;
+                        writeln!(
+                            std::io::stderr(),
+                            "JPEG 0/300/0 sequence {} {} {} request_b={request_b}",
+                            a.sequence.get(),
+                            b.sequence.get(),
+                            key.sequence.get()
+                        )?;
+                        assert_eq!(a.document_epoch, key.document_epoch);
+                        assert!(
+                            a.sequence < b.sequence
+                                && b.sequence < key.sequence
+                                && key.sequence.get() - a.sequence.get() <= 7
+                        );
+                        break if request_b { b } else { a };
+                    }
+                    0. => a = Some(key),
+                    _ => {}
+                }
+            };
+            assert_eq!(
+                client.call(C::DispatchBrowserInput {
+                    session_id: id.clone(),
+                    action: BrowserInputAction::Click {
+                        frame_id: old,
+                        point
+                    }
+                })?,
+                Err(ErrorCode::Conflict)
+            );
+            let frame_id = capture(&d, &id)?.frame_id;
+            let A::BrowserElementAnnotated { draft } = client.cmd(C::AnnotateBrowserElement {
+                session_id: id.clone(),
+                frame_id,
+                point,
+                user_note: "scroll".into(),
+            })?
+            else {
+                return Err("label".into());
+            };
+            assert_eq!(draft.name.as_deref(), Some("untouched"));
+        }
+        Ok(())
+    })();
+    drop(done);
+    let served = server.join();
+    d.client()?.cmd(C::CloseBrowserSession { session_id: id })?;
+    d.stop()?;
+    check?;
+    assert_eq!(served.map_err(|_| "http")??, ["/scroll"]);
     Ok(())
 }

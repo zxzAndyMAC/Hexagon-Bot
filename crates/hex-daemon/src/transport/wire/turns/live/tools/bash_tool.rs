@@ -194,6 +194,10 @@ fn run_shell_inner(
         return Err("Shell command cancelled".to_owned());
     }
 
+    // Strip the per-command HOME before a spool summary can split its path.
+    if let Some(home) = isolated_home.path().to_str() {
+        redacted_text = redacted_text.replace(home, "<tmp>");
+    }
     let model_output = format_shell_output(
         &redacted_text,
         ctx.rt.spool.as_deref(),
@@ -205,11 +209,11 @@ fn run_shell_inner(
     );
 
     let is_error = timed_out || exit_code != Some(0);
-    let tail_preview = hex_agent::live::NativeBinding::shell_receipt_text(
-        &model_output,
-        &redactor,
-        ctx.root.path(),
-    );
+    let display = |text: &str| {
+        hex_agent::live::NativeBinding::shell_receipt_text(text, &redactor, ctx.root.path())
+    };
+    let tail_preview = display(&model_output);
+    let command = bounded_tail(&display(&parsed.command), 256);
     let model_output = strip_host_home_prefixes(&model_output);
     let receipt = ToolReceiptSummary {
         call_id: call_id.to_owned(),
@@ -226,9 +230,9 @@ fn run_shell_inner(
             format!("Exited with code {}", exit_code.unwrap_or(-1))
         },
         digest: None,
-        affected_target: Some(bounded_tail(&parsed.command, 256)),
+        affected_target: Some(command.clone()),
         payload: Some(ToolReceiptPayload::Bash {
-            command: bounded_tail(&parsed.command, 256),
+            command,
             cwd: Some("<workspace>".into()),
             exit_code,
             duration_ms: hex_protocol::SafeU64::new(duration_ms).ok(),

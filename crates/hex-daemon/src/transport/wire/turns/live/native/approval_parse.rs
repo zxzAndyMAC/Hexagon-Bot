@@ -1549,6 +1549,35 @@ printf 'bytes=%s\n' "$(wc -c < i7.html)" && test -s i7.html"#;
             assert!(parse(&cmd, &format!("{first}{sep}"), last).is_err());
             assert!(parse(&format!("{first}{sep}{last}"), &first, last).is_err());
         }
+        let sink = "cat <<'EOF' > out.txt";
+        let check = "wc -l out.txt";
+        for op in [
+            ";",
+            "||",
+            "|",
+            "&",
+            "&&\n",
+            "; true &&",
+            "&& wc -l out.txt &&",
+        ] {
+            let cmd = format!("{sink} {op} {check}\nhello\nEOF");
+            assert!(parse(&cmd, sink, check).is_err(), "{cmd}");
+        }
+        let trailing = format!("{sink}\nhello\nEOF\n{check}");
+        assert!(parse(&trailing, sink, check).is_err());
+        let sink = "cat <<'EOF' > app.js";
+        let check = "node --check app.js";
+        let cmd = format!("{sink} && {check}\nlet a = 1;\nEOF");
+        assert!(parse(&cmd, sink, check).is_ok(), "{cmd}");
+        for bad in [
+            "node app.js",
+            "node --check other.js",
+            "node --check .env",
+            "node --check app.js -e hi",
+        ] {
+            assert!(parse(&cmd, sink, bad).is_err());
+            assert!(parse(&cmd.replace(check, bad), sink, bad).is_err());
+        }
         for first in ["printf ok > out.txt", "cat <<'EOF' > out.txt"] {
             let suffix = if first.starts_with("cat") {
                 "\nhello\nEOF"

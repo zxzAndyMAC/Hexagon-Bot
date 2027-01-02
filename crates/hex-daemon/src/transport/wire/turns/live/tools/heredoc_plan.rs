@@ -145,6 +145,30 @@ pub(crate) fn validate_heredoc_write_sinks(header: &str, delims: &[&str]) -> Opt
             (!seg.after_pipe || prev == Some(Zone::ReadOnly)).then_some(())?;
             validate_zone2_segment(&seg, ro_cmd, true, &mut read_paths, &mut scan_header)?;
             (seen_post, prev) = (true, Some(Zone::ReadOnly));
+        } else if cmd == "node" {
+            let ["--check", file] = args.as_slice() else {
+                return None;
+            };
+            let tail = header
+                .trim()
+                .strip_prefix(&scan_header)?
+                .trim_start_matches([' ', '\t'])
+                .strip_prefix("&&")?;
+            (tail.trim_start_matches([' ', '\t']) == seg.raw
+                && rem.is_empty()
+                && hdocs.is_empty()
+                && !file.starts_with('-')
+                && !seg.after_pipe
+                && !seg.has_any_redir
+                && written.iter().any(|path| path == file)
+                && seg
+                    .toks
+                    .iter()
+                    .all(|t| !t.has_other_exp && t.cmd_substs.is_empty()))
+            .then_some(())?;
+            read_paths.push((*file).to_owned());
+            push(&mut scan_header, seg.raw, false);
+            (seen_post, prev) = (true, Some(Zone::ReadOnly));
         } else if has_w(PY_CMDS, cmd) {
             (sinks >= 1
                 && rem.is_empty()

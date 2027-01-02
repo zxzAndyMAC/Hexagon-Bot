@@ -121,6 +121,30 @@ fn operation<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Stri
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(in crate::transport) enum TopicKind {
+    SessionTimeline,
+    ComposeDraft,
+    BackendStatus,
+    UsageMicroCard,
+    CuaStatus,
+    CuaGlobalStatus,
+    BrowserStatus,
+    PtyOutput,
+    ServiceEvents,
+    ModelSelection,
+    QuotaWindows,
+    KeepAwake,
+    BackendUpdate,
+    GroupTasks,
+    AppUpdate,
+    SttModelDownload,
+    ActiveRuns,
+    Hiring,
+    WorkspaceDiagnostics,
+}
+
+#[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub(in crate::transport) enum DebugEvent {
     RpcError {
@@ -147,8 +171,7 @@ pub(in crate::transport) enum DebugEvent {
         turn_id: Uuid,
     },
     StreamResync {
-        #[serde(deserialize_with = "operation")]
-        topic_kind: String,
+        topic_kind: TopicKind,
         subscription_id: Hash12,
         cursor: SafeU64,
         head: SafeU64,
@@ -329,7 +352,7 @@ fn inv_v418_sec5_01_to_05_closed_event_roundtrip() -> Result<()> {
         logs.approval(&sid, &turn, &aid, Tag::Requested, true, 0);
         logs.event(|| {
             Some(DebugEvent::StreamResync {
-                topic_kind: "session_timeline".into(),
+                topic_kind: TopicKind::SessionTimeline,
                 subscription_id: sid_hash(secret),
                 cursor: 1.into(),
                 head: 2.into(),

@@ -620,6 +620,9 @@ impl NativeRun {
                     note
                 },
             );
+            let shown = self
+                .binding
+                .sanitize_failed_effect_text(&target, &self.redactor);
             let mut approval_payload = None;
             if human {
                 let req = tools::approval_broker::ApprovalRequestSpec {
@@ -629,6 +632,7 @@ impl NativeRun {
                     call_id: &call_id,
                     tool_name,
                     target: &target,
+                    receipt_target: Some(shown.clone()),
                     tier: ledger::tier(eff),
                     requires_host_approval_receipt: true,
                     high_severity,
@@ -708,7 +712,7 @@ impl NativeRun {
                     approval_payload = Some(ToolReceiptPayload::Approval {
                         approval_id: id,
                         tool_name: tool_name.to_owned(),
-                        target: target.clone(),
+                        target: shown.clone(),
                         tier: ledger::tier(eff),
                         requires_host_approval_receipt: true,
                         resolution: Some(resolution),
@@ -728,7 +732,7 @@ impl NativeRun {
                     status: ToolExecutionStatus::Committed,
                     summary: format!("{tool_name} approved"),
                     digest: None,
-                    affected_target: Some(target),
+                    affected_target: Some(shown),
                     payload: approval_payload,
                 },
             ));
@@ -1105,6 +1109,29 @@ impl action_intent::ParseCtx<'_> {
         require(self.shell)?;
         let (hdr, docs) = unwrap_heredoc(cmd)?;
         require(!hdr.trim().is_empty())?;
+        if !docs.is_empty()
+            && let Some((item, params)) = codex
+        {
+            // lex_script drops separators. Bind the entire header before tokenization.
+            for source in [item, params] {
+                let actions = array(&source["commandActions"])?;
+                if actions.len() > 1 {
+                    let mut rest = hdr.strip_suffix('\n').ok_or(Error::Invalid)?;
+                    for (i, action) in actions.iter().enumerate() {
+                        rest = rest.trim_start_matches([' ', '\t']);
+                        if i != 0 {
+                            rest = rest
+                                .strip_prefix("&&")
+                                .ok_or(Error::Invalid)?
+                                .trim_start_matches([' ', '\t']);
+                        }
+                        let command = action["command"].as_str().ok_or(Error::Invalid)?;
+                        rest = rest.strip_prefix(command.trim()).ok_or(Error::Invalid)?;
+                    }
+                    valid(rest.trim_matches([' ', '\t']).is_empty())?;
+                }
+            }
+        }
         let clean = if docs.is_empty() && codex.is_some() {
             tools::readonly_inspect::strip_static_readonly_comments(&hdr)
         } else {

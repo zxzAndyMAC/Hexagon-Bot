@@ -885,13 +885,19 @@ impl NativeHost for NativeRun {
             rule,
             preview.as_deref(),
         );
-        let summary = reason.message();
-        let affected_target = preview.filter(|_| {
-            !matches!(
-                reason,
-                agent::live::AcpRejectionReason::ProtectedPathDenied { .. }
-            )
-        });
+        let clean = |raw: &str| {
+            self.binding
+                .sanitize_failed_effect_text(raw, &self.redactor)
+        };
+        let summary = clean(&reason.message());
+        let affected_target = preview
+            .filter(|_| {
+                !matches!(
+                    reason,
+                    agent::live::AcpRejectionReason::ProtectedPathDenied { .. }
+                )
+            })
+            .map(|text| clean(&text));
         let turn = self.lane.active.turn_id.clone();
         self.rt
             .store

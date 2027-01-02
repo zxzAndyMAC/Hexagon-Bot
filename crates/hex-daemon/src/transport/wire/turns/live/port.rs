@@ -348,6 +348,7 @@ impl Host {
                     let (approval_id, approval_rx) = self.services.approvals.register(
                         &self.rt,
                         tools::approval_broker::ApprovalRequestSpec {
+                            receipt_target: None,
                             active: &self.lane.active,
                             scope_id: scope_id.as_ref(),
                             generation: generation.as_deref(),

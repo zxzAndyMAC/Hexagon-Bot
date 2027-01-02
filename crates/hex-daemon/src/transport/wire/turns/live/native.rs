@@ -1658,6 +1658,7 @@ impl NativeRun {
         let (id, rx) = self.approvals.register(
             &self.rt,
             tools::approval_broker::ApprovalRequestSpec {
+                receipt_target: None,
                 active,
                 scope_id: Some(&root.scope),
                 generation: Some(&root.generation),

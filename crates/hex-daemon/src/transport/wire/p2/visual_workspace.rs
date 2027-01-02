@@ -139,6 +139,7 @@ impl Visual {
                 || frame.frame_id.target_generation != current.frame_id.target_generation
                 || frame.frame_id.document_epoch != current.frame_id.document_epoch
                 || frame.viewport != current.viewport
+                || shot.id.scroll_revision() != latest.id.scroll_revision()
                 || frame.viewport_box != current.viewport_box
             {
                 break;
