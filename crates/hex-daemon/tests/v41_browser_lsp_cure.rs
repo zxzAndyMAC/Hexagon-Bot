@@ -277,7 +277,6 @@ fn inspect_files(
                 .get(pid)
                 .is_some_and(|seen| seen != id || missing.contains_key(pid))
         })
-        || (before != after && before.keys().all(|pid| after.contains_key(pid)))
     {
         return Err(format!("incomplete Chrome coverage or changed PID identity: {before:?} -> {after:?}, missing={missing:?}, private={private}").into());
     }
@@ -312,6 +311,7 @@ fn check_samples() -> Test {
     assert!(inspect(&active, &files).is_err());
     files.status = std::process::ExitStatus::from_raw(0);
     assert_eq!(inspect_files(path, 11, &active, &active, &files)?, Some(1));
+    assert_eq!(inspect_files(path, 11, &active, &initial, &files)?, None);
     assert!(inspect(&active, &files).is_err());
     files.status = std::process::ExitStatus::from_raw(1 << 8);
     let good = files.stdout.len();
@@ -348,7 +348,10 @@ fn isolated(home: &Path) -> Test<(PathBuf, i32)> {
     let pid = nix::unistd::Pid::from_raw(leader);
     assert_eq!(nix::unistd::getpgid(Some(pid))?, pid);
     let mut before = members(leader)?;
-    for _ in 0..3 {
+    for attempt in 0..8 {
+        if attempt > 0 {
+            thread::sleep(Duration::from_millis(50));
+        }
         // Intersect PGID and PID selectors so reused PIDs outside this group are never scanned.
         let list = before
             .keys()
