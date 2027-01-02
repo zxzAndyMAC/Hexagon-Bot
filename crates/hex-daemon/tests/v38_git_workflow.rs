@@ -2574,3 +2574,71 @@ fn fix15_stash_encoding() -> Test {
     assert!(git_cmd(r, &["stash", "list"])?.is_empty());
     Ok(())
 }
+
+// INV-V417-SEC2-01/02. Both commands must stop before creating or restoring a stash.
+#[test]
+fn inv_v417_sec2_dirty_protected_wire() -> Test {
+    use std::os::unix::fs::{MetadataExt, symlink};
+    let fx = Fixture::start()?;
+    let r = &fx.repo;
+    let names = [
+        ".hexignore",
+        ".env.private",
+        ".gitattributes",
+        "private-link",
+    ];
+    for name in &names[..3] {
+        fs::write(r.join(name), "# baseline\n")?;
+    }
+    symlink("README.md", r.join(names[3]))?;
+    git_cmd(
+        r,
+        &["add", "-f", "--", names[0], names[1], names[2], names[3]],
+    )?;
+    git_cmd(r, &["commit", "-m", "protected baseline"])?;
+    git_cmd(r, &["branch", "next"])?;
+    let mut c = fx.client()?;
+    let (session_id, scope, _) = fx.bind_repo(&mut c)?;
+    let branch = git_cmd(r, &["branch", "--show-current"])?;
+    fs::write(r.join("README.md"), "keep working copy")?;
+    for name in names {
+        let path = r.join(name);
+        if name == "private-link" {
+            fs::remove_file(&path)?;
+            symlink("orig_name.txt", &path)?;
+        } else {
+            fs::write(&path, "# modified\n")?;
+        }
+        let before = path.symlink_metadata()?;
+        let diff = git_cmd(r, &["diff", "HEAD"])?;
+        for op in [
+            C::RunGitStashOp {
+                workspace_scope_id: scope.clone(),
+                stash_op: GitStashOp::Push {
+                    message: None,
+                    include_untracked: true,
+                },
+            },
+            C::SwitchGitBranch {
+                session_id: session_id.clone(),
+                workspace_scope_id: scope.clone(),
+                branch_name: "next".into(),
+                stash_dirty: true,
+            },
+        ] {
+            let e = command_err(&mut c, op)?;
+            assert_eq!(e.code, ErrorCode::SecretRedactionBlocked);
+            assert_eq!(e.details.as_deref(), Some("stash_dirty_protected_file"));
+            assert_eq!(
+                e.message,
+                "A tracked change is protected or has an unsafe file type. Nothing was stashed."
+            );
+            assert_eq!(git_cmd(r, &["stash", "list"])?, "");
+            assert_eq!(git_cmd(r, &["branch", "--show-current"])?, branch);
+            assert_eq!(git_cmd(r, &["diff", "HEAD"])?, diff);
+            assert_eq!(path.symlink_metadata()?.ino(), before.ino());
+        }
+        git_cmd(r, &["restore", "--", name])?;
+    }
+    Ok(())
+}

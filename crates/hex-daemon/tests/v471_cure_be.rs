@@ -730,6 +730,7 @@ home=pathlib.Path.home()
 root=pathlib.Path.cwd()
 rw=root.parent/'timbre-atlas'
 ro=root.parent/'docs'
+atlas=root.parent/'orbit-atlas'
 ctx=dict(threadId='bound',turnId='active')
 def send(**kw): print(json.dumps(dict(jsonrpc='2.0',**kw)),flush=True)
 serial=0
@@ -752,7 +753,32 @@ def approve(cmd,ok=True,source='agent',cwd=root,actions=None,**extra):
     assert result==dict(decision='accept' if ok else 'decline'),(cmd,source,actions,result)
     item.update(status='completed' if ok else 'declined',exitCode=0 if ok else None)
     send(method='item/completed',params=dict(ctx,item=item))
+def probe(cmd,path,ok=True,kind='listFiles',action=None,**extra):
+    approve(cmd,ok,actions=[dict(type=kind,command=action or cmd,path=path)],**extra)
+def atlas_reads():
+    # INV-V417-SEC1-01/02/04: short_display_path is scoped to a verified segment.
+    for op in ('ls -la ', 'rg --files ', 'rg needle '):
+        probe(op+str(atlas),atlas.name,kind='search' if op=='rg needle ' else 'listFiles')
+    probe('cd '+str(atlas)+' && ls -la',atlas.name,action='ls -la')
+    probe('ls '+str(atlas),'atlas')
+    for d in (atlas/'docs',root/'a/b/c'):
+        probe('ls '+str(d),d.name)
+        probe('cat '+str(d/'manual.md'),'manual.md',kind='read')
+def atlas_denials():
+    # INV-V417-SEC1-07/08: even a matching display hint cannot confer authority.
+    for cmd in ('ls /etc','ls ..','ls atlas://','ls alias','ls .env','ls .git','ls '+str(root.parent/'unbound'),
+                'touch '+str(atlas/'out'),'echo ok > '+str(atlas/'out')):
+        probe(cmd,atlas.name,False)
+    cmd='ls '+str(atlas)
+    for extra in (dict(grantRoot=str(atlas)),dict(networkApprovalContext=dict(host='example.invalid')),
+                  dict(additionalPermissions=dict(network=dict(enabled=True)))):
+        probe(cmd,atlas.name,False,**extra)
+    for bad in ('other','README.md','atlas://','..','.env','hooks.json'):
+        probe(cmd,bad,False)
+    probe('ls '+str(atlas/'docs'),'atlas',False)
+    probe('cat '+str(root/'a/b/c/manual.md'),'README.md',False,kind='read')
 def matrix():
+    if atlas.exists(): atlas_denials()
     # INV-V416-SEC1-01..03: inactive permission fields and verified aliases only.
     for key in ('macos','macOs'):
         for value in (None,{},dict(accessibility=False,automation=None)):
@@ -933,8 +959,11 @@ for line in sys.stdin:
             (home/direct).touch()
         elif not (home/'assigned').exists():
             # INV-V416-SEC1-06: one corrected probe before delegation.
-            approve('ls ..',False)
-            approve('ls -la '+str(ro))
+            if atlas.exists():
+                atlas_reads()
+            else:
+                approve('ls ..',False)
+                approve('ls -la '+str(ro))
             args=dict(title='Review',delegate=True,owner_bot_id=(home/'owner').read_text(),instruction='Read both')
             assert group_call('group_create_task',args)['delegated']
             (home/'assigned').touch()
@@ -981,15 +1010,20 @@ fn inv_v47_sec1_05_only_system_aliases() {
 // INV-V47-SEC1-07. Lead -> durable coord-dispatch -> native specialist -> single join.
 #[test]
 fn inv_v47_sec1_01_through_07_coord_dispatch() -> Test {
-    native_peer(false)
+    native_peer(false, false)
 }
 
 #[test]
 fn inv_d57_ask_01_02_and_sec1b_hot_switch() -> Test {
-    native_peer(true)
+    native_peer(true, false)
 }
 
-fn native_peer(direct: bool) -> Test {
+#[test]
+fn inv_v417_sec1_atlas_coord_dispatch() -> Test {
+    native_peer(false, true)
+}
+
+fn native_peer(direct: bool, atlas: bool) -> Test {
     use hex_daemon::transport::Reply;
     let tmp = tempfile::tempdir()?;
     let home = tmp.path();
@@ -1002,6 +1036,16 @@ fn native_peer(direct: bool) -> Test {
         ".hexagon/v2",
     ] {
         private_dir(home, dir)?;
+    }
+    if atlas {
+        private_dir(home, "unbound")?;
+        let linked = private_dir(home, "orbit-atlas")?;
+        fs::write(linked.join(".gitignore"), "target/\n")?;
+        fs::write(linked.join(".DS_Store"), "finder")?;
+        for dir in ["orbit-atlas/docs", "repo/a/b/c"] {
+            let path = private_dir(home, dir)?;
+            fs::write(path.join("manual.md"), "needle")?;
+        }
     }
     for dir in ["repo", "timbre-atlas", "docs"] {
         let root = private_dir(home, dir)?;
@@ -1089,7 +1133,18 @@ exec /usr/bin/python3 -IBu "$HOME/peer.py" 2>>"$HOME/errors"
         };
         let scope = bind_workspace(c, &home.join("repo"))?;
         let mut linked_roots = Vec::new();
-        for (name, alias, read_only) in [("timbre-atlas", "atlas", false), ("docs", "docs", true)] {
+        let mut roots = vec![
+            (
+                "timbre-atlas",
+                if atlas { "timbre" } else { "atlas" },
+                false,
+            ),
+            ("docs", "docs", true),
+        ];
+        if atlas {
+            roots.push(("orbit-atlas", "atlas", true));
+        }
+        for (name, alias, read_only) in roots {
             let linked = bind_workspace(c, &home.join(name))?;
             linked_roots.push(LinkedWorkspaceRoot {
                 alias: alias.into(),
@@ -1284,7 +1339,7 @@ exec /usr/bin/python3 -IBu "$HOME/peer.py" 2>>"$HOME/errors"
                 host_approval_receipt_id: Some(grant),
             },
         )?;
-        send_msg(c, &sid, "Delegate review")?;
+        let first_turn = send_msg(c, &sid, "Delegate review")?;
         let deadline = Instant::now() + Duration::from_secs(45);
         let mut approved = false;
         while !home.join("joined").exists() {
@@ -1364,6 +1419,27 @@ exec /usr/bin/python3 -IBu "$HOME/peer.py" 2>>"$HOME/errors"
             TimelineEntryKind::AssistantMessage { tool_receipts, .. }
                 if tool_receipts.iter().any(|r| r.tool_name == "native_permission_denied"
                     && r.status == ToolExecutionStatus::Failed))));
+        if atlas {
+            let lead = snapshot
+                .entries
+                .iter()
+                .find_map(|entry| match &entry.kind {
+                    TimelineEntryKind::AssistantMessage {
+                        turn_id,
+                        tool_receipts,
+                        ..
+                    } if turn_id == &first_turn => Some(tool_receipts),
+                    _ => None,
+                })
+                .ok_or("missing lead turn")?;
+            assert!(lead.iter().any(|r| r.tier == ToolExecutionTier::ReadChip
+                && r.status == ToolExecutionStatus::Committed));
+            assert!(
+                !lead
+                    .iter()
+                    .any(|r| r.tool_name == "native_permission_denied")
+            );
+        }
         let db = Connection::open(home.join(".hexagon/v2/db/main.sqlite"))?;
         let count: i64 = db.query_row("SELECT count(*) FROM daemon_outbox WHERE dedupe_key GLOB 'coord-dispatch:*' AND state='completed'", [], |r| r.get(0))?;
         assert_eq!(count, 1);
@@ -1621,7 +1697,7 @@ fn v48_reopens_v47_schema_and_rejects_downgrade() -> Test {
     let upgraded = upgrade::open(&run, &System)?;
     assert_eq!(
         upgrade::status(&upgraded)?.current_version,
-        option_env!("HEX_APP_VERSION").unwrap_or("4.17.0")
+        option_env!("HEX_APP_VERSION").unwrap_or("4.18.0")
     );
     drop(upgraded);
     assert!(before == schema()?);

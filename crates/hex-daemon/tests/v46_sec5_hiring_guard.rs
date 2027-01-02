@@ -247,3 +247,69 @@ fn inv_v46_sec5_04_concurrent_start_cancel_and_expired_replacement() -> Test {
     assert_eq!(active(&mut d.0)?.as_deref(), Some(fresh.as_ref()));
     Ok(())
 }
+
+#[test]
+fn inv_v417_sec3_cancel_closes_hiring_stream() -> Test {
+    use hex_protocol::{SafeU64, StreamTopic};
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("v2");
+    let mut d = Daemon::start(&root, serde_json::json!([]))?;
+    let c = &mut d.0;
+    let ServerFrame::CommandAck {
+        result: A::HiringSessionUpdated { session },
+        ..
+    } = c.ping(start("Designer", None))?
+    else {
+        return Err("start".into());
+    };
+    let hiring_id = session.hiring_id;
+    let sub = |since_seq| ClientFrame::Subscribe {
+        subscription_id: Uuid::now_v7().to_string().into(),
+        topic: StreamTopic::Hiring {
+            hiring_id: hiring_id.clone(),
+        },
+        since_seq,
+    };
+    let ServerFrame::ResyncRequired {
+        current_head_seq, ..
+    } = c.ping(sub(Some(SafeU64::MAX)))?
+    else {
+        return Err("live hiring gap must resync".into());
+    };
+    assert!(current_head_seq.get() > 0);
+    assert!(
+        matches!(c.ping(sub(Some(SafeU64::new(current_head_seq.get()-1)?)))?,
+        ServerFrame::StreamEvent { seq, .. } if seq == current_head_seq)
+    );
+    assert!(matches!(
+        c.ping(request(C::CancelHiringSession {
+            hiring_id: hiring_id.clone(),
+            reason: HiringCancelReason::UserCancelled,
+        }))?,
+        ServerFrame::CommandAck {
+            result: A::HiringSessionClosed { .. },
+            ..
+        }
+    ));
+    // Two requests on the same socket fence the delete notification and pump.
+    for _ in 0..2 {
+        let frame = c.ping(ClientFrame::Query {
+            request_id: Uuid::now_v7().to_string().into(),
+            query: QueryRequest::GetActiveHiringSession,
+        })?;
+        assert!(
+            matches!(
+                frame,
+                ServerFrame::QueryResult {
+                    result: QueryResponse::ActiveHiringSession { session: None },
+                    ..
+                }
+            ),
+            "{frame:?}"
+        );
+    }
+    assert!(
+        matches!(c.ping(sub(None))?, ServerFrame::Error { error, .. } if error.code == ErrorCode::NotFound)
+    );
+    Ok(())
+}

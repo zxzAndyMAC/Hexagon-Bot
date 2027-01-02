@@ -49,7 +49,7 @@ impl<H: NativeHost> Run<'_, H> {
             && item["type"] == "commandExecution"
             && matches!(
                 item["status"].as_str(),
-                Some("completed" | "failed" | "cancelled" | "declined")
+                Some("completed" | "failed" | "cancelled")
             )
         {
             let actions = item["commandActions"].as_array().filter(|actions| {

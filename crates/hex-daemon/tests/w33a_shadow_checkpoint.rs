@@ -1491,3 +1491,48 @@ fn inv_v411_sec2_02_seeded_segment_attribution() -> Test {
     }
     Ok(())
 }
+
+// INV-V417-SEC5-01..04: owner execute follows Git, reader classes follow the live inode.
+#[test]
+fn inv_v417_sec5_checkpoint_modes() -> Test {
+    let tmp = TempDir::new()?;
+    let ws = private_dir(tmp.path(), "modes")?;
+    let store = ShadowCheckpointStore::open(&private_dir(tmp.path(), "v2")?, &ws)?;
+    let cases = [
+        (0o600, Some(0o600), 0o600),
+        (0o700, Some(0o700), 0o700),
+        (0o640, Some(0o640), 0o640),
+        (0o600, Some(0o666), 0o644),
+        (0o700, Some(0o777), 0o755),
+        (0o700, Some(0o600), 0o700),
+        (0o600, Some(0o700), 0o600),
+        (0o700, Some(0o604), 0o705),
+        (0o700, Some(0o640), 0o750),
+        (0o600, None, 0o644),
+        (0o700, None, 0o755),
+    ];
+    let file = |i| ws.join(format!("case-{i}"));
+    for (i, (initial, _, _)) in cases.into_iter().enumerate() {
+        fs::write(file(i), "before")?;
+        fs::set_permissions(file(i), fs::Permissions::from_mode(initial))?;
+    }
+    let pre = store.capture_pre_turn()?;
+    for (i, (_, live, _)) in cases.into_iter().enumerate() {
+        if let Some(mode) = live {
+            fs::write(file(i), "after")?;
+            fs::set_permissions(file(i), fs::Permissions::from_mode(mode))?;
+        } else {
+            fs::remove_file(file(i))?;
+        }
+    }
+    assert!(store.capture_post_turn("turn-modes", &pre)?.changed);
+    assert_eq!(
+        store.revert_turn_checkpoint("turn-modes")?.len(),
+        cases.len()
+    );
+    for (i, (_, _, expected)) in cases.into_iter().enumerate() {
+        assert_eq!(fs::read_to_string(file(i))?, "before");
+        assert_eq!(file(i).metadata()?.mode() & 0o7777, expected, "case {i}");
+    }
+    Ok(())
+}

@@ -1,9 +1,12 @@
 use super::*;
 
+type Roots<'a> = (&'a Path, &'a [LinkedNativeRoot]);
+
 // Diagnostics only, after the host has denied the parsed command. Never echo a shell word.
 pub(in crate::live::native::session) fn command_preview(
     request: &Value,
     red: &SecretRedactor,
+    roots: Roots<'_>,
 ) -> Option<String> {
     // A command alone cannot describe a rejected multi-target ACP request.
     if let Some(input) = request.get("rawInput")
@@ -30,8 +33,8 @@ pub(in crate::live::native::session) fn command_preview(
             .split_ascii_whitespace()
             .find_map(|k| input[k].as_str())
     })?;
-    check_request(request, red)?;
-    skeleton(command, red, true)
+    check_request(request, red, roots)?;
+    skeleton(command, red, true, roots)
 }
 
 fn protected(text: &str) -> bool {
@@ -39,7 +42,7 @@ fn protected(text: &str) -> bool {
         .any(protected_segment)
 }
 
-fn check_request(value: &Value, red: &SecretRedactor) -> Option<()> {
+fn check_request(value: &Value, red: &SecretRedactor, roots: Roots<'_>) -> Option<()> {
     match value {
         Value::Object(map) => {
             for (key, val) in map {
@@ -50,7 +53,7 @@ fn check_request(value: &Value, red: &SecretRedactor) -> Option<()> {
                     .split_ascii_whitespace()
                     .any(|k| k == key)
                 {
-                    skeleton(val.as_str()?, red, true)?;
+                    skeleton(val.as_str()?, red, true, roots)?;
                 } else if matches!(key.as_str(), "id" | "itemId" | "turnId" | "threadId")
                     && let Some(id) = val.as_str()
                 {
@@ -63,13 +66,13 @@ fn check_request(value: &Value, red: &SecretRedactor) -> Option<()> {
                         return None;
                     }
                 } else {
-                    check_request(val, red)?;
+                    check_request(val, red, roots)?;
                 }
             }
         }
         Value::Array(values) => {
             for v in values {
-                check_request(v, red)?;
+                check_request(v, red, roots)?;
             }
         }
         Value::String(s) => {
@@ -81,7 +84,7 @@ fn check_request(value: &Value, red: &SecretRedactor) -> Option<()> {
     Some(())
 }
 
-fn skeleton(line: &str, red: &SecretRedactor, unwrap: bool) -> Option<String> {
+fn skeleton(line: &str, red: &SecretRedactor, unwrap: bool, roots: Roots<'_>) -> Option<String> {
     red.inspect_workspace_source(line).ok()?;
     let mut parts = Vec::new();
     let mut words = Vec::new();
@@ -138,7 +141,7 @@ fn skeleton(line: &str, red: &SecretRedactor, unwrap: bool) -> Option<String> {
             && !protected(&args[0])
             && let ["-lc" | "-cl" | "-c", script] = rest.as_slice()
         {
-            return skeleton(script, red, false);
+            return skeleton(script, red, false, roots);
         }
         for (i, s) in args.iter().enumerate() {
             red.inspect_workspace_source(s).ok()?;
@@ -175,17 +178,28 @@ fn skeleton(line: &str, red: &SecretRedactor, unwrap: bool) -> Option<String> {
                 return None;
             }
         }
-        let category = rest.iter().find_map(|arg| {
-            if arg.contains("://") {
-                Some("<alias://>")
-            } else if arg.split('/').any(|s| s == "..") {
-                Some("<parent>")
-            } else if arg.starts_with(['/', '~']) {
-                Some("<outside>")
-            } else {
-                None
-            }
-        });
+        let category = if rest.iter().any(|arg| arg.contains("://")) {
+            Some("<alias://>")
+        } else if rest.iter().any(|arg| arg.split('/').any(|s| s == "..")) {
+            Some("<parent>")
+        } else {
+            rest.iter()
+                .find(|arg| arg.starts_with(['/', '~']))
+                .map(|arg| {
+                    let path = Path::new(arg);
+                    if path.starts_with(roots.0) {
+                        "<workspace>"
+                    } else if let Some(link) = roots.1.iter().find(|r| path.starts_with(&r.root)) {
+                        if link.read_only {
+                            "<linked-ro>"
+                        } else {
+                            "<linked-rw>"
+                        }
+                    } else {
+                        "<outside>"
+                    }
+                })
+        };
         if bin == "cd" && labels.is_empty() && rest.len() == 1 {
             if let Some(target) = category {
                 labels.push(format!("cd {target}"));
@@ -214,12 +228,12 @@ fn skeleton(line: &str, red: &SecretRedactor, unwrap: bool) -> Option<String> {
             labels.push(label);
             continue;
         }
-        const PROGRAMS: &str = "python python3 node curl wget nc sudo ls cat rg grep find tree sort sed file du jq git wc head tail awk cp mv mkdir rm npm npx cargo echo printf set for";
+        const PROGRAMS: &str = "python python3 node curl wget nc sudo ls cat rg grep find tree stat sort sed file du jq git wc head tail awk cp mv mkdir rm npm npx cargo echo printf set for";
         if !PROGRAMS.split_ascii_whitespace().any(|s| s == bin) {
             return None;
         }
         if labels.len() < 4 {
-            labels.push(match rest.first().copied() {
+            let mut label = match rest.first().copied() {
                 Some(
                     flag @ ("--files" | "-c" | "-lc" | "-e" | "--eval" | "-i" | "-L" | "-H"
                     | "--pre" | "-o" | "--version"),
@@ -229,7 +243,16 @@ fn skeleton(line: &str, red: &SecretRedactor, unwrap: bool) -> Option<String> {
                     | "rev-parse" | "push"),
                 ) if bin == "git" => format!("git {sub}"),
                 _ => bin.to_owned(),
-            });
+            };
+            if matches!(
+                bin,
+                "rg" | "find" | "grep" | "cat" | "head" | "tail" | "tree" | "stat" | "file" | "du"
+            ) && let Some(target) = category
+            {
+                label.push(' ');
+                label.push_str(target);
+            }
+            labels.push(label);
         }
     }
     let preview = labels.join(" && ");

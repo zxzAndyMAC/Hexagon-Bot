@@ -2331,6 +2331,35 @@ fn deleted_child_clears_content_without_resetting_task_epoch() -> Test {
         )?;
         assert_eq!(db.query_row("SELECT (SELECT count(*) FROM ask_wizards WHERE session_id=?1)+(SELECT count(*) FROM question_bubbles WHERE child_session_id=?1)",[child.as_str()],|r|r.get::<_,i64>(0))?,0);
         assert_eq!(db.query_row("SELECT count(*) FROM wire_log WHERE json_extract(body,'$.delta.bubble.child_session_id')=?",[child.as_str()],|r|r.get::<_,i64>(0))?,0);
+        // INV-V417-SEC3-06: every parent sequence still decodes, without child data.
+        let topic = StreamTopic::SessionTimeline {
+            session_id: parent.clone(),
+        };
+        let ServerFrame::ResyncRequired {
+            current_head_seq, ..
+        } = c.ping(ClientFrame::Subscribe {
+            subscription_id: fresh_id().into(),
+            topic: topic.clone(),
+            since_seq: Some(SafeU64::MAX),
+        })?
+        else {
+            return Err("parent head".into());
+        };
+        let end = current_head_seq.get();
+        assert!(end >= 2);
+        for cursor in 0..end {
+            let frame = daemon.connect()?.ping(ClientFrame::Subscribe {
+                subscription_id: fresh_id().into(),
+                topic: topic.clone(),
+                since_seq: Some(SafeU64::new(cursor)?),
+            })?;
+            assert!(
+                matches!(&frame, ServerFrame::StreamEvent { seq, payload: StreamPayload::SessionDelta { .. }, .. } if seq.get()==cursor+1),
+                "{frame:?}"
+            );
+            let wire = serde_json::to_string(&frame)?;
+            assert!(!wire.contains(child.as_str()) && !wire.contains(&b.question));
+        }
         assert!(bubbles(&mut c, &parent, true)?.is_empty());
     }
     daemon.shutdown()
@@ -2985,4 +3014,56 @@ echo '{"type":"system","subtype":"init","session_id":"bound1"}'
     c.request(&Request::Shutdown)?;
     daemon.join().map_err(|_| "native host")??;
     test
+}
+
+#[test]
+fn inv_v417_sec3_session_delete_vs_live_gap() -> Test {
+    let (_tmp, daemon, mut c, peer, bot, scope) = fixture()?;
+    let sid = session(&mut c, &bot, scope, "stream")?;
+    let sub = |since_seq| ClientFrame::Subscribe {
+        subscription_id: fresh_id().into(),
+        topic: StreamTopic::SessionTimeline {
+            session_id: sid.clone(),
+        },
+        since_seq,
+    };
+    assert!(matches!(
+        c.ping(sub(Some(SafeU64::MAX)))?,
+        ServerFrame::ResyncRequired {
+            current_head_seq: SafeU64::ZERO,
+            ..
+        }
+    ));
+    send_msg(&mut c, &sid, "hello")?;
+    let (mut io, _) = accept_http_json(&peer)?;
+    send_sse_text(&mut io, "done", 64)?;
+    wait_idle(&mut c, &sid)?;
+    let ServerFrame::ResyncRequired {
+        current_head_seq, ..
+    } = c.ping(sub(Some(SafeU64::MAX)))?
+    else {
+        return Err("live gap must resync".into());
+    };
+    assert!(current_head_seq.get() > 1);
+    assert!(
+        matches!(c.ping(sub(Some(SafeU64::new(current_head_seq.get()-1)?)))?,
+        ServerFrame::StreamEvent { seq, .. } if seq == current_head_seq)
+    );
+    command(
+        &mut c,
+        C::DeleteSession {
+            session_id: sid.clone(),
+        },
+    )?;
+    for _ in 0..2 {
+        let frame = c.ping(query_frame(Q::ListBots))?;
+        assert!(
+            matches!(frame, ServerFrame::QueryResult { .. }),
+            "{frame:?}"
+        );
+    }
+    assert!(
+        matches!(c.ping(sub(None))?, ServerFrame::Error {error, ..} if error.code == ErrorCode::NotFound)
+    );
+    daemon.shutdown()
 }

@@ -1263,18 +1263,26 @@ impl action_intent::ParseCtx<'_> {
                             } else {
                                 &base
                             };
-                            // Alias hints may only repeat a root already in this segment's proof.
-                            let segment = index.or_else(|| (segments.len() == 1).then_some(0));
+                            // A display hint never adds a target or skips its physical checks.
+                            let segment =
+                                index.or_else(|| (segments.len() == offset + 1).then_some(offset));
                             if readonly
                                 && is_path_action
                                 && !skill
                                 && !skill_discovery
                                 && let Some(paths) = segment.and_then(|i| operands.get(i))
-                                && links
-                                    .iter()
-                                    .any(|link| link.alias == arg && paths.contains(&link.root))
                             {
-                                continue;
+                                if matches_proved_display_hint(arg, paths, cwd, links) {
+                                    continue;
+                                }
+                                // Legacy actions without a command may report cwd or a read in
+                                // a listed cwd. Keep those as independent, fully checked paths.
+                                let legacy = a.get("command").is_none()
+                                    && (matches!(arg, "." | "./")
+                                        || a["type"] == "read" && paths.contains(cwd));
+                                if !legacy {
+                                    index = segment;
+                                }
                             }
                             let target = shell_operand(cwd, arg, root, links)?;
                             if (skill || skill_discovery) && index.is_none() {
@@ -1629,7 +1637,7 @@ impl Walk {
                 require(!bytes.contains(&b'!'))?;
                 self.observe(&base.join(rel))
             }
-            Err(Error::Rpc(ErrorCode::NotFound)) => Ok(()),
+            Err(Error::Rpc(ErrorCode::NotFound)) if rel == "info/exclude" => Ok(()),
             Err(_) => Err(Error::Denied),
         }
     }
@@ -1731,11 +1739,23 @@ impl Walk {
                 if rg_tree && matches!(name, ".ignore" | ".rgignore") {
                     return Err(Error::Denied);
                 }
-                if rg_tree && name == ".gitignore" {
-                    let raw = child.to_str().ok_or(Error::Denied)?;
-                    bound_in(raw, root, links, false, false, false, self.primary.as_ref())?
+                if rg_tree && matches!(name, ".gitignore" | ".DS_Store") {
+                    let (_, owner, shield) =
+                        check_cwd_path(path.to_str().ok_or(Error::Denied)?, root, links, false)?;
+                    let rel = child
+                        .strip_prefix(owner)
+                        .ok()
+                        .and_then(Path::to_str)
                         .ok_or(Error::Denied)?;
-                    self.check_ignore(&path, name)?;
+                    tools::check_ancestors_and_file(&shield, rel, false)
+                        .map_err(|_| Error::Denied)?;
+                    let meta = child.symlink_metadata().map_err(|_| Error::Denied)?;
+                    require(meta.is_file())?;
+                    self.record(&child, &meta)?;
+                    if name == ".gitignore" {
+                        self.check_ignore(&path, name)?;
+                    }
+                    continue;
                 }
                 if prune && name == ".git" {
                     let meta = child.symlink_metadata().map_err(|_| Error::Denied)?;
@@ -1755,6 +1775,31 @@ impl Walk {
         Ok(())
     }
 }
+fn matches_proved_display_hint(
+    arg: &str,
+    paths: &[PathBuf],
+    cwd: &PathBuf,
+    links: &[agent::live::LinkedNativeRoot],
+) -> bool {
+    let proved = if paths.is_empty() {
+        std::slice::from_ref(cwd)
+    } else {
+        paths
+    };
+    !arg.is_empty()
+        && !arg.starts_with(['.', '~'])
+        && !arg.contains(['/', '\\', ':', '$', '`'])
+        && !arg.chars().any(char::is_control)
+        && !sensitive_operand(arg)
+        && !tools::is_protected_workspace_metadata_path(arg)
+        && proved.iter().any(|p| {
+            p.file_name() == Some(arg.as_ref())
+                || links
+                    .iter()
+                    .any(|link| link.alias == arg && *p == link.root)
+        })
+}
+
 fn shell_operand(
     base: &Path,
     arg: &str,

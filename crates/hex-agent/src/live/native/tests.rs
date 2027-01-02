@@ -475,6 +475,7 @@ fn exact_stream_product_version_digest_model_and_effort_are_required() -> Check 
 struct RecordingHost {
     binding: session::NativeBinding,
     redactor: SecretRedactor,
+    reads: std::sync::Mutex<Vec<String>>,
     deltas: std::sync::Mutex<Vec<String>>,
     gate_file: Option<PathBuf>,
     gate_after: usize,
@@ -516,6 +517,7 @@ impl RecordingHost {
             Self {
                 binding,
                 redactor: SecretRedactor::new(),
+                reads: Default::default(),
                 deltas: std::sync::Mutex::new(Vec::new()),
                 gate_file: None,
                 gate_after: 0,
@@ -561,6 +563,12 @@ impl session::NativeHost for RecordingHost {
     }
 
     fn on_telemetry(&self, event: NativeTelemetryEvent) {
+        if let NativeTelemetryEvent::ReadTool { key, .. } = &event {
+            self.reads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(key.clone());
+        }
         if matches!(
             event,
             NativeTelemetryEvent::SteerSettled(_, SteerDisposition::Injected)
@@ -639,6 +647,9 @@ read -r _thread
 echo '{{"id":2,"result":{{"approvalsReviewer":"user","approvalPolicy":"on-request","sandbox":{{"type":"readOnly","networkAccess":false}},"thread":{{"id":"th-d65"}}}}}}'
 read -r _turn
 echo '{{"id":3,"result":{{"turn":{{"id":"tu-d65"}}}}}}'
+for status in completed failed cancelled declined; do
+  echo '{{"method":"item/completed","params":{{"threadId":"th-d65","turnId":"tu-d65","item":{{"id":"'"$status"'","type":"commandExecution","status":"'"$status"'","commandActions":[{{"type":"listFiles","path":"orbit-atlas"}}]}}}}}}'
+done
 echo '{{"method":"error","params":{{"threadId":"th-d65","turnId":"tu-d65","willRetry":true}}}}'
 echo '{{"method":"item/agentMessage/delta","params":{{"threadId":"th-d65","turnId":"tu-d65","itemId":"m1","delta":"Hello world "}}}}'
 echo '{{"method":"item/agentMessage/delta","params":{{"threadId":"th-d65","turnId":"tu-d65","itemId":"m1","delta":"你好"}}}}'
@@ -686,6 +697,7 @@ read -r _eof || true
             ade: None,
         },
         redactor: SecretRedactor::new(),
+        reads: Default::default(),
         deltas: std::sync::Mutex::new(Vec::new()),
         gate_file: Some(gate.clone()),
         gate_after: 3,
@@ -699,6 +711,11 @@ read -r _eof || true
     let cancel = TurnCancel::default();
     install.serve(&host, None, rx, cancel).await?;
     let reply = done.await?;
+    // INV-V417-SEC1-06: a refusal never ran, so it cannot produce a ReadChip.
+    assert_eq!(
+        *host.reads.lock().unwrap_or_else(|e| e.into_inner()),
+        ["completed", "failed", "cancelled"]
+    );
     let chunks = host.chunks();
     assert!(
         gate.exists(),
@@ -2096,6 +2113,7 @@ fn v414_rejection_preview() {
         safe_rejection_preview(
             &json!({"item":{"command":format!("python3 -c {arg}")}}),
             &red,
+            (Path::new("/primary"), &[]),
         )
     };
     assert_eq!(
@@ -2106,7 +2124,10 @@ fn v414_rejection_preview() {
         json!({"rawInput":{"cmd":"node test.js","path":"/etc/passwd"}}),
         json!({"rawInput":{"cmd":"node test.js"},"content":[{"type":"diff"}]}),
     ] {
-        assert_eq!(safe_rejection_preview(&mixed, &red), None);
+        assert_eq!(
+            safe_rejection_preview(&mixed, &red, (Path::new("/primary"), &[])),
+            None
+        );
     }
     for secret in [
         ".env",

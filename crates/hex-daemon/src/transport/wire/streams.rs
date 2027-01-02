@@ -204,10 +204,16 @@ impl Streams {
                 },
             );
         }
+        let read_page = |topic| {
+            let bytes = k.changes.byte_index().clone();
+            k.store
+                .db
+                .call(move |db| read_log_meta(db, topic, cursor, &bytes))
+        };
         let mut next_cum_bytes: Option<u64> = None;
         let data = if let StreamTopic::BackendUpdate { plan_id } = &topic {
             w3_runtime::update_plan(k,s,plan_id).and_then(|plan|{
-                let log=k.store.db.call(move|db|read_log_meta(db,topic,cursor))?;
+                let log=read_page(topic)?;
                 if let Some((seq,payload))=&log.page.1 {
                     require(matches!(payload,StreamPayload::BackendUpdateProgress{event} if event.seq==*seq && event.plan_id==plan.plan_id && event.backend_id==plan.backend_id))?;
                 }
@@ -223,9 +229,7 @@ impl Streams {
                 })
         } else {
             match topic.delivery_mode() {
-                StreamDeliveryMode::AppendOnlyLog => {
-                    k.store.db.call(move |db| read_log_meta(db, topic, cursor))
-                }
+                StreamDeliveryMode::AppendOnlyLog => read_page(topic),
                 StreamDeliveryMode::Snapshot => sub.snapshot(k, s).map(|page| LogPage {
                     page,
                     head_cum: 0,
@@ -236,14 +240,21 @@ impl Streams {
         };
         sub.first = false;
         let data = match data {
+            // Only the empty-log owner lookup can confirm deletion. Live gaps still resync.
+            Err(Error::Rpc(ErrorCode::NotFound))
+                if cursor != SafeU64::ZERO
+                    && matches!(
+                        sub.topic,
+                        StreamTopic::Hiring { .. } | StreamTopic::SessionTimeline { .. }
+                    ) =>
+            {
+                return Ok(());
+            }
             Err(e) => Err(e),
             Ok(log) => {
                 if !matches!(sub.topic, StreamTopic::PtyOutput { .. })
                     && sub.topic.delivery_mode() == StreamDeliveryMode::AppendOnlyLog
                 {
-                    k.changes
-                        .byte_index()
-                        .sync(&sub.topic_key, log.page.0.get(), log.head_cum);
                     if !sub.cum_initialized {
                         sub.sent_cum_bytes = log
                             .cursor_cum
@@ -342,7 +353,12 @@ fn cum_at(db: &Connection, key: &str, seq: u64) -> Result<Option<u64>> {
         .optional()?
         .and_then(|v| u64::try_from(v).ok()))
 }
-fn read_log_meta(db: &Connection, topic: StreamTopic, cursor: SafeU64) -> Result<LogPage> {
+fn read_log_meta(
+    db: &Connection,
+    topic: StreamTopic,
+    cursor: SafeU64,
+    bytes: &lag::ByteIndexMap,
+) -> Result<LogPage> {
     use rusqlite::OptionalExtension;
     let key = json(&topic)?;
     let end = head(db, &key)?;
@@ -359,7 +375,13 @@ fn read_log_meta(db: &Connection, topic: StreamTopic, cursor: SafeU64) -> Result
         0
     };
     let cursor_cum = cum_at(db, &key, cursor.get())?;
-    if end == SafeU64::ZERO && cursor == SafeU64::ZERO {
+    if end == SafeU64::ZERO
+        && (cursor == SafeU64::ZERO
+            || matches!(
+                topic,
+                StreamTopic::Hiring { .. } | StreamTopic::SessionTimeline { .. }
+            ))
+    {
         match topic {
             StreamTopic::SessionTimeline { session_id } => {
                 SessionSummary::get(db, &session_id)?;
@@ -374,6 +396,10 @@ fn read_log_meta(db: &Connection, topic: StreamTopic, cursor: SafeU64) -> Result
             StreamTopic::Hiring { hiring_id } => hiring::exists(db, &hiring_id)?,
             _ => return Err(Error::Rpc(ErrorCode::NotFound)),
         }
+    }
+    // Publish on the DB worker so a late reader cannot recreate a deleted topic's index.
+    if end != SafeU64::ZERO {
+        bytes.sync(&key, end.get(), head_cum);
     }
     if end <= cursor {
         return Ok(LogPage {

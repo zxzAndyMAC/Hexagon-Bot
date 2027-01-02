@@ -1518,6 +1518,8 @@ fn v414_fix1_approval_rechecks_search_identity() -> Test {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     command_swaps(&[
         "gitfile",
+        ".gitignore",
+        ".DS_Store",
         "directory",
         "ignored",
         "soft",
@@ -1534,7 +1536,7 @@ fn command_swaps(modes: &[&str]) -> Test {
     for &mode in modes {
         let cmd = if matches!(mode, "symlink_swap" | "hexignore_block") {
             "echo hi >> target.txt"
-        } else if mode == "gitfile" {
+        } else if matches!(mode, "gitfile" | ".gitignore" | ".DS_Store") {
             "rg match tree > out"
         } else {
             "grep -R match note > out"
@@ -1544,6 +1546,9 @@ fn command_swaps(modes: &[&str]) -> Test {
         let note = repo.join("note");
         if mode == "gitfile" {
             fs::create_dir_all(repo.join("tree/.git"))?;
+        } else if matches!(mode, ".gitignore" | ".DS_Store") {
+            fs::create_dir(repo.join("tree"))?;
+            fs::write(repo.join("tree").join(mode), "safe")?;
         }
         fs::write(&note, "match")?;
         let (agent, bin, script) = match mode {
@@ -1597,6 +1602,12 @@ fn command_swaps(modes: &[&str]) -> Test {
             "gitfile" => {
                 fs::remove_dir(repo.join("tree/.git"))?;
                 fs::write(repo.join("tree/.git"), "gitdir: /private/mock")?;
+            }
+            ".gitignore" => fs::write(repo.join("tree/.gitignore"), "!.git")?,
+            ".DS_Store" => {
+                let path = repo.join("tree/.DS_Store");
+                fs::remove_file(&path)?;
+                symlink(home.join("outside"), path)?;
             }
             "unchanged" => (),
             "output" => fs::write(repo.join("out"), "pre-existing")?,

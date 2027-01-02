@@ -101,10 +101,13 @@ impl Repo<'_> {
 }
 
 fn blocked() -> Error {
-    Error::Public(
-        ErrorCode::SecretRedactionBlocked,
-        "A tracked change is protected or has an unsafe file type. Nothing was stashed.",
-    )
+    Error::Protocol(Box::new(
+        ProtocolError::new(
+            ErrorCode::SecretRedactionBlocked,
+            "A tracked change is protected or has an unsafe file type. Nothing was stashed.",
+        )
+        .with_details("stash_dirty_protected_file"),
+    ))
 }
 
 fn same(a: &Metadata, b: &Metadata) -> bool {

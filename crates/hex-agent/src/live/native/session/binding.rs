@@ -978,7 +978,12 @@ impl<H: NativeHost> Run<'_, H> {
         let preview = if matches!(reason, AcpRejectionReason::ProtectedPathDenied { .. }) {
             None
         } else {
-            engine_policy::safe_rejection_preview(request, self.guard())
+            let binding = self.binding();
+            engine_policy::safe_rejection_preview(
+                request,
+                self.guard(),
+                (&binding.root, &binding.linked_roots),
+            )
         };
         self.host().on_acp_rejection(reason, preview)
     }
@@ -1390,8 +1395,13 @@ fn inv_v49_sec5_01_redact_before_utf8_tail() {
 #[test]
 fn inv_v416_sec1_04_05_safe_denials() {
     let red = SecretRedactor::new();
-    let preview =
-        |cmd: &str| engine_policy::safe_rejection_preview(&json!({"item":{"command":cmd}}), &red);
+    let preview = |cmd: &str| {
+        engine_policy::safe_rejection_preview(
+            &json!({"item":{"command":cmd}}),
+            &red,
+            (Path::new("/primary"), &[]),
+        )
+    };
     for (cmd, label) in [
         ("ls -la .. 2>&1", "ls -la <parent>"),
         ("cd .. && ls -la", "cd <parent> && ls -la"),
@@ -1419,14 +1429,17 @@ fn inv_v414_sec2_preview() {
     for shell in ["sh", "/bin/bash", "/bin/zsh"] {
         for flag in ["-lc", "-cl", "-c"] {
             for (cmd, expected) in [
-                ("rg --files ../atlas", "rg --files"),
+                ("rg --files ../atlas", "rg --files <parent>"),
                 ("python3 -c script", "python3 -c"),
                 ("find .", "find"),
                 ("jq x", "jq"),
             ] {
                 let request =
                     json!({"command":format!("{shell} {flag} 'cd \"private dir\" && {cmd}'")});
-                assert_eq!(command_preview(&request, &red).as_deref(), Some(expected));
+                assert_eq!(
+                    command_preview(&request, &red, (Path::new("/primary"), &[])).as_deref(),
+                    Some(expected)
+                );
             }
         }
     }
@@ -1437,7 +1450,14 @@ fn inv_v414_sec2_preview() {
         "cat sk-abcdefghijklmnopqrstuvwxyz123456",
         "bash -c \"cat secret\"",
     ] {
-        assert!(command_preview(&json!({"command":format!("sh -c '{cmd}'")}), &red).is_none());
+        assert!(
+            command_preview(
+                &json!({"command":format!("sh -c '{cmd}'")}),
+                &red,
+                (Path::new("/primary"), &[])
+            )
+            .is_none()
+        );
     }
 }
 
@@ -1448,6 +1468,7 @@ fn inv_v415_sec1_07_to_09_preview_only_static_skeletons() {
         engine_policy::safe_rejection_preview(
             &json!({"item":{"command":cmd},"request":{"params":{"itemId":"aB12cD34eF56gH78iJ90kL12mN34oP56"}}}),
             &red,
+            (Path::new("/primary"), &[]),
         )
     };
     for (cmd, label) in [
@@ -1460,7 +1481,14 @@ fn inv_v415_sec1_07_to_09_preview_only_static_skeletons() {
         assert_eq!(preview(cmd).as_deref(), Some(label), "{cmd}");
     }
     assert!(preview("rg -e -g !.git/**").is_none());
-    assert!(command_preview(&json!({"command":"ls", "id":{"name":".env"}}), &red).is_none());
+    assert!(
+        command_preview(
+            &json!({"command":"ls", "id":{"name":".env"}}),
+            &red,
+            (Path::new("/primary"), &[])
+        )
+        .is_none()
+    );
     for arg in [
         ".git/config",
         ".env.local",
@@ -1479,5 +1507,60 @@ fn inv_v415_sec1_07_to_09_preview_only_static_skeletons() {
             .is_none(),
             "{arg}"
         );
+    }
+}
+
+#[test]
+fn inv_v417_sec1_05_root_aware_preview() {
+    let red = SecretRedactor::new();
+    let links = [("atlas", true), ("studio", false)].map(|(name, read_only)| LinkedNativeRoot {
+        alias: name.into(),
+        root: format!("/work/orbit-{name}").into(),
+        identity: (1, 2),
+        read_only,
+    });
+    let preview = |cmd: &str| {
+        engine_policy::safe_rejection_preview(
+            &json!({"command":cmd}),
+            &red,
+            (Path::new("/work/main"), &links),
+        )
+    };
+    for bin in [
+        "ls -la",
+        "rg --files",
+        "find",
+        "grep",
+        "cat",
+        "head",
+        "tail",
+        "tree",
+        "stat",
+        "file",
+        "du",
+        "cd",
+    ] {
+        for (path, category) in [
+            ("/work/main/docs", "<workspace>"),
+            ("/work/main-copy", "<outside>"),
+            ("/work/orbit-atlas", "<linked-ro>"),
+            ("/work/orbit-studio/a", "<linked-rw>"),
+            ("/work/orbit-atlas-old", "<outside>"),
+            ("/work/main/../other", "<parent>"),
+            ("/work/main/atlas://docs", "<alias://>"),
+        ] {
+            assert_eq!(
+                preview(&format!("{bin} {path}")),
+                Some(format!("{bin} {category}"))
+            );
+        }
+        for path in [
+            ".env.local",
+            ".ssh/key",
+            "hooks.json",
+            "sk-live-1234567890abcdefghijklmnop",
+        ] {
+            assert!(preview(&format!("{bin} /work/orbit-atlas/{path}")).is_none());
+        }
     }
 }

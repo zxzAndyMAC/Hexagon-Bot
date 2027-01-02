@@ -1675,6 +1675,96 @@ printf 'bytes=%s\n' "$(wc -c < i7.html)" && test -s i7.html"#;
     }
 
     #[test]
+    fn inv_v417_sec1_03_rg_metadata_is_not_an_operand() -> Result<()> {
+        use std::fs;
+        unknown_in_pair(|a, b, parse| {
+            for root in [a, b] {
+                let dir = root.join("docs");
+                fs::create_dir(&dir)?;
+                let cmd = format!("rg --files {}", dir.display());
+                let source = root.join("source");
+                fs::write(&source, "data")?;
+                for name in [".gitignore", ".DS_Store"] {
+                    let path = dir.join(name);
+                    fs::write(&path, "target/\n")?;
+                    assert!(matches!(parse(&cmd), Ok(Operation::Read(_))), "{name}");
+                    assert!(parse(&format!("cat {}", path.display())).is_err());
+                    fs::write(root.join(".hexignore"), format!("docs/{name}\n"))?;
+                    assert!(parse(&cmd).is_err());
+                    fs::remove_file(root.join(".hexignore"))?;
+                    fs::remove_file(&path)?;
+                    std::os::unix::fs::symlink(&source, &path)?;
+                    assert!(parse(&cmd).is_err());
+                    fs::remove_file(&path)?;
+                    fs::hard_link(&source, &path)?;
+                    assert!(parse(&cmd).is_err());
+                    fs::remove_file(&path)?;
+                    fs::create_dir(&path)?;
+                    assert!(parse(&cmd).is_err());
+                    fs::remove_dir(&path)?;
+                }
+                for name in [
+                    ".env.local",
+                    ".ssh",
+                    ".hexagon",
+                    ".hexignore",
+                    ".mcp.json",
+                    ".ignore",
+                    ".rgignore",
+                    "hooks.json",
+                    ".gitignore",
+                ] {
+                    fs::write(dir.join(name), "!private\n")?;
+                    assert!(parse(&cmd).is_err(), "{name}");
+                    fs::remove_file(dir.join(name))?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn inv_v417_sec1_02_07_08_hint_never_changes_the_read_set() -> Result<()> {
+        let (_tmp, root) = fixture()?;
+        let ctx = ParseCtx {
+            root: &root,
+            linked_roots: &[],
+            red: &Red::new(),
+            shell: true,
+            skill: false,
+        };
+        let dir = root.path().join("nested");
+        std::fs::create_dir(&dir)?;
+        TestRunner::new(ProptestConfig {
+            cases: 64,
+            rng_seed: RngSeed::Fixed(0x41701),
+            failure_persistence: None,
+            ..Default::default()
+        })
+        .run(&("[a-z]{1,8}", any::<bool>()), |(name, explicit)| {
+            let path = dir.join(&name);
+            std::fs::write(&path, "safe")?;
+            let cmd = format!("cat {}", path.display());
+            let parse = |hint: &str| {
+                let mut action = json!({"type":"read","path":hint});
+                if explicit {
+                    action["command"] = json!(cmd);
+                }
+                let item = json!({"command":cmd,"cwd":root.path(),"commandActions":[action]});
+                ctx.parse_codex("commandExecution", &item, &item)
+            };
+            let expected = vec![format!("nested/{name}")];
+            prop_assert!(matches!(parse(&name), Ok(Operation::Read(paths)) if paths==expected));
+            let fake = format!("other-{name}");
+            prop_assert!(parse(&fake).is_err());
+            std::fs::remove_file(&path)?;
+            Ok(())
+        })
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+        Ok(())
+    }
+
+    #[test]
     fn inv_v414_sec2_rg_git_walk() -> Result<()> {
         unknown_in_pair(|a, b, parse| {
             for dir in [a, b] {
