@@ -48,6 +48,8 @@ struct LiveTicket {
 }
 
 struct PendingWaiter {
+    started: Option<Instant>,
+    delegated_specialist: bool,
     store: Store,
     changes: Changes,
     session_id: SessionId,
@@ -58,6 +60,8 @@ struct PendingWaiter {
 
 #[derive(Clone, Default)]
 pub(in crate::transport::wire::turns) struct ApprovalBroker {
+    pub(in crate::transport::wire::turns) logs: Option<Arc<Logs>>,
+    pub(in crate::transport::wire::turns::live) delegated_specialist: bool,
     pending: Arc<Mutex<HashMap<ToolApprovalId, PendingWaiter>>>,
     // Only the turn-local clone holds this link. A stale bridge must fail closed.
     pub(in crate::transport::wire::turns::live) shadow:
@@ -79,6 +83,39 @@ pub(in crate::transport::wire::turns::live) struct ApprovalRequestSpec<'a> {
 }
 
 impl ApprovalBroker {
+    pub(in crate::transport::wire::turns::live) fn policy(
+        &self,
+        a: &Active,
+        tool: Tag,
+        decision: Tag,
+        reason: Tag,
+        preview: Option<&str>,
+    ) {
+        if let Some(logs) = self.logs.as_ref().filter(|l| l.enabled()) {
+            let reason = if decision == Tag::EscalateL2
+                && preview.is_some_and(|s| s.split_ascii_whitespace().next() == Some("npx"))
+            {
+                Tag::NpxL2
+            } else {
+                reason
+            };
+            logs.policy(
+                &a.session_id,
+                &a.turn_id,
+                tool,
+                decision,
+                reason,
+                if decision == Tag::Deny { preview } else { None },
+            );
+        }
+    }
+    pub(in crate::transport::wire::turns::live) fn expire(
+        &self,
+        id: &ToolApprovalId,
+    ) -> Result<()> {
+        self.retire_as(id, Tag::Timeout)?;
+        self.remove(id).map_err(|_| Error::Stale)
+    }
     pub(in crate::transport::wire::turns::live) fn boundary(
         &self,
     ) -> Result<Option<SharedBoundary>> {
@@ -167,6 +204,12 @@ impl ApprovalBroker {
             map.insert(
                 approval_id.clone(),
                 PendingWaiter {
+                    started: self
+                        .logs
+                        .as_ref()
+                        .filter(|l| l.enabled())
+                        .map(|_| Instant::now()),
+                    delegated_specialist: self.delegated_specialist,
                     store: rt.store.clone(),
                     changes: rt.changes.clone(),
                     session_id: spec.active.session_id.clone(),
@@ -238,6 +281,21 @@ impl ApprovalBroker {
         }
         if let Some(b) = segment.as_mut() {
             b.waiters.insert(approval_id.clone());
+        }
+        drop(segment);
+        if let Some(logs) = &self.logs {
+            let a = spec.active;
+            logs.approval(
+                &a.session_id,
+                &a.turn_id,
+                &approval_id,
+                Tag::Requested,
+                self.delegated_specialist,
+                0,
+            );
+            if paused {
+                logs.turn(&a.session_id, &a.turn_id, Tag::PausedHuman, None, None);
+            }
         }
         rt.changes.notify();
         Ok((approval_id, rx))
@@ -345,10 +403,26 @@ impl ApprovalBroker {
             .lock()
             .ok()
             .and_then(|mut map| map.remove(approval_id));
-        if let Some(mut w) = waiter
-            && let Some(tx) = w.tx.take()
-        {
+        if let Some(tx) = waiter.as_ref().and_then(|w| w.tx.as_ref()) {
             let _ = tx.send(res);
+        }
+        drop(_decision);
+        if let Some(w) = &waiter
+            && let Some(logs) = self.logs.as_ref().filter(|l| l.enabled())
+        {
+            let state = if res == ToolApprovalResolution::Rejected {
+                Tag::Declined
+            } else {
+                Tag::Approved
+            };
+            logs.approval(
+                &w.session_id,
+                &w.turn_id,
+                approval_id,
+                state,
+                w.delegated_specialist,
+                w.started.map_or(0, |s| s.elapsed().as_millis() as u64),
+            );
         }
         k.changes.notify();
         Ok(Some(ack))
@@ -415,11 +489,34 @@ impl ApprovalBroker {
                     .map_err(|_| Error::Stopped)?
                     .contains_key(approval_id)
             {
-                return b
-                    .resume_after_human(approval_id.clone())
-                    .inspect_err(|_| b.cancel.cancel());
+                let debug = self
+                    .logs
+                    .as_ref()
+                    .filter(|l| l.enabled() && b.paused_for_human.is_some())
+                    .map(|logs| {
+                        let a = &b.lane.active;
+                        (logs, a.session_id.clone(), a.turn_id.clone())
+                    });
+                b.resume_after_human(approval_id.clone())
+                    .inspect_err(|_| b.cancel.cancel())?;
+                drop(b);
+                if let Some((logs, s, t)) = debug {
+                    logs.approval(
+                        &s,
+                        &t,
+                        approval_id,
+                        Tag::Resumed,
+                        self.delegated_specialist,
+                        0,
+                    );
+                    logs.turn(&s, &t, Tag::ResumedHuman, None, None);
+                }
+                return Ok(());
             }
             b.cancel.cancel();
+            drop(b);
+            self.retire(approval_id)?;
+            return Err(Error::Stale);
         }
         self.retire(approval_id)
     }
@@ -428,6 +525,9 @@ impl ApprovalBroker {
         &self,
         approval_id: &ToolApprovalId,
     ) -> Result<()> {
+        self.retire_as(approval_id, Tag::Cancelled)
+    }
+    fn retire_as(&self, approval_id: &ToolApprovalId, state: Tag) -> Result<()> {
         let Some(waiter) = self
             .pending
             .lock()
@@ -438,7 +538,12 @@ impl ApprovalBroker {
         };
         let aid = approval_id.clone();
         // A terminal reply and cancellation can race. Only the winner changes the ticket and inbox.
-        waiter.store.db.write(move |db| {
+        let debug = self
+            .logs
+            .as_ref()
+            .filter(|l| l.enabled())
+            .map(|logs| (logs, waiter.session_id.clone()));
+        let changed = waiter.store.db.write(move |db| {
             use rusqlite::OptionalExtension;
             let rejected = ToolApprovalResolution::Rejected;
             let row = db
@@ -452,9 +557,20 @@ impl ApprovalBroker {
             if let Some(body) = row {
                 w3_bots::refresh_pending(db, &waiter.session_id)?;
                 publish_closed(db, &waiter.session_id, body)?;
+                return Ok(true);
             }
-            Ok(())
+            Ok(false)
         })?;
+        if changed && let Some((logs, s)) = debug {
+            logs.approval(
+                &s,
+                &waiter.turn_id,
+                approval_id,
+                state,
+                waiter.delegated_specialist,
+                waiter.started.map_or(0, |s| s.elapsed().as_millis() as u64),
+            );
+        }
         waiter.changes.notify();
         Ok(())
     }

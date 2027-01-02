@@ -178,7 +178,8 @@ impl Engine {
         let cancel_table = live::CancelTable::default();
         let worker_cancels = cancel_table.clone();
         let worker_cancel_ref = cancel_table.clone();
-        let approvals = live::tools::LiveApprovalBroker::default();
+        let mut approvals = live::tools::LiveApprovalBroker::default();
+        approvals.logs = Some(std::sync::Arc::new(logs.clone()));
         let acp_capabilities = live::steer::AcpCapabilityRegistry::default();
         let services = live::LiveServices {
             shutting_down: Default::default(),

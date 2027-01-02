@@ -3576,3 +3576,43 @@ mod w32b1_search_ops;
 mod w32b1_workspace_policy;
 #[path = "wire/w32b2_daemon.rs"]
 mod w32b2_daemon;
+
+#[test]
+fn inv_v418_sec5_01_02_03_05_wire_hot_resync() -> Test {
+    let h = home()?;
+    let d = Daemon::launch(h.path(), false)?;
+    let mut c = d.client()?;
+    let id = c.direct()?;
+    let path = h.path().join(".hexagon/v2/logs/global/current.jsonl");
+    let probe = |c: &mut Peer| -> Test {
+        let mut watch = d.client()?;
+        watch.sub("secret_subscription", timeline(&id), Some(900.into()))?;
+        assert!(matches!(
+            watch.read::<ServerFrame>()?,
+            ServerFrame::ResyncRequired { .. }
+        ));
+        assert!(
+            c.query(Q::LoadSession {
+                session_id: SessionId::new(uuid::Uuid::now_v7().to_string()),
+                since_seq: None,
+                limit: None
+            })
+            .is_err()
+        );
+        Ok(())
+    };
+    probe(&mut c)?;
+    assert!(!path.exists());
+    for n in 1..=2 {
+        c.cmd(C::SetDebugLogging { enabled: true })?;
+        probe(&mut c)?;
+        c.cmd(C::SetDebugLogging { enabled: false })?;
+        let lines = std::fs::read_to_string(&path)?;
+        assert_eq!(lines.matches("\"stream_resync\"").count(), n);
+        assert_eq!(lines.matches("\"rpc_error\"").count(), n);
+        assert!(!lines.contains("secret_subscription"));
+        probe(&mut c)?;
+        assert_eq!(lines, std::fs::read_to_string(&path)?);
+    }
+    d.stop()
+}

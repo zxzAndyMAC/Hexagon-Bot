@@ -122,6 +122,34 @@ impl Visual {
             .find(|(_, frame)| frame.frame_id.sequence == sequence)
     }
 
+    pub(in crate::transport::wire) fn resolve_live_input(
+        &self,
+        id: &FrameId,
+    ) -> Option<br::FrameId> {
+        let (latest, current) = self.latest.as_ref()?;
+        if current.frame_id == *id {
+            return Some(latest.id);
+        }
+        if latest.format != br::FrameFormat::Jpeg {
+            return None;
+        }
+        for (shot, frame) in &self.previous {
+            if shot.format != br::FrameFormat::Jpeg
+                || frame.frame_id.session_id != current.frame_id.session_id
+                || frame.frame_id.target_generation != current.frame_id.target_generation
+                || frame.frame_id.document_epoch != current.frame_id.document_epoch
+                || frame.viewport != current.viewport
+                || frame.viewport_box != current.viewport_box
+            {
+                break;
+            }
+            if frame.frame_id == *id {
+                return Some(latest.id);
+            }
+        }
+        None
+    }
+
     pub(in crate::transport::wire) fn clear_frames(&mut self) {
         *self = Self::default();
     }
@@ -696,6 +724,67 @@ mod v46_frames {
         fn shutdown(&mut self) -> Test {
             Ok(())
         }
+    }
+
+    #[test]
+    fn inv_v418_sec4_01_02_live_ring_barriers()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let uuid = uuid::Uuid::now_v7();
+        let id = h::SessionId::from_uuid(
+            h::UuidV7::try_from_bytes(uuid.into_bytes()).map_err(|_| Error::Invalid)?,
+        );
+        let mut engine = br::BrowserSession::open_dev_with_transport(
+            id,
+            br::DevProxy::start(id, Offline)?,
+            Box::<StaticPage>::default(),
+            h::SecretRedactor::new(),
+            &br::OpenCancel::default(),
+        )?;
+        let tmp = tempfile::tempdir()?;
+        let store = Store::open(tmp.path())?;
+        let mut visual = Visual {
+            sequences: 1..32,
+            ..Default::default()
+        };
+        let mut ids = vec![];
+        for _ in 0..9 {
+            let mut shot = engine.capture_frozen()?;
+            shot.format = br::FrameFormat::Jpeg;
+            ids.push(
+                visual
+                    .install(&store, uuid.to_string().into(), shot)?
+                    .frame_id,
+            );
+        }
+        let latest = visual.latest.as_ref().ok_or(Error::Invalid)?.0.id;
+        assert!(visual.resolve_live_input(&ids[0]).is_none());
+        for request in &ids[1..] {
+            assert_eq!(visual.resolve_live_input(request), Some(latest));
+        }
+        let mut seed = 0x41804_u32;
+        for _ in 0..64 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let i = seed as usize % 6;
+            let old = visual.previous[i].1.clone();
+            let frame = &mut visual.previous[i].1;
+            match (seed >> 8) % 5 {
+                0 => frame.frame_id.target_generation = safe(999)?,
+                1 => frame.frame_id.document_epoch = safe(999)?,
+                2 => frame.frame_id.session_id = fresh().into(),
+                3 => frame.viewport.width += 1,
+                _ => frame.viewport_box.y += 1.,
+            }
+            assert!(visual.resolve_live_input(&ids[1]).is_none());
+            visual.previous[i].1 = old;
+        }
+        Arc::get_mut(&mut visual.previous[2].0)
+            .ok_or(Error::Invalid)?
+            .format = br::FrameFormat::Png;
+        assert!(visual.resolve_live_input(&ids[5]).is_none());
+        assert!(visual.resolve_live_input(&ids[1]).is_none());
+        assert_eq!(visual.resolve_live_input(&ids[6]), Some(latest));
+        engine.close()?;
+        Ok(())
     }
 
     #[test]

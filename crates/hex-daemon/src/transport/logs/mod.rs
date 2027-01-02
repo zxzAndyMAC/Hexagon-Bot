@@ -1,8 +1,10 @@
 //! Closed field vocabulary for both sinks. No free-form strings, paths,
 //! request IDs, raw payloads, command lines or Debug representations.
+mod events;
 mod files;
 use super::{Error, Fence, Result, Uuid};
 use crate::platform::{Phase, Startup};
+pub(super) use events::{DebugEvent, Tag, sid_hash};
 use hex_protocol::SafeU64;
 use nix::{
     fcntl::{OFlag, openat},
@@ -49,6 +51,7 @@ impl From<&Error> for Failure {
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Component {
+    Event,
     Dispatch,
     Query,
     Command,
@@ -65,6 +68,8 @@ enum Level {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Line {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    event: Option<DebugEvent>,
     ts_ms: SafeU64,
     level: Level,
     component: Component,
@@ -98,6 +103,7 @@ pub(super) struct Logs {
     path: std::path::PathBuf,
     base: Arc<File>,
     enabled: Arc<AtomicBool>,
+    event_time: Arc<Mutex<u64>>,
     lock: Arc<Mutex<()>>,
     store: super::Store,
 }
@@ -151,6 +157,7 @@ impl Logs {
             enabled: Arc::new(AtomicBool::new(
                 enabled || std::env::var_os("HEX_DEBUG").is_some_and(|s| s == "1"),
             )),
+            event_time: Default::default(),
             lock: Default::default(),
             store,
         };
@@ -178,6 +185,7 @@ impl Logs {
             return;
         };
         let row = Line {
+            event: None,
             ts_ms,
             level: if error.is_some() {
                 Level::Warn
@@ -213,6 +221,7 @@ impl Logs {
             return;
         };
         let row = Line {
+            event: None,
             ts_ms,
             component,
             level: Level::Debug,

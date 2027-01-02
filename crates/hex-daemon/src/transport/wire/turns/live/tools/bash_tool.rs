@@ -42,7 +42,6 @@ pub const DEFAULT_SHELL_TIMEOUT_MS: u64 = 30_000;
 pub const MAX_SHELL_TIMEOUT_MS: u64 = 120_000;
 const MAX_COMMAND_BYTES: usize = 4_096;
 const MAX_SHELL_CAPTURE_BYTES: usize = 1024 * 1024;
-const MAX_RECEIPT_TAIL_BYTES: usize = 512;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -206,7 +205,12 @@ fn run_shell_inner(
     );
 
     let is_error = timed_out || exit_code != Some(0);
-    let tail_preview = bounded_tail(&model_output, MAX_RECEIPT_TAIL_BYTES);
+    let tail_preview = hex_agent::live::NativeBinding::shell_receipt_text(
+        &model_output,
+        &redactor,
+        ctx.root.path(),
+    );
+    let model_output = strip_host_home_prefixes(&model_output);
     let receipt = ToolReceiptSummary {
         call_id: call_id.to_owned(),
         tool_name: "run_shell".into(),
@@ -225,7 +229,7 @@ fn run_shell_inner(
         affected_target: Some(bounded_tail(&parsed.command, 256)),
         payload: Some(ToolReceiptPayload::Bash {
             command: bounded_tail(&parsed.command, 256),
-            cwd: Some(strip_host_home_prefixes(&ctx.root.path().to_string_lossy())),
+            cwd: Some("<workspace>".into()),
             exit_code,
             duration_ms: hex_protocol::SafeU64::new(duration_ms).ok(),
             stdout_tail: Some(tail_preview),
@@ -298,7 +302,7 @@ fn format_shell_output(
         out.push_str("[capture_truncated]\n");
     }
     out.push_str(&body);
-    strip_host_home_prefixes(&out)
+    out
 }
 
 fn bounded_tail(s: &str, max: usize) -> String {

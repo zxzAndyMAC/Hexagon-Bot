@@ -130,7 +130,7 @@ pub(in crate::transport::wire) fn handle_steer_turn(
     // Non-destructive routing: only reserve mailbox capacity and redeem one-time attachment
     // tokens on paths that actually enqueue live steering (`InjectAtToolBoundary` /
     // `InjectOverlappingPrompt`). Queued/unknown/requeue/full/preempted paths burn 0 tokens.
-    match action {
+    let result = match action {
         SteerAction::QueueAfterActive => {
             let preview = format_steer_preview(&text, &[]);
             emit_steer_event(
@@ -225,7 +225,16 @@ pub(in crate::transport::wire) fn handle_steer_turn(
             })
         }
         SteerAction::Reject(r) => Err(map_reject_reason(r)),
+    };
+    if let Ok(A::TurnSteered {
+        session_id,
+        turn_id,
+        ..
+    }) = &result
+    {
+        k.logs.turn(session_id, turn_id, Tag::Steered, None, None);
     }
+    result
 }
 
 /// Validates and redeems one-time steer attachment tokens after mailbox capacity is reserved.

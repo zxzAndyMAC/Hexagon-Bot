@@ -93,7 +93,11 @@ fn frame(io: Outbound) -> Result<Value> {
     serde_json::from_slice(&line).map_err(|_| AgentError::InvalidFrame)
 }
 
-pub(super) fn acp_failure(update: &Value, red: &SecretRedactor) -> Option<String> {
+pub(super) fn acp_failure(
+    update: &Value,
+    red: &SecretRedactor,
+    binding: &NativeBinding,
+) -> Option<String> {
     let raw = &update["rawOutput"];
     let code = ["exit_code", "exitCode"]
         .into_iter()
@@ -114,13 +118,14 @@ pub(super) fn acp_failure(update: &Value, red: &SecretRedactor) -> Option<String
             )
         })
     });
-    let mut tail = red.redact_for_diagnostic(if empty || output.is_empty() {
-        raw["stderr"].as_str().unwrap_or("")
-    } else {
-        output
-    });
-    tail.retain(|c| !c.is_control() || c == '\n');
-    let tail = &tail[tail.ceil_char_boundary(tail.len().saturating_sub(320))..];
+    let tail = binding.sanitize_failed_effect_text(
+        if empty || output.is_empty() {
+            raw["stderr"].as_str().unwrap_or("")
+        } else {
+            output
+        },
+        red,
+    );
     let label = match code {
         Some(Some(n)) => format!("exit_code={n}"),
         Some(None) => "Invalid exit_code".into(),
@@ -137,6 +142,7 @@ fn inv_v48_sec7_06_empty_acp_output_keeps_nonzero_and_real_stderr() {
                 "status":"completed", "rawOutput":{"exitCode":1, "output":output, "stderr":stderr}
             }),
             &SecretRedactor::new(),
+            &session::binding::test_binding(),
         )
     };
     let empty = "Command exited with code 1. No output from the command.";
@@ -151,7 +157,12 @@ fn inv_v48_sec7_06_empty_acp_output_keeps_nonzero_and_real_stderr() {
 fn v45_completed_nonzero_is_failure() {
     for key in ["exit_code", "exitCode"] {
         let update = json!({"status":"completed","rawOutput":{(key):1,"output":"ghp_1234567890abcdefghijklmnop\nfailed"}});
-        let msg = acp_failure(&update, &SecretRedactor::new()).unwrap_or_default();
+        let msg = acp_failure(
+            &update,
+            &SecretRedactor::new(),
+            &session::binding::test_binding(),
+        )
+        .unwrap_or_default();
         assert!(msg.contains("exit_code=1") && !msg.contains("ghp_") && msg.contains("failed"));
     }
 }

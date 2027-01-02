@@ -19,7 +19,7 @@ impl<H: NativeHost> Run<'_, H> {
         let status = update["status"].as_str().unwrap_or_default();
         let mut committed = false;
         let pending = opencode_acp::settle_call(used, cid, status, |key, failed| {
-            let error = acp_failure(update, self.guard());
+            let error = acp_failure(update, self.guard(), self.binding());
             let direct = self.in_flight_direct_effects.contains(key);
             if direct && let Some(summary) = &error {
                 self.host().on_failed_effect(key, summary)?;

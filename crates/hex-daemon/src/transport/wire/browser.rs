@@ -481,6 +481,10 @@ pub(super) struct Active {
     human_origin: Option<String>,
 }
 impl Active {
+    fn frame_for_input(&self, id: &FrameId) -> Result<br::FrameId> {
+        self.visual.resolve_live_input(id).ok_or(Error::Stale)
+    }
+
     fn frame(&self, id: &FrameId) -> Result<br::FrameId> {
         self.visual
             .latest
@@ -1379,6 +1383,26 @@ impl Kernel {
         let had_frame = a.visual.latest.is_some();
         let casting = a.engine.is_screencast_active();
         let input = matches!(c, C::DispatchBrowserInput { .. });
+        let diagnostic = if self.logs.enabled()
+            && let C::DispatchBrowserInput { action, .. } = &c
+        {
+            use BrowserInputAction::*;
+            let (kind, id, points) = match action {
+                Click { frame_id, .. } => (Tag::Click, frame_id, None),
+                Drag { frame_id, points } => (Tag::Drag, frame_id, Some(points.len())),
+                KeyPress { frame_id, .. } => (Tag::KeyPress, frame_id, None),
+                InsertText { frame_id, .. } => (Tag::InsertText, frame_id, None),
+                Scroll { frame_id, .. } => (Tag::Scroll, frame_id, None),
+            };
+            Some((
+                kind,
+                id.sequence,
+                a.visual.latest.as_ref().map(|(_, f)| f.frame_id.sequence),
+                points,
+            ))
+        } else {
+            None
+        };
         let freeze = matches!(
             c,
             C::PickBrowserElement { .. } | C::AnnotateBrowserElement { .. }
@@ -1453,6 +1477,25 @@ impl Kernel {
         }
         drop(sessions);
         drop(slot);
+        if let Some((action_kind, req_seq, latest_seq, points)) = diagnostic {
+            self.logs.event(|| {
+                Some(DebugEvent::BrowserInput {
+                    action_kind,
+                    req_seq,
+                    latest_seq,
+                    points,
+                    result: match &result {
+                        _ if !current => Tag::Denied,
+                        Ok(_) if latest_seq != Some(req_seq) => Tag::ResolvedLive,
+                        Ok(_) => Tag::Ok,
+                        Err(Error::Stale | Error::Rpc(ErrorCode::Conflict)) => Tag::Conflict,
+                        Err(Error::OutcomeUnknown) => Tag::OutcomeUnknown,
+                        Err(Error::Denied) => Tag::Denied,
+                        Err(_) => Tag::Invalid,
+                    },
+                })
+            });
+        }
         self.changes.notify();
         if !current {
             return Err(Error::Denied);
@@ -2199,7 +2242,7 @@ impl Active {
                     | InsertText { frame_id, .. }
                     | Scroll { frame_id, .. } => frame_id.clone(),
                 };
-                let key = self.frame(&id)?;
+                let key = self.frame_for_input(&id)?;
                 match action {
                     Click { point: p, .. } => self.engine.click(key, point(p)),
                     Drag { points, .. } => {

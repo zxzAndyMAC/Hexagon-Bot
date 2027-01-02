@@ -1512,6 +1512,7 @@ mod d78_port_tests {
         let store = tempfile::tempdir()?;
         let turn = &lane.active.turn_id;
         let mut boundary = TurnShadowBoundary::begin(BeginShadowSpec {
+            logs: None,
             lane,
             v2_root: store.path(),
             canonical: &root,

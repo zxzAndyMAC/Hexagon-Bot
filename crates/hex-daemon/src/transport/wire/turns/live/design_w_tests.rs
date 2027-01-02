@@ -9,8 +9,7 @@ use crate::{
 };
 use std::{fs, os::unix::fs::PermissionsExt, sync::Arc};
 
-#[test]
-fn inv_v418_claude_ro_remains_non_sandboxed_and_detects_rogue_write() -> Result<()> {
+fn test_lane(mode: SessionPermissionMode) -> Result<(tempfile::TempDir, Runtime, Lane)> {
     let tmp = tempfile::tempdir_in("/private/tmp")?;
     let home = tmp.path();
     let root = home.join("repo");
@@ -39,7 +38,7 @@ fn inv_v418_claude_ro_remains_non_sandboxed_and_detects_rogue_write() -> Result<
             scope,
             None,
         )?;
-        session.permission_mode = SessionPermissionMode::ReadOnlyPlan;
+        session.permission_mode = mode;
         session.save(db)?;
         let chain = FallbackChain::get(db, &bot.fallback_chain_id)?;
         let slot = chain.slots.first().ok_or(Error::Invalid)?;
@@ -100,6 +99,87 @@ fn inv_v418_claude_ro_remains_non_sandboxed_and_detects_rogue_write() -> Result<
         changes: Changes::default(),
         spool: None,
     };
+    Ok((tmp, rt, lane))
+}
+
+#[test]
+fn inv_v418_sec2_02_to_04_unattended_resumption() -> Result<()> {
+    for fault in ["none", "cancel", "drift"] {
+        let (tmp, rt, lane) = test_lane(SessionPermissionMode::WorkspaceAuto)?;
+        let mut host = Host::new(
+            rt.clone(),
+            lane.clone(),
+            Control::default(),
+            Default::default(),
+        );
+        host.begin_turn_shadow_checkpoint(true)?;
+        let root = tmp.path().join("repo");
+        let broker = &host.services.approvals;
+        let (id, _rx) = broker.register(
+            &rt,
+            tools::approval_broker::ApprovalRequestSpec {
+                active: &lane.active,
+                scope_id: None,
+                generation: None,
+                call_id: "test",
+                tool_name: "native_command",
+                target: "npx --offline playwright --version",
+                tier: AutonomyTier::L2,
+                requires_host_approval_receipt: true,
+                high_severity: false,
+                guardian: None,
+                mcp_min_autonomy: None,
+            },
+        )?;
+        let boundary = broker.boundary()?.ok_or(Error::Invalid)?;
+        assert!(
+            boundary
+                .lock()
+                .map_err(|_| Error::Stopped)?
+                .paused_for_human
+                .is_some()
+        );
+        fs::write(root.join("manual"), "human")?;
+        if fault == "cancel" {
+            host.token.cancel();
+        }
+        if fault == "drift" {
+            fs::rename(&root, tmp.path().join("moved"))?;
+            fs::create_dir(&root)?;
+        }
+        let result = broker.expire(&id);
+        assert!(!broker.has_pending_for_turn(&lane.active.turn_id));
+        if fault != "none" {
+            assert!(matches!(result, Err(Error::Stale)), "{fault} {result:?}");
+            continue;
+        }
+        result?;
+        let b = boundary.lock().map_err(|_| Error::Stopped)?;
+        assert!(b.waiters.is_empty() && b.paused_for_human.is_none());
+        let turn = lane.active.turn_id.to_string();
+        rt.store.db.call(move|db|{
+            let clear:bool=db.query_row("SELECT json_extract(body,'$.reason') IS NULL AND NOT EXISTS(SELECT 1 FROM tool_approvals WHERE resolution IS NULL) FROM wire_records WHERE kind=? AND id=?",rusqlite::params![KIND_TURN_SHADOW_INTERRUPTED,turn],|r|r.get(0))?;
+            assert!(clear); Ok(())
+        })?;
+        fs::write(root.join("resumed"), "agent")?;
+        b.capture_post(lane.active.turn_id.as_str())?;
+        let diff = b.store.diff_turn(lane.active.turn_id.as_str())?;
+        assert_eq!(
+            diff.iter()
+                .map(|f| f.entry.relative_path.as_str())
+                .collect::<Vec<_>>(),
+            ["resumed"]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn inv_v418_claude_ro_remains_non_sandboxed_and_detects_rogue_write() -> Result<()> {
+    let (tmp, rt, lane) = test_lane(SessionPermissionMode::ReadOnlyPlan)?;
+    let home = tmp.path();
+    let root = home.join("repo");
+    let bin = home.join(".local/bin");
     for (agent, legacy) in [
         (Agent::Claude, false),
         (Agent::Gemini, false),

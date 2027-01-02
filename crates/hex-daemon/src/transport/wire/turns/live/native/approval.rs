@@ -13,6 +13,16 @@ use std::path::PathBuf;
 use tools::{readonly_inspect::find, shell_lex, shell_risk};
 use w3_work::files::Root;
 
+fn approval_window(delegated_specialist: bool) -> Duration {
+    Duration::from_secs(if delegated_specialist { 60 } else { 300 })
+}
+
+#[test]
+fn inv_v418_sec2_05_specialist_window() {
+    assert_eq!(approval_window(true), Duration::from_secs(60));
+    assert_eq!(approval_window(false), Duration::from_secs(300));
+}
+
 // Cancellation and revocation win even at the exact unattended deadline.
 fn approval_open(current: bool, now: Instant, expires: Instant) -> Result<bool> {
     if !current {
@@ -221,7 +231,13 @@ fn commit_admission(lock: &std::sync::RwLock<()>) -> Result<std::sync::RwLockRea
 
 impl NativeRun {
     pub(super) fn operation(&self, request: &Value) -> Result<Operation> {
-        self.inspect_operation(request, &mut Walk::default())
+        let mut walk = Walk::default();
+        self.inspect_operation(request, &mut walk).inspect_err(|_| {
+            if let Some(reason) = walk.deny_reason {
+                self.approvals
+                    .policy(&self.lane.active, Tag::Native, Tag::Deny, reason, None);
+            }
+        })
     }
 
     fn inspect_operation(&self, request: &Value, walk: &mut Walk) -> Result<Operation> {
@@ -398,7 +414,7 @@ impl NativeRun {
         let mut expires = self
             .binding
             .expires
-            .min(Instant::now() + Duration::from_secs(300));
+            .min(Instant::now() + approval_window(self.approvals.delegated_specialist));
         let call_id = call.digest.to_hex();
         let eff = self.binding.mode();
         if eff == Mode::ReadOnlyPlan && !matches!(op, Operation::Read(_)) {
@@ -407,7 +423,16 @@ impl NativeRun {
         let base_h = ask || call.verdict != Verdict::AutoAllow || eff == Mode::ControlledApproval;
         let clip = |s: &str| s[..s.floor_char_boundary(512.min(s.len()))].to_owned();
         let spec = match &op {
-            Operation::Read(_) => None,
+            Operation::Read(_) => {
+                self.approvals.policy(
+                    &self.lane.active,
+                    Tag::NativeRead,
+                    Tag::AllowAuto,
+                    Tag::Policy,
+                    None,
+                );
+                None
+            }
             Operation::UnknownMutating(_, preview, ..) => {
                 if !self.policy.allow_shell {
                     return Ok(Err(CommandPolicyDenied));
@@ -547,6 +572,27 @@ impl NativeRun {
                 None
             };
             let needs_prompt = human && reused_grant.is_none();
+            let kind = match tool_name {
+                "native_command" => Tag::NativeCommand,
+                "native_write" => Tag::NativeWrite,
+                _ => Tag::Native,
+            };
+            let decision = if needs_prompt {
+                Tag::EscalateL2
+            } else if reused_grant.is_some() || authority == NativeAuthority::Scoped {
+                Tag::AllowScoped
+            } else {
+                Tag::AllowAuto
+            };
+            let rule = if ask {
+                Tag::Hook
+            } else if reused_grant.is_some() {
+                Tag::SessionGrant
+            } else {
+                Tag::Policy
+            };
+            self.approvals
+                .policy(&self.lane.active, kind, decision, rule, Some(&target));
             let input = guardian::GuardianInput {
                 session_id: &self.lane.active.session_id,
                 turn_id: &self.lane.active.turn_id,
@@ -647,7 +693,7 @@ impl NativeRun {
                         return Err(Error::Stale);
                     };
                     let Some(resolution) = resolution else {
-                        self.approvals.retire(&id)?;
+                        self.approvals.expire(&id)?;
                         self.current()?;
                         return Ok(Err(UserDeclined));
                     };
@@ -655,7 +701,7 @@ impl NativeRun {
                     expires = self
                         .binding
                         .expires
-                        .min(Instant::now() + Duration::from_secs(300));
+                        .min(Instant::now() + approval_window(self.approvals.delegated_specialist));
                     if !matches!(resolution, Res::ApprovedOnce | Res::ApprovedSession) {
                         return Ok(Err(UserDeclined));
                     }
@@ -974,15 +1020,42 @@ fn leading_cd<'a>(
     Ok(Some(tail))
 }
 
+fn has_unquoted_statement_break(text: &str) -> bool {
+    let mut quote = None;
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (None, ';' | '\n' | '\r') => return true,
+            (Some(q), c) if q == c => quote = None,
+            (None, '\'' | '"') => quote = Some(c),
+            (None | Some('"'), '\\') if chars.next().is_none() => return true,
+            _ => {}
+        }
+    }
+    quote.is_some()
+}
+
 fn action_segment(
     text: &str,
     segments: &[shell_lex::StaticBucketCommand],
     start: &mut usize,
     allow_repeat: bool,
+    write_hint: bool,
+    header: Option<&[shell_lex::LexSeg<'_>]>,
 ) -> Result<usize> {
-    valid(!text.contains([';', '\n', '\r']))?;
+    valid(!has_unquoted_statement_break(text))?;
+    if let Some(header) = header.filter(|_| segments.is_empty()) {
+        valid(write_hint)?;
+        // The physical heredoc plan is validated below. Bind hints to exact header spans.
+        let index = (*start..header.len())
+            .find(|&i| header[i].raw == text.trim())
+            .ok_or(Error::Invalid)?;
+        *start = index + 1;
+        return Ok(index);
+    }
     let mut parsed = shell_lex::lex_static_bucket_tokens(text).ok_or(Error::Invalid)?;
-    valid(!redirected(text, &parsed) || stderr_only(text))?;
+    let output = redirected(text, &parsed) && !stderr_only(text);
+    valid(write_hint || !output)?;
     let [action] = parsed.as_mut_slice() else {
         return Err(Error::Invalid);
     };
@@ -990,6 +1063,13 @@ fn action_segment(
     for (index, seg) in segments.iter().enumerate().skip(first) {
         action.after_pipe = seg.after_pipe;
         if *action == *seg {
+            // StaticBucketCommand folds append and truncate. Keep the operator bound as well.
+            valid(
+                !output
+                    || header
+                        .and_then(|h| h.get(index))
+                        .is_some_and(|s| s.raw == text.trim()),
+            )?;
             *start = index + 1;
             return Ok(index);
         }
@@ -1220,7 +1300,8 @@ impl action_intent::ParseCtx<'_> {
                         require(out.success && out.stdout == b"commit\n")?;
                     }
                     if search && !skill_discovery {
-                        walk.check(seg, &paths, root, links, find.as_ref())?;
+                        walk.check(seg, &paths, root, links, find.as_ref())
+                            .inspect_err(|_| walk.deny_reason = Some(Tag::WalkCheck))?;
                     }
                     targets.extend(paths.iter().cloned());
                     operands.push(paths);
@@ -1228,10 +1309,20 @@ impl action_intent::ParseCtx<'_> {
             }
             if let Some((item, params)) = codex {
                 readonly &= NativeBinding::readonly_actions(params, item);
+                let header =
+                    if docs.is_empty() && (!redirection || segments.is_empty() || expanded_for) {
+                        None
+                    } else {
+                        Some(shell_lex::lex_script(&hdr, true).ok_or(Error::Invalid)?)
+                    };
+
                 for source in [item, params] {
                     let mut start = 0;
                     let mut previous_read = false;
                     let actions = array(&source["commandActions"])?;
+                    if !readonly && actions.len() > 1 && docs.is_empty() && !expanded_for {
+                        valid(!has_unquoted_statement_break(&hdr))?;
+                    }
                     for a in actions {
                         valid(matches!(
                             a["type"].as_str(),
@@ -1250,7 +1341,19 @@ impl action_intent::ParseCtx<'_> {
                                 || (text != cmd && text != hdr && command != &source["command"])
                             {
                                 let repeat = previous_read && is_path_action;
-                                index = Some(action_segment(text, &segments, &mut start, repeat)?);
+                                let write_hint =
+                                    !readonly && a["type"] == "unknown" && a["path"].is_null();
+                                index = Some(
+                                    action_segment(
+                                        text,
+                                        &segments,
+                                        &mut start,
+                                        repeat,
+                                        write_hint,
+                                        header.as_deref(),
+                                    )
+                                    .inspect_err(|_| walk.deny_reason = Some(Tag::ActionSegment))?,
+                                );
                             } else if segments.len() == 1 && !git {
                                 index = Some(0);
                             }
@@ -1534,7 +1637,7 @@ fn check_command(
             *literals.entry(data).or_insert(0usize) += 1;
         }
     }
-    let mut normalized = std::borrow::Cow::Borrowed(scan);
+    let mut normalized = tools::git_message_scan(scan);
     let words = commands.iter().flat_map(|(_, words)| words);
     for (data, count) in literals {
         let uses = words
@@ -1571,7 +1674,8 @@ fn check_command(
             .iter()
             .find(|l| Path::new(&candidate).starts_with(&l.root))
         {
-            require(!link.read_only || (kind == Arg && readonly))?;
+            require(!link.read_only || (kind == Arg && readonly))
+                .inspect_err(|_| walk.deny_reason = Some(Tag::RoLinkedWrite))?;
             let target = Path::new(&candidate);
             check_link_path(target, link, kind == Arg, false, false)?;
             if kind == shell_lex::ShellTokenKind::RedirectTarget {
@@ -1606,6 +1710,7 @@ fn check_command(
 // A fresh proof is built for each review and each receipt consumption.
 #[derive(Default, PartialEq)]
 pub(super) struct Walk {
+    deny_reason: Option<Tag>,
     children: usize,
     primary: Option<Shield>,
     reads: std::collections::BTreeMap<String, String>,

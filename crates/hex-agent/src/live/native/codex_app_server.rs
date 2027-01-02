@@ -107,7 +107,7 @@ impl<H: NativeHost> Run<'_, H> {
                 }
                 if self.in_flight_direct_effects.remove(key) {
                     if failed {
-                        let detail = binding::codex_failed_effect_detail(item, self.guard());
+                        let detail = self.binding().codex_failure_text(item, self.guard());
                         self.host().on_failed_effect(key, &detail)?;
                     } else {
                         self.host().on_direct_effect_settled(key);

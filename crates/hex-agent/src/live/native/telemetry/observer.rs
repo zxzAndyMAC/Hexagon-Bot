@@ -121,9 +121,10 @@ impl<H: NativeHost> Run<'_, H> {
                 paths,
                 match u["status"].as_str() {
                     Some("failed" | "cancelled") => Some(true),
-                    Some("completed") => {
-                        Some(super::super::gemini::acp_failure(u, self.guard()).is_some())
-                    }
+                    Some("completed") => Some(
+                        super::super::gemini::acp_failure(u, self.guard(), self.binding())
+                            .is_some(),
+                    ),
                     _ => None,
                 },
             );
