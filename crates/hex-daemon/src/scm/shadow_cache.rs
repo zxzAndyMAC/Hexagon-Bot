@@ -1,9 +1,10 @@
 //! Only immutable Git trees are shared across turns. Reopen refs and rescan live files every time.
 use super::{
     shadow_git::{ShadowGit, TURN_REF_PREFIX, turn_ref_name},
-    shadow_io::{DIR_FLAGS, FILE_READ_FLAGS, open_dir_nofollow},
+    shadow_io::{DIR_FLAGS, FILE_READ_FLAGS, git_object_oid, open_dir_nofollow},
 };
 use crate::{Error, Result};
+use hex_core::ContentDigest;
 use nix::{errno::Errno, fcntl::openat, sys::stat::Mode, unistd::geteuid};
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -24,7 +25,9 @@ pub(super) struct Tree {
     pub files: Arc<BTreeMap<String, (bool, String)>>,
 }
 
-struct Entry {
+pub(super) struct Entry {
+    commit_hash: Option<ContentDigest>,
+    tree_hash: Option<ContentDigest>,
     repo: RepoId,
     commit: String,
     tree: Tree,
@@ -32,18 +35,13 @@ struct Entry {
 
 static TREES: Mutex<VecDeque<Entry>> = Mutex::new(VecDeque::new());
 
-impl Tree {
-    pub(super) fn remember(&self, repo: RepoId, commit: &str) {
-        if self.files.len() > 65_536 {
-            return;
-        }
-        if let Ok(mut trees) = TREES.lock() {
-            trees.retain(|e| e.repo != repo || e.commit != commit);
-            trees.push_front(Entry {
-                repo,
-                commit: commit.to_owned(),
-                tree: self.clone(),
-            });
+impl Entry {
+    pub(super) fn remember(self) {
+        if self.tree.files.len() <= 65_536
+            && let Ok(mut trees) = TREES.lock()
+        {
+            trees.retain(|e| e.repo != self.repo || e.commit != self.commit);
+            trees.push_front(self);
             trees.truncate(MAX_CACHED_TREES);
         }
     }
@@ -65,21 +63,93 @@ impl ShadowGit {
         Ok(dir)
     }
 
-    fn latest_tree(&self, repo: RepoId, commit: &str) -> Result<Tree> {
-        if let Ok(mut trees) = TREES.lock()
-            && let Some(i) = trees
-                .iter()
-                .position(|e| e.repo == repo && e.commit == commit)
-            && let Some(entry) = trees.remove(i)
+    // Loose bytes are compared with a fingerprint taken around Git's full object read.
+    fn checked_object(
+        &self,
+        objects: &File,
+        oid: &str,
+        kind: &str,
+        known: Option<ContentDigest>,
+    ) -> Result<Option<ContentDigest>> {
+        valid_oid(oid)?;
+        let loose = loose_digest(objects, oid)?;
+        if let Some(actual) = loose
+            && let Some(expected) = known
         {
-            let tree = entry.tree.clone();
-            trees.push_front(entry);
-            return Ok(tree);
+            if actual != expected {
+                return Err(Error::Denied);
+            }
+            return Ok(loose);
         }
-        let oid = self.rev_parse_required(&format!("{commit}^{{tree}}"))?;
-        let files = Arc::new(self.read_tree_map(&oid)?);
-        let tree = Tree { oid, files };
-        tree.remember(repo, commit);
+        let idx = self.default_index();
+        if loose.is_none() {
+            let pack = subdir(objects, "pack")?.ok_or(Error::Denied)?;
+            let mut entries = nix::dir::Dir::openat(&pack, ".", DIR_FLAGS, Mode::empty())
+                .map_err(|_| Error::Denied)?;
+            if !entries
+                .iter()
+                .any(|entry| entry.is_ok_and(|e| e.file_name().to_bytes().ends_with(b".pack")))
+            {
+                return Err(Error::Denied);
+            }
+            self.run(&idx, &["cat-file", "-e", oid])?;
+        }
+        let bytes = self.run_bytes(&idx, &["cat-file", kind, oid])?;
+        if git_object_oid(kind, &bytes) != oid || loose_digest(objects, oid)? != loose {
+            return Err(Error::Denied);
+        }
+        Ok(loose)
+    }
+
+    pub(super) fn verified_entry(
+        &self,
+        repo: RepoId,
+        commit: &str,
+        tree: &Tree,
+        known: Option<&Entry>,
+    ) -> Result<Entry> {
+        let dir = self.repo_dir()?;
+        let m = dir.metadata()?;
+        if (m.dev(), m.ino()) != repo {
+            return Err(Error::Denied);
+        }
+        let objects = subdir(&dir, "objects")?.ok_or(Error::Denied)?;
+        let commit_hash = self.checked_object(
+            &objects,
+            commit,
+            "commit",
+            known.and_then(|e| e.commit_hash),
+        )?;
+        let tree_hash =
+            self.checked_object(&objects, &tree.oid, "tree", known.and_then(|e| e.tree_hash))?;
+        Ok(Entry {
+            repo,
+            commit: commit.to_owned(),
+            tree: tree.clone(),
+            commit_hash,
+            tree_hash,
+        })
+    }
+
+    fn latest_tree(&self, repo: RepoId, commit: &str) -> Result<Tree> {
+        // Take the entry out before I/O. Failed verification leaves no reusable mapping.
+        let cached = TREES.lock().ok().and_then(|mut trees| {
+            let i = trees
+                .iter()
+                .position(|e| e.repo == repo && e.commit == commit)?;
+            trees.remove(i)
+        });
+        let tree = if let Some(e) = &cached {
+            e.tree.clone()
+        } else {
+            let oid = self
+                .rev_parse_required(&format!("{commit}^{{tree}}"))
+                .map_err(|_| Error::Denied)?;
+            let files = Arc::new(self.read_tree_map(&oid)?);
+            Tree { oid, files }
+        };
+        self.verified_entry(repo, commit, &tree, cached.as_ref())?
+            .remember();
         Ok(tree)
     }
 
@@ -98,27 +168,50 @@ impl ShadowGit {
         self.read_ref(self.repo_dir()?, name)
     }
 
-    fn read_ref(&self, mut dir: File, name: &str) -> Result<Option<String>> {
-        if name != LATEST_REF {
+    fn read_ref(&self, dir: File, name: &str) -> Result<Option<String>> {
+        let id = if name == LATEST_REF {
+            None
+        } else {
             let id = name.strip_prefix(TURN_REF_PREFIX).ok_or(Error::Denied)?;
             turn_ref_name(id).map_err(|_| Error::Denied)?;
-        }
-
-        let (parents, leaf) = name.rsplit_once('/').ok_or(Error::Denied)?;
-        for part in parents.split('/') {
-            match openat(&dir, part, DIR_FLAGS, Mode::empty()) {
-                Ok(fd) => dir = File::from(fd),
-                Err(Errno::ENOENT) => return self.packed_ref(name),
-                Err(_) => return Err(Error::Denied),
+            Some(id)
+        };
+        // Git may consult both namespaces even when a loose tip is present.
+        let packed = match self.git_dir.join("packed-refs").symlink_metadata() {
+            Err(e) if e.kind() == ErrorKind::NotFound => false,
+            Ok(m) if private_file(&m) => true,
+            _ => return Err(Error::Denied),
+        };
+        let hex = subdir(&dir, "refs")?
+            .map(|refs| subdir(&refs, "hex"))
+            .transpose()?
+            .flatten();
+        let turns = hex
+            .as_ref()
+            .map(|h| subdir(h, "turns"))
+            .transpose()?
+            .flatten();
+        let (parent, leaf) = match id {
+            Some(id) => (turns, id),
+            None => (hex, "latest"),
+        };
+        let file = match parent
+            .map(|p| openat(&p, leaf, FILE_READ_FLAGS, Mode::empty()))
+            .transpose()
+        {
+            Ok(Some(fd)) => File::from(fd),
+            Ok(None) | Err(Errno::ENOENT) if packed => {
+                let oid = self.rev_parse_optional(name)?;
+                if let Some(value) = &oid {
+                    valid_oid(value)?;
+                }
+                return Ok(oid);
             }
-        }
-        let file = match openat(&dir, leaf, FILE_READ_FLAGS, Mode::empty()) {
-            Ok(fd) => File::from(fd),
-            Err(Errno::ENOENT) => return self.packed_ref(name),
-            Err(_) => return Err(Error::Denied),
+            Ok(None) | Err(Errno::ENOENT) => return Ok(None),
+            _ => return Err(Error::Denied),
         };
         let m = file.metadata()?;
-        if !m.is_file() || m.nlink() != 1 || m.uid() != geteuid().as_raw() || m.len() > 64 {
+        if !private_file(&m) || m.len() > 64 {
             return Err(Error::Denied);
         }
         let mut text = String::new();
@@ -129,19 +222,47 @@ impl ShadowGit {
         valid_oid(oid)?;
         Ok(Some(oid.to_owned()))
     }
+}
 
-    fn packed_ref(&self, name: &str) -> Result<Option<String>> {
-        match self.git_dir.join("packed-refs").symlink_metadata() {
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-            Ok(m) if m.is_file() && m.nlink() == 1 && m.uid() == geteuid().as_raw() => {
-                let oid = self.rev_parse_optional(name)?;
-                if let Some(value) = &oid {
-                    valid_oid(value)?;
-                }
-                Ok(oid)
+fn private_file(m: &std::fs::Metadata) -> bool {
+    m.is_file() && m.nlink() == 1 && m.uid() == geteuid().as_raw()
+}
+
+fn subdir(parent: &File, name: &str) -> Result<Option<File>> {
+    match openat(parent, name, DIR_FLAGS, Mode::empty()) {
+        Ok(fd) => {
+            let dir = File::from(fd);
+            if dir.metadata()?.uid() != geteuid().as_raw() {
+                return Err(Error::Denied);
             }
-            _ => Err(Error::Denied),
+            Ok(Some(dir))
         }
+        Err(Errno::ENOENT) => Ok(None),
+        Err(_) => Err(Error::Denied),
+    }
+}
+
+fn loose_digest(objects: &File, oid: &str) -> Result<Option<ContentDigest>> {
+    let Some(dir) = subdir(objects, &oid[..2])? else {
+        return Ok(None);
+    };
+    let mut file = match openat(&dir, &oid[2..], FILE_READ_FLAGS, Mode::empty()) {
+        Ok(fd) => File::from(fd),
+        Err(Errno::ENOENT) => return Ok(None),
+        Err(_) => return Err(Error::Denied),
+    };
+    let m = file.metadata()?;
+    if !private_file(&m) || m.len() == 0 {
+        return Err(Error::Denied);
+    }
+    let mut hash = hex_core::hash::Sha256::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            return Ok(Some(hash.finalize()));
+        }
+        hash.update(&buf[..n]);
     }
 }
 
@@ -185,7 +306,7 @@ mod tests {
         let store = ShadowCheckpointStore::open(home.path(), repo.path())?;
         assert_eq!(counts("init"), (1, 2));
         let first = store.capture_pre_turn()?;
-        assert_eq!(counts("cold"), (5, 1));
+        assert_eq!(counts("cold"), (7, 1));
         let initial = store.git_dir().join("info/exclude").metadata()?;
         let store = ShadowCheckpointStore::open(home.path(), repo.path())?;
         let pre = store.capture_pre_turn()?;
@@ -256,7 +377,7 @@ mod tests {
             fs::rename(entry.path(), git.join(entry.file_name()))?;
         }
         assert_eq!(store.capture_pre_turn()?.commit_oid, post.commit_oid);
-        assert_eq!(counts("recreated miss"), (2, 0));
+        assert_eq!(counts("recreated miss"), (4, 0));
         assert!(store.capture_pre_turn()?.reused);
         assert_eq!(counts("recreated hit"), (0, 0));
         assert!(store.maintain_gc(true)?);
@@ -266,7 +387,8 @@ mod tests {
         let packed = store.capture_pre_turn()?;
         assert_eq!(packed.commit_oid, post.commit_oid);
         assert!(!store.capture_post_turn("clean", &packed)?.changed);
-        assert_eq!(counts("packed"), (4, 0));
+        // Five ref queries plus existence and payload checks for both objects on Pre and Post.
+        assert_eq!(counts("packed"), (13, 0));
         let refs = git.join("packed-refs");
         fs::remove_dir(&saved)?;
         fs::rename(&refs, &saved)?;
@@ -310,3 +432,6 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod fix10_tests;

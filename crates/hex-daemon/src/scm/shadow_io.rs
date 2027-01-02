@@ -96,10 +96,10 @@ pub(crate) struct VettedFile<'a> {
     pub bytes: &'a [u8],
 }
 
-/// Computes exact Git blob SHA-1 OID (`SHA1("blob <len>\0" || bytes)`) in-process.
-pub(crate) fn git_blob_oid(bytes: &[u8]) -> String {
+/// Hash the exact Git object header and uncompressed payload.
+pub(crate) fn git_object_oid(kind: &str, bytes: &[u8]) -> String {
     let mut ctx = ring::digest::Context::new(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY);
-    let header = format!("blob {}\0", bytes.len());
+    let header = format!("{kind} {}\0", bytes.len());
     ctx.update(header.as_bytes());
     ctx.update(bytes);
     let digest = ctx.finish();
@@ -370,7 +370,7 @@ where
                     ctx.skipped_paths.push(rel);
                     continue;
                 }
-                let blob_oid = git_blob_oid(&bytes);
+                let blob_oid = git_object_oid("blob", &bytes);
                 on_file(VettedFile {
                     rel_path: &rel,
                     executable: meta.mode() & 0o111 != 0,

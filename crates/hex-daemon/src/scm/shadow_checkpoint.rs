@@ -151,9 +151,10 @@ impl ShadowCheckpointStore {
         let commit_oid = self
             .git
             .run(&idx, &["commit-tree", &tree_oid, "-m", "hex:pre-turn"])?;
+        let entry = self.git.verified_entry(repo, &commit_oid, &capture, None)?;
         self.git
             .run(&idx, &["update-ref", LATEST_REF, &commit_oid])?;
-        capture.remember(repo, &commit_oid);
+        entry.remember();
         Ok(ShadowPreTurnCapture {
             commit_oid,
             tree_oid,
@@ -232,6 +233,7 @@ impl ShadowCheckpointStore {
             &idx,
             &["commit-tree", &tree_oid, "-p", &base, "-m", &subject],
         )?;
+        let entry = self.git.verified_entry(repo, &post_oid, &capture, None)?;
         // Check both old tips and publish together. Only validated refs and Git OIDs enter stdin.
         let update = match previous {
             Some(old) => format!("update {ref_name} {post_oid} {old}"),
@@ -242,7 +244,7 @@ impl ShadowCheckpointStore {
             &["update-ref", "--stdin"],
             format!("{update}\nupdate {LATEST_REF} {post_oid} {latest}\n").as_bytes(),
         )?;
-        capture.remember(repo, &post_oid);
+        entry.remember();
         if entries.len() >= self.max_turn_refs {
             self.prune_excess_turn_refs()?;
         }
@@ -256,10 +258,9 @@ impl ShadowCheckpointStore {
 
     /// Returns `true` when `refs/hex/turns/<turn_id>` exists in this shadow store.
     pub fn has_turn(&self, turn_id: &str) -> Result<bool> {
-        Ok(self
-            .git
-            .resolve_ref_optional(&turn_ref_name(turn_id)?)?
-            .is_some())
+        let name = turn_ref_name(turn_id)?;
+        self.git.resolve_ref_optional(LATEST_REF)?;
+        Ok(self.git.resolve_ref_optional(&name)?.is_some())
     }
 
     /// Lists all active `refs/hex/turns/*` ref names ordered oldest-to-newest.
@@ -271,7 +272,7 @@ impl ShadowCheckpointStore {
 
     /// Computes unified diff hunks and 1-to-1 `PatchHunk` entries for `turn_id`.
     pub fn diff_turn(&self, turn_id: &str) -> Result<Vec<ParsedFileDiff>> {
-        let (pre_oid, post_oid) = self.turn_endpoints(turn_id)?;
+        let (pre_oid, post_oid, _) = self.turn_endpoints(turn_id)?;
         let raw = self.git.run_bytes(
             &self.git.default_index(),
             &[
@@ -296,7 +297,7 @@ impl ShadowCheckpointStore {
         bytes: &[u8],
     ) -> Result<bool> {
         let ref_name = turn_ref_name(turn_id)?;
-        let (pre_oid, post_oid) = self.turn_endpoints(turn_id)?;
+        let (pre_oid, post_oid, was_latest) = self.turn_endpoints(turn_id)?;
         let pre_tree = self
             .git
             .rev_parse_required(&format!("{pre_oid}^{{tree}}"))?;
@@ -310,8 +311,6 @@ impl ShadowCheckpointStore {
             &idx,
             &["commit-tree", &new_tree, "-p", &pre_oid, "-m", &subject],
         )?;
-        let was_latest =
-            self.git.resolve_ref_optional(LATEST_REF)?.as_deref() == Some(post_oid.as_str());
         self.git.run(&idx, &["update-ref", &ref_name, &new_post])?;
         if was_latest {
             self.git.run(&idx, &["update-ref", LATEST_REF, &new_post])?;
@@ -331,7 +330,7 @@ impl ShadowCheckpointStore {
         fault_at_step: Option<usize>,
     ) -> Result<Vec<String>> {
         let ref_name = turn_ref_name(turn_id)?;
-        let (pre_oid, post_oid) = self.turn_endpoints(turn_id)?;
+        let (pre_oid, post_oid, was_latest) = self.turn_endpoints(turn_id)?;
         let ops = self
             .git
             .build_rollback_ops(&pre_oid, &post_oid, MAX_SHADOW_FILE_BYTES)?;
@@ -368,8 +367,6 @@ impl ShadowCheckpointStore {
             fault_at_step,
         )?;
         let idx = self.git.default_index();
-        let was_latest =
-            self.git.resolve_ref_optional(LATEST_REF)?.as_deref() == Some(post_oid.as_str());
         self.git.run(&idx, &["update-ref", "-d", &ref_name])?;
         if was_latest {
             self.git.run(&idx, &["update-ref", LATEST_REF, &pre_oid])?;
@@ -389,13 +386,17 @@ impl ShadowCheckpointStore {
         Ok(true)
     }
 
-    fn turn_endpoints(&self, turn_id: &str) -> Result<(String, String)> {
+    // The hunk facade calls diff_turn before replacing the live file.
+    fn turn_endpoints(&self, turn_id: &str) -> Result<(String, String, bool)> {
         let post_oid = self
             .git
             .resolve_ref_optional(&turn_ref_name(turn_id)?)?
             .ok_or(Error::Rpc(ErrorCode::NotFound))?;
         let pre_oid = self.git.rev_parse_required(&format!("{post_oid}^1"))?;
-        Ok((pre_oid, post_oid))
+        let (_, latest) = self.git.snapshot()?;
+        let (tip, _) = latest.ok_or(Error::Denied)?;
+        let was_latest = tip == post_oid;
+        Ok((pre_oid, post_oid, was_latest))
     }
 
     fn prune_excess_turn_refs(&self) -> Result<()> {
