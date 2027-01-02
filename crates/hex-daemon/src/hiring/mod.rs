@@ -133,7 +133,7 @@ pub(crate) fn active_session_conflict_error() -> Error {
 }
 
 /// Offered sessions retain their idempotency receipts. Only unfinished drafts expire.
-pub(crate) fn sweep_expired(db: &Connection, now_ms: u64) -> Result<()> {
+pub(crate) fn sweep_expired(db: &Connection, now_ms: u64) -> Result<Vec<String>> {
     let mut exp = db.prepare(
         "SELECT hiring_id FROM hiring_sessions
          WHERE state NOT IN ('offered', 'rejected') AND expires_at_ms <= ?",
@@ -141,15 +141,14 @@ pub(crate) fn sweep_expired(db: &Connection, now_ms: u64) -> Result<()> {
     let ids: Vec<String> = exp
         .query_map([now_ms as i64], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
-    for id in ids {
-        delete_session_rows(db, &HiringId::new(id))?;
-    }
-    Ok(())
+    ids.into_iter()
+        .map(|id| delete_session_rows(db, &HiringId::new(id)))
+        .collect()
 }
 
-pub(crate) fn active_after_sweep(db: &Connection, now_ms: u64) -> Result<bool> {
-    sweep_expired(db, now_ms)?;
-    Ok(load_active_session(db, now_ms)?.is_some())
+pub(crate) fn active_after_sweep(db: &Connection, now_ms: u64) -> Result<(bool, Vec<String>)> {
+    let expired = sweep_expired(db, now_ms)?;
+    Ok((load_active_session(db, now_ms)?.is_some(), expired))
 }
 
 /// Only startup may recover interrupted pre-study or peer review.
@@ -193,7 +192,7 @@ pub(crate) fn exists(db: &Connection, hiring_id: &HiringId) -> Result<()> {
     ok.then_some(()).ok_or(Error::Rpc(ErrorCode::NotFound))
 }
 
-pub(crate) fn delete_session_rows(db: &Connection, hiring_id: &HiringId) -> Result<()> {
+pub(crate) fn delete_session_rows(db: &Connection, hiring_id: &HiringId) -> Result<String> {
     db.execute(
         "DELETE FROM hiring_candidates WHERE hiring_id=?",
         [hiring_id.as_str()],
@@ -205,8 +204,11 @@ pub(crate) fn delete_session_rows(db: &Connection, hiring_id: &HiringId) -> Resu
     let key = to_json(&StreamTopic::Hiring {
         hiring_id: hiring_id.clone(),
     })?;
-    db.execute("DELETE FROM wire_log WHERE topic=?", [key])?;
-    Ok(())
+    db.execute("DELETE FROM wire_log WHERE topic=?", [&key])?;
+    if db.table_exists(Some("temp"), "wire_log_cum")? {
+        db.execute("DELETE FROM temp.wire_log_cum WHERE topic=?", [&key])?;
+    }
+    Ok(key)
 }
 
 pub(crate) fn unbind_workspace(db: &Connection, scope_id: &WorkspaceScopeId) -> Result<()> {

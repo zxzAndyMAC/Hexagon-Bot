@@ -217,7 +217,7 @@ fn apply_rollback_ops(
             continue;
         };
         let (parent, leaf) = ensure_parent_dirs(root_fd, rel_path, &mut journal.created_dirs)?;
-        let was_missing = match fstatat(&parent, leaf, AtFlags::AT_SYMLINK_NOFOLLOW) {
+        let live_mode = match fstatat(&parent, leaf, AtFlags::AT_SYMLINK_NOFOLLOW) {
             Ok(st) => {
                 let kind = SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT;
                 if kind != SFlag::S_IFREG
@@ -249,24 +249,33 @@ fn apply_rollback_ops(
                 slot_seq += 1;
                 write_file_at(setaside_fd, &slot, &live_bytes, 0o600)?;
                 journal.backed_up.push((rel_path.clone(), slot, live_mode));
-                false
+                Some(live_mode)
             }
-            Err(Errno::ENOENT) => true,
+            Err(Errno::ENOENT) => None,
             Err(_) => return Err(Error::Denied),
         };
         if fault_at_step == Some(step) {
             return Err(Error::Io(std::io::Error::other("injected rollback fault")));
         }
         step += 1;
-        let mode = if *executable { 0o755 } else { 0o644 };
+        let mode = restored_mode(*executable, live_mode);
         atomic_replace_at(&parent, leaf, bytes, mode)?;
-        if was_missing {
+        if live_mode.is_none() {
             journal.created_missing.push(rel_path.clone());
         }
         reverted.push(rel_path.clone());
     }
 
     Ok(reverted)
+}
+
+fn restored_mode(executable: bool, live_mode: Option<u32>) -> u32 {
+    let git_mode = if executable { 0o755 } else { 0o644 };
+    let Some(m) = live_mode else { return git_mode };
+    // Git records executability, while the live file limits who may read or execute.
+    let mask =
+        0o700 | if m & 0o040 != 0 { 0o050 } else { 0 } | if m & 0o004 != 0 { 0o005 } else { 0 };
+    git_mode & mask
 }
 
 fn open_parent_if_exists<'a>(root_fd: &File, rel_path: &'a str) -> Result<Option<(File, &'a str)>> {

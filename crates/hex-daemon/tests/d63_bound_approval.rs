@@ -1518,6 +1518,10 @@ fn v414_fix1_approval_rechecks_search_identity() -> Test {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     command_swaps(&[
         "gitfile",
+        ".gitignore",
+        ".DS_Store",
+        "atlas/.gitignore",
+        "atlas/.DS_Store",
         "directory",
         "ignored",
         "soft",
@@ -1532,18 +1536,33 @@ fn v414_fix1_approval_rechecks_search_identity() -> Test {
 
 fn command_swaps(modes: &[&str]) -> Test {
     for &mode in modes {
-        let cmd = if matches!(mode, "symlink_swap" | "hexignore_block") {
+        let (_tmp, home, repo) = temp_root()?;
+        let linked = mode.starts_with("atlas/");
+        let mode = mode.strip_prefix("atlas/").unwrap_or(mode);
+        let owner = if linked {
+            private_dir(&home, "atlas")?
+        } else {
+            repo.clone()
+        };
+        let tree = owner.join("tree");
+        let linked_cmd = format!("rg match {} && echo ok > out", tree.display());
+        let cmd = if linked {
+            &linked_cmd
+        } else if matches!(mode, "symlink_swap" | "hexignore_block") {
             "echo hi >> target.txt"
-        } else if mode == "gitfile" {
+        } else if matches!(mode, "gitfile" | ".gitignore" | ".DS_Store") {
             "rg match tree > out"
         } else {
             "grep -R match note > out"
         };
-        let (_tmp, home, repo) = temp_root()?;
         fs::write(repo.join("target.txt"), "safe\n")?;
         let note = repo.join("note");
         if mode == "gitfile" {
             fs::create_dir_all(repo.join("tree/.git"))?;
+        } else if matches!(mode, ".gitignore" | ".DS_Store") {
+            fs::create_dir(&tree)?;
+            fs::write(tree.join(mode), "# match R1_private")?;
+            fs::write(tree.join("visible.rs"), "match R1_visible")?;
         }
         fs::write(&note, "match")?;
         let (agent, bin, script) = match mode {
@@ -1570,6 +1589,31 @@ fn command_swaps(modes: &[&str]) -> Test {
         let d = Daemon::start_direct(&home)?;
         let mut c = d.client()?;
         let (bot, _, scope) = setup_bot_and_workspace(&mut c, agent, &repo)?;
+        if linked {
+            let A::WorkspaceBound { scope: ro } = command(
+                &mut c,
+                C::BindWorkspacePath {
+                    raw_path: owner.to_string_lossy().into_owned(),
+                },
+            )?
+            else {
+                return Err("bind atlas".into());
+            };
+            command(
+                &mut c,
+                C::UpsertWorkspaceSet {
+                    set_id: None,
+                    display_name: "R1".into(),
+                    primary_scope_id: scope.scope_id().ok_or("primary")?.clone(),
+                    linked_roots: vec![protocol::LinkedWorkspaceRoot {
+                        alias: "atlas".into(),
+                        display_name: "Atlas".into(),
+                        read_only: true,
+                        workspace_scope_id: ro.scope_id().ok_or("ro")?.clone(),
+                    }],
+                },
+            )?;
+        }
         let sid = create_session(&mut c, bot, scope)?;
         set_tier_and_mode(
             &mut c,
@@ -1597,6 +1641,12 @@ fn command_swaps(modes: &[&str]) -> Test {
             "gitfile" => {
                 fs::remove_dir(repo.join("tree/.git"))?;
                 fs::write(repo.join("tree/.git"), "gitdir: /private/mock")?;
+            }
+            ".gitignore" => fs::write(tree.join(".gitignore"), "!.git")?,
+            ".DS_Store" => {
+                let path = tree.join(".DS_Store");
+                fs::remove_file(&path)?;
+                symlink(home.join("outside"), path)?;
             }
             "unchanged" => (),
             "output" => fs::write(repo.join("out"), "pre-existing")?,
@@ -1631,7 +1681,7 @@ fn command_swaps(modes: &[&str]) -> Test {
                 Q::LoadSession {
                     session_id: sid.clone(),
                     since_seq: None,
-                    limit: Some(0),
+                    limit: None,
                 },
             )?
             else {
@@ -1643,6 +1693,12 @@ fn command_swaps(modes: &[&str]) -> Test {
                     .iter()
                     .any(|t| t.state == protocol::TurnState::PausedUnknownSideEffect);
             if settled {
+                if matches!(mode, ".gitignore" | ".DS_Store") {
+                    assert!(!snapshot.entries.iter().any(|e| matches!(&e.kind,
+                        protocol::TimelineEntryKind::AssistantMessage { tool_receipts, .. }
+                        if tool_receipts.iter().any(|r| r.tier == protocol::ToolExecutionTier::ReadChip))));
+                    assert!(!serde_json::to_string(&snapshot)?.contains("R1_private"));
+                }
                 break;
             }
             if start.elapsed() > Duration::from_secs(8) {

@@ -106,7 +106,14 @@ pub(super) fn unlink_session(db: &Connection, session_id: &SessionId) -> Result<
         [session_id.as_str()],
     )?;
     db.execute(
-        "DELETE FROM wire_log WHERE json_extract(body,'$.delta.bubble.child_session_id')=?",
+        // Replace the opening event in place. Keep the original sequence and byte watermark.
+        "UPDATE wire_log SET body=json_set(body,'$.delta',json_object(
+            'kind','question_bubble_resolved','session_id',json_extract(body,'$.delta.session_id'),
+            'bubble_id',json_extract(body,'$.delta.bubble.bubble_id'),
+            'child_task_id',json_extract(body,'$.delta.bubble.child_task_id'),
+            'bubble_epoch',json_extract(body,'$.delta.bubble.bubble_epoch'),
+            'state','superseded','seq',seq))
+         WHERE json_extract(body,'$.delta.bubble.child_session_id')=?",
         [session_id.as_str()],
     )?;
     db.execute(

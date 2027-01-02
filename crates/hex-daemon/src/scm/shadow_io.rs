@@ -96,10 +96,10 @@ pub(crate) struct VettedFile<'a> {
     pub bytes: &'a [u8],
 }
 
-/// Computes exact Git blob SHA-1 OID (`SHA1("blob <len>\0" || bytes)`) in-process.
-pub(crate) fn git_blob_oid(bytes: &[u8]) -> String {
+/// Hash the exact Git object header and uncompressed payload.
+pub(crate) fn git_object_oid(kind: &str, bytes: &[u8]) -> String {
     let mut ctx = ring::digest::Context::new(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY);
-    let header = format!("blob {}\0", bytes.len());
+    let header = format!("{kind} {}\0", bytes.len());
     ctx.update(header.as_bytes());
     ctx.update(bytes);
     let digest = ctx.finish();
@@ -119,6 +119,8 @@ pub(crate) fn ensure_private_dir(path: &Path) -> Result<()> {
             if let Some(parent) = path.parent()
                 && let Ok(dir) = File::open(parent)
             {
+                #[cfg(test)]
+                super::shadow_cache::SYNCS.set(super::shadow_cache::SYNCS.get() + 1);
                 let _ = dir.sync_all();
             }
         }
@@ -221,6 +223,22 @@ pub(crate) fn write_info_exclude(
         }
     }
 
+    let dir = nix::fcntl::open(&info_dir, DIR_FLAGS, Mode::empty()).map_err(|_| Error::Denied)?;
+    let mut bytes = Vec::new();
+    if let Ok(fd) = openat(&dir, "exclude", FILE_READ_FLAGS, Mode::empty())
+        && let file = File::from(fd)
+        && let Ok(m) = file.metadata()
+        && m.is_file()
+        && m.nlink() == 1
+        && m.uid() == geteuid().as_raw()
+        && m.mode() & 0o777 == 0o600
+        && m.len() == body.len() as u64
+        && file.take(m.len() + 1).read_to_end(&mut bytes).is_ok()
+        && bytes == body.as_bytes()
+    {
+        return Ok(());
+    }
+
     let temp_path = info_dir.join(format!(".exclude-{}", Uuid::now_v7()));
     let mut tmp = File::options()
         .write(true)
@@ -228,7 +246,11 @@ pub(crate) fn write_info_exclude(
         .mode(0o600)
         .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
         .open(&temp_path)?;
-    if let Err(err) = tmp.write_all(body.as_bytes()).and_then(|()| tmp.sync_all()) {
+    if let Err(err) = tmp.write_all(body.as_bytes()).and_then(|()| {
+        #[cfg(test)]
+        super::shadow_cache::SYNCS.set(super::shadow_cache::SYNCS.get() + 1);
+        tmp.sync_all()
+    }) {
         let _ = fs::remove_file(&temp_path);
         return Err(err.into());
     }
@@ -348,7 +370,7 @@ where
                     ctx.skipped_paths.push(rel);
                     continue;
                 }
-                let blob_oid = git_blob_oid(&bytes);
+                let blob_oid = git_object_oid("blob", &bytes);
                 on_file(VettedFile {
                     rel_path: &rel,
                     executable: meta.mode() & 0o111 != 0,

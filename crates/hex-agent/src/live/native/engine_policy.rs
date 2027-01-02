@@ -172,9 +172,10 @@ pub(in crate::live::native) fn unsupported(method: &str, id: &Value) -> Value {
 pub(in crate::live::native) fn safe_rejection_preview(
     request: &Value,
     red: &SecretRedactor,
+    roots: (&Path, &[LinkedNativeRoot]),
 ) -> Option<String> {
     // Never project arbitrary operands, scripts, paths or environment values.
-    let preview = binding::command_preview(request, red)?;
+    let preview = binding::command_preview(request, red, roots)?;
     red.inspect_workspace_source(&preview).ok()?;
     Some(preview)
 }

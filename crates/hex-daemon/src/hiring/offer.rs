@@ -406,12 +406,10 @@ pub(crate) fn create_initial_session_tx(
     db: &Connection,
     rec: NewHiringRecord,
     now_ms: u64,
-) -> Result<hex_protocol::HiringSessionView> {
+) -> Result<(hex_protocol::HiringSessionView, Vec<String>)> {
     // Revalidate inside the writer transaction after the unlocked inference interval.
-    if super::active_after_sweep(db, now_ms)?
-        || rec.expires_at_ms.get() <= now_ms
-        || load_session(db, &rec.hiring_id)?.is_some()
-    {
+    let (active, expired) = super::active_after_sweep(db, now_ms)?;
+    if active || rec.expires_at_ms.get() <= now_ms || load_session(db, &rec.hiring_id)?.is_some() {
         return Err(super::active_session_conflict_error());
     }
     let cand = super::HiringCandidateRow {
@@ -446,7 +444,7 @@ pub(crate) fn create_initial_session_tx(
     };
     super::save_session(db, &row)?;
     super::save_candidate(db, &cand)?;
-    super::to_session_view(db, &row)
+    Ok((super::to_session_view(db, &row)?, expired))
 }
 
 #[test]
@@ -548,16 +546,18 @@ fn inv_v46_sec5_04_recheck_at_commit_and_preserve_terminal_rows() -> Result<()> 
         let late = draft(10)?;
         let second = draft(11)?;
         // Both requests passed preflight before either finished generating a candidate.
-        assert!(!super::active_after_sweep(db, 10)?);
-        assert!(!super::active_after_sweep(db, 11)?);
-        let winner = create_initial_session_tx(db, first, 12)?;
+        assert!(!super::active_after_sweep(db, 10)?.0);
+        assert!(!super::active_after_sweep(db, 11)?.0);
+        let (winner, _) = create_initial_session_tx(db, first, 12)?;
         assert!(matches!(
             create_initial_session_tx(db, second, expires - 1),
             Err(Error::Rpc(ErrorCode::Conflict))
         ));
         let row = load_session(db, &winner.hiring_id)?.ok_or(Error::Invalid)?;
         assert_eq!(super::to_session_view(db, &row)?, winner);
-        assert!(!super::active_after_sweep(db, expires)?);
+        let (active, expired) = super::active_after_sweep(db, expires)?;
+        assert!(!active);
+        assert_eq!(expired, [super::to_json(&hex_protocol::StreamTopic::Hiring { hiring_id: winner.hiring_id.clone() })?]);
         assert!(load_session(db, &winner.hiring_id)?.is_none());
         assert!(matches!(
             create_initial_session_tx(db, late, expires),
@@ -565,7 +565,7 @@ fn inv_v46_sec5_04_recheck_at_commit_and_preserve_terminal_rows() -> Result<()> 
         ));
         let next = expires as u32 + 1;
         for terminal in ["offered", "rejected"] {
-            let view = create_initial_session_tx(db, draft(next)?, u64::from(next))?;
+            let (view, _) = create_initial_session_tx(db, draft(next)?, u64::from(next))?;
             db.execute(
                 "UPDATE hiring_sessions SET state=? WHERE hiring_id=?",
                 params![terminal, view.hiring_id.as_str()],
@@ -573,7 +573,7 @@ fn inv_v46_sec5_04_recheck_at_commit_and_preserve_terminal_rows() -> Result<()> 
         }
         let restart = u64::from(next) + super::HIRING_SESSION_TTL_MS;
         super::recover_and_sweep(db, restart)?;
-        assert!(!super::active_after_sweep(db, restart)?);
+        assert!(!super::active_after_sweep(db, restart)?.0);
         let counts: (i64, i64) = db.query_row(
             "SELECT (SELECT count(*) FROM hiring_sessions), (SELECT count(*) FROM hiring_candidates)",
             [], |r| Ok((r.get(0)?, r.get(1)?)),

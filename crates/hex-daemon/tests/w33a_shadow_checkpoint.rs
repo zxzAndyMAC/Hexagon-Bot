@@ -1092,6 +1092,93 @@ fn r2_p1_1_dual_ledger_sync_and_running_turn_checkpoint_conflict() -> Test {
         }
     ));
 
+    // Both live rollback commands must fail before publishing a file, ref or ledger row.
+    let git = shadow.git_dir();
+    let latest = git.join("refs/hex/latest");
+    let turns = git.join("refs/hex/turns");
+    let turn = turns.join(turn1.as_str());
+    let packed = git.join("packed-refs");
+    let saved = tmp.path().join("saved");
+    let stamp = |p: &Path| -> Test<_> {
+        let m = p.metadata()?;
+        Ok((fs::read(p)?, m.ino(), m.mode()))
+    };
+    let conn = rusqlite::Connection::open(&db_path)?;
+    let snapshot = || -> Test<_> {
+        let mut stmt = conn.prepare("SELECT w.*, e.* FROM w3_edits w JOIN effects e ON e.id=w.action WHERE w.turn=? ORDER BY w.path")?;
+        let n = stmt.column_count();
+        let rows = stmt
+            .query_map([turn1.as_str()], |row| {
+                (0..n)
+                    .map(|i| row.get::<_, rusqlite::types::Value>(i))
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(rows.len(), 2);
+        Ok((
+            stamp(&dual_path)?,
+            stamp(&solo_path)?,
+            stamp(&latest)?,
+            stamp(&turn)?,
+            rows,
+        ))
+    };
+    let before = snapshot()?;
+    for (path, hard) in [
+        (&latest, true),
+        (&latest, false),
+        (&turns, false),
+        (&packed, false),
+        (&packed, true),
+    ] {
+        if hard {
+            if path == packed.as_path() {
+                fs::write(&saved, b"")?;
+                fs::hard_link(&saved, &packed)?;
+            } else {
+                fs::hard_link(path, &saved)?;
+            }
+        } else {
+            if path.exists() {
+                fs::rename(path, &saved)?;
+            }
+            symlink(&saved, path)?;
+        }
+        let invalid = path.symlink_metadata()?;
+        for command in [
+            C::RevertTurnHunk {
+                session_id: session_id.clone(),
+                turn_id: turn1.clone(),
+                rel_path: "dual.rs".into(),
+                hunk_index: 1,
+                expected_sha256: Sha256Hex::new(sha_hex(dual_mod.as_bytes())),
+            },
+            C::RevertTurnCheckpoint {
+                session_id: session_id.clone(),
+                turn_id: turn1.clone(),
+            },
+        ] {
+            let reply = client.ping(cmd_frame(command))?;
+            assert_eq!(snapshot()?, before);
+            assert_eq!(path.symlink_metadata()?.ino(), invalid.ino());
+            assert!(
+                matches!(reply,ServerFrame::Error {ref error,..} if error.code==ErrorCode::Unauthorized),
+                "{reply:?}"
+            );
+        }
+        if hard && path == latest.as_path() {
+            fs::remove_file(&saved)?;
+        } else {
+            fs::remove_file(path)?;
+            if hard {
+                fs::remove_file(&saved)?;
+            } else if saved.exists() {
+                fs::rename(&saved, path)?;
+            }
+        }
+    }
+    drop(conn);
+
     // 1. Partial hunk revert on dual.rs updates matching w3_edits post_sha/after_text.
     let ServerFrame::CommandAck {
         result:
@@ -1488,6 +1575,51 @@ fn inv_v411_sec2_02_seeded_segment_attribution() -> Test {
             fs::read_to_string(root.join(p))?,
             if mask & 2 != 0 { "v2" } else { "v1" }
         );
+    }
+    Ok(())
+}
+
+// INV-V417-SEC5-01..04: owner execute follows Git, reader classes follow the live inode.
+#[test]
+fn inv_v417_sec5_checkpoint_modes() -> Test {
+    let tmp = TempDir::new()?;
+    let ws = private_dir(tmp.path(), "modes")?;
+    let store = ShadowCheckpointStore::open(&private_dir(tmp.path(), "v2")?, &ws)?;
+    let cases = [
+        (0o600, Some(0o600), 0o600),
+        (0o700, Some(0o700), 0o700),
+        (0o640, Some(0o640), 0o640),
+        (0o600, Some(0o666), 0o644),
+        (0o700, Some(0o777), 0o755),
+        (0o700, Some(0o600), 0o700),
+        (0o600, Some(0o700), 0o600),
+        (0o700, Some(0o604), 0o705),
+        (0o700, Some(0o640), 0o750),
+        (0o600, None, 0o644),
+        (0o700, None, 0o755),
+    ];
+    let file = |i| ws.join(format!("case-{i}"));
+    for (i, (initial, _, _)) in cases.into_iter().enumerate() {
+        fs::write(file(i), "before")?;
+        fs::set_permissions(file(i), fs::Permissions::from_mode(initial))?;
+    }
+    let pre = store.capture_pre_turn()?;
+    for (i, (_, live, _)) in cases.into_iter().enumerate() {
+        if let Some(mode) = live {
+            fs::write(file(i), "after")?;
+            fs::set_permissions(file(i), fs::Permissions::from_mode(mode))?;
+        } else {
+            fs::remove_file(file(i))?;
+        }
+    }
+    assert!(store.capture_post_turn("turn-modes", &pre)?.changed);
+    assert_eq!(
+        store.revert_turn_checkpoint("turn-modes")?.len(),
+        cases.len()
+    );
+    for (i, (_, _, expected)) in cases.into_iter().enumerate() {
+        assert_eq!(fs::read_to_string(file(i))?, "before");
+        assert_eq!(file(i).metadata()?.mode() & 0o7777, expected, "case {i}");
     }
     Ok(())
 }

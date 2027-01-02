@@ -48,10 +48,17 @@ pub(super) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
                 .map(|ws| k.directory(ws))
                 .transpose()?;
             // Commit expiry cleanup even if a different, live draft blocks this request.
-            if k.store
+            let (active, expired) = k
+                .store
                 .db
-                .write(|db| hiring::active_after_sweep(db, now()?.get()))?
-            {
+                .write(|db| hiring::active_after_sweep(db, now()?.get()))?;
+            if !expired.is_empty() {
+                for key in expired {
+                    k.changes.byte_index().remove(&key);
+                }
+                k.changes.notify();
+            }
+            if active {
                 return Err(hiring::active_session_conflict_error());
             }
             let (ts, hid, cancel) = (now()?, HiringId::new(fresh()), TurnCancel::default());
@@ -82,8 +89,8 @@ pub(super) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
                 ts,
                 expires_at_ms,
             };
-            let view = k.store.db.write(move |db| {
-                let v = offer::create_initial_session_tx(db, rec, now()?.get())?;
+            let (view, expired) = k.store.db.write(move |db| {
+                let (v, expired) = offer::create_initial_session_tx(db, rec, now()?.get())?;
                 emit_tx(db, &v.hiring_id, |h, seq| Ev::PreStudyFinished {
                     hiring_id: h,
                     seq,
@@ -97,8 +104,11 @@ pub(super) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
                         candidate: Box::new(cand),
                     })?;
                 }
-                Ok(v)
+                Ok((v, expired))
             })?;
+            for key in expired {
+                k.changes.byte_index().remove(&key);
+            }
             Ok(updated_session(k, view))
         }
         C::SendInterviewTurn {
@@ -372,10 +382,11 @@ pub(super) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
         C::CancelHiringSession { hiring_id, reason } => {
             cancel_active(k, &hiring_id);
             let h = hiring_id.clone();
-            k.store.db.write(move |db| {
+            let key = k.store.db.write(move |db| {
                 hiring::exists(db, &h)?;
                 hiring::delete_session_rows(db, &h)
             })?;
+            k.changes.byte_index().remove(&key);
             k.changes.notify();
             Ok(A::HiringSessionClosed { hiring_id, reason })
         }
