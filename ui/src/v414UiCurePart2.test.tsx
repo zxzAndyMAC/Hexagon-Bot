@@ -634,14 +634,14 @@ describe('V414 Group 10 (V413 §12E & 4.14.0 Governance): Hiring auto-dismiss, n
     expect(useAppStore.getState().hiringSourceSuggestionKey).toBeNull()
   })
 
-  it('enforces 4.18.0 version parity, 7-locale 3,234-key symmetry, 0 FORBIDDEN_RE, 0 Latin CJK leaks, and store.ts === 4276 lines', async () => {
-    expect(DEFAULT_APP_VERSION).toBe('4.18.0')
-    expect(APP_VERSION).toBe('4.18.0')
-    expect(uiPackageJson.version).toBe('4.18.0')
+  it('enforces 4.19.0 version parity, 7-locale 3,236-key symmetry, 0 FORBIDDEN_RE, 0 Latin CJK leaks, and store.ts === 4276 lines', async () => {
+    expect(DEFAULT_APP_VERSION).toBe('4.19.0')
+    expect(APP_VERSION).toBe('4.19.0')
+    expect(uiPackageJson.version).toBe('4.19.0')
 
     const enFlat = flattenKeys(enLocale)
     const enKeys = Object.keys(enFlat).sort()
-    expect(enKeys).toHaveLength(3234)
+    expect(enKeys).toHaveLength(3236)
 
     const v414Keys = [
       'errors.policyDeniedWorkspaceBoundaryAuto',
@@ -681,7 +681,7 @@ describe('V414 Group 10 (V413 §12E & 4.14.0 Governance): Hiring auto-dismiss, n
     for (const [locale, data] of Object.entries(ALL_LOCALES)) {
       const flat = flattenKeys(data)
       const keys = Object.keys(flat).sort()
-      expect(keys, `${locale} key count`).toHaveLength(3234)
+      expect(keys, `${locale} key count`).toHaveLength(3236)
       expect(keys, `${locale} exact key parity`).toEqual(enKeys)
       for (const k of v414Keys) {
         const v = flat[k]

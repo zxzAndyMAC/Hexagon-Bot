@@ -103,6 +103,7 @@ export function WorkspaceSetPanel({
 
   const effectivePrimary = primaryScopeId || fallbackPrimary
   const hasDuplicatePrimaryLinked = Boolean(effectivePrimary && linkedScopeIds.has(effectivePrimary))
+  const hasPendingLinkedDraft = Boolean(newAlias.trim() || newLinkedScopeId)
 
   const handleAddLinkedRoot = () => {
     const alias = newAlias.trim().toLowerCase()
@@ -187,6 +188,10 @@ export function WorkspaceSetPanel({
     if (!displayName.trim() || !effectivePrimary) return
     if (linkedScopeIds.has(effectivePrimary)) {
       setLocalError(t('p2b.workspaceSetDistinctScopeRequired'))
+      return
+    }
+    if (hasPendingLinkedDraft) {
+      setLocalError(t('p2b.workspaceSetPendingLinkedDraft'))
       return
     }
     const saved = await upsertWorkspaceSet({
@@ -318,7 +323,11 @@ export function WorkspaceSetPanel({
                   id="workspace-set-alias-input"
                   type="text"
                   value={newAlias}
-                  onChange={(e) => setNewAlias(e.target.value)}
+                  onChange={(e) => {
+                    const next = e.target.value
+                    setNewAlias(next)
+                    if (!next.trim() && !newLinkedScopeId) setLocalError(null)
+                  }}
                   placeholder={t('p2b.workspaceSetAliasPlaceholder')}
                   aria-label={t('p2b.workspaceSetAliasPlaceholder')}
                   aria-describedby="workspace-set-error"
@@ -326,7 +335,13 @@ export function WorkspaceSetPanel({
                   className="font-mono text-[12px]"
                 />
               </div>
-              <Select value={newLinkedScopeId} onValueChange={setNewLinkedScopeId}>
+              <Select
+                value={newLinkedScopeId}
+                onValueChange={(next) => {
+                  setNewLinkedScopeId(next)
+                  if (!newAlias.trim() && !next) setLocalError(null)
+                }}
+              >
                 <SelectTrigger aria-label={t('p2b.workspaceSetLinkedScopeLabel')} data-ws-set-linked-select>
                   <SelectValue placeholder={t('p2b.workspaceSetLinkedScopeLabel')} />
                 </SelectTrigger>
@@ -358,12 +373,20 @@ export function WorkspaceSetPanel({
                 variant="default"
                 disabled={linkedRoots.length >= MAX_LINKED_WORKSPACE_ROOTS}
                 data-ws-set-add-linked-btn
+                data-ws-set-pending-draft={hasPendingLinkedDraft ? 'true' : undefined}
+                className={hasPendingLinkedDraft ? 'ring-1 ring-ring text-accent-ink' : undefined}
                 onClick={handleAddLinkedRoot}
               >
                 <Plus className="size-3.5" />
                 {t('p2b.workspaceSetAddLinked')}
               </Button>
             </div>
+
+            {hasPendingLinkedDraft && (
+              <p data-ws-set-pending-draft-hint className="text-[11.5px] text-ink-2">
+                {t('p2b.workspaceSetPendingLinkedDraft')}
+              </p>
+            )}
 
             <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
               <Button

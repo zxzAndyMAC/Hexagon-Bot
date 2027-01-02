@@ -1466,6 +1466,7 @@
     "commentAuthorUser": "ユーザー",
     "commentAuthorBot": "Bot",
     "commentAuthorSystem": "システム",
+    "taskForcedCloseAudit": "強制終了 — {{reason}}",
     "taskBucket": {
       "in_progress": "進行中",
       "waiting": "待機中",
@@ -3269,6 +3270,7 @@
     "workspaceSetSave": "構成を保存",
     "workspaceSetAliasInvalid": "別名は 1〜32 文字の小文字英数字・ハイフン・アンダースコアのみ使用できます。",
     "workspaceSetDistinctScopeRequired": "メインとは別のリポジトリを選択してください。",
+    "workspaceSetPendingLinkedDraft": "未追加の関連リポジトリ下書きがあります。「リポジトリ追加」をクリックして追加するか、入力をクリアしてから保存してください。",
     "workspaceSetMaxLinked": "連携できるリポジトリは最大 {{max}} 件です。",
     "workspaceSetDuplicate": "別名とリポジトリはセット内で一意である必要があります。",
     "scopeValid": "認可済み",

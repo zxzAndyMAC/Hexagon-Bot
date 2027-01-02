@@ -1,4 +1,4 @@
-// V418 UI Cure Regression Suite (`V417 §2 + §3` + `4.18.0` Governance):
+// V418 UI Cure Regression Suite (`V417 §2 + §3` + `4.19.0` Governance):
 // - INV-V417-SEC2-03: 7-locale stashProtectedTrackedBlocked mapping + word-boundary stashed/stashing fix.
 // - INV-V417-SEC2-04: Zero raw dismiss-key leaks across SourceControlPanel, WorktreeGitHubPanel, BranchWorktreePopover.
 // - INV-V417-SEC3-01: Hiring cancel & replace detach Hiring subscription strictly before cancel_hiring_session; ⌘1 return keeps live turn.
@@ -9,7 +9,7 @@
 // - INV-V417-SEC3-06: deleteSession detaches active SessionTimeline subscription strictly before delete_session (and restores on error).
 // - INV-V417-SEC3-07: stopActiveRun / cancelActiveTurn resolves turn_id from activeRuns / active_turns when liveTurns[bgSid] is absent.
 // - INV-V417-SEC3-08: Full secondary-view matrix (hiring, bots, usage, projects, needs-you, settings, threads) preserves 4-surface consistency.
-// - 4.18.0 Governance: version parity, 7x3,234 locale symmetry, placeholder parity, 0 FORBIDDEN_RE, 0 Latin CJK leaks, store.ts === 4276L.
+// - 4.19.0 Governance: version parity, 7x3,236 locale symmetry, placeholder parity, 0 FORBIDDEN_RE, 0 Latin CJK leaks, store.ts === 4276L.
 import { act, type ReactNode } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -1041,9 +1041,9 @@ describe('V418 Group 2 (V417 §3): Scoped ResyncRequired, Unsubscribe-Before-Del
 })
 
 // =============================================================================
-// Group 3 — V417 §3 (INV-V417-SEC3-04, 05, 08) & 4.18.0 Governance
+// Group 3 — V417 §3 (INV-V417-SEC3-04, 05, 08) & 4.19.0 Governance
 // =============================================================================
-describe('V418 Group 3 (V417 §3): Running/Retry Mutual Exclusion, Delayed Scroll Anchor Re-Arming, Secondary View Matrix & 4.18.0 Governance', () => {
+describe('V418 Group 3 (V417 §3): Running/Retry Mutual Exclusion, Delayed Scroll Anchor Re-Arming, Secondary View Matrix & 4.19.0 Governance', () => {
   it('INV-V417-SEC3-04: Retry banner NEVER renders when activeRuns / summary.is_running / active_turns signals running; Stop button stays clickable; setActiveView(chat) self-heals', async () => {
     const demo = await setupDemo()
     const sid = useAppStore.getState().activeSessionId!
@@ -1387,19 +1387,19 @@ describe('V418 Group 3 (V417 §3): Running/Retry Mutual Exclusion, Delayed Scrol
     expect(el.querySelector('[data-slot="retry-last-turn-bar"]')).toBeNull()
   })
 
-  it('4.18.0 Governance: enforces version parity (4.18.0), 7-locale 3,234-key symmetry, placeholder parity, 0 FORBIDDEN_RE, 0 Latin CJK leaks, and store.ts === 4276L', async () => {
-    expect(DEFAULT_APP_VERSION).toBe('4.18.0')
-    expect(APP_VERSION).toBe('4.18.0')
-    expect(uiPackageJson.version).toBe('4.18.0')
+  it('4.19.0 Governance: enforces version parity (4.19.0), 7-locale 3,236-key symmetry, placeholder parity, 0 FORBIDDEN_RE, 0 Latin CJK leaks, and store.ts === 4276L', async () => {
+    expect(DEFAULT_APP_VERSION).toBe('4.19.0')
+    expect(APP_VERSION).toBe('4.19.0')
+    expect(uiPackageJson.version).toBe('4.19.0')
 
     const enFlat = flattenKeys(enLocale)
     const enKeys = Object.keys(enFlat).sort()
-    expect(enKeys).toHaveLength(3234)
+    expect(enKeys).toHaveLength(3236)
 
     for (const [locale, data] of Object.entries(ALL_LOCALES)) {
       const flat = flattenKeys(data)
       const keys = Object.keys(flat).sort()
-      expect(keys, `${locale} key count`).toHaveLength(3234)
+      expect(keys, `${locale} key count`).toHaveLength(3236)
       expect(keys, `${locale} exact key parity`).toEqual(enKeys)
 
       const val = flat['errors.stashProtectedTrackedBlocked']

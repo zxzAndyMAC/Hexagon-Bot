@@ -1466,6 +1466,7 @@
     "commentAuthorUser": "用户",
     "commentAuthorBot": "Bot",
     "commentAuthorSystem": "系统",
+    "taskForcedCloseAudit": "强制关闭 — {{reason}}",
     "taskBucket": {
       "in_progress": "进行中",
       "waiting": "等待中",
@@ -3269,6 +3270,7 @@
     "workspaceSetSave": "保存多仓组合",
     "workspaceSetAliasInvalid": "别名须为 1–32 位小写字母、数字、连字符或下划线。",
     "workspaceSetDistinctScopeRequired": "请选择与主仓库不同的关联仓库。",
+    "workspaceSetPendingLinkedDraft": "已填写关联仓库草稿，请先点击「添加关联仓」加入列表，或清空后再保存。",
     "workspaceSetMaxLinked": "单个多仓组合最多关联 {{max}} 个仓库。",
     "workspaceSetDuplicate": "同一多仓组合内别名与仓库不可重复。",
     "scopeValid": "已授权",

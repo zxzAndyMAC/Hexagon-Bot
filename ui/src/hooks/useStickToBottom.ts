@@ -367,6 +367,7 @@ export function useStickToBottom(
   const [isAtBottom, setIsAtBottom] = useState(() => !suppressAutoBottom && !initialScrolledUp)
   const [hasNewContent, setHasNewContent] = useState(initialHasNew)
   const [syncedResetKey, setSyncedResetKey] = useState<unknown>(resetKey)
+  const [syncedSuppressAutoBottom, setSyncedSuppressAutoBottom] = useState(suppressAutoBottom)
   let effectiveIsAtBottom = isAtBottom
   let effectiveHasNewContent = hasNewContent
   if (!Object.is(syncedResetKey, resetKey)) {
@@ -378,6 +379,13 @@ export function useStickToBottom(
     effectiveHasNewContent = nextHasNew
     setIsAtBottom(nextAtBottom)
     setHasNewContent(nextHasNew)
+  }
+  if (syncedSuppressAutoBottom !== suppressAutoBottom) {
+    setSyncedSuppressAutoBottom(suppressAutoBottom)
+    if (suppressAutoBottom) {
+      effectiveIsAtBottom = false
+      setIsAtBottom(false)
+    }
   }
 
   useLayoutEffect(() => {
@@ -400,6 +408,21 @@ export function useStickToBottom(
       return distance <= thresholdPx
     },
     [thresholdPx],
+  )
+
+  const syncUiFromRefs = useCallback(() => {
+    setIsAtBottom(isAtBottomRef.current)
+    setHasNewContent(hasNewContentRef.current)
+  }, [])
+
+  const reconcileDetachedUiState = useCallback(
+    (el: HTMLElement | null) => {
+      if (!userScrolledUpRef.current || isAtBottomRef.current) return
+      if (!el || el.scrollHeight <= el.clientHeight + 1 || !checkNearBottom(el)) {
+        setIsAtBottom(false)
+      }
+    },
+    [checkNearBottom],
   )
 
   const cancelClampRaf = useCallback(() => {
@@ -446,10 +469,11 @@ export function useStickToBottom(
       restoreTimerRef.current = setTimeout(() => {
         if (Object.is(prevResetKeyRef.current, expectedResetKey)) {
           cancelRestoreStabilize()
+          reconcileDetachedUiState(scrollRef.current)
         }
       }, VIRTUALIZED_RESTORE_MAX_MS)
     },
-    [cancelRestoreStabilize],
+    [cancelRestoreStabilize, reconcileDetachedUiState],
   )
 
   const applyNonVirtualizedAnchor = useCallback(
@@ -586,8 +610,9 @@ export function useStickToBottom(
         lastObservedClientHeightRef.current = curEl.clientHeight
       }
       cancelRestoreStabilize()
+      reconcileDetachedUiState(curEl)
     },
-    [cancelRestoreStabilize],
+    [cancelRestoreStabilize, reconcileDetachedUiState],
   )
 
   const driveNonVirtualizedRestore = useCallback(
@@ -654,6 +679,7 @@ export function useStickToBottom(
           prevTopSeqOffsetPxRef.current = settledSeq.topSeqOffsetPx
           prevBlockAnchorRef.current = settledBlock
           cancelRestoreStabilize()
+          reconcileDetachedUiState(curEl)
           return
         }
       } else {
@@ -661,7 +687,10 @@ export function useStickToBottom(
         restoreLastHeightRef.current = curHeight
       }
       if (typeof requestAnimationFrame !== 'function') {
-        if (res.phase === 'matched') cancelRestoreStabilize()
+        if (res.phase === 'matched') {
+          cancelRestoreStabilize()
+          reconcileDetachedUiState(curEl)
+        }
         return
       }
       if (restoreRafRef.current === null) {
@@ -671,7 +700,12 @@ export function useStickToBottom(
         })
       }
     },
-    [applyNonVirtualizedAnchor, cancelRestoreStabilize, finalizeTimedOutNonVirtRestore],
+    [
+      applyNonVirtualizedAnchor,
+      cancelRestoreStabilize,
+      finalizeTimedOutNonVirtRestore,
+      reconcileDetachedUiState,
+    ],
   )
 
   const startRestoreStabilize = useCallback(
@@ -726,6 +760,11 @@ export function useStickToBottom(
       if (savedAnchor.scrollTop <= 0 && !savedAnchor.blockAnchor) return false
       wasNonScrollableSinceMountRef.current = false
       awaitingLiveHydrationTimedOutRef.current = false
+      isAtBottomRef.current = false
+      const savedHasNew = Boolean(savedAnchor.hasNewContent)
+      hasNewContentRef.current = savedHasNew
+      setIsAtBottom(false)
+      setHasNewContent(savedHasNew)
       startRestoreStabilize(savedAnchor, key)
       return true
     },
@@ -939,7 +978,7 @@ export function useStickToBottom(
     const distance = el.scrollHeight - el.scrollTop - el.clientHeight
     if (programmaticJumpActiveRef.current || suppressAutoBottomRef.current) {
       const near = checkNearBottom(el)
-      isAtBottomRef.current = false
+      isAtBottomRef.current = near
       setIsAtBottom(near)
       prevScrollTopRef.current = el.scrollTop
       return
@@ -1335,11 +1374,14 @@ export function useStickToBottom(
         el && (el.clientHeight > 0 || el.scrollHeight > 0) && el.scrollHeight <= el.clientHeight + 1,
       )
       programmaticClampTopRef.current = null
+      programmaticFollowTopRef.current = null
+      wheelDetachGuardRef.current = 0
       clearUnclampedForwardHeight(el)
       if (suppressAutoBottomRef.current) {
         programmaticJumpActiveRef.current = true
         userScrolledUpRef.current = true
         isAtBottomRef.current = false
+        syncUiFromRefs()
         prevTopIndexRef.current = null
         prevTopSeqRef.current = null
         prevTopSeqOffsetPxRef.current = null
@@ -1354,7 +1396,9 @@ export function useStickToBottom(
         programmaticJumpActiveRef.current = false
         userScrolledUpRef.current = true
         isAtBottomRef.current = false
-        hasNewContentRef.current = Boolean(savedAnchor.hasNewContent)
+        const savedHasNew = Boolean(savedAnchor.hasNewContent)
+        hasNewContentRef.current = savedHasNew
+        syncUiFromRefs()
         prevScrollTopRef.current = savedAnchor.scrollTop
         prevTopIndexRef.current = null
         prevTopSeqRef.current = virtualized ? null : savedAnchor.topSeq
@@ -1376,6 +1420,7 @@ export function useStickToBottom(
       userScrolledUpRef.current = false
       isAtBottomRef.current = true
       hasNewContentRef.current = false
+      syncUiFromRefs()
       prevTopIndexRef.current = null
       prevTopSeqRef.current = null
       prevTopSeqOffsetPxRef.current = null
@@ -1414,6 +1459,9 @@ export function useStickToBottom(
         programmaticJumpActiveRef.current = false
         userScrolledUpRef.current = true
         isAtBottomRef.current = false
+        const savedHasNew = Boolean(savedAnchor.hasNewContent)
+        hasNewContentRef.current = savedHasNew
+        syncUiFromRefs()
         prevScrollTopRef.current = savedAnchor.scrollTop
         prevTopIndexRef.current = null
         prevTopSeqRef.current = null
@@ -1479,6 +1527,7 @@ export function useStickToBottom(
         prevScrollTopRef.current = el.scrollTop
       }
       lastObservedScrollHeightRef.current = el.scrollHeight
+      reconcileDetachedUiState(el)
       if (changed && !restoreActiveRef.current) {
         hasNewContentRef.current = true
         setHasNewContent(true)
@@ -1499,6 +1548,8 @@ export function useStickToBottom(
     maybeRearmDelayedHydrationRestore,
     startVirtualizedRestoreGuard,
     scheduleFollowUpClamp,
+    syncUiFromRefs,
+    reconcileDetachedUiState,
     awaitingLiveHydration,
   ])
 

@@ -1254,9 +1254,9 @@ describe('V471-UI-FINAL6: INV-V47F6-01..10', () => {
     expect(useAppStore.getState().ptyTabs[0].chunks[79]).toBe('line-199\n')
   })
 
-  it('INV-V47F6-10: APP_VERSION and DEFAULT_APP_VERSION equal 4.18.0 matching ui/package.json', () => {
-    expect(DEFAULT_APP_VERSION).toBe('4.18.0')
-    expect(APP_VERSION).toBe('4.18.0')
-    expect(uiPackageJson.version).toBe('4.18.0')
+  it('INV-V47F6-10: APP_VERSION and DEFAULT_APP_VERSION equal 4.19.0 matching ui/package.json', () => {
+    expect(DEFAULT_APP_VERSION).toBe('4.19.0')
+    expect(APP_VERSION).toBe('4.19.0')
+    expect(uiPackageJson.version).toBe('4.19.0')
   })
 })

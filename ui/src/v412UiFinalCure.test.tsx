@@ -384,19 +384,19 @@ describe('V411 §11A-3 (INV-V411-SEC11-03..04 & 09..10): Technical Details Boile
     }
   })
 
-  it('enforces Demo v4.18 version parity (APP_VERSION === 4.18.0 matching ui/package.json) and 7-locale parity (3,234 keys)', () => {
-    expect(DEFAULT_APP_VERSION).toBe('4.18.0')
-    expect(APP_VERSION).toBe('4.18.0')
-    expect(uiPackageJson.version).toBe('4.18.0')
+  it('enforces Demo v4.18 version parity (APP_VERSION === 4.19.0 matching ui/package.json) and 7-locale parity (3,236 keys)', () => {
+    expect(DEFAULT_APP_VERSION).toBe('4.19.0')
+    expect(APP_VERSION).toBe('4.19.0')
+    expect(uiPackageJson.version).toBe('4.19.0')
 
     const enFlat = flattenKeys(enLocale)
     const enKeys = Object.keys(enFlat).sort()
-    expect(enKeys).toHaveLength(3234)
+    expect(enKeys).toHaveLength(3236)
 
     for (const [locale, data] of Object.entries(ALL_LOCALES) as Array<[LocaleCode, typeof enLocale]>) {
       const flat = flattenKeys(data)
       const keys = Object.keys(flat).sort()
-      expect(keys, `${locale} key count`).toHaveLength(3234)
+      expect(keys, `${locale} key count`).toHaveLength(3236)
       expect(keys, `${locale} key set`).toEqual(enKeys)
       for (const [k, val] of Object.entries(flat)) {
         if (

@@ -1466,6 +1466,7 @@
     "commentAuthorUser": "Usuario",
     "commentAuthorBot": "Bot",
     "commentAuthorSystem": "Sistema",
+    "taskForcedCloseAudit": "Cierre forzado — {{reason}}",
     "taskBucket": {
       "in_progress": "En progreso",
       "waiting": "Esperando",
@@ -3269,6 +3270,7 @@
     "workspaceSetSave": "Guardar conjunto",
     "workspaceSetAliasInvalid": "El alias debe tener 1–32 letras minúsculas, dígitos, guiones o guiones bajos.",
     "workspaceSetDistinctScopeRequired": "Selecciona un repositorio distinto al principal.",
+    "workspaceSetPendingLinkedDraft": "Tienes un borrador de repositorio vinculado sin añadir. Haz clic en «Añadir repo» o limpia los campos antes de guardar.",
     "workspaceSetMaxLinked": "Un conjunto admite como máximo {{max}} repositorios vinculados.",
     "workspaceSetDuplicate": "El alias y el repositorio deben ser únicos en el conjunto.",
     "scopeValid": "Autorizado",

@@ -1466,6 +1466,7 @@
     "commentAuthorUser": "User",
     "commentAuthorBot": "Bot",
     "commentAuthorSystem": "System",
+    "taskForcedCloseAudit": "Forced close — {{reason}}",
     "taskBucket": {
       "in_progress": "In Progress",
       "waiting": "Waiting",
@@ -3269,6 +3270,7 @@
     "workspaceSetSave": "Save Workspace Set",
     "workspaceSetAliasInvalid": "Alias must be 1–32 lowercase letters, digits, hyphens, or underscores.",
     "workspaceSetDistinctScopeRequired": "Select a linked repository distinct from the primary workspace.",
+    "workspaceSetPendingLinkedDraft": "You have an unsaved linked repository draft. Click \"Add Repo\" to add it, or clear the fields before saving.",
     "workspaceSetMaxLinked": "A workspace set can link at most {{max}} repositories.",
     "workspaceSetDuplicate": "Alias and repository must be unique within the workspace set.",
     "scopeValid": "Authorized",

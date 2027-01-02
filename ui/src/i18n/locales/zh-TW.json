@@ -1466,6 +1466,7 @@
     "commentAuthorUser": "使用者",
     "commentAuthorBot": "Bot",
     "commentAuthorSystem": "系統",
+    "taskForcedCloseAudit": "強制關閉 — {{reason}}",
     "taskBucket": {
       "in_progress": "進行中",
       "waiting": "等待中",
@@ -3269,6 +3270,7 @@
     "workspaceSetSave": "儲存多倉組合",
     "workspaceSetAliasInvalid": "別名須為 1–32 位小寫字母、數字、連字號或底線。",
     "workspaceSetDistinctScopeRequired": "請選擇與主倉庫不同的關聯倉庫。",
+    "workspaceSetPendingLinkedDraft": "已填寫關聯倉庫草稿，請先點擊「新增關聯倉」加入清單，或清空後再儲存。",
     "workspaceSetMaxLinked": "單一多倉組合最多關聯 {{max}} 個倉庫。",
     "workspaceSetDuplicate": "同一多倉組合內別名與倉庫不可重複。",
     "scopeValid": "已授權",
