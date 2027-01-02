@@ -1739,7 +1739,7 @@ impl Walk {
                 if rg_tree && matches!(name, ".ignore" | ".rgignore") {
                     return Err(Error::Denied);
                 }
-                if rg_tree && matches!(name, ".gitignore" | ".DS_Store") {
+                if rg_tree && tools::readonly_inspect::RG_METADATA_FILES.contains(&name) {
                     let (_, owner, shield) =
                         check_cwd_path(path.to_str().ok_or(Error::Denied)?, root, links, false)?;
                     let rel = child

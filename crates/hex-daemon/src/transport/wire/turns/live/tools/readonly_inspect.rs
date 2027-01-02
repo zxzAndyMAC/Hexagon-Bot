@@ -235,6 +235,11 @@ pub(super) fn safe_printf_args(args: &[String], is_env: fn(&str) -> bool) -> boo
     true
 }
 
+pub(in crate::transport::wire::turns::live) const RG_METADATA_FILES: &[&str] =
+    &[".gitignore", ".DS_Store"];
+
+// extract_tool has already rejected unknown options. A positive glob overrides hidden
+// filtering, and the star in *.ext may be empty. Prove it misses every pruned entry.
 pub(in crate::transport::wire::turns::live) fn is_safe_rg_tree_args(
     seg: &StaticBucketCommand,
 ) -> bool {
@@ -245,11 +250,16 @@ pub(in crate::transport::wire::turns::live) fn is_safe_rg_tree_args(
                     && ext.bytes().all(|b| b.is_ascii_alphanumeric())
                     && !ext.eq_ignore_ascii_case("env")
                     && !hex_core::is_builtin_high_risk_segment(g)
+                    && !super::is_protected_workspace_metadata_path(&g[1..])
+                    && !RG_METADATA_FILES
+                        .iter()
+                        .any(|name| name.eq_ignore_ascii_case(&g[1..]))
             })
     };
     seg.env_assigns.is_empty()
         && seg.args.iter().enumerate().all(|(i, a)| match a.as_str() {
-            "--hidden" | "--no-ignore" => false,
+            "--hidden" | "--no-ignore" | "-t" | "--type" => false,
+            _ if a.starts_with("--type=") => false,
             "-g" | "--glob" => seg.args.get(i + 1).is_some_and(|v| safe_glob(v)),
             _ => a.strip_prefix("--glob=").is_none_or(safe_glob),
         })

@@ -1675,6 +1675,86 @@ printf 'bytes=%s\n' "$(wc -c < i7.html)" && test -s i7.html"#;
     }
 
     #[test]
+    fn inv_v417_sec1_03_real_rg_selection() -> Result<()> {
+        unknown_in_pair(|a, b, parse| {
+            for root in [a, b] {
+                let dir = root.join("tree");
+                std::fs::create_dir(&dir)?;
+                std::fs::write(dir.join("visible.rs"), "R1_visible\n")?;
+                for name in [".gitignore", ".DS_Store"] {
+                    let path = dir.join(name);
+                    std::fs::write(&path, "# R1_private\n")?;
+                    for (opts, hidden) in [
+                        ("", false),
+                        ("-g *.rs", false),
+                        ("--glob=*.rs", false),
+                        ("-g !.git/**", false),
+                        ("-g *", true),
+                        ("--glob .*", true),
+                        ("--hidden", true),
+                        ("--iglob .*", true),
+                        ("--iglob=.*", true),
+                    ]
+                    .into_iter()
+                    .map(|(s, v)| (s.to_owned(), v))
+                    .chain([
+                        (format!("-g *{name}"), true),
+                        (format!("--glob *{name}"), true),
+                        (format!("--glob=*{name}"), true),
+                        (format!("-g*{name}"), true),
+                        (format!("-g *.rs --glob=*{name}"), true),
+                        (format!("--iglob *{}", name.to_ascii_uppercase()), true),
+                        (
+                            format!("--glob-case-insensitive -g *{}", name.to_ascii_uppercase()),
+                            true,
+                        ),
+                    ]) {
+                        for mode in ["--files", "R1_"] {
+                            let args: Vec<_> = opts.split_whitespace().collect();
+                            let result = std::process::Command::new("rg")
+                                .env_clear()
+                                .env("PATH", std::env::var_os("PATH").ok_or(Error::Invalid)?)
+                                .args(&args)
+                                .arg(mode)
+                                .arg(&dir)
+                                .output()?;
+                            assert!(result.status.success(), "{opts}: {:?}", result.stderr);
+                            let out = String::from_utf8_lossy(&result.stdout);
+                            let marker = if mode == "--files" {
+                                name
+                            } else {
+                                "R1_private"
+                            };
+                            assert_eq!(out.contains(marker), hidden, "{opts} {mode} {name}");
+                            if !hidden {
+                                assert!(out.contains(if mode == "--files" {
+                                    "visible.rs"
+                                } else {
+                                    "R1_visible"
+                                }));
+                            }
+                            let flags = args
+                                .iter()
+                                .map(|arg| format!("'{arg}'"))
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            let cmd = format!("rg {flags} {mode} {}", dir.display());
+                            let approval = parse(&cmd);
+                            if hidden {
+                                assert!(approval.is_err(), "{cmd} {name}");
+                            } else {
+                                assert!(matches!(approval, Ok(Operation::Read(_))), "{cmd}");
+                            }
+                        }
+                    }
+                    std::fs::remove_file(path)?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
     fn inv_v417_sec1_03_rg_metadata_is_not_an_operand() -> Result<()> {
         use std::fs;
         unknown_in_pair(|a, b, parse| {
@@ -1812,6 +1892,13 @@ printf 'bytes=%s\n' "$(wc -c < i7.html)" && test -s i7.html"#;
                 "find .",
                 "rg --files .git",
                 "rg --files -g '*'",
+                "rg --files -g '*.git' -g '*.rs'",
+                "rg --files -g '*.GITIGNORE'",
+                "rg --files -t all",
+                "rg --files --type all",
+                "rg --files --type=all",
+                "rg --files --iglob '*.rs'",
+                "rg --files -ig'*.gitignore'",
                 "rg --files --hidden",
                 "rg --files -.",
                 "rg --files -u",
