@@ -473,10 +473,34 @@ impl<H: LiveHost> LiveTurn<'_, H> {
             .deadline_ms
             .saturating_sub(self.host.now().as_u64());
         let timeout = Duration::from_millis(ms);
+        let start = tokio::time::Instant::now();
+        let (sender, mut activity) = tokio::sync::watch::channel(start);
+        let streaming =
+            matches!(self.session.protocol, Protocol::Api(_)) && self.lane.draft.is_none();
+        if streaming {
+            self.session.activity = Some(sender);
+        }
+        let watchdog = async move {
+            if !streaming {
+                return tokio::time::sleep(timeout).await;
+            }
+            let hard = start + Duration::from_secs(1800);
+            let mut until = (start + timeout).min(hard);
+            while matches!(
+                tokio::time::timeout_at(until, activity.changed()).await,
+                Ok(Ok(()))
+            ) {
+                let progress = *activity.borrow_and_update();
+                if progress >= until {
+                    break;
+                }
+                until = until.max((progress + Duration::from_secs(300)).min(hard));
+            }
+        };
         let result = tokio::select! {
             biased;
             ()=cancel.cancelled()=>Err(Stale),
-            ()=tokio::time::sleep(timeout)=>Err(AgentError::Timeout),
+            ()=watchdog=>Err(AgentError::Timeout),
             result=self.transfer(observed)=>result,
         };
         let fence = self.session.dispatch().clone();

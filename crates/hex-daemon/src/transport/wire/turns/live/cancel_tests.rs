@@ -361,8 +361,32 @@ fn v415_group_retry_skips_interrupted_effect_owner() -> Result<()> {
             )?;
             assert_eq!(changed, 1);
             let legacy = plan_retry(db,&sid)?.retry_bots;
+            // A read label cannot mask a command, an unknown outcome or an adjacent effect.
+            let mut seed = 0x41704_u32;
+            for i in 0..32 {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let mut reads = vec![ToolReceiptSummary {
+                    tier: ToolExecutionTier::ReadChip, tool_name: "read_file".into(),
+                    status: ToolExecutionStatus::Committed, ..receipt.clone()
+                }; 1 + (seed as usize % 15)];
+                let index = (seed >> 16) as usize % reads.len();
+                match i % 4 {
+                    0 => reads[index] = receipt.clone(),
+                    1 => reads[index].tool_name = "run_shell".into(),
+                    2 => reads[index].status = ToolExecutionStatus::OutcomeUnknown,
+                    _ => {}
+                }
+                db.execute("UPDATE wire_timeline SET body=json_set(body,'$.kind.tool_receipts',json(?))
+                    WHERE json_extract(body,'$.kind.turn_id')=?", [json(&reads)?, owner.to_string()])?;
+                let bots = plan_retry(db,&sid)?.retry_bots;
+                if i % 4 == 3 {
+                    assert_eq!(bots.len(),2);
+                } else {
+                    assert_eq!(bots,legacy);
+                }
+            }
             // No assistant projection or stream replay is required for a durable effect.
-            db.execute("UPDATE wire_timeline SET body=json_remove(body,'$.kind.tool_receipts[0]')
+            db.execute("UPDATE wire_timeline SET body=json_set(body,'$.kind.tool_receipts',json('[]'))
                 WHERE json_extract(body,'$.kind.turn_id')=?", [owner.as_str()])?;
             active.publish_effect(db, receipt.clone())?;
             active.publish_effect(db, receipt)?;
@@ -415,6 +439,62 @@ fn inv_v415_sec4_01_04_06_two_boundaries_and_cancel() -> Result<()> {
         }
         expected.push("steer two");
         assert_eq!(rows, expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn inv_v416_sec2_02_05_to_08_failure_publication_fence() -> Result<()> {
+    for cause in [
+        "timeout",
+        "backend",
+        "redaction",
+        "output",
+        "logout",
+        "unknown",
+    ] {
+        let home = tempfile::tempdir()?;
+        let (rt, _workers, mut active) = fixture(home.path(), false)?;
+        let active = active.remove(0);
+        let sid = active.session_id.clone();
+        rt.store.db.write_transaction(move |tx| {
+            let token = TurnCancel::default();
+            let lease = TurnCancel::default();
+            let unknown = std::sync::atomic::AtomicBool::new(false);
+            let text = format!("revokemarker {}", "字".repeat(27414)) + "ok";
+            assert_eq!(text.len(), 82257);
+            let marker: &[u8] = if cause == "redaction" {
+                b"revokemarker"
+            } else {
+                b""
+            };
+            let output = project::VisibleOutput::fixture(&text, marker);
+            commit_failure(tx, output, &token, Some(&lease), &unknown, |db, output| {
+                let wrote =
+                    recover_failure_projection(db, &active, SafeU64::ZERO, vec![], None, output)?;
+                if wrote {
+                    assert_eq!(sensitive(db)?, [1, 1, 1]);
+                    match cause {
+                        "output" => token.revoke_output(),
+                        "logout" => lease.cancel(),
+                        "unknown" => unknown.store(true, std::sync::atomic::Ordering::Release),
+                        _ => {}
+                    }
+                }
+                Ok(())
+            })
+        })?;
+        rt.store.db.call(move |db| {
+            if matches!(cause,"timeout"|"backend") {
+                assert_eq!(sensitive(db)?,[1,1,1]);
+                let row = db.query_row("SELECT body FROM wire_timeline ORDER BY seq DESC LIMIT 1",[],|r| r.get::<_,String>(0))?;
+                assert!(matches!(sessions::history_entry(db,&sid,row)?.kind,
+                    TimelineEntryKind::AssistantMessage{interrupted:true,text,..} if text.len()==82257));
+            } else {
+                assert_eq!(sensitive(db)?,[0;3],"{cause}");
+            }
+            Ok(())
+        })?;
     }
     Ok(())
 }

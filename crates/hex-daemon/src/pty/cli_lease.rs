@@ -16,13 +16,14 @@ use hex_protocol::*;
 use hex_telemetry::local::{Checkpoint, Cursor, Scanner, Source, Stamp};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 
 pub use crate::pty::{
     BoundedTailRing, CliSpawnSpec, parse_or_fallback_distill, verify_executable_sha256,
 };
 
-type SavedStamp = (u64, u64, u128);
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct SavedStamp(u64, u64, u128, #[serde(default)] u64);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SavedCursor(String, SavedStamp, u64, String, Option<SavedStamp>);
@@ -34,6 +35,10 @@ pub struct PreSwitchWatermark {
     pub git_head: Option<String>,
     pub telemetry_source: Option<String>,
     pub cursors: Vec<SavedCursor>,
+    #[serde(default)]
+    pub skipped_transcripts: Vec<PathBuf>,
+    #[serde(default)]
+    skipped_files: Vec<(u64, u64)>,
     #[serde(default)]
     pub auth_config_fingerprints: Vec<(String, String)>,
     pub rules_fingerprints: Vec<(String, String)>,
@@ -281,21 +286,36 @@ pub fn capture_watermark(
 ) -> Result<PreSwitchWatermark> {
     let canon = root.canonicalize()?;
     let src_name = agent.and_then(|a| (a != Agent::Devin).then(|| a.binary()));
-    let (mut scanner, mut cursors) = (Scanner::new(0), Vec::new());
-    let ns = |t: SystemTime| t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-    if let Some((src, rel)) = src_name.and_then(source_meta) {
-        for p in collect_watchable_transcripts(&home.join(rel), cache) {
-            if let Ok(c) = p.canonicalize() {
-                let _ = scanner.scan(src, &c, cache);
-                if let Some(cur) = scanner.cursor(src, &c) {
-                    cursors.push(SavedCursor(
-                        c.display().to_string(),
-                        (cur.stamp.inode, cur.stamp.size, ns(cur.stamp.modified)),
-                        cur.offset,
-                        ContentDigest::from_bytes(cur.anchor).to_hex(),
-                        cur.wal.as_ref().map(|w| (w.inode, w.size, ns(w.modified))),
-                    ));
-                }
+    let mut cursors = Vec::new();
+    let mut skipped_transcripts = Vec::new();
+    let mut skipped_files = Vec::new();
+    let save = |s: Stamp| {
+        SavedStamp(
+            s.inode,
+            s.size,
+            s.modified
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+            s.device,
+        )
+    };
+    if let Some((_, rel)) = src_name.and_then(source_meta) {
+        for (p, identity) in collect_watchable_transcripts(&home.join(rel), cache) {
+            if let Ok(c) = p.canonicalize()
+                && let Ok(cur) = hex_telemetry::local::watermark_cursor(&c, cache)
+                && (cur.stamp.device, cur.stamp.inode) == identity
+            {
+                cursors.push(SavedCursor(
+                    c.display().to_string(),
+                    save(cur.stamp),
+                    cur.offset,
+                    ContentDigest::from_bytes(cur.anchor).to_hex(),
+                    cur.wal.map(save),
+                ));
+            } else {
+                // A missing baseline must never turn an existing transcript into a new one.
+                skipped_transcripts.push(p);
+                skipped_files.push(identity);
             }
         }
     }
@@ -304,6 +324,8 @@ pub fn capture_watermark(
         git_head: capture_git_head(&canon),
         telemetry_source: src_name.map(str::to_owned),
         cursors,
+        skipped_transcripts,
+        skipped_files,
         auth_config_fingerprints: config_fingerprints(home, src_name.unwrap_or_default()),
         rules_fingerprints: capture_rules_fingerprints(&canon),
         permission_mode: format!("{perm:?}"),
@@ -371,34 +393,34 @@ fn scan_delta(wm: &PreSwitchWatermark, home: &Path, cache: &Path) -> (u32, Vec<S
         return (0, Vec::new());
     };
     let mut cp = Checkpoint::default();
-    let mk = |(inode, size, ns): SavedStamp| Stamp {
+    cp.skipped
+        .extend(wm.skipped_files.iter().map(|&(dev, ino)| (src, dev, ino)));
+    let mk = |&SavedStamp(inode, size, ns, device): &SavedStamp| Stamp {
+        device,
         inode,
         size,
         modified: UNIX_EPOCH + Duration::from_nanos(ns as u64),
     };
     for s in &wm.cursors {
-        let mut a = [0u8; 32];
-        let ok = s.3.len() == 64
-            && a.iter_mut().enumerate().all(|(i, b)| {
-                u8::from_str_radix(&s.3[i * 2..i * 2 + 2], 16)
-                    .map(|v| *b = v)
-                    .is_ok()
-            });
-        if ok {
-            let k = *hex_core::sha256(Path::new(&s.0).as_os_str().as_encoded_bytes()).as_bytes();
-            let cur = Cursor {
-                stamp: mk(s.1),
+        let Ok(anchor) = s.3.parse::<ContentDigest>() else {
+            return (0, Vec::new());
+        };
+        let k = *hex_core::sha256(Path::new(&s.0).as_os_str().as_encoded_bytes()).as_bytes();
+        cp.cursors.insert(
+            (src, k),
+            Cursor {
+                stamp: mk(&s.1),
                 offset: s.2,
-                anchor: a,
-                wal: s.4.map(mk),
-            };
-            cp.cursors.insert((src, k), cur);
-        }
+                anchor: *anchor.as_bytes(),
+                wal: s.4.as_ref().map(mk),
+            },
+        );
     }
     let (mut scanner, mut turns, mut notes) = (Scanner::restore(cp), 0u32, Vec::new());
-    for p in collect_watchable_transcripts(&home.join(rel), cache) {
-        if let Ok(c) = p.canonicalize()
-            && let Ok(ch) = scanner.scan(src, &c, cache)
+    for (p, _) in collect_watchable_transcripts(&home.join(rel), cache) {
+        if !wm.skipped_transcripts.contains(&p)
+            && let Ok(c) = p.canonicalize()
+            && let Ok(ch) = scanner.scan_delta(src, &c, cache)
         {
             turns = turns.saturating_add(ch.len() as u32);
             for item in ch.iter().take(MAX_CLI_RECONCILE_ITEMS) {

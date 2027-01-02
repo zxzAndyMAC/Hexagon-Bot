@@ -214,8 +214,8 @@ pub fn capture_rules_fingerprints(root: &Path) -> Vec<(String, String)> {
 }
 
 /// Walks bounded depth (<= 4) collecting up to 32 watchable telemetry transcript files.
-pub fn collect_watchable_transcripts(root: &Path, cache: &Path) -> Vec<PathBuf> {
-    fn walk(dir: &Path, cache: &Path, depth: u8, out: &mut Vec<PathBuf>) {
+pub fn collect_watchable_transcripts(root: &Path, cache: &Path) -> Vec<(PathBuf, (u64, u64))> {
+    fn walk(dir: &Path, cache: &Path, depth: u8, out: &mut Vec<(PathBuf, (u64, u64))>) {
         if depth == 0 || out.len() >= 32 {
             return;
         }
@@ -232,7 +232,7 @@ pub fn collect_watchable_transcripts(root: &Path, cache: &Path) -> Vec<PathBuf> 
                 if m.is_dir() {
                     walk(&p, cache, depth - 1, out);
                 } else if m.is_file() && hex_telemetry::local::watchable(&p, cache) {
-                    out.push(p);
+                    out.push((p, (m.dev(), m.ino())));
                 }
             }
         }

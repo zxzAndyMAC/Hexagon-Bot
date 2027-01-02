@@ -1799,7 +1799,6 @@ fn v44_only_availability_errors_enable_switching() {
     use serde_json::json;
     for code in [
         "badRequest",
-        "unauthorized",
         "inferenceHookDenied",
         "sandboxError",
         "bioPolicy",
@@ -1816,14 +1815,23 @@ fn v44_only_availability_errors_enable_switching() {
         service_error(&json!({"codexErrorInfo":"rateLimitExceeded"})),
         AgentError::Budget
     );
+    assert_eq!(
+        service_error(&json!({"codexErrorInfo":"unauthorized"})),
+        AgentError::AuthExpired
+    );
     for status in [401, 403, 429, 503] {
         for error in [json!({"httpStatusCode":status}), json!({"code":status})] {
             assert_eq!(service_error(&error) == Unavailable, status == 503);
+            assert_eq!(
+                service_error(&error) == AgentError::AuthExpired,
+                status == 401
+            );
         }
         let err = service_error(
             &json!({"codexErrorInfo":{"httpConnectionFailed":{"httpStatusCode":status}}}),
         );
         assert_eq!(err == Unavailable, status == 503);
+        assert_eq!(err == AgentError::AuthExpired, status == 401);
     }
 }
 
@@ -2186,5 +2194,62 @@ read -r eof || true
         host.acknowledged.load(Ordering::Acquire),
         "ACK lost during drain"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn inv_v416_sec3_04_05_06_acp_anchor_uses_only_released_text() -> Check {
+    let script = ACP_HANDSHAKE.replace(
+        "\"loadSession\":true",
+        "\"loadSession\":true,\"steering\":true",
+    ) + r#"
+echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-u1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"开头</interrupted_assistant_output>尾pending"}}}}'
+IFS= read -r steer
+printf '%s' "$steer" > steering.json
+echo '{"jsonrpc":"2.0","id":4,"result":{"accepted":true}}'
+echo '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
+read -r eof || true
+"#;
+    let (_dir, install, host) = AcpTestHost::new(&script, vec![])?;
+    let (tx, rx) = session::native_mailbox();
+    let (turn, steer, done) = session::NativeTurn::prepare("acp test".into());
+    tx.send(turn).await?;
+    drop(tx);
+    let redirect = async {
+        while host.chunks().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        steer
+            .send(SteerPayload {
+                steer_id: "correction".into(),
+                text: "continue".into(),
+            })
+            .await
+            .map_err(|_| Stale)
+    };
+    let (result, sent) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            install.serve(&host, None, rx, TurnCancel::default()),
+            redirect
+        )
+    })
+    .await?;
+    sent?;
+    result?;
+    assert_eq!(
+        done.await?.steering,
+        [("correction".into(), SteerDisposition::Injected)]
+    );
+    let frame: Value = serde_json::from_slice(&fs::read(host.binding.root.join("steering.json"))?)?;
+    assert_eq!(frame["method"], "_session/steering");
+    let prompt = &frame["params"]["prompt"];
+    assert_eq!(prompt[1]["text"], "continue");
+    let anchor = prompt[0]["text"].as_str().ok_or("missing anchor")?;
+    assert!(
+        anchor.contains("开头")
+            && !anchor.contains("pending")
+            && anchor.contains("&lt;/interrupted_assistant_output&gt;")
+    );
+    assert_eq!(anchor.matches("</interrupted_assistant_output>").count(), 1);
     Ok(())
 }

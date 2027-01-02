@@ -744,8 +744,26 @@ impl NativeRun {
             let op = self.inspect_operation(&app.request, &mut current)?;
             require(op == app.operation && current == app.walk)
         };
-        if matches!(app.operation, Operation::Read(_)) {
+        if let Operation::Read(paths) = &app.operation {
             revalidate()?;
+            if self.root.is_some()
+                && !app.request["tool_name"]
+                    .as_str()
+                    .is_some_and(|n| n.starts_with("mcp__"))
+            {
+                let op = if app.request["toolCall"]["kind"] == "search"
+                    || matches!(app.request["tool_name"].as_str(), Some("Grep" | "Glob"))
+                {
+                    "search"
+                } else {
+                    "read_file"
+                };
+                let key = app
+                    .result_key
+                    .clone()
+                    .unwrap_or_else(|| app.call.digest.to_hex());
+                self.observe_native_read(&key, Some(op), paths, None);
+            }
             if self.root.is_none() {
                 return self.await_result(app.result_key, app.call.digest.to_hex(), app.hook);
             }
@@ -1245,6 +1263,19 @@ impl action_intent::ParseCtx<'_> {
                             } else {
                                 &base
                             };
+                            // Alias hints may only repeat a root already in this segment's proof.
+                            let segment = index.or_else(|| (segments.len() == 1).then_some(0));
+                            if readonly
+                                && is_path_action
+                                && !skill
+                                && !skill_discovery
+                                && let Some(paths) = segment.and_then(|i| operands.get(i))
+                                && links
+                                    .iter()
+                                    .any(|link| link.alias == arg && paths.contains(&link.root))
+                            {
+                                continue;
+                            }
                             let target = shell_operand(cwd, arg, root, links)?;
                             if (skill || skill_discovery) && index.is_none() {
                                 require(segments.len() == 1)?;

@@ -1,13 +1,11 @@
 //! A registered, isolated process is the unit of persistence. The daemon owns
 //! CheckedRoot, OS confinement, the approval ledger and the transcript watermark.
-use super::{
-    process::{Channel, alive},
-    *,
-};
+use super::*;
 use hex_core::{
     BotId, ContentDigest, SessionId, SessionPermissionMode as Mode,
     ToolPermissionVerdict as Verdict, ToolRiskClass as Risk, sha256,
 };
+use process::{Channel, alive};
 use std::{collections::HashSet, process::Child, time::Instant};
 use tokio::sync::mpsc;
 
@@ -170,6 +168,7 @@ pub(super) struct Run<'a, H: NativeHost> {
     pub sequence: u64,
     pub text: Zeroizing<String>,
     pub(super) stream: super::stream::StreamSanitizer,
+    pub(super) gate: super::steer_anchor::CodexMsgSteerGate,
     pub steering: Vec<(String, SteerDisposition)>,
 }
 
@@ -199,19 +198,6 @@ impl<'a, H: NativeHost> Run<'a, H> {
             _ => AgentError::Denied,
         };
         self.transport_failure(err)
-    }
-
-    // A terminal reply can settle the transport, never an outstanding tool.
-    pub(super) fn transport_failure<T>(&mut self, error: AgentError) -> Result<T> {
-        if !self.tool_observed && self.in_flight_direct_effects.is_empty() {
-            // A short final token can still be buffered by the stream redactor.
-            if error == Unavailable && !self.text.is_empty() {
-                self.finish_stream()?;
-            }
-            self.host().quiesce(self.binding(), self.turn)?;
-            self.lease.unresolved = false;
-        }
-        Err(error)
     }
 
     pub fn host(&self) -> &'a H {
@@ -420,6 +406,7 @@ impl Installation {
             sequence: 0,
             text: Zeroizing::default(),
             stream: super::stream::StreamSanitizer::default(),
+            gate: Default::default(),
             steering: Vec::new(),
         };
         let turn_settled = AtomicBool::new(false);

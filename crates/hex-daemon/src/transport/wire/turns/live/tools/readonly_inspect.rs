@@ -284,7 +284,10 @@ fn attached_read_option(bin: &str, arg: &str, vals: &str) -> bool {
     if arg.starts_with("--") {
         return match bin {
             "sed" => matches!(arg, "--quiet" | "--silent"),
-            "ls" => matches!(arg, "--color=never" | "--all"),
+            "ls" => has_word(
+                "--color=never --all --almost-all --human-readable --classify --group-directories-first --reverse --size",
+                arg,
+            ),
             "cat" => arg == "--number",
             "wc" => matches!(arg, "--lines" | "--bytes" | "--words" | "--chars"),
             "head" | "tail" => arg

@@ -121,6 +121,7 @@ pub enum AgentError {
     Incompatible,
     UnsupportedAttachment,
     Timeout,
+    AuthExpired,
     Denied,
     UnknownWrite,
     Conflict,

@@ -154,10 +154,15 @@ pub(in crate::transport::wire) fn plan_retry(
             } => {
                 let has_committed = (!interrupted && !text.trim().is_empty())
                     || tool_receipts.iter().any(|r| {
-                        matches!(
-                            r.status,
-                            ToolExecutionStatus::Committed | ToolExecutionStatus::OutcomeUnknown
-                        )
+                        let safe_read = interrupted
+                            && r.tier == ToolExecutionTier::ReadChip
+                            && matches!(
+                                r.tool_name.as_str(),
+                                "read_file" | "list_dir" | "search" | "find_files" | "grep_files"
+                            )
+                            && matches!(r.payload, None | Some(ToolReceiptPayload::Explore { .. }));
+                        r.status == ToolExecutionStatus::OutcomeUnknown
+                            || r.status == ToolExecutionStatus::Committed && !safe_read
                     });
                 if has_committed {
                     committed_bots.insert(bot_id);

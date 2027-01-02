@@ -101,6 +101,9 @@ fn skeleton(line: &str, red: &SecretRedactor, unwrap: bool) -> Option<String> {
                 word.push(chars.next()?);
                 started = true;
             }
+            (None, '&') if word == "2>" && chars.as_str().starts_with('1') => {
+                word.push('&');
+            }
             (None, ' ' | '\t' | ';' | '&' | '|' | '\n') => {
                 if started {
                     words.push(std::mem::take(&mut word));
@@ -172,7 +175,43 @@ fn skeleton(line: &str, red: &SecretRedactor, unwrap: bool) -> Option<String> {
                 return None;
             }
         }
+        let category = rest.iter().find_map(|arg| {
+            if arg.contains("://") {
+                Some("<alias://>")
+            } else if arg.split('/').any(|s| s == "..") {
+                Some("<parent>")
+            } else if arg.starts_with(['/', '~']) {
+                Some("<outside>")
+            } else {
+                None
+            }
+        });
         if bin == "cd" && labels.is_empty() && rest.len() == 1 {
+            if let Some(target) = category {
+                labels.push(format!("cd {target}"));
+            }
+            continue;
+        }
+        if bin == "ls" && labels.len() < 4 {
+            let mut label = String::from("ls");
+            if let Some(flag) = rest.iter().find(|s| {
+                matches!(
+                    **s,
+                    "-L" | "-H" | "--dereference" | "-la" | "-al" | "-a" | "-l"
+                )
+            }) && (category.is_some()
+                || parts.len() == 1
+                || !labels.is_empty()
+                || matches!(*flag, "-L" | "-H" | "--dereference"))
+            {
+                label.push(' ');
+                label.push_str(flag);
+            }
+            if let Some(target) = category {
+                label.push(' ');
+                label.push_str(target);
+            }
+            labels.push(label);
             continue;
         }
         const PROGRAMS: &str = "python python3 node curl wget nc sudo ls cat rg grep find tree sort sed file du jq git wc head tail awk cp mv mkdir rm npm npx cargo echo printf set for";

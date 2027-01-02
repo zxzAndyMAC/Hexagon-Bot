@@ -3,7 +3,30 @@ use super::*;
 use serde_json::json;
 
 impl<H: NativeHost> Run<'_, H> {
+    // A terminal reply can settle the transport, never an outstanding tool.
+    pub(in crate::live::native) fn transport_failure<T>(&mut self, error: AgentError) -> Result<T> {
+        let auth = error == AgentError::AuthExpired;
+        if auth {
+            self.host().revoke_output();
+        }
+        if !self.tool_observed && self.in_flight_direct_effects.is_empty() {
+            // A short final token can still be buffered by the stream redactor.
+            if error == Unavailable && !self.text.is_empty() {
+                self.finish_stream()?;
+            }
+            match self.host().quiesce(self.binding(), self.turn) {
+                Ok(()) => self.lease.unresolved = false,
+                Err(err) if !auth => return Err(err),
+                Err(_) => {} // Keep the lease unresolved without masking credential expiry.
+            }
+        }
+        Err(error)
+    }
+
     pub(in crate::live::native) fn codex_failure<T>(&mut self, error: AgentError) -> Result<T> {
+        if error != AgentError::AuthExpired {
+            self.finish_deferred()?;
+        }
         self.mark_denied(error, AcpDiagnostic::StopRefusal);
         self.transport_failure(error)
     }
@@ -84,21 +107,15 @@ impl<H: NativeHost> Run<'_, H> {
     pub(super) fn report_result(&mut self, result: &Result<()>, acp: bool) {
         let host = self.host();
         if let Err(err) = result {
-            if !self.text.is_empty() {
-                let flush = if *err == Denied {
-                    Err(Denied)
-                } else {
-                    self.finish_stream().map(drop)
-                };
-                if *err != Denied && flush == Err(Denied) && self.diagnostic.is_none() {
-                    self.mark_output_denied();
-                }
-                // A cancelled tail cannot be delivered. Keep only already validated frames.
-                if flush.is_err() && !(*err == Stale && flush == Err(Stale)) {
-                    host.revoke_output();
-                    self.tool_observed = true;
-                }
-            } else if self.stream.is_poisoned()
+            let denied = *err != AgentError::AuthExpired
+                && (self.finish_deferred() == Err(Denied)
+                    || (!self.text.is_empty() && self.finish_stream() == Err(Denied)));
+            if denied && self.diagnostic.is_none() {
+                self.mark_output_denied();
+            }
+            if *err == AgentError::AuthExpired
+                || denied
+                || self.stream.is_poisoned()
                 || matches!(
                     self.diagnostic,
                     Some(AcpDiagnostic::DeniedOutput | AcpDiagnostic::HostStreamRedaction)
@@ -192,7 +209,7 @@ impl NativeBinding {
                 })
                 .collect();
             params["developerInstructions"] = json!(format!(
-                "{}\nHexagon enforces {:?} for this session. workspace-write and untrusted are Codex transport settings, not Hexagon permission tiers. Use verified absolute linked_roots for read-only commands only. Read references first, then use apply_patch in the primary workspace. Avoid bare find and python3 -c. Never use alias:// in native commands. When shell execution is enabled, search explicit files only using simple read commands (ls, find, rg, grep, cat, head, tail, sed -n, wc, tree); do not use python3 -c, node -e, or globs to read files. Never write read_only roots. When writable, invoke native apply_patch directly for .hexagon/skills/<name>/SKILL.md to request one-time approval. Never use shell or request_permissions for that edit. Never modify .hexagon/** metadata except through explicit host approval for a workspace skill. linked_roots={}",
+                "{}\nHexagon enforces {:?} for this session. workspace-write and untrusted are Codex transport settings, not Hexagon permission tiers. Use verified absolute linked_roots for read-only commands only. Read references first, then use apply_patch in the primary workspace. Avoid bare find and python3 -c. Never use alias:// in native commands. Never probe with ls .. or cd .. (parent directory). After a first read-only path or syntax denial, retry once using ls -la or rg --files with a verified absolute linked_roots path. Stop on repeated denial. When shell execution is enabled, search explicit files only using simple read commands (ls, find, rg, grep, cat, head, tail, sed -n, wc, tree); do not use python3 -c, node -e, or globs to read files. Never write read_only roots. When writable, invoke native apply_patch directly for .hexagon/skills/<name>/SKILL.md to request one-time approval. Never use shell or request_permissions for that edit. Never modify .hexagon/** metadata except through explicit host approval for a workspace skill. linked_roots={}",
                 sys.unwrap_or_default(),
                 self.mode(),
                 json!(links)
@@ -385,6 +402,20 @@ impl NativeBinding {
     }
 }
 
+pub(in crate::live::native) fn http_failure(error: &Value) -> Option<AgentError> {
+    let statuses = [&error["code"], &error["httpStatusCode"]];
+    if statuses.iter().any(|s| **s == 401) {
+        Some(AgentError::AuthExpired)
+    } else if statuses.iter().any(|s| **s == 429) {
+        Some(AgentError::Budget)
+    } else {
+        statuses
+            .iter()
+            .any(|s| !s.is_null() && !matches!(s.as_u64(), Some(408 | 500..=599)))
+            .then_some(Denied)
+    }
+}
+
 pub(in crate::live::native) fn codex_frame(frame: Result<Value>) -> Result<Value> {
     match frame {
         Err(AgentError::TooLarge) => Err(AgentError::InvalidFrame),
@@ -529,7 +560,14 @@ impl NativeBinding {
         };
         let fs = &v["fileSystem"];
         let net = &v["network"];
-        if !keys(v, &["fileSystem", "network"])
+        let inert = |x: &Value| {
+            x.is_null()
+                || x.as_object()
+                    .is_some_and(|m| m.values().all(|v| v.is_null() || v == false))
+        };
+        if !keys(v, &["fileSystem", "network", "macos", "macOs"])
+            || !inert(&v["macos"])
+            || !inert(&v["macOs"])
             || !keys(net, &["enabled"])
             || !(net["enabled"].is_null() || net["enabled"] == false)
             || !keys(fs, &["read", "write", "entries", "globScanMaxDepth"])
@@ -670,31 +708,46 @@ impl<H: NativeHost> Run<'_, H> {
                 }
                 continue;
             }
-            if v["id"] != id {
-                return Err(AgentError::Incompatible);
-            }
-            if let Some(error) = v.get("error") {
-                let code = error["code"].as_i64().ok_or(AgentError::Incompatible)?;
-                if code == -32601 || !error["message"].is_string() || v.get("result").is_some() {
-                    return Err(AgentError::Incompatible);
-                }
-                let reason = if code == 429 {
-                    AgentError::Budget
-                } else if !matches!(code, -32099..=-32000 | -32603 | 408 | 500..=599) {
-                    Denied
-                } else {
-                    crate::live::native::codex_app_server::service_error(&error["data"])
-                };
-                if self.turn > 0 {
-                    return self.transport_failure(reason);
-                }
-                return Err(reason);
-            }
-            if !v["result"].is_object() {
-                return Err(AgentError::Incompatible);
-            }
+            self.check_codex_reply(&v, id, AgentError::Incompatible)?;
             return Ok(v["result"].take());
         }
+    }
+
+    pub(in crate::live::native) fn check_codex_reply(
+        &mut self,
+        v: &Value,
+        id: u64,
+        mismatch: AgentError,
+    ) -> Result<()> {
+        if v["id"] != id {
+            return Err(mismatch);
+        }
+        if let Some(error) = v.get("error") {
+            let code = error["code"].as_i64().ok_or(mismatch)?;
+            if code == -32601 || !error["message"].is_string() || v.get("result").is_some() {
+                return Err(mismatch);
+            }
+            let reason = if code == 401 {
+                AgentError::AuthExpired
+            } else if code == 429 {
+                AgentError::Budget
+            } else if !matches!(code, -32099..=-32000 | -32603 | 408 | 500..=599) {
+                Denied
+            } else {
+                crate::live::native::codex_app_server::service_error(&error["data"])
+            };
+            if mismatch == Stale && reason != AgentError::AuthExpired {
+                return Err(Stale);
+            }
+            if self.turn > 0 {
+                return self.transport_failure(reason);
+            }
+            return Err(reason);
+        }
+        if !v["result"].is_object() {
+            return Err(mismatch);
+        }
+        Ok(())
     }
 
     pub(in crate::live::native) async fn await_ade(
@@ -815,19 +868,28 @@ impl<H: NativeHost> Run<'_, H> {
                     && self.guard().inspect(s).is_ok()
             })
             .unwrap_or("tool");
-        self.path_reason(call).unwrap_or_else(|| SchemaRejected {
+        self.path_reason(
+            call,
+            matches!(call["kind"].as_str(), Some("read" | "search")),
+        )
+        .unwrap_or_else(|| SchemaRejected {
             tool_name: name.into(),
         })
     }
 
-    fn path_reason(&self, value: &Value) -> Option<AcpRejectionReason> {
-        self.path_reason_in(value, value)
+    fn path_reason(&self, value: &Value, read: bool) -> Option<AcpRejectionReason> {
+        self.path_reason_in(value, value, read)
     }
 
-    fn path_reason_in(&self, frame: &Value, value: &Value) -> Option<AcpRejectionReason> {
+    fn path_reason_in(
+        &self,
+        frame: &Value,
+        value: &Value,
+        read: bool,
+    ) -> Option<AcpRejectionReason> {
         use AcpRejectionReason::*;
         match value {
-            Value::Array(xs) => xs.iter().find_map(|x| self.path_reason_in(frame, x)),
+            Value::Array(xs) => xs.iter().find_map(|x| self.path_reason_in(frame, x, read)),
             Value::Object(obj) => obj.iter().find_map(|(key, x)| {
                 if key == "source" && NativeBinding::command_source(frame, value) {
                     return None;
@@ -849,18 +911,19 @@ impl<H: NativeHost> Run<'_, H> {
                             rel_path: "[redacted]".into(),
                         });
                     }
-                    if self
-                        .binding()
-                        .linked_roots
-                        .iter()
-                        .any(|r| r.read_only && Path::new(path).starts_with(&r.root))
+                    if !read
+                        && self
+                            .binding()
+                            .linked_roots
+                            .iter()
+                            .any(|r| r.read_only && Path::new(path).starts_with(&r.root))
                     {
                         return Some(PolicyDenied {
                             reason: "Read-only linked workspace",
                         });
                     }
                 }
-                self.path_reason_in(frame, x)
+                self.path_reason_in(frame, x, read)
             }),
             _ => None,
         }
@@ -1001,11 +1064,12 @@ impl<H: NativeHost> Run<'_, H> {
                 return Ok(None);
             }
             Err(Denied) => {
-                *reason = Some(self.path_reason(request).unwrap_or(
-                    AcpRejectionReason::PolicyDenied {
-                        reason: "Workspace permission boundary",
-                    },
-                ));
+                *reason = Some(
+                    self.path_reason(request, floor == Risk::ReadOnlyProbe)
+                        .unwrap_or(AcpRejectionReason::PolicyDenied {
+                            reason: "Workspace permission boundary",
+                        }),
+                );
                 return Ok(None);
             }
             Err(err) if self.binding().protocol == NativeProtocol::CodexAppServer => {
@@ -1320,6 +1384,32 @@ fn inv_v49_sec5_01_redact_before_utf8_tail() {
             detail.contains("fatal:") && !detail.contains("tester") && !detail.contains("ghp_")
         );
         assert!((318..=320).contains(&(detail.len() - label.len() - 2)));
+    }
+}
+
+#[test]
+fn inv_v416_sec1_04_05_safe_denials() {
+    let red = SecretRedactor::new();
+    let preview =
+        |cmd: &str| engine_policy::safe_rejection_preview(&json!({"item":{"command":cmd}}), &red);
+    for (cmd, label) in [
+        ("ls -la .. 2>&1", "ls -la <parent>"),
+        ("cd .. && ls -la", "cd <parent> && ls -la"),
+        ("ls -la ripple-atlas://", "ls -la <alias://>"),
+        ("ls -la /etc 2>/dev/null", "ls -la <outside>"),
+        ("ls -L .", "ls -L"),
+    ] {
+        assert_eq!(preview(cmd).as_deref(), Some(label), "{cmd}");
+    }
+    for path in [
+        ".git",
+        ".env",
+        ".ssh/id",
+        ".hexagon",
+        "hooks.json",
+        ".hexignore",
+    ] {
+        assert!(preview(&format!("cd /tmp/{path} && ls -la 2>&1")).is_none());
     }
 }
 

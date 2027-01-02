@@ -180,6 +180,8 @@ pub struct InferenceTarget {
 
 #[derive(Clone)]
 pub struct InferenceLease {
+    #[cfg(debug_assertions)]
+    pub quiesce_barrier: Option<std::sync::mpsc::Sender<bool>>,
     pub(super) budget: Option<std::sync::Arc<std::sync::Mutex<super::direct_launch::ActiveBudget>>>,
     pub(super) host_home: Option<super::direct_launch::DirectHome>,
     pub(super) target: std::sync::Arc<InferenceTarget>,

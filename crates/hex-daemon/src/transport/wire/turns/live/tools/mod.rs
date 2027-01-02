@@ -126,7 +126,7 @@ pub(crate) fn workspace_skill_discovery(cmd: &str) -> bool {
                     } else if a == "--recursive" {
                         false
                     } else if a.starts_with("--") {
-                        matches!(a.as_str(), "--color=never" | "--all")
+                        true
                     } else {
                         !a[1..].contains('R')
                     }
@@ -772,6 +772,7 @@ pub(super) fn unsafe_inspection_options(seg: &shell_lex::StaticBucketCommand) ->
     if !matches!(
         bin,
         "sort"
+            | "ls"
             | "du"
             | "uniq"
             | "diff"

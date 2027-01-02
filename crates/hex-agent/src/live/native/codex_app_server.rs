@@ -23,16 +23,11 @@ pub(super) fn configure(command: &mut Command, selection: &[String]) {
 // CodexErrorInfo is a tagged union. Quota, policy and credential errors are never a 503.
 pub(super) fn service_error(error: &Value) -> AgentError {
     let info = &error["codexErrorInfo"];
-    if error["code"] == 429 || error["httpStatusCode"] == 429 {
-        return AgentError::Budget;
+    if info == "unauthorized" {
+        return AgentError::AuthExpired;
     }
-    // Explicit client errors override a missing or contradictory availability tag.
-    for key in ["code", "httpStatusCode"] {
-        if let Some(status) = error.get(key).filter(|v| !v.is_null())
-            && !matches!(status.as_u64(), Some(408 | 500..=599))
-        {
-            return Denied;
-        }
+    if let Some(reason) = binding::http_failure(error) {
+        return reason;
     }
     match info.as_str() {
         Some("contextWindowExceeded") => AgentError::TooLarge,
@@ -57,11 +52,7 @@ pub(super) fn service_error(error: &Value) -> AgentError {
                 "responseTooManyFailedAttempts",
             ] {
                 if let Some(data) = info.get(tag).filter(|d| d.is_object()) {
-                    return match data["httpStatusCode"].as_u64() {
-                        Some(429) => AgentError::Budget,
-                        None | Some(408 | 500..=599) => Unavailable,
-                        _ => Denied,
-                    };
+                    return binding::http_failure(data).unwrap_or(Unavailable);
                 }
             }
             Denied
@@ -205,7 +196,7 @@ impl<H: NativeHost> Run<'_, H> {
         let mut items = std::collections::HashMap::<String, Value>::new();
         let mut rejected_tool = false;
         let mut started = std::collections::HashSet::new();
-        let mut active_msg_id: Option<String> = None;
+        self.gate = Default::default();
         let mut msg_boundary = false;
         let mut listen = true;
         let (mut retry, mut usage) = (binding::CodexRetry::default(), Default::default());
@@ -213,7 +204,7 @@ impl<H: NativeHost> Run<'_, H> {
             let v = tokio::select! {
                 biased;
                 ()=async {if let Some(t)=retry.deadline {tokio::time::sleep_until(t).await}},if retry.deadline.is_some()=>return self.transport_failure(retry.last.unwrap_or(Unavailable)),
-                steer = turn.steer.recv(), if listen && pending.is_none() => {
+                steer = turn.steer.recv(), if listen && pending.is_none() && self.gate.deferred.is_none() => {
                     let Some(s) = steer else {
                         listen = false;
                         continue;
@@ -225,7 +216,7 @@ impl<H: NativeHost> Run<'_, H> {
                         return Err(Denied);
                     }
                     let id = self.request("turn/steer", json!({
-                        "threadId":self.id,"expectedTurnId":active,"input":input(&s.text)
+                        "threadId":self.id,"expectedTurnId":active,"input":self.steer_input(&s.text)
                     })).await?;
                     pending = Some((id, s.steer_id));
                     continue;
@@ -240,12 +231,16 @@ impl<H: NativeHost> Run<'_, H> {
             let p = &v["params"];
             let Some(method) = v["method"].as_str() else {
                 let (id, name) = pending.take().ok_or(AgentError::InvalidFrame)?;
-                if v["id"] != id || v["result"]["turnId"] != active || v.get("error").is_some() {
+                self.check_codex_reply(&v, id, Stale)?;
+                if v["result"]["turnId"] != active {
                     return Err(Stale);
                 }
-                self.record_steer([(name, SteerDisposition::Injected)])?;
+                self.ack_codex(name)?;
                 continue;
             };
+            if v.get("id").is_none() && p["threadId"] == self.id && p["turnId"] == active {
+                self.advance_message(method, p, &mut msg_boundary)?;
+            }
             self.observe_codex_telemetry(&v, active, &mut usage);
             retry.observe(&v, method, &self.id, active);
             self.tool_observed |= Self::codex_tool_event(method, p);
@@ -281,7 +276,7 @@ impl<H: NativeHost> Run<'_, H> {
                 // item/completed so multi-subcommand callbacks on one itemId succeed.
                 let item = p["itemId"].as_str().and_then(|key| items.get(key).cloned());
                 let approved_risk = if let Some(item) = item {
-                    let no_escalation = p["grantRoot"].is_null()
+                    let no_escalation = (p["grantRoot"].is_null() || p["grantRoot"] == "")
                         && self
                             .binding()
                             .scoped_reads(&p["additionalPermissions"])
@@ -315,6 +310,7 @@ impl<H: NativeHost> Run<'_, H> {
                         )
                         .await?
                     } else {
+                        rejected_tool = true;
                         self.reject(
                             &AcpRejectionReason::PolicyDenied {
                                 reason: "Invalid scope, escalation or read-only mode",
@@ -343,13 +339,6 @@ impl<H: NativeHost> Run<'_, H> {
                 let item = &p["item"];
                 let kind = item["type"].as_str();
                 let direct = matches!(kind, Some("commandExecution" | "fileChange"));
-                if p["threadId"] == self.id
-                    && p["turnId"] == active
-                    && (direct || kind == Some("agentMessage"))
-                    && !self.text.is_empty()
-                {
-                    msg_boundary = true;
-                }
                 if direct {
                     let key = identifier(&item["id"])?;
                     if p["threadId"] != self.id || p["turnId"] != active {
@@ -364,6 +353,7 @@ impl<H: NativeHost> Run<'_, H> {
             } else if method == "item/completed" {
                 if p["threadId"] == self.id && p["turnId"] == active {
                     msg_boundary |= self.completed_message(&p["item"])?;
+                    self.end_message(&p["item"])?;
                     if let Some(key) = p["item"]["id"].as_str() {
                         let _ = items.remove(key);
                     }
@@ -372,10 +362,9 @@ impl<H: NativeHost> Run<'_, H> {
                 if p["threadId"] != self.id || p["turnId"] != active {
                     return Err(Stale);
                 }
-                let id = p["itemId"].as_str();
-                if let Some(id) = id {
-                    msg_boundary |= active_msg_id.as_deref().is_some_and(|cur| cur != id);
-                    active_msg_id = Some(id.to_owned());
+                msg_boundary &= !self.gate.fresh;
+                if p["delta"].as_str().is_some_and(|s| !s.is_empty()) {
+                    self.gate.fresh = false;
                 }
                 self.push_delta(&p["delta"], &mut msg_boundary)?;
             } else if method == "turn/completed" {
@@ -400,6 +389,7 @@ impl<H: NativeHost> Run<'_, H> {
                     }
                     _ => return self.transport_failure(AgentError::Incompatible),
                 }
+                self.finish_deferred()?;
                 if let Some((_, id)) = pending {
                     self.record_steer([(id, SteerDisposition::Unknown)])?;
                 }
@@ -411,7 +401,11 @@ impl<H: NativeHost> Run<'_, H> {
                 {
                     return self.transport_failure(Stale);
                 }
-                retry.record(service_error(&p["error"]), p["willRetry"] == true);
+                let reason = service_error(&p["error"]);
+                if reason == AgentError::AuthExpired {
+                    return self.codex_failure(reason);
+                }
+                retry.record(reason, p["willRetry"] == true);
             }
         }
     }

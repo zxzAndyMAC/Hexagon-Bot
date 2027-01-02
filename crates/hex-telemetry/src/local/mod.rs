@@ -46,7 +46,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     fs::{self, File},
-    io::{self, Read, Seek, SeekFrom},
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
     path::Path,
     time::SystemTime,
 };
@@ -93,6 +93,7 @@ pub struct Change {
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Stamp {
+    pub device: u64,
     pub inode: u64,
     pub size: u64,
     pub modified: SystemTime,
@@ -100,10 +101,14 @@ pub struct Stamp {
 impl Stamp {
     fn read(m: &fs::Metadata) -> Result<Self> {
         #[cfg(unix)]
-        let inode = std::os::unix::fs::MetadataExt::ino(m);
+        let (device, inode) = {
+            use std::os::unix::fs::MetadataExt;
+            (m.dev(), m.ino())
+        };
         #[cfg(not(unix))]
-        let inode = 0;
+        let (device, inode) = (0, 0);
         Ok(Self {
+            device,
             inode,
             size: m.len(),
             modified: m.modified()?,
@@ -119,6 +124,7 @@ pub struct Cursor {
 }
 #[derive(Clone, Default)]
 pub struct Checkpoint {
+    pub skipped: std::collections::HashSet<(Source, u64, u64)>,
     pub cursors: HashMap<(Source, DigestId), Cursor>,
     pub seen: HashMap<(Source, DigestId), Counts>,
     pub host: u64,
@@ -189,6 +195,63 @@ fn optional_stamp(path: &Path) -> Result<Option<Stamp>> {
         Err(e) => Err(e.into()),
     }
 }
+const BLOCK: usize = 64 << 10;
+
+fn open_input(path: &Path, cache: &Path) -> Result<(File, Stamp)> {
+    if !watchable(path, cache)
+        || !fs::symlink_metadata(path)?.is_file()
+        || !watchable(
+            &fs::canonicalize(path)?,
+            &fs::canonicalize(cache).unwrap_or_else(|_| cache.to_owned()),
+        )
+    {
+        return Err(Error::Excluded);
+    }
+    let file = File::open(path)?;
+    let stamp = Stamp::read(&file.metadata()?)?;
+    Ok((file, stamp))
+}
+
+/// Record the last complete row without parsing any pre-lease history.
+pub fn watermark_cursor(path: &Path, cache: &Path) -> Result<Cursor> {
+    let (mut file, stamp) = open_input(path, cache)?;
+    let mut offset = stamp.size;
+    if path.extension().is_some_and(|x| x == "jsonl") {
+        let mut buf = vec![0; BLOCK];
+        let floor = offset.saturating_sub(ROW_LIMIT as u64);
+        while offset > floor {
+            let n = (offset - floor).min(BLOCK as u64) as usize;
+            offset -= n as u64;
+            file.seek(SeekFrom::Start(offset))?;
+            file.read_exact(&mut buf[..n])?;
+            if let Some(pos) = buf[..n].iter().rposition(|&b| b == b'\n') {
+                offset += pos as u64 + 1;
+                break;
+            }
+        }
+        if stamp.size - offset >= ROW_LIMIT as u64 {
+            return Err(Error::Limit);
+        }
+    }
+    let wal = if path.extension().is_some_and(|x| x == "db") {
+        let mut name = path.as_os_str().to_owned();
+        name.push("-wal");
+        optional_stamp(Path::new(&name))?
+    } else {
+        None
+    };
+    let anchor = anchor(&mut file, offset)?;
+    if optional_stamp(path)?.as_ref() != Some(&stamp) {
+        return Err(Error::Changed);
+    }
+    Ok(Cursor {
+        stamp,
+        offset,
+        anchor,
+        wal,
+    })
+}
+
 impl Scanner {
     pub fn new(host: u64) -> Self {
         Self {
@@ -214,17 +277,22 @@ impl Scanner {
     /// Caller supplies a canonical, allowlisted regular file and cache root.
     /// Commit the returned replacements with the checkpoint, or discard both.
     pub fn scan(&mut self, source: Source, path: &Path, cache: &Path) -> Result<Vec<Change>> {
-        if !watchable(path, cache)
-            || !fs::symlink_metadata(path)?.is_file()
-            || !watchable(
-                &fs::canonicalize(path)?,
-                &fs::canonicalize(cache).unwrap_or_else(|_| cache.to_owned()),
-            )
-        {
-            return Err(Error::Excluded);
-        }
-        let mut file = File::open(path)?;
-        let stamp = Stamp::read(&file.metadata()?)?;
+        self.scan_inner(source, path, cache, false)
+    }
+
+    /// Lease deltas cannot replay old JSONL rows on rotation or loss of the anchor.
+    pub fn scan_delta(&mut self, source: Source, path: &Path, cache: &Path) -> Result<Vec<Change>> {
+        self.scan_inner(source, path, cache, true)
+    }
+
+    fn scan_inner(
+        &mut self,
+        source: Source,
+        path: &Path,
+        cache: &Path,
+        delta: bool,
+    ) -> Result<Vec<Change>> {
+        let (mut file, stamp) = open_input(path, cache)?;
         let db = path.extension().is_some_and(|x| x == "db");
         let compressed = path.extension().is_some_and(|x| x == "zst");
         let lines = path.extension().is_some_and(|x| x == "jsonl");
@@ -232,7 +300,19 @@ impl Scanner {
         wal_name.push("-wal");
         let wal_path = Path::new(&wal_name);
         let wal = if db { optional_stamp(wal_path)? } else { None };
-        let old = self.cursor(source, path);
+        let identity = |s: &Stamp| (source, s.device, s.inode);
+        let mut old = self.cursor(source, path);
+        if delta {
+            if self.state.skipped.contains(&identity(&stamp)) {
+                return Err(Error::Changed);
+            }
+            // A replacement keeps the path guard. Only a new path may inherit a moved cursor.
+            if old.is_none() && stamp.inode != 0 {
+                old = self.state.cursors.iter().find_map(|((src, _), c)| {
+                    (*src == source && identity(&c.stamp) == identity(&stamp)).then_some(c)
+                });
+            }
+        }
         let mut start = 0;
         if let Some(c) = old {
             if c.stamp == stamp
@@ -243,13 +323,15 @@ impl Scanner {
                 return Ok(vec![]);
             }
             if lines
-                && stamp.inode == c.stamp.inode
+                && identity(&stamp) == identity(&c.stamp)
                 && stamp.size >= c.stamp.size
                 && (stamp.size > c.stamp.size || stamp.modified == c.stamp.modified)
                 && c.offset <= stamp.size
                 && anchor(&mut file, c.offset)? == c.anchor
             {
                 start = c.offset
+            } else if delta && lines {
+                return Err(Error::Changed);
             }
         }
         file.seek(SeekFrom::Start(start))?;
@@ -267,15 +349,27 @@ impl Scanner {
                 return Err(Error::Changed);
             }
         } else if lines || compressed {
-            let data = if compressed {
-                unpack(&bounded(&mut file, COMPRESSED_LIMIT)?)?
+            let data;
+            let mut reader: Box<dyn BufRead + '_> = if compressed {
+                data = unpack(&bounded(&mut file, COMPRESSED_LIMIT)?)?;
+                Box::new(data.as_slice())
             } else {
-                let mut buf = Vec::new();
-                (&mut file).take(EXPANDED_LIMIT).read_to_end(&mut buf)?;
-                buf
+                Box::new(BufReader::with_capacity(
+                    BLOCK,
+                    (&mut file).take(EXPANDED_LIMIT),
+                ))
             };
             let mut consumed = 0;
-            for line in data.split_inclusive(|b| *b == b'\n') {
+            let mut line = Vec::new();
+            loop {
+                line.clear();
+                if (&mut reader)
+                    .take(ROW_LIMIT as u64 + 1)
+                    .read_until(b'\n', &mut line)?
+                    == 0
+                {
+                    break;
+                }
                 if line.len() > ROW_LIMIT {
                     return Err(Error::Limit);
                 }
@@ -283,7 +377,7 @@ impl Scanner {
                     break;
                 }
                 if !line.iter().all(u8::is_ascii_whitespace) {
-                    let v = serde_json::from_slice(line).map_err(|_| Error::Format)?;
+                    let v = serde_json::from_slice(&line).map_err(|_| Error::Format)?;
                     if let Some(row) = parse(source, &v)? {
                         rows.push(row)
                     }

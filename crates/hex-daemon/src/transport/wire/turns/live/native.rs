@@ -99,6 +99,9 @@ use hex_telemetry::timing::{Phase, Wait};
 use std::sync::mpsc::Sender;
 
 enum NativeBridgeEvent {
+    #[cfg(debug_assertions)]
+    Drain(Sender<()>),
+    ReadTool(Box<ToolReceiptSummary>),
     SteerSettled(String, agent::live::SteerDisposition),
     Delta(String),
     Usage(
@@ -187,6 +190,7 @@ struct NativeRun {
     prompt: core::ContentDigest,
     pending: Mutex<Option<Approved>>,
     write_paths: Mutex<WritePaths>,
+    read_calls: Mutex<Vec<ToolReceiptSummary>>,
     post_hooks: Mutex<std::collections::HashMap<String, Option<EffectCalls>>>,
     in_flight_receipts: DirectEffects,
     steer: steer::SteerMailbox,
@@ -763,6 +767,7 @@ impl Host {
             prompt: prompt_digest,
             pending: Mutex::new(None),
             write_paths: Mutex::default(),
+            read_calls: Mutex::default(),
             post_hooks: Mutex::default(),
             in_flight_receipts: self
                 .shadow_boundary
@@ -817,8 +822,36 @@ impl Host {
                          channel: &InferenceLease|
          -> Result<()> {
             while let Ok(event) = event_rx.try_recv() {
-                require(channel.current() && !host.token.is_cancelled())?;
+                require(!channel.is_revoked() && !host.token.is_cancelled())?;
                 let payload = match event {
+                    #[cfg(debug_assertions)]
+                    NativeBridgeEvent::Drain(done) => {
+                        let _ = done.send(());
+                        continue;
+                    }
+                    NativeBridgeEvent::ReadTool(receipt) => {
+                        let gate = host.coalescer.gate();
+                        let _guard = gate.lock().map_err(|_| Error::Stopped)?;
+                        let flush =
+                            host.coalescer
+                                .drain_all(None, None, MeasurementSource::Estimated)?;
+                        let turn = host.lane.active.turn_id.clone();
+                        let token = host.token.clone();
+                        let lease = channel.revocation().clone();
+                        host.rt.store.db.write_transaction(move |tx| {
+                            let active = Active::get(&tx, &turn)?;
+                            let _guards = TurnCancel::publication_guards(
+                                &mut vec![&token],
+                                &mut vec![&lease],
+                            )
+                            .ok_or(Error::Stale)?;
+                            coalesce::emit_pending_flush(&tx, &active, flush)?;
+                            active.publish_tool(&tx, *receipt, None)?;
+                            Ok(tx.commit()?)
+                        })?;
+                        host.rt.changes.notify();
+                        continue;
+                    }
                     NativeBridgeEvent::SteerSettled(id, d) => {
                         host.resolve_steer(&fence, &id, d)
                             .map_err(|_| Error::Stale)?;
@@ -898,12 +931,45 @@ impl Host {
                 record_drain_err(err, &mut host_stream, &mut host_stream_redaction)
             })
         });
-        // Even a reconciliation failure must not orphan an already accepted steer.
-        if result.is_err() {
-            self.control
-                .steer
-                .flush_confirmed(&self.rt, &self.lane.active, &self.control, None)?;
+        // The driver has joined. Drain accepted frames before sealing any confirmed steer.
+        let revoked = bridge.channel.is_revoked()
+            || matches!(
+                result,
+                Err(Error::Rpc(
+                    ErrorCode::AuthExpired | ErrorCode::SecretRedactionBlocked
+                ))
+            )
+            || matches!(
+                bridge.acp_diagnostic.get(),
+                Some(
+                    agent::live::AcpDiagnostic::DeniedOutput
+                        | agent::live::AcpDiagnostic::HostStreamRedaction
+                )
+            );
+        if revoked {
+            self.control.block_partial(&self.token);
         }
+        let trusted_exit = bridge.group_confirmed.load(Ordering::Acquire)
+            && !bridge.unresolved_direct_effect.load(Ordering::Acquire);
+        let result = if !revoked
+            && trusted_exit
+            && !self.token.is_cancelled()
+            && !self.token.output_revoked()
+        {
+            drain(self, runtime, &mut seq, &bridge.channel)
+                .inspect_err(|err| {
+                    record_drain_err(err, &mut host_stream, &mut host_stream_redaction)
+                })
+                .and(result)
+        } else {
+            result
+        };
+        if result.is_err() && !trusted_exit {
+            self.control.take_partial()?;
+        }
+        self.control
+            .steer
+            .flush_confirmed(&self.rt, &self.lane.active, &self.control, None)?;
         self.native_spawn_attempted = bridge.registered.load(Ordering::Acquire);
         let mcp_seen = launcher.as_ref().map(|g| g.tool_observed());
         drop(launcher);
@@ -957,17 +1023,6 @@ impl Host {
                 Ok(reply)
             })
         };
-        // A peer may exit between ticks. Final events use the same registered failure path.
-        let result = result.and_then(|reply| {
-            drain(self, runtime, &mut seq, &bridge.channel).inspect_err(|err| {
-                record_drain_err(err, &mut host_stream, &mut host_stream_redaction)
-            })?;
-            Ok(reply)
-        });
-        // A terminal error can skip a tick. Retain confirmed ACKs and only verified output.
-        self.control
-            .steer
-            .flush_confirmed(&self.rt, &self.lane.active, &self.control, None)?;
         let agent_output_redacted = !host_stream
             && matches!(
                 bridge.acp_diagnostic.get(),
@@ -982,8 +1037,7 @@ impl Host {
             }
             other => other,
         };
-        let revoked_without_effect =
-            !bridge.channel.current() && !bridge.effect_dispatched.load(Ordering::Acquire);
+        let revoked_without_effect = revoked && !bridge.effect_dispatched.load(Ordering::Acquire);
         if result.is_err() {
             self.coalescer.close();
             if let Some(proof) = route.live_probe() {
@@ -1059,32 +1113,36 @@ impl Host {
                 // The scheduler owns manual cancellation. Logout revokes both copies.
                 let cancelled = self.token.is_cancelled();
                 let restart = cancelled && self.services.shutting_down.load(Ordering::Acquire);
-                if !bridge.channel.current() {
-                    self.control.block_partial(&self.token);
-                }
                 let no_output = self.output.is_empty() && !self.token.output_revoked();
                 let mut visible = self.take_visible_output();
                 if cancelled && !restart {
                     use zeroize::Zeroize;
                     visible.text.zeroize();
                 }
-                let (notice, has_receipts) = self.rt.store.db.write(move |db| {
-                    checkpoint.settle(db, None)?;
-                    let current = Active::get(db, &active.turn_id)?;
-                    let notice = preserve_native_failure_state(
-                        db,
-                        &current,
-                        through,
-                        &visible,
-                        (&paths, &writes),
-                        revoked_without_effect,
-                        cause,
-                    )?;
-                    let has_receipts =
-                        !emitted_tool_receipts_for_turn(db, &active.session_id, &active.turn_id)?
-                            .is_empty();
-                    Ok((notice, has_receipts))
-                })?;
+                let (notice, has_receipts) = self.write_failure(
+                    visible,
+                    Some(bridge.channel.revocation()),
+                    move |db, visible| {
+                        checkpoint.settle(db, None)?;
+                        let current = Active::get(db, &active.turn_id)?;
+                        let notice = preserve_native_failure_state(
+                            db,
+                            &current,
+                            through,
+                            visible,
+                            (&paths, &writes),
+                            revoked_without_effect,
+                            cause,
+                        )?;
+                        let has_receipts = !emitted_tool_receipts_for_turn(
+                            db,
+                            &active.session_id,
+                            &active.turn_id,
+                        )?
+                        .is_empty();
+                        Ok((notice, has_receipts))
+                    },
+                )?;
                 if notice.is_some() {
                     self.native_failure_notice = notice;
                 }
@@ -1169,6 +1227,14 @@ impl Host {
         self.coalescer.close();
         self.lease.take();
         if let Err(err) = settled {
+            if bridge.channel.is_revoked()
+                || matches!(
+                    err,
+                    Error::Rpc(ErrorCode::AuthExpired | ErrorCode::SecretRedactionBlocked)
+                )
+            {
+                self.control.block_partial(&self.token);
+            }
             let settled_cause = diagnostics.then_some(
                 if matches!(err, Error::Rpc(ErrorCode::SecretRedactionBlocked)) {
                     agent::live::AcpDiagnostic::HostStreamRedaction
@@ -1181,18 +1247,22 @@ impl Host {
             let active = self.lane.active.clone();
             let through = self.through;
             let visible = self.take_visible_output();
-            let notice = self.rt.store.db.write(move |db| {
-                let current = Active::get(db, &active.turn_id)?;
-                preserve_native_failure_state(
-                    db,
-                    &current,
-                    through,
-                    &visible,
-                    (&paths, &writes),
-                    false,
-                    settled_cause,
-                )
-            })?;
+            let notice = self.write_failure(
+                visible,
+                Some(bridge.channel.revocation()),
+                move |db, visible| {
+                    let current = Active::get(db, &active.turn_id)?;
+                    preserve_native_failure_state(
+                        db,
+                        &current,
+                        through,
+                        visible,
+                        (&paths, &writes),
+                        false,
+                        settled_cause,
+                    )
+                },
+            )?;
             self.native_failure_notice = notice.or_else(|| {
                 settled_cause.map(|cause| FailureNotice {
                     message: String::new(),
@@ -1707,7 +1777,11 @@ impl NativeRun {
         if !self.parent.is_cancelled() && !self.channel.current() {
             return Err(Error::Timeout);
         }
-        if let Some(err) = stream_err {
+        // Revoking pending text can itself make a concurrent drain stale.
+        if let Some(err) = stream_err
+            && !(matches!(err, Error::Stale)
+                && self.driver_error.get() == Some(&agent::AgentError::AuthExpired))
+        {
             return Err(err);
         }
         result.map_err(|err| {
@@ -1738,6 +1812,7 @@ fn inv_v46_sec3_settled_eof_retains_driver_failure() {
         (Unavailable, ErrorCode::BackendUnavailable),
         (TooLarge, ErrorCode::ContextOverflow),
         (Budget, ErrorCode::QuotaExhausted),
+        (AuthExpired, ErrorCode::AuthExpired),
         (Timeout, ErrorCode::BackendUnavailable),
         (InvalidFrame, ErrorCode::InvalidFrame),
     ] {
@@ -1774,6 +1849,7 @@ fn driver_failure(cause: agent::AgentError, unresolved: bool, confirmed: bool) -
         Stale => Error::Stale,
         Conflict => Error::Rpc(ErrorCode::Conflict),
         UnknownWrite => Error::OutcomeUnknown,
+        AuthExpired => Error::Rpc(ErrorCode::AuthExpired),
         Denied => Error::Rpc(ErrorCode::PolicyHardRefusal),
         _ => Error::Rpc(ErrorCode::BackendUnavailable),
     }

@@ -181,6 +181,10 @@ pub(super) fn sanitize(raw: &str, redactor: &SecretRedactor) -> String {
 }
 
 impl StreamSanitizer {
+    pub(super) fn emitted(&self) -> &str {
+        if self.poisoned { "" } else { &self.emitted }
+    }
+
     pub(super) fn is_poisoned(&self) -> bool {
         self.poisoned
     }

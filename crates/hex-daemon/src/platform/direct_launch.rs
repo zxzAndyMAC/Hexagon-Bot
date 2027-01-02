@@ -47,6 +47,8 @@ impl InferenceLease {
         revoked: hex_agent::live::TurnCancel,
     ) -> Self {
         Self {
+            #[cfg(debug_assertions)]
+            quiesce_barrier: None,
             budget: None,
             host_home: None,
             target: std::sync::Arc::new(target.clone()),
@@ -76,10 +78,29 @@ impl InferenceLease {
         }
         Ok(Some(HumanWait(lock)))
     }
+    pub(crate) fn is_revoked(&self) -> bool {
+        self.revoked.is_cancelled()
+    }
+
+    pub(crate) fn touch_progress(&self, window: Duration) {
+        if let Some(lock) = &self.budget
+            && let Ok(mut budget) = lock.lock()
+        {
+            let now = Instant::now();
+            if budget.waiting.is_none()
+                && now < budget.until
+                && now < self.expires
+                && !self.is_revoked()
+            {
+                budget.until = budget.until.max((now + window).min(self.expires));
+            }
+        }
+    }
+
     pub(crate) fn current(&self) -> bool {
         let now = Instant::now();
         now < self.expires
-            && !self.revoked.is_cancelled()
+            && !self.is_revoked()
             && self
                 .budget
                 .as_ref()
@@ -543,11 +564,20 @@ mod tests {
         assert!(lease.current());
         assert!(budget.lock().map_err(|_| Error::Stopped)?.waiting.is_none());
         assert_eq!(lease.expires(), expires);
+        // INV-V416-SEC2-01: progress extends a live lease, never a stalled or revoked one.
+        let window = Duration::from_secs(300);
+        lease.touch_progress(window);
+        assert_eq!(budget.lock().map_err(|_| Error::Stopped)?.until, expires);
+        budget.lock().map_err(|_| Error::Stopped)?.until = Instant::now();
+        copy.touch_progress(window);
+        assert!(!lease.current() && !lease.is_revoked());
+        budget.lock().map_err(|_| Error::Stopped)?.until = expires;
         let _wait = copy.pause_for_human()?;
         let mut expired = lease.clone();
         expired.expires = Instant::now();
         assert!(!expired.current());
         revoke.cancel();
+        assert!(lease.is_revoked());
         assert!(!lease.current());
         Ok(())
     }

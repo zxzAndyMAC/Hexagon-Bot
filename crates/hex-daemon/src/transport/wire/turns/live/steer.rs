@@ -420,7 +420,7 @@ impl SteerMailbox {
             }
             let mut leases = state.channel.iter().map(|c| c.revocation()).collect();
             let guards = TurnCancel::publication_guards(&mut outputs, &mut leases);
-            if guards.is_none() || state.channel.as_ref().is_some_and(|c| !c.current()) {
+            if guards.is_none() || state.channel.as_ref().is_some_and(|c| c.is_revoked()) {
                 tx.execute_batch("ROLLBACK TO segment")?;
             }
             let outcomes = mailbox.stage_confirmed(&tx, &active, limit)?;

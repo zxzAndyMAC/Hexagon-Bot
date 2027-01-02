@@ -296,7 +296,101 @@ fn check_live_route(
     require(installation.current_identity())
 }
 
+const MAX_NATIVE_READ_RECEIPTS: usize = 32;
+
 impl NativeRun {
+    // Separate pre-ACK output from boundary events and drain both before the exit check.
+    #[cfg(debug_assertions)]
+    fn drain_barrier(&self) -> agent::Result<()> {
+        #[cfg(debug_assertions)]
+        if let Some(barrier) = &self.channel.quiesce_barrier {
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.event_tx
+                .send(NativeBridgeEvent::Drain(tx))
+                .map_err(|_| Denied)?;
+            rx.recv_timeout(Duration::from_secs(5))
+                .map_err(|_| Denied)?;
+            barrier
+                .send(self.parent.output_revoked())
+                .map_err(|_| Denied)?;
+        }
+        Ok(())
+    }
+
+    fn read_target(&self, paths: &[String]) -> Option<String> {
+        let root = self.root.as_ref()?;
+        if paths.len() > 64 {
+            return None;
+        }
+        let mut first = None;
+        for raw in paths {
+            if raw
+                .split('/')
+                .any(|s| matches!(s, ".." | ".hexagon" | ".git" | ".hexignore"))
+            {
+                return None;
+            }
+            self.redactor.inspect_workspace_source(raw).ok()?;
+            let rel =
+                approval::bound_path(raw, root, &self.binding.linked_roots, false, true, false)
+                    .ok()??;
+            if Path::new(&rel).is_absolute() || tools::is_protected_workspace_metadata_path(&rel) {
+                return None;
+            }
+            project::guard_visible(&self.redactor, &self.secret, &rel).ok()?;
+            self.redactor.inspect_canaries(&rel).ok()?;
+            first.get_or_insert(rel);
+        }
+        first
+    }
+
+    pub(super) fn observe_native_read(
+        &self,
+        key: &str,
+        op: Option<&'static str>,
+        targets: &[String],
+        failed: Option<bool>,
+    ) {
+        use ToolExecutionStatus::{Committed, Failed, Running};
+        if key.is_empty() || key.len() > 256 {
+            return;
+        }
+        let Ok(mut calls) = self.read_calls.lock() else {
+            return;
+        };
+        let call_id = format!("read-{}", core::sha256(key.as_bytes()).to_hex());
+        let receipt = if let Some(r) = calls.iter_mut().find(|r| r.call_id == call_id) {
+            r
+        } else {
+            let Some(op @ ("search" | "list_dir" | "read_file")) = op else {
+                return;
+            };
+            if calls.len() >= MAX_NATIVE_READ_RECEIPTS {
+                return;
+            }
+            calls.push(ToolReceiptSummary {
+                call_id,
+                tool_name: op.into(),
+                tier: ToolExecutionTier::ReadChip,
+                status: Running,
+                summary: op.into(),
+                digest: None,
+                affected_target: None,
+                payload: None,
+            });
+            let Some(r) = calls.last_mut() else { return };
+            r
+        };
+        if receipt.affected_target.is_none() && !targets.is_empty() {
+            receipt.affected_target = self.read_target(targets);
+        }
+        if let Some(failed) = failed
+            && receipt.status != Failed
+        {
+            receipt.status = if failed { Failed } else { Committed };
+        }
+    }
+
     fn meter_tool(&self, key: &str, started: bool) {
         if let Ok(mut waits) = self.tool_waits.lock() {
             let id = port::tool_wait(key);
@@ -540,6 +634,7 @@ impl NativeHost for NativeRun {
             return Err(agent::AgentError::Timeout);
         }
         if !delta.is_empty() {
+            self.channel.touch_progress(Duration::from_secs(300));
             self.event_tx
                 .send(NativeBridgeEvent::Delta(delta.to_owned()))
                 .map_err(|_| agent::AgentError::Unavailable)?;
@@ -554,6 +649,9 @@ impl NativeHost for NativeRun {
             || (!self.active.load(Ordering::Acquire) && !matches!(event, StreamFinished))
         {
             return;
+        }
+        if matches!(event, Reasoning | Generation) {
+            self.channel.touch_progress(Duration::from_secs(300));
         }
         let event = match event {
             Usage {
@@ -577,6 +675,14 @@ impl NativeHost for NativeRun {
                 }
                 NativeBridgeEvent::Usage(counts, basis, source)
             }
+            ReadTool {
+                key,
+                op,
+                targets,
+                failed,
+            } => {
+                return self.observe_native_read(&key, op, &targets, failed);
+            }
             SteerNegotiated(capability) => {
                 if capability == core::SteerCapability::OverlappingPrompt {
                     self.steer.set_capability(capability);
@@ -587,6 +693,8 @@ impl NativeHost for NativeRun {
                 return;
             }
             SteerSettled(id, agent::live::SteerDisposition::Injected) => {
+                #[cfg(debug_assertions)]
+                let _ = self.drain_barrier();
                 return self.steer.confirm(&id, &self.redactor, &self.secret);
             }
             SteerSettled(id, d) => NativeBridgeEvent::SteerSettled(id, d),
@@ -614,6 +722,8 @@ impl NativeHost for NativeRun {
     }
 
     fn quiesce(&self, binding: &NativeBinding, turn: u64) -> agent::Result<()> {
+        #[cfg(debug_assertions)]
+        self.drain_barrier()?;
         if turn != 1
             || self.binding()? != *binding
             || !self.active.swap(false, Ordering::AcqRel)
@@ -738,7 +848,9 @@ impl NativeHost for NativeRun {
     }
 
     fn on_tool_result(&self, key: &str, failed: bool) -> agent::Result<()> {
+        self.channel.touch_progress(Duration::from_secs(300));
         self.meter_tool(key, false);
+        self.observe_native_read(key, None, &[], Some(failed));
         let hook = self
             .post_hooks
             .lock()
@@ -833,6 +945,17 @@ impl NativeHost for NativeRun {
     }
 
     fn finish(&self, _: &NativeBinding, exit: Option<GroupExit>, unresolved: bool) {
+        // Join result-only callbacks and path updates before publishing one receipt per key.
+        if let Ok(mut calls) = self.read_calls.lock() {
+            for receipt in calls
+                .drain(..)
+                .filter(|r| r.status != ToolExecutionStatus::Running)
+            {
+                let _ = self
+                    .event_tx
+                    .send(NativeBridgeEvent::ReadTool(Box::new(receipt)));
+            }
+        }
         if let Ok(mut waits) = self.tool_waits.lock() {
             waits.clear();
         }

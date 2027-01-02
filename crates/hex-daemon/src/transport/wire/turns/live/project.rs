@@ -137,7 +137,7 @@ impl SafePartialState {
         if self.redaction_blocked
             || *epoch != active.summary.attempt_epoch
             || token.output_revoked()
-            || self.channel.as_ref().is_some_and(|c| !c.current())
+            || self.channel.as_ref().is_some_and(|c| c.is_revoked())
             || visible.check(&visible.text).is_err()
             || w3_work::inspect(&visible.text).is_err()
         {
@@ -203,7 +203,7 @@ pub(super) fn commit_cancel(
         }
         let mut leases = channels.iter().map(|c| c.revocation()).collect();
         if let Some(_guards) = TurnCancel::publication_guards(&mut outputs, &mut leases)
-            && channels.iter().all(|c| c.current())
+            && channels.iter().all(|c| !c.is_revoked())
         {
             tx.commit()?;
             for (mailbox, outcomes) in confirmed {

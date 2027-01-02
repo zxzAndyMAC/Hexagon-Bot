@@ -914,6 +914,32 @@ echo '{"type":"turn.completed"}'"#,
     Ok(())
 }
 #[tokio::test]
+async fn inv_v416_sec2_01_direct_progress_extends_idle_deadline() -> Check {
+    let (mut case, listener) = listen(Api::OpenAiChat).await?;
+    case.spec.deadline_ms = 500;
+    let server = async {
+        let mut s = accept(&listener).await?;
+        s.write_all(HEAD.as_bytes()).await?;
+        for _ in 0..4 {
+            tokio::time::sleep(Duration::from_millis(160)).await;
+            if s.write_all(
+                b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello \"}}]}\n\n",
+            )
+            .await
+            .is_err()
+            {
+                return Ok::<_, std::io::Error>(());
+            }
+        }
+        s.write_all(b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n").await
+    };
+    let (o, s) = tokio::join!(case.run(), server);
+    assert_eq!(o?.result?, Stop::Completed);
+    s?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn silent_http_deadline_closes_connection() -> Check {
     let (mut case, listener) = listen(Api::OpenAiChat).await?;
     case.spec.deadline_ms = 200;
