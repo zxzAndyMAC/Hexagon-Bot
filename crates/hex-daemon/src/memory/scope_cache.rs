@@ -28,6 +28,10 @@ struct Entry {
     git: (PathBuf, DirStamp),
     commondir: Option<FileStamp>,
     common: (PathBuf, DirStamp),
+    commondir_path: PathBuf,
+    head_path: PathBuf,
+    objects_path: PathBuf,
+    refs_path: PathBuf,
     at: SystemTime,
     digest: [u8; 32],
 }
@@ -55,14 +59,8 @@ fn missing(p: &Path) -> bool {
 fn no_markers(p: &Path) -> bool {
     missing(&p.join(".git")) && missing(&p.join("HEAD"))
 }
-fn live_head(git: &Path) -> bool {
-    std::fs::metadata(git.join("HEAD")).is_ok_and(|m| m.is_file())
-}
 fn canon_eq(p: &Path) -> bool {
     p.canonicalize().ok().as_deref() == Some(p)
-}
-fn common_ok(p: &Path) -> bool {
-    canon_eq(p) && dir_at(&p.join("objects")).is_some() && dir_at(&p.join("refs")).is_some()
 }
 fn not_racy(s: FileStamp, at: SystemTime) -> bool {
     (|| -> Option<bool> {
@@ -79,24 +77,27 @@ fn not_racy(s: FileStamp, at: SystemTime) -> bool {
 pub(super) fn is_definitely_non_git(root: &Path) -> bool {
     root.ancestors().all(no_markers)
 }
-fn valid(root: &Path, e: &Entry) -> bool {
+fn valid(root_meta: &Metadata, e: &Entry) -> bool {
     let marker_ok = match e.marker.1 {
         Marker::Dir(x) => dir_at(&e.marker.0) == Some(x),
         Marker::File(x) => file_at(&e.marker.0) == Some(x) && not_racy(x, e.at),
     };
-    let cd = e.git.0.join("commondir");
+    // Only the directory marker itself has a freshly canonicalized parent chain.
+    let is_inline_git_dir = matches!(e.marker.1, Marker::Dir(_)) && e.common.0 == e.marker.0;
     let cd_ok = match e.commondir {
-        None => missing(&cd),
-        Some(x) => file_at(&cd) == Some(x) && not_racy(x, e.at),
+        None => missing(&e.commondir_path),
+        Some(x) => file_at(&e.commondir_path) == Some(x) && not_racy(x, e.at),
     };
-    dir_at(root) == Some(e.root_st)
+    dir_st(root_meta) == Some(e.root_st)
         && e.absent.iter().all(|a| no_markers(a))
         && marker_ok
         && (e.git.0 == e.marker.0 || (dir_at(&e.git.0) == Some(e.git.1) && canon_eq(&e.git.0)))
-        && live_head(&e.git.0)
+        && e.head_path.is_file()
         && cd_ok
         && (e.common.0 == e.git.0 || dir_at(&e.common.0) == Some(e.common.1))
-        && common_ok(&e.common.0)
+        && (is_inline_git_dir || canon_eq(&e.common.0))
+        && dir_at(&e.objects_path).is_some()
+        && dir_at(&e.refs_path).is_some()
 }
 fn evict_if(root: &Path, expected: Option<&Arc<Entry>>) {
     if let Some(lock) = CACHE.get()
@@ -106,9 +107,9 @@ fn evict_if(root: &Path, expected: Option<&Arc<Entry>>) {
         m.remove(root);
     }
 }
-pub(super) fn lookup(root: &Path) -> Option<WorkspaceScope> {
+pub(super) fn lookup(root: &Path, root_meta: &Metadata) -> Option<WorkspaceScope> {
     let entry = Arc::clone(CACHE.get()?.read().ok()?.get(root)?);
-    if valid(root, &entry) {
+    if valid(root_meta, &entry) {
         return Some(WorkspaceScope::GitRepo(entry.digest));
     }
     evict_if(root, Some(&entry));
@@ -142,14 +143,25 @@ pub(super) fn store(
         let m_st = dir_st(&mm)
             .map(Marker::Dir)
             .or_else(|| file_st(&mm).map(Marker::File))?;
-        let git_st = dir_at(git).filter(|_| live_head(git) && (git == marker || canon_eq(git)))?;
-        let commondir = match git.join("commondir").symlink_metadata() {
+        let head_path = git.join("HEAD");
+        let commondir_path = git.join("commondir");
+        let git_st =
+            dir_at(git).filter(|_| head_path.is_file() && (git == marker || canon_eq(git)))?;
+        let commondir = match commondir_path.symlink_metadata() {
             Err(e) if e.kind() == ErrorKind::NotFound => None,
             Ok(m) => Some(file_st(&m)?),
             Err(_) => return None,
         };
-        let c_st = dir_at(common).filter(|_| common_ok(common))?;
+        let objects_path = common.join("objects");
+        let refs_path = common.join("refs");
+        let c_st = dir_at(common).filter(|_| canon_eq(common))?;
+        dir_at(&objects_path)?;
+        dir_at(&refs_path)?;
         Some(Entry {
+            commondir_path,
+            head_path,
+            objects_path,
+            refs_path,
             root_st,
             absent,
             marker: (marker.to_path_buf(), m_st),

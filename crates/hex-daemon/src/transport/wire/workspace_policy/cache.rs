@@ -23,8 +23,14 @@ type PolicyKey = (PathBuf, u64, WorkspaceScopeId, String, String);
 type EpochMap = HashMap<usize, (Weak<context::TurnHost>, u64)>;
 type SessionHint = (WorkspaceScopeId, String, PathBuf, String, u64);
 type Cached = (PolicyStamps, SystemTime, u64, Option<Arc<str>>, u64);
-pub(in crate::transport::wire) type FastHit =
-    (WorkspaceScopeId, String, String, u64, Option<Arc<str>>);
+pub(in crate::transport::wire) type FastHit = (
+    WorkspaceScopeId,
+    String,
+    PathBuf,
+    String,
+    u64,
+    Option<Arc<str>>,
+);
 
 #[derive(Default)]
 struct State {
@@ -155,7 +161,7 @@ fn probe_hit(k: &Kernel, sid: &SessionId) -> Option<FastHit> {
         .zip((c.0).1)
         .all(|(n, st)| stamp_ok(&fd, n, st, c.1));
     (fp == h.3 && resolved == h.0.as_str() && stamp_ok(&fd, ".hexignore", (c.0).0, c.1) && cands_ok)
-        .then_some((h.0, h.1, h.3, c.2, c.3))
+        .then_some((h.0, h.1, h.2, h.3, c.2, c.3))
 }
 pub(in crate::transport::wire) fn try_fast(
     k: &Kernel,

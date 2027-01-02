@@ -972,12 +972,14 @@ pub(super) fn refresh_instructions(
     id: &SessionId,
 ) -> Result<Option<String>> {
     let (tokens, prompt) = match workspace_policy::try_fast_session_instructions(k, peer, id)? {
-        workspace_policy::FastSessionInstructions::Hit((scope, gen_id, dir_fp, tokens, prompt)) => {
+        workspace_policy::FastSessionInstructions::Hit(hit) => {
+            let (scope, gen_id, path, dir_fp, tokens, prompt) = hit;
             let sid = id.clone();
             let confirmed =
                 k.store.db.call(move |db| {
-                    match workspace_policy::confirm_session_db(db, &sid, &scope, &gen_id, &dir_fp)?
-                    {
+                    match workspace_policy::confirm_session_db(
+                        db, &sid, &scope, &gen_id, &dir_fp, &path,
+                    )? {
                         workspace_policy::FastDbCheck::Drift => Ok(None),
                         workspace_policy::FastDbCheck::ConfirmedIdle => {
                             sync_temp_instructions(db, &sid, tokens)?;
