@@ -248,6 +248,7 @@ export function BrowserCuaSidecar({ isVisible = true }: { isVisible?: boolean } 
     overlayPoints: Array<{ x: number; y: number }>
   } | null>(null)
   const [liveDragPreviewPoints, setLiveDragPreviewPoints] = useState<Array<{ x: number; y: number }>>([])
+  const dragPreviewRafRef = useRef<number | null>(null)
   const suppressNextOverlayClickRef = useRef(false)
   const [pageInputDraft, setPageInputDraft] = useState('')
   const [replayCursorIdx, setReplayCursorIdx] = useState(0)
@@ -369,9 +370,21 @@ export function BrowserCuaSidecar({ isVisible = true }: { isVisible?: boolean } 
     setLiveDragPreviewPoints([])
   }
 
+  const cancelDragPreviewRaf = () => {
+    if (dragPreviewRafRef.current !== null) {
+      if (typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(dragPreviewRafRef.current)
+      }
+      dragPreviewRafRef.current = null
+    }
+  }
+
   useEffect(() => {
     liveOverlayDragRef.current = null
+    cancelDragPreviewRaf()
   }, [frameResetKey, annotateMode])
+
+  useEffect(() => () => cancelDragPreviewRaf(), [])
 
   useEffect(() => {
     if (devToolsOpen && activeSessionId && browserLifecycle === 'ready') {
@@ -523,6 +536,7 @@ export function BrowserCuaSidecar({ isVisible = true }: { isVisible?: boolean } 
   const handleOverlayPointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
     if (annotateMode) return
     suppressNextOverlayClickRef.current = false
+    cancelDragPreviewRaf()
     if (e.button !== 0) {
       liveOverlayDragRef.current = null
       setLiveDragPreviewPoints([])
@@ -584,13 +598,26 @@ export function BrowserCuaSidecar({ isVisible = true }: { isVisible?: boolean } 
     if (!last || last.x !== pt.x || last.y !== pt.y || last.width !== pt.width || last.height !== pt.height) {
       drag.imagePoints.push(pt)
       drag.overlayPoints.push({ x: Math.floor(pt.x ?? 0), y: Math.floor(pt.y ?? 0) })
-      setLiveDragPreviewPoints([...drag.overlayPoints])
+      if (typeof requestAnimationFrame === 'function') {
+        if (dragPreviewRafRef.current === null) {
+          dragPreviewRafRef.current = requestAnimationFrame(() => {
+            dragPreviewRafRef.current = null
+            const activeDrag = liveOverlayDragRef.current
+            if (activeDrag && activeDrag.moved) {
+              setLiveDragPreviewPoints([...activeDrag.overlayPoints])
+            }
+          })
+        }
+      } else {
+        setLiveDragPreviewPoints([...drag.overlayPoints])
+      }
     }
   }
 
   const handleOverlayPointerUp = (e: React.PointerEvent<SVGSVGElement>) => {
     const drag = liveOverlayDragRef.current
     if (!drag || drag.pointerId !== e.pointerId) return
+    cancelDragPreviewRaf()
     liveOverlayDragRef.current = null
     setLiveDragPreviewPoints([])
     releaseOverlayPointerCapture(e.currentTarget, e.pointerId)
@@ -627,6 +654,7 @@ export function BrowserCuaSidecar({ isVisible = true }: { isVisible?: boolean } 
   const handleOverlayPointerCancel = (e: React.PointerEvent<SVGSVGElement>) => {
     const drag = liveOverlayDragRef.current
     if (!drag || drag.pointerId !== e.pointerId) return
+    cancelDragPreviewRaf()
     liveOverlayDragRef.current = null
     suppressNextOverlayClickRef.current = false
     setLiveDragPreviewPoints([])

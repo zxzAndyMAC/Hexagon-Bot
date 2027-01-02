@@ -327,6 +327,13 @@ export function ChatMessageList({
     el: undefined,
   })
   const [isAtBottom, setIsAtBottom] = useState(() => !initialScrolledUp)
+  const [syncedHighlightedSeq, setSyncedHighlightedSeq] = useState<number | null>(highlightedSeq)
+  if (!Object.is(syncedHighlightedSeq, highlightedSeq)) {
+    setSyncedHighlightedSeq(highlightedSeq)
+    if (highlightedSeq != null && sessionId) {
+      setIsAtBottom(false)
+    }
+  }
   const [archivedExpanded, setArchivedExpanded] = useState(false)
   const [blankFallbackSessions, setBlankFallbackSessions] = useState<Record<string, boolean>>({})
   const isTestDom = typeof navigator !== 'undefined' && /HappyDOM|jsdom/i.test(navigator.userAgent)
@@ -719,6 +726,7 @@ export function ChatMessageList({
     }
     const syncAtBottom = () => {
       if (restoreModeRef.current === 'anchor') return
+      if (visibleRowCountRef.current === 0 && userScrolledUpRef.current) return
       if (programmaticClampTopRef.current !== null) {
         const clampedTop = programmaticClampTopRef.current
         programmaticClampTopRef.current = null
@@ -735,7 +743,10 @@ export function ChatMessageList({
         const movedDown = scrollParent.scrollTop > prevScrollTopRef.current + 1
         const scrolledDownToBottom = movedDown && distance <= AT_BOTTOM_THRESHOLD_PX
         const notScrollable =
-          !inWheelDetachGuard && !containerVirtualized && scrollParent.scrollHeight <= scrollParent.clientHeight + 1
+          !inWheelDetachGuard &&
+          !containerVirtualized &&
+          visibleRowCountRef.current > 0 &&
+          scrollParent.scrollHeight <= scrollParent.clientHeight + 1
         const reachedExactBottom = notScrollable || (distance <= 2 && movedDown)
         if (scrolledDownToBottom || reachedExactBottom) {
           wheelDetachGuardRef.current = 0

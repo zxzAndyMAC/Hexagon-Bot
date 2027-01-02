@@ -20,6 +20,23 @@ import { StyledSelect } from '@/components/ui/native-select'
 import { VoiceDictationControl } from '@/components/voice/VoiceDictationControl'
 
 const UNASSIGNED = '__unassigned__'
+const FORCED_CLOSE_AUDIT_PREFIX = 'Forced close — '
+
+// oxlint-disable-next-line react/only-export-components
+export function formatTaskCommentBody(
+  body: string,
+  t: (key: string, opts?: Record<string, string>) => string,
+): string {
+  return body.startsWith(FORCED_CLOSE_AUDIT_PREFIX)
+    ? t('group.taskForcedCloseAudit', { reason: body.slice(FORCED_CLOSE_AUDIT_PREFIX.length) })
+    : body
+}
+
+function formatCommentAuthorDisplay(authorDisplay: string, t: (key: string) => string): string {
+  if (authorDisplay === 'User') return t('common.you')
+  if (authorDisplay === 'System') return t('group.commentAuthorSystem')
+  return authorDisplay
+}
 
 function formatTime(tsMs: number): string {
   try {
@@ -447,7 +464,9 @@ export function GroupTaskDetailPane({
                   >
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex min-w-0 items-center gap-1.5">
-                        <span className="truncate font-medium text-ink">{cmt.author_display}</span>
+                        <span className="truncate font-medium text-ink">
+                          {formatCommentAuthorDisplay(cmt.author_display, t)}
+                        </span>
                         <Badge variant="neutral" className="h-[18px] px-1.5 text-[10px]">
                           <Dot tone={cmt.author_kind === 'bot' ? 'info' : 'neutral'} />
                           {roleLabel}
@@ -467,7 +486,9 @@ export function GroupTaskDetailPane({
                         </button>
                       </div>
                     </div>
-                    <p className="mt-1.5 whitespace-pre-wrap text-[12px] leading-relaxed text-ink">{cmt.body}</p>
+                    <p className="mt-1.5 whitespace-pre-wrap text-[12px] leading-relaxed text-ink">
+                      {formatTaskCommentBody(cmt.body, t)}
+                    </p>
                   </div>
                 )
               })
@@ -531,7 +552,9 @@ export function GroupTaskDetailPane({
         {replyTarget && (
           <div className="mb-1.5 flex items-center justify-between gap-2 rounded-[6px] bg-inset px-2 py-1 text-[11px] text-ink-2">
             <span className="truncate">
-              {t('group.taskReplyingTo', { author: replyTarget.author_display })}
+              {t('group.taskReplyingTo', {
+                author: formatCommentAuthorDisplay(replyTarget.author_display, t),
+              })}
             </span>
             <button
               type="button"

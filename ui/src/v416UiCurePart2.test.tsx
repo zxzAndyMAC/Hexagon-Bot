@@ -722,15 +722,15 @@ describe('V416 Group 5 (V415 §9 · INV-V415-SEC9-01..06): Cross-Process Scroll 
 // =============================================================================
 // Group 6 — 4.17.0 Version Parity, 7-Locale 3,233-Key Symmetry & store.ts Cap
 // =============================================================================
-describe('V416 Group 6: 4.18.0 Version Parity, 7-Locale 3,234-Key Symmetry & store.ts Cap', () => {
-  it('enforces 4.18.0 version parity, 7-locale 3,234-key symmetry, placeholder parity, 0 FORBIDDEN_RE, 0 Latin CJK leaks, and store.ts === 4276L', async () => {
-    expect(DEFAULT_APP_VERSION).toBe('4.18.0')
-    expect(APP_VERSION).toBe('4.18.0')
-    expect(uiPackageJson.version).toBe('4.18.0')
+describe('V416 Group 6: 4.19.0 Version Parity, 7-Locale 3,236-Key Symmetry & store.ts Cap', () => {
+  it('enforces 4.19.0 version parity, 7-locale 3,236-key symmetry, placeholder parity, 0 FORBIDDEN_RE, 0 Latin CJK leaks, and store.ts === 4276L', async () => {
+    expect(DEFAULT_APP_VERSION).toBe('4.19.0')
+    expect(APP_VERSION).toBe('4.19.0')
+    expect(uiPackageJson.version).toBe('4.19.0')
 
     const enFlat = flattenKeys(enLocale)
     const enKeys = Object.keys(enFlat).sort()
-    expect(enKeys).toHaveLength(3234)
+    expect(enKeys).toHaveLength(3236)
 
     const v416Keys = [
       'chat.structuredErrors.nativeHexignoreActiveTitle',
@@ -745,7 +745,7 @@ describe('V416 Group 6: 4.18.0 Version Parity, 7-Locale 3,234-Key Symmetry & sto
     for (const [locale, data] of Object.entries(ALL_LOCALES)) {
       const flat = flattenKeys(data)
       const keys = Object.keys(flat).sort()
-      expect(keys, `${locale} key count`).toHaveLength(3234)
+      expect(keys, `${locale} key count`).toHaveLength(3236)
       expect(keys, `${locale} exact key parity`).toEqual(enKeys)
       for (const k of v416Keys) {
         const v = flat[k]

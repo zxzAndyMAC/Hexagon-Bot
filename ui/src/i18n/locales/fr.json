@@ -1466,6 +1466,7 @@
     "commentAuthorUser": "Utilisateur",
     "commentAuthorBot": "Bot",
     "commentAuthorSystem": "Système",
+    "taskForcedCloseAudit": "Clôture forcée — {{reason}}",
     "taskBucket": {
       "in_progress": "En cours",
       "waiting": "En attente",
@@ -3269,6 +3270,7 @@
     "workspaceSetSave": "Enregistrer l’ensemble",
     "workspaceSetAliasInvalid": "L’alias doit contenir 1 à 32 lettres minuscules, chiffres, tirets ou tirets bas.",
     "workspaceSetDistinctScopeRequired": "Choisissez un dépôt différent du dépôt principal.",
+    "workspaceSetPendingLinkedDraft": "Un brouillon de dépôt lié n’a pas été ajouté. Cliquez sur « Ajouter un dépôt » ou effacez les champs avant d’enregistrer.",
     "workspaceSetMaxLinked": "Un ensemble accepte au maximum {{max}} dépôts liés.",
     "workspaceSetDuplicate": "L’alias et le dépôt doivent être uniques dans l’ensemble.",
     "scopeValid": "Autorisé",

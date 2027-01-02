@@ -1466,6 +1466,7 @@
     "commentAuthorUser": "Usuário",
     "commentAuthorBot": "Bot",
     "commentAuthorSystem": "Sistema",
+    "taskForcedCloseAudit": "Encerramento forçado — {{reason}}",
     "taskBucket": {
       "in_progress": "Em andamento",
       "waiting": "Aguardando",
@@ -3269,6 +3270,7 @@
     "workspaceSetSave": "Salvar conjunto",
     "workspaceSetAliasInvalid": "O apelido deve ter 1–32 letras minúsculas, dígitos, hifens ou sublinhados.",
     "workspaceSetDistinctScopeRequired": "Selecione um repositório diferente do principal.",
+    "workspaceSetPendingLinkedDraft": "Há um rascunho de repositório vinculado não adicionado. Clique em \"Adicionar repo\" ou limpe os campos antes de salvar.",
     "workspaceSetMaxLinked": "Um conjunto permite no máximo {{max}} repositórios vinculados.",
     "workspaceSetDuplicate": "Apelido e repositório devem ser únicos no conjunto.",
     "scopeValid": "Autorizado",

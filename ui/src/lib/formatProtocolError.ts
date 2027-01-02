@@ -135,6 +135,12 @@ const NATIVE_CMD_FAILED_WITH_TAIL_RE =
   /^\s*native\s+command\s+failed(?:\s*\([^)]*\))?\s*[:：\-—]\s*([\s\S]+)$/i
 const LEADING_NATIVE_CMD_WRAPPER_RE =
   /^(?:native\s+command\s+failed(?:\s*\([^)]*\))?\s*[:：\-—]?\s*)+/i
+const XCRUN_NOISE_MARKER_RE =
+  /(?:DARWIN_USER_CACHE_DIR|NSPOSIXErrorDomain\b[^\n]*\bCode=5\b|com\.apple\.developer\.command-line-tools)/i
+const XCRUN_NOISE_MARKER_GLOBAL_RE =
+  /(?:DARWIN_USER_CACHE_DIR|NSPOSIXErrorDomain\b[\s\S]*?\bCode=5\b|com\.apple\.developer\.command-line-tools)/gi
+const SUBSTANTIVE_STDERR_START_RE =
+  /(?:^|[\s})'"\]])((?:(?:fatal|error|warning|git|sh|zsh|bash|node|python3?|cargo|rustc|SyntaxError|TypeError|ReferenceError|RangeError)\s*:|npm\s+(?:ERR!|error)\b|Traceback\s*\(|Permission\s+denied\b|Operation\s+not\s+permitted\b|Unable\s+to\s+|Cannot\s+))/i
 const COMMAND_EXITED_WITH_RE = /\bcommand\b[^.\n]*?\bexited\s+with\b[^.\n]*\.?/gi
 const NO_OUTPUT_FROM_RE = /\bno\s+output\s+from\b[^.\n]*\.?/gi
 const ORPHAN_COMMAND_RE = /(?:^|[\s:：\-—])command\s*\.(?=\s|$)/gi
@@ -789,10 +795,61 @@ export function extractToolExitCode(raw?: string | null): number | null {
   return Number.isFinite(code) ? code : null
 }
 
+function scrubHistoricalHostPaths(text: string): string {
+  return text
+    .replace(/\/Volumes\/[^\s:'"`()[\]{}]+?\/(?=\.git(?:[/\s:'"`)\]}]|$))/g, '<workspace>/')
+    .replace(/\/Volumes\/[^/\s:'"`()[\]{}]+(?:\/[^/\s:'"`()[\]{}]+)*\//g, '<workspace>/')
+    .replace(/\/Volumes\/[^/\s:'"`()[\]{}]+/g, '<workspace>')
+    .replace(
+      /\/(?:private\/)?var\/folders\/[^/\s:'"`()[\]{}]+\/[^/\s:'"`()[\]{}]+\/[TC](?=\/|[\s:'"`)\]}]|$)/g,
+      '<tmp>',
+    )
+    .replace(/\/(?:private\/)?var\/folders\/[^\s:'"`()[\]{}]+/g, '<tmp>')
+    .replace(/\/(?:Users|home)\/[^/\s:'"`()[\]{}]+\//g, '<home>/')
+    .replace(/\/(?:Users|home)\/[^/\s:'"`()[\]{}]+/g, '<home>')
+}
+
+function sanitizeHistoricalNativeCommandTail(rawTail: string): string {
+  let result = rawTail.trim()
+  if (!result) return ''
+  // 1. Multi-line receipts: drop pure macOS xcrun/Seatbelt chatter lines only when substantive lines remain.
+  if (/\r?\n/.test(result)) {
+    const lines = result
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean)
+    const substantive = lines.filter((line) => !XCRUN_NOISE_MARKER_RE.test(line))
+    if (substantive.length > 0) {
+      result = substantive.join('\n')
+    }
+  }
+  // 2. Space-collapsed single-line receipts: strip leading xcrun chatter only when substantive stderr follows.
+  if (XCRUN_NOISE_MARKER_RE.test(result)) {
+    XCRUN_NOISE_MARKER_GLOBAL_RE.lastIndex = 0
+    let lastNoiseEnd = -1
+    let m: RegExpExecArray | null
+    while ((m = XCRUN_NOISE_MARKER_GLOBAL_RE.exec(result)) !== null) {
+      lastNoiseEnd = m.index + m[0].length
+    }
+    if (lastNoiseEnd >= 0 && lastNoiseEnd < result.length) {
+      const afterNoise = result.slice(lastNoiseEnd)
+      const errMatch = SUBSTANTIVE_STDERR_START_RE.exec(afterNoise)
+      if (errMatch) {
+        const offset = errMatch.index + errMatch[0].indexOf(errMatch[1])
+        const candidate = afterNoise.slice(offset).trim()
+        if (candidate) result = candidate
+      }
+    }
+  }
+  return scrubHistoricalHostPaths(result).trim()
+}
+
 function extractPreservedNativeCommandTail(raw: string): string | null {
   const match = NATIVE_CMD_FAILED_WITH_TAIL_RE.exec(raw)
   if (!match) return null
-  const tail = match[1].replace(LEADING_NATIVE_CMD_WRAPPER_RE, '').trim()
+  const rawTail = match[1].replace(LEADING_NATIVE_CMD_WRAPPER_RE, '').trim()
+  if (!rawTail) return null
+  const tail = sanitizeHistoricalNativeCommandTail(rawTail)
   if (!tail) return null
   // Only treat the tail as empty if it consists solely of empty-output / exit-code boilerplate.
   if (!stripCommandFailureBoilerplate(tail)) return null
@@ -930,10 +987,15 @@ export function localizeToolReceiptSummary(
     return i18n.t('toolCard.commandExecutionFailed')
   }
   if (opts?.failed) {
-    const preservedTail = extractPreservedNativeCommandTail(cleaned)
+    const linePreservingRaw = rawSummary
+      .replace(JSON_RPC_ERROR_PREFIX_RE, '')
+      .replace(JSON_RPC_CODE_TOKEN_RE, '')
+      .replace(/^[:：\-—,\s]+/, '')
+      .trim()
+    const preservedTail = extractPreservedNativeCommandTail(linePreservingRaw)
     const exitCode = extractToolExitCode(cleaned)
     if (exitCode !== null && exitCode !== 0) {
-      const detail = preservedTail ?? stripCommandFailureBoilerplate(cleaned)
+      const detail = preservedTail ?? sanitizeHistoricalNativeCommandTail(stripCommandFailureBoilerplate(cleaned))
       if (opts.omitExitCodePrefix) {
         return detail || i18n.t('toolCard.noCommandOutput')
       }
@@ -943,7 +1005,7 @@ export function localizeToolReceiptSummary(
         : `${prefix} — ${i18n.t('toolCard.noCommandOutput')}`
     }
     if (/\bno\s+output\s+from\b/i.test(cleaned) || /\bnative\s+command\s+failed\b/i.test(cleaned)) {
-      const detail = preservedTail ?? stripCommandFailureBoilerplate(cleaned)
+      const detail = preservedTail ?? sanitizeHistoricalNativeCommandTail(stripCommandFailureBoilerplate(cleaned))
       return detail || i18n.t('toolCard.noCommandOutput')
     }
   }
