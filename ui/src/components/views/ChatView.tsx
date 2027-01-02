@@ -22,7 +22,7 @@ import { getBotReasoningPref, resolveEffectiveBotRoute } from '@/lib/botReasonin
 import { rollbackBotChainMutation, saveBotFallbackSlots } from '@/lib/botRoutePersistence'
 import { dedupeFallbackSlots } from '@/lib/fallbackSlotHelpers'
 import { resolveEffectivePermissionMode } from '@/lib/effectivePermission'
-import { isInterruptedAssistant } from '@/lib/timelineEntryFlags'
+import { hasPersistedLiveTurnFinalEntry, isInterruptedAssistant } from '@/lib/timelineEntryFlags'
 import {
   hasModifiedWorkspaceFailure,
   isInlineSessionErrorVisibleInChat,
@@ -197,11 +197,7 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
   const entries: TimelineEntry[] = useMemo(() => snapshot?.entries ?? [], [snapshot?.entries])
   const proposedPlans = useMemo(() => snapshot?.proposed_plans ?? [], [snapshot?.proposed_plans])
   const visibleLiveTurn = useMemo(
-    () =>
-      liveTurn &&
-      !entries.some((e) => e.kind.kind === 'assistant_message' && e.kind.turn_id === liveTurn.turn_id)
-        ? liveTurn
-        : undefined,
+    () => (liveTurn && !hasPersistedLiveTurnFinalEntry(entries, liveTurn) ? liveTurn : undefined),
     [entries, liveTurn],
   )
   const completedAssistantTurnIds = useMemo(() => {

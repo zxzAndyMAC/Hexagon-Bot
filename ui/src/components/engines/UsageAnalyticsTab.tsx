@@ -16,7 +16,6 @@ import {
   needsOnDemandQuotaRefresh,
   partitionQuotaWindows,
 } from '@/lib/quotaWindows'
-import { toastOk } from '@/toast'
 import { iconKeyForBackendStatus } from '@/providerIcons'
 import { Icon } from '@/components/Icon'
 import { ProviderIcon } from '@/components/ProviderIcon'
@@ -38,7 +37,6 @@ import {
   fmtTime,
   formatWindowDuration,
   quotaBarToneClass,
-  triggerFileDownload,
 } from './enginesHelpers'
 
 let lastUsageMountQuotaAutoRefresh: {
@@ -62,6 +60,7 @@ export function UsageAnalyticsTab() {
   const setUsageWindow = useAppStore((s) => s.setUsageWindow)
   const setUsageDimension = useAppStore((s) => s.setUsageDimension)
   const exportUsageReport = useAppStore((s) => s.exportUsageReport)
+  const exportArtifactFile = useAppStore((s) => s.exportArtifactFile)
   const setActiveView = useAppStore((s) => s.setActiveView)
   const selectSession = useAppStore((s) => s.selectSession)
 
@@ -113,12 +112,12 @@ export function UsageAnalyticsTab() {
   const handleExport = async (format: 'csv' | 'json') => {
     const payload = await exportUsageReport(format)
     if (!payload) return
-    triggerFileDownload(payload.filename, payload.mime_type, payload.content)
-    toastOk(
-      payload.row_count === 1
-        ? t('engines.exportDoneOne', { filename: payload.filename, count: payload.row_count })
-        : t('engines.exportDone', { filename: payload.filename, count: payload.row_count }),
-    )
+    await exportArtifactFile({
+      kind: format,
+      filenameSuggested: payload.filename,
+      content: payload.content,
+      encoding: 'utf8',
+    })
   }
 
   const chartConfig: ChartConfig = {

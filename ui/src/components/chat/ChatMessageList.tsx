@@ -19,6 +19,8 @@ import type {
   WorkspaceScopeId,
 } from '@hexagon/protocol-ts'
 import type { EntryFullTextHydrationError } from '@/stores/sessionSnapshotLoader'
+import { hasPersistedLiveTurnFinalEntry } from '@/lib/timelineEntryFlags'
+import { isEntryFullTextPending } from '@/stores/sessionSnapshotLoader'
 import type { CustomAvatarMeta } from '@/components/ui/BotAvatarWithPresence'
 import {
   captureNonVirtualizedTopSeq,
@@ -58,6 +60,7 @@ export interface LiveTurnViewModel {
   live_tok_per_sec: number | null
   tool_receipts: ToolReceiptSummary[]
   text: string
+  status?: 'streaming' | 'completed' | 'failed' | 'cancelled'
 }
 
 /** Sessions above this entry count or (>= min rows && total char budget) enable anchored Virtuoso virtualization. */
@@ -562,9 +565,7 @@ export function ChatMessageList({
   }, [])
 
   const isLiveTurnPersisted = useMemo(
-    () =>
-      liveTurn != null &&
-      entries.some((e) => e.kind.kind === 'assistant_message' && e.kind.turn_id === liveTurn.turn_id),
+    () => hasPersistedLiveTurnFinalEntry(entries, liveTurn),
     [entries, liveTurn],
   )
   const visibleLiveTurn = isLiveTurnPersisted ? undefined : liveTurn
@@ -1537,11 +1538,13 @@ export function ChatMessageList({
         entry.kind.kind === 'assistant_message' &&
         (switchoverTurnIds.has(entry.kind.turn_id) || entry.kind.attempt_epoch > 1)
       const rotationId = entry.kind.kind === 'context_epoch_divider' ? entry.kind.rotation_id : ''
+      const fullTextPending = isEntryFullTextPending(entry, Boolean(hydrationErrorsBySeq?.[entry.seq]))
 
       return (
         <div
           id={regionId ?? `timeline-row-${entry.seq}`}
           data-row-seq={entry.seq}
+          data-full-text-pending={fullTextPending ? 'true' : undefined}
           className={`min-w-0 w-full flow-root ${rowPaddingClass}`}
         >
           <ChatMessageItem

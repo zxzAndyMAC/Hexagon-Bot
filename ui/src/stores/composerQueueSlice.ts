@@ -29,7 +29,11 @@ import {
   writePersistedDraft,
 } from './draftPersistence'
 import { readW3Storage, writeW3Storage } from './storage'
-import type { CoalescedLiveDelta } from './streamDeltaCoalescer'
+import {
+  clearTurnPostSteerTrimLeadingNewlines,
+  markTurnPostSteerTrimLeadingNewlines,
+  type CoalescedLiveDelta,
+} from './streamDeltaCoalescer'
 import type {
   ComposerQueueSlice,
   ComposerSendSnapshot,
@@ -314,7 +318,11 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
     const activeTurnIds = new Set<TurnId>((snapshot.active_turns ?? []).map((t) => t.turn_id))
     const committedTurnIds = new Set<TurnId>()
     for (const entry of snapshot.entries ?? []) {
-      if (entry.kind.kind === 'assistant_message' && entry.kind.turn_id) {
+      if (
+        entry.kind.kind === 'assistant_message' &&
+        entry.kind.turn_id &&
+        !activeTurnIds.has(entry.kind.turn_id)
+      ) {
         committedTurnIds.add(entry.kind.turn_id)
       }
     }
@@ -363,6 +371,7 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
     clearSessionDraftPersistence: (sessionId: SessionId) => {
       pendingSteersBySession.delete(sessionId)
       earlyInjectedDuringSteerRpcBySession.delete(sessionId)
+      clearTurnPostSteerTrimLeadingNewlines(sessionId)
       draftHandlers.clearSessionDraftPersistence(sessionId)
     },
 
@@ -467,8 +476,8 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
       if (dispatchedTurnIdsBySession.get(sessionId)?.has(turnId)) return false
       const baseline = initialSnapshotBaselineBySession.get(sessionId)
       if (!baseline) return false
-      if (baseline.committedTurnIds.has(turnId)) return true
       if (baseline.activeTurnIds.has(turnId)) return false
+      if (baseline.committedTurnIds.has(turnId)) return true
       if (
         baseline.isIdle &&
         timestampMs != null &&
@@ -489,6 +498,7 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
       const baseline = initialSnapshotBaselineBySession.get(sessionId)
       if (baseline) {
         if (committedSeq != null && committedSeq <= baseline.headSeq) return true
+        if (baseline.activeTurnIds.has(turnId)) return false
         if (baseline.committedTurnIds.has(turnId)) return true
       }
       const ext = getExt()
@@ -555,6 +565,7 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
       opts?: { errorCode?: string | null },
     ) => {
       settlePendingSteersForSession(sessionId, turnId)
+      clearTurnPostSteerTrimLeadingNewlines(sessionId, turnId)
       const ext = getExt()
       const hasActiveTurn = Boolean(
         ext.liveTurnsBySession?.[sessionId]?.[turnId] ||
@@ -1330,6 +1341,10 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
         remainingForTurn.length > 0 ? remainingForTurn[remainingForTurn.length - 1] : null
       let removedResidualQueueItem = false
 
+      if (delta.disposition === 'injected') {
+        markTurnPostSteerTrimLeadingNewlines(sessionId, delta.turn_id)
+      }
+
       set((s) => {
         const prev = s.lastSteerOutcomeBySession[sessionId]
         const curQueue = s.queuedMessagesBySession[sessionId] ?? []
@@ -1362,6 +1377,34 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
               pendingConfirmation: false,
             }
 
+        let liveTurnPatch: Partial<ComposerQueueV45Extensions> & {
+          liveTurns?: T['liveTurns']
+        } = {}
+        if (delta.disposition === 'injected') {
+          const curBySessMap =
+            (s as unknown as Partial<ComposerQueueV45Extensions>).liveTurnsBySession ?? {}
+          const curSessTurns = curBySessMap[sessionId]
+          const curPrimary = s.liveTurns[sessionId] as LiveTurnSlot | undefined
+          const curSlot =
+            curSessTurns?.[delta.turn_id] ??
+            (curPrimary?.turn_id === delta.turn_id ? curPrimary : undefined)
+          if (curSlot && delta.attempt_epoch >= curSlot.attempt_epoch) {
+            const updatedSlot: LiveTurnSlot = {
+              ...curSlot,
+              attempt_epoch: Math.max(curSlot.attempt_epoch, delta.attempt_epoch),
+              last_seq: Math.max(curSlot.last_seq, delta.seq),
+              text: '',
+            }
+            const nextSessTurns = { ...(curSessTurns ?? {}), [delta.turn_id]: updatedSlot }
+            liveTurnPatch = {
+              liveTurnsBySession: { ...curBySessMap, [sessionId]: nextSessTurns },
+              ...(curPrimary?.turn_id === delta.turn_id
+                ? { liveTurns: { ...s.liveTurns, [sessionId]: updatedSlot } }
+                : {}),
+            }
+          }
+        }
+
         return {
           lastSteerOutcomeBySession: {
             ...s.lastSteerOutcomeBySession,
@@ -1375,7 +1418,8 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
                 },
               }
             : {}),
-        } as Partial<T>
+          ...liveTurnPatch,
+        } as unknown as Partial<T>
       })
       if (removedResidualQueueItem) {
         draftHandlers.onSessionQueueMutated(sessionId)

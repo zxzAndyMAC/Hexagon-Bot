@@ -207,6 +207,16 @@ export function hasShrinkingTruncatedEntry(
   return false
 }
 
+export function isEntryFullTextPending(
+  entry: TimelineEntry,
+  hasHydrationError = false,
+): boolean {
+  if (hasHydrationError || entry.kind.kind !== 'assistant_message') return false
+  const fullBytes = entry.kind.full_text_bytes
+  if (fullBytes == null || fullBytes <= 0) return false
+  return utf8ByteLength(entry.kind.text) < fullBytes
+}
+
 function utf8ByteLength(text: string): number {
   return utf8Encoder.encode(text).length
 }

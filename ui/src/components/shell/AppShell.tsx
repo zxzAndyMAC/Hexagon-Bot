@@ -591,11 +591,14 @@ export function AppShell({ children, macOverride }: { children: ReactNode; macOv
             style={sidecarFullWidth ? undefined : { flexBasis: sidecarWidth, width: sidecarWidth }}
             className={
               sidecarFullWidth
-                ? 'h-full min-w-0 flex-1 overflow-hidden'
+                ? 'flex h-full min-w-0 flex-1 flex-col overflow-hidden'
                 : 'h-full min-w-[200px] max-w-full shrink overflow-hidden'
             }
           >
-            <RightWorkbench clearMacTrafficLights={sidebarCollapsed && macDesktop && sidecarFullWidth} />
+            {sidecarFullWidth && <NativePromptBanner />}
+            <div className={sidecarFullWidth ? 'min-h-0 flex-1 overflow-hidden' : 'h-full w-full'}>
+              <RightWorkbench clearMacTrafficLights={sidebarCollapsed && macDesktop && sidecarFullWidth} />
+            </div>
           </div>
         </>
       )}
