@@ -14,6 +14,7 @@ import i18n from '@/i18n'
 import { revokeAttachmentObjectUrls } from '@/lib/attachments'
 import { clearVerifiedFullTextCacheForSession } from './sessionSnapshotLoader'
 import { deleteSessionScrollAnchor } from '@/hooks/useStickToBottom'
+import { clearPersistedLastActiveSessionIfMatches } from '@/lib/uiLayoutPersistence'
 import { formatProtocolErrorMessage } from '@/lib/formatProtocolError'
 import { normalizeProtocolError, ProtocolErrorException } from '@/transport'
 import { writeW3Storage } from './storage'
@@ -210,6 +211,7 @@ export function createSessionDeepOpsSlice<T extends W3Slice & W3SliceHost>(
           get().clearCompletedWhileSteering(sessionId)
           clearVerifiedFullTextCacheForSession(sessionId)
           deleteSessionScrollAnchor(sessionId)
+          clearPersistedLastActiveSessionIfMatches(sessionId)
           set((s) => {
             const remaining = s.sessions.filter((x) => x.session_id !== sessionId)
             wasActive = s.activeSessionId === sessionId

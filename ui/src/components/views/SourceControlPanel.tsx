@@ -200,7 +200,8 @@ export function SourceControlPanel({
 
   const repoState = status?.repo_state ?? 'clean'
   const branchLabel = status?.branch ?? workspace.branch ?? status?.head_oid?.slice(0, 7) ?? 'HEAD'
-  const inlineError = bucket.gitOpError?.message ?? bucket.gitStatusError ?? null
+  const scOpError = bucket.gitOpError && bucket.gitOpError.surface !== 'worktree' ? bucket.gitOpError : null
+  const inlineError = scOpError?.message ?? bucket.gitStatusError ?? null
   const canCommit =
     bucket.commitDraftMessage.trim().length > 0 && (stagedEntries.length > 0 || effectiveAmend) && !isBusy
 
@@ -288,7 +289,7 @@ export function SourceControlPanel({
         <div
           role="alert"
           data-sc-error-banner=""
-          data-sc-error-code={bucket.gitOpError?.code ?? undefined}
+          data-sc-error-code={scOpError?.code ?? undefined}
           className="flex items-start justify-between gap-2 rounded-[var(--r-sm)] border-l-2 border-l-[var(--red)] bg-inset px-2.5 py-2 text-[11.5px] text-ink ring-1 ring-line"
         >
           <div className="flex min-w-0 flex-1 items-start gap-1.5">

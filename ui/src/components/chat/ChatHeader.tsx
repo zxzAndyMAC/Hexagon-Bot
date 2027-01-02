@@ -146,6 +146,21 @@ export function ChatHeader({
   })
   const macDesktop = isMacDesktopTauri(macOverride)
   const showCollapsedTitlebarControls = sidebarCollapsed && macDesktop
+  const isGroupHeader = Boolean(activeGroup)
+  const isDenseHeader = Boolean(activeGroup || showCollapsedTitlebarControls)
+  const secondaryShowCls = isGroupHeader
+    ? '@[760px]:inline-flex'
+    : showCollapsedTitlebarControls
+      ? '@[680px]:inline-flex'
+      : '@[460px]:inline-flex'
+  const overflowHideCls = isGroupHeader
+    ? '@[760px]:hidden'
+    : showCollapsedTitlebarControls
+      ? '@[680px]:hidden'
+      : '@[460px]:hidden'
+  const epochTextShowCls = isDenseHeader ? '@[640px]:inline' : '@md:inline'
+  const cliTextShowCls = isGroupHeader ? '@[960px]:inline' : '@2xl:inline'
+  const ideTextShowCls = isDenseHeader ? '@[960px]:inline' : '@xl:inline'
   const editorName = formatPreferredEditorName(preferredEditor)
   const externalEditorLabel = editorName
     ? t('projects.openInExternalEditorNamed', { editor: editorName })
@@ -297,14 +312,14 @@ export function ChatHeader({
       data-slot="chat-header"
       data-tauri-drag-region=""
       className={[
-        '@container flex h-11 min-w-0 shrink-0 items-center justify-between gap-2 overflow-hidden border-b border-line bg-page select-none',
-        showCollapsedTitlebarControls ? 'pr-2.5 @[420px]:pr-4 pl-0' : 'px-2.5 @[420px]:px-4',
+        '@container flex h-11 min-w-0 shrink-0 items-center justify-between gap-0 @[560px]:gap-2 overflow-hidden border-b border-line bg-page select-none',
+        showCollapsedTitlebarControls ? 'pr-2.5 @[560px]:pr-4 pl-0' : 'px-2.5 @[420px]:px-4',
       ].join(' ')}
     >
       <div
         data-slot="chat-header-leading"
         data-tauri-drag-region=""
-        className="flex h-full min-w-0 flex-1 items-center gap-2 overflow-hidden"
+        className="flex h-full min-w-0 flex-1 items-center gap-1.5 @[560px]:gap-2 overflow-hidden"
       >
         {showCollapsedTitlebarControls && (
           <div
@@ -391,6 +406,7 @@ export function ChatHeader({
           isColdStart={isColdStart}
           target={target}
           targetName={stripLeadingEmoji(targetName)}
+          dense={isDenseHeader}
           onOpenChange={(open) => onOpenPopoverChange(open ? 'target' : openPopover === 'target' ? null : openPopover)}
           onCloseAutoFocus={onPopoverCloseAutoFocus}
           onPickTarget={onPickTarget}
@@ -402,6 +418,7 @@ export function ChatHeader({
           workspace={workspace}
           trustedWorkspaces={trustedWorkspaces}
           isTauriMode={isTauriMode}
+          dense={isDenseHeader}
           onOpenChange={(open) =>
             onOpenPopoverChange(open ? 'workspace' : openPopover === 'workspace' ? null : openPopover)
           }
@@ -419,10 +436,13 @@ export function ChatHeader({
               aria-label={t('projects.openInBuiltinIde')}
               title={t('projects.openInBuiltinIde')}
               onClick={() => void openProjectInBuiltinIde(workspace.scope_id)}
-              className="hx-focus inline-flex h-[22px] max-w-[96px] cursor-pointer items-center gap-1 rounded-full px-1.5 text-[11px] font-medium text-ink-2 transition-colors hover:bg-hover hover:text-ink @xl:px-2"
+              className={[
+                'hx-focus inline-flex h-[22px] max-w-[96px] cursor-pointer items-center gap-1 rounded-full px-1.5 text-[11px] font-medium text-ink-2 transition-colors hover:bg-hover hover:text-ink',
+                isDenseHeader ? '@[960px]:px-2' : '@xl:px-2',
+              ].join(' ')}
             >
               <Code2 className="size-3 shrink-0" />
-              <span className="hidden min-w-0 truncate @xl:inline">{t('projects.ideShortBtn')}</span>
+              <span className={['hidden min-w-0 truncate', ideTextShowCls].join(' ')}>{t('projects.ideShortBtn')}</span>
             </button>
             <button
               type="button"
@@ -494,14 +514,14 @@ export function ChatHeader({
             title={t('contextSegment.segmentN', { n: activeSegmentNo })}
             onClick={() => setContextEpochDrawerOpen(sessionId, !contextEpochBucket.drawerOpen)}
             className={[
-              'hx-focus hidden h-[26px] shrink-0 cursor-pointer items-center gap-1 rounded-full px-2 text-[12px] ring-1 transition-colors @[380px]:inline-flex @md:px-2.5',
+              'hx-focus hidden h-[26px] shrink-0 cursor-pointer items-center gap-1 rounded-full px-1.5 text-[12px] ring-1 transition-colors @[380px]:inline-flex @[640px]:px-2.5',
               contextEpochBucket.drawerOpen
                 ? 'bg-hover-2 text-ink ring-line-strong'
                 : 'bg-inset text-ink-2 ring-line-soft hover:bg-hover hover:text-ink',
             ].join(' ')}
           >
             <Layers className="size-[13px] shrink-0" aria-hidden="true" />
-            <span className="hidden whitespace-nowrap @md:inline">
+            <span className={['hidden whitespace-nowrap', epochTextShowCls].join(' ')}>
               {t('contextSegment.segmentN', { n: activeSegmentNo })}
             </span>
             <ChevronDown className="size-3 shrink-0 text-ink-3" aria-hidden="true" />
@@ -532,7 +552,9 @@ export function ChatHeader({
             }
             onClick={handleToggleNativeCli}
             className={[
-              'hx-focus hidden h-[26px] shrink-0 items-center gap-1.5 rounded-full px-2 text-[11.5px] ring-1 transition-colors @[460px]:inline-flex @2xl:px-2.5',
+              'hx-focus hidden h-[26px] shrink-0 items-center gap-1.5 rounded-full px-2 text-[11.5px] ring-1 transition-colors',
+              secondaryShowCls,
+              isGroupHeader ? '@[960px]:px-2.5' : '@2xl:px-2.5',
               isCliOwner || canRetryCliReturn
                 ? 'cursor-pointer bg-hover-2 font-medium text-ink ring-line-strong'
                 : isCliTransitioning || (!canSwitchToCli || isStreaming)
@@ -545,7 +567,7 @@ export function ChatHeader({
             ) : (
               <Terminal className="size-3 shrink-0" aria-hidden="true" />
             )}
-            <span className="hidden whitespace-nowrap @2xl:inline">
+            <span className={['hidden whitespace-nowrap', cliTextShowCls].join(' ')}>
               {cliLeasePhase === 'quiescing_for_cli'
                 ? t('cliInterop.switchingToCli')
                 : cliLeasePhase === 'reconciling_on_exit'
@@ -558,7 +580,7 @@ export function ChatHeader({
         )}
 
         {!(isColdStart && workspace.kind === 'unbound') && (
-          <div className="hidden shrink-0 items-center @[460px]:inline-flex">
+          <div className={['hidden shrink-0 items-center', secondaryShowCls].join(' ')}>
             <ManagedProcessesPopover sessionId={sessionId} />
           </div>
         )}
@@ -570,7 +592,10 @@ export function ChatHeader({
             aria-label={t('sessions.exportMarkdown')}
             title={t('sessions.exportMarkdown')}
             onClick={() => void downloadSessionMarkdown(sessionId)}
-            className="hx-focus hidden size-7 shrink-0 cursor-pointer items-center justify-center rounded-[7px] text-ink-2 transition-colors hover:bg-hover hover:text-ink @[460px]:inline-flex"
+            className={[
+              'hx-focus hidden size-7 shrink-0 cursor-pointer items-center justify-center rounded-[7px] text-ink-2 transition-colors hover:bg-hover hover:text-ink',
+              secondaryShowCls,
+            ].join(' ')}
           >
             <Download className="size-3.5" />
           </button>
@@ -587,7 +612,8 @@ export function ChatHeader({
             title={`${t('chat.splitLayout')}${isSplitActive ? ` (${paneCount})` : ''}`}
             onClick={() => setSplitMenuOpen((v) => !v)}
             className={[
-              'hx-focus hidden size-7 shrink-0 cursor-pointer items-center justify-center rounded-[7px] transition-colors @[460px]:inline-flex',
+              'hx-focus hidden size-7 shrink-0 cursor-pointer items-center justify-center rounded-[7px] transition-colors',
+              secondaryShowCls,
               isSplitActive || splitMenuOpen
                 ? 'bg-hover-2 text-ink ring-1 ring-line-strong'
                 : 'text-ink-2 hover:bg-hover hover:text-ink',
@@ -608,7 +634,8 @@ export function ChatHeader({
             title={t('chat.headerMoreActions')}
             onClick={() => setOverflowMenuOpen((v) => !v)}
             className={[
-              'hx-focus inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-[7px] transition-colors @[460px]:hidden',
+              'hx-focus inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-[7px] transition-colors',
+              overflowHideCls,
               overflowMenuOpen
                 ? 'bg-hover-2 text-ink ring-1 ring-line-strong'
                 : 'text-ink-2 hover:bg-hover hover:text-ink',

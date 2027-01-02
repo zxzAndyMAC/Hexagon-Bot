@@ -181,7 +181,7 @@ export function GitHubCreatePrDialog({
         setPrDemoConfirm(false)
         setPrError(null)
         onCreated()
-      } else {
+      } else if (!result.cancelled) {
         // Preserve user draft on error so nothing is lost.
         setPrError(result.error)
       }

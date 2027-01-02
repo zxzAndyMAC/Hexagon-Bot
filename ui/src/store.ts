@@ -112,10 +112,10 @@ import { createAccountsSecretsSlice, type AccountsSecretsSlice } from './stores/
 import type { WorkbenchIdeExtensions } from './stores/workbenchSlice'
 import type { ComposerSendSnapshot } from './stores/w3Types'
 import { readPersistedDrafts, readPersistedStashedDrafts } from './stores/draftPersistence'
+import { bindDesktopClientEventHandlers, unbindDesktopClientEventHandlers } from './stores/sessionControlSlice'
 import {
-  bindDesktopClientEventHandlers,
-  unbindDesktopClientEventHandlers,
-} from './stores/sessionControlSlice'
+  persistLastActiveSessionId, persistSidebarCollapsed, readPersistedSidebarCollapsed, resolveBootstrapSessionId,
+} from './lib/uiLayoutPersistence'
 import { loadFullSessionSnapshot } from './stores/sessionSnapshotLoader'
 export type { BrowserCuaSlice } from './stores/browserCuaSlice'
 export type {
@@ -998,7 +998,7 @@ export const useAppStore = create<AppState>((set, get) => {
 
     activeView: 'chat',
     sidebarWidth: SIDEBAR_DEFAULT_WIDTH,
-    sidebarCollapsed: false,
+    sidebarCollapsed: readPersistedSidebarCollapsed(),
     sidecarOpen: false,
     sidecarWidth: SIDECAR_DEFAULT_WIDTH,
     sidecarFullWidth: false,
@@ -1510,7 +1510,7 @@ export const useAppStore = create<AppState>((set, get) => {
         get().cacheBackendModelUsageReport(usageReport, get().usageDimension)
         void get().hydratePostRestartResume()
 
-        const initialSessionId = sessions[0]?.session_id
+        const initialSessionId = resolveBootstrapSessionId(sessions)
         if (initialSessionId) {
           await get().selectSession(initialSessionId)
         } else if (sessionsLoaded) {
@@ -1584,8 +1584,8 @@ export const useAppStore = create<AppState>((set, get) => {
     void get().syncNotificationContext(activeView === 'chat' ? get().activeSessionId : null)
   },
   setSidebarWidth: (sidebarWidth) => set({ sidebarWidth }),
-  toggleSidebar: () => set((s) => ({ sidebarCollapsed: !s.sidebarCollapsed })),
-  setSidebarCollapsed: (sidebarCollapsed) => set({ sidebarCollapsed }),
+  toggleSidebar: () => set((s) => ({ sidebarCollapsed: persistSidebarCollapsed(!s.sidebarCollapsed) })),
+  setSidebarCollapsed: (sidebarCollapsed) => set({ sidebarCollapsed: persistSidebarCollapsed(sidebarCollapsed) }),
   toggleBrowserSidecar: () => {
     const nextOpen = !get().sidecarOpen
     set({ sidecarOpen: nextOpen })
@@ -4231,7 +4231,7 @@ export const useAppStore = create<AppState>((set, get) => {
 // `selectSession`, e.g. deleteSession) immediately clears session-scoped managed process state.
 useAppStore.subscribe((state, prev) => {
   if (state.activeSessionId !== prev.activeSessionId) {
-    clearHighlightCache(); state.pruneTerminalAskWizards(state.activeSessionId); state.clearPreviewBlobUrls()
+    clearHighlightCache(); state.pruneTerminalAskWizards(state.activeSessionId); state.clearPreviewBlobUrls(); if (state.activeSessionId) persistLastActiveSessionId(state.activeSessionId)
   }
   if (
     state.activeSessionId !== prev.activeSessionId &&

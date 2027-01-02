@@ -2245,7 +2245,9 @@
     "manualCmdCopied": "已複製手動安裝指令",
     "manualCmdUnavailable": "目前執行版本未偵測到內建 hex CLI，暫無法產生手動安裝指令。",
     "ephemeralBundleHint": "目前執行於唯讀或暫時磁碟區，此指令將複製獨立執行檔至使用者目錄。",
-    "notOnPathHint": "~/.local/bin 尚未加入登入 PATH，請將其加入 Shell 設定後直接執行 hex。"
+    "notOnPathHint": "~/.local/bin 尚未加入登入 PATH，請將其加入 Shell 設定後直接執行 hex。",
+    "staleTargetDelta": "目標已漂移 → v{{version}}",
+    "copyUpdateCmd": "複製更新指令"
   },
   "storage": {
     "diskTitle": "本機儲存空間",

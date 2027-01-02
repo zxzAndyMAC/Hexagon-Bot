@@ -22,6 +22,7 @@ export function ChatTargetPopover({
   isColdStart,
   target,
   targetName,
+  dense = false,
   onOpenChange,
   onCloseAutoFocus,
   onPickTarget,
@@ -30,6 +31,7 @@ export function ChatTargetPopover({
   isColdStart: boolean
   target: { kind: 'direct_bot'; bot_id: BotId } | { kind: 'group_chat'; group_id: string } | undefined
   targetName: string
+  dense?: boolean
   onOpenChange: (open: boolean) => void
   onCloseAutoFocus: (e: Event) => void
   onPickTarget: (
@@ -52,10 +54,20 @@ export function ChatTargetPopover({
           data-target-capsule
           aria-label={targetName}
           title={targetName}
-          className="hx-focus inline-flex h-[26px] min-w-0 max-w-[150px] shrink cursor-pointer items-center gap-1 rounded-full bg-inset px-2 text-[11.5px] text-ink-2 ring-1 ring-line-soft transition-colors hover:bg-hover hover:text-ink"
+          className={[
+            'hx-focus h-[26px] min-w-0 max-w-[150px] shrink cursor-pointer items-center gap-1 rounded-full bg-inset px-2 text-[11.5px] text-ink-2 ring-1 ring-line-soft transition-colors hover:bg-hover hover:text-ink',
+            dense ? 'hidden @[380px]:inline-flex' : 'inline-flex',
+          ].join(' ')}
         >
           <Icon name={target?.kind === 'group_chat' ? 'users' : 'bot'} size={12} className="shrink-0" />
-          <span className="hidden min-w-0 max-w-[110px] truncate @md:inline">{targetName}</span>
+          <span
+            className={[
+              'hidden min-w-0 max-w-[110px] truncate',
+              dense ? '@[920px]:inline' : '@md:inline',
+            ].join(' ')}
+          >
+            {targetName}
+          </span>
           <Icon name="chevron-down" size={11} className="shrink-0 text-ink-3" />
         </button>
       </PopoverTrigger>
@@ -150,6 +162,7 @@ export function ChatWorkspacePopover({
   workspace,
   trustedWorkspaces,
   isTauriMode,
+  dense = false,
   onOpenChange,
   onCloseAutoFocus,
 }: {
@@ -158,6 +171,7 @@ export function ChatWorkspacePopover({
   workspace: WorkspaceScope
   trustedWorkspaces: BoundWorkspaceScope[]
   isTauriMode: boolean
+  dense?: boolean
   onOpenChange: (open: boolean) => void
   onCloseAutoFocus: (e: Event) => void
 }) {
@@ -193,7 +207,10 @@ export function ChatWorkspacePopover({
                 type="button"
                 data-workspace-capsule
                 aria-label={t('chat.workspaceUnbound')}
-                className="hx-focus inline-flex h-[26px] min-w-0 shrink cursor-pointer items-center gap-1 rounded-full bg-inset px-2 text-[11.5px] text-ink-3 ring-1 ring-line-soft transition-colors hover:bg-hover hover:text-ink"
+                className={[
+                  'hx-focus h-[26px] min-w-0 shrink cursor-pointer items-center gap-1 rounded-full bg-inset px-2 text-[11.5px] text-ink-3 ring-1 ring-line-soft transition-colors hover:bg-hover hover:text-ink',
+                  dense ? 'hidden @[380px]:inline-flex' : 'inline-flex',
+                ].join(' ')}
               >
                 <Icon name="folder" size={12} className="shrink-0" />
                 <span className="hidden min-w-0 truncate @lg:inline">{t('chat.workspaceUnbound')}</span>
@@ -212,14 +229,28 @@ export function ChatWorkspacePopover({
                 type="button"
                 data-workspace-capsule
                 aria-label={readableWorkspaceName(workspace, t('chat.workspaceBoundLabel'))}
-                className="hx-focus inline-flex h-[26px] min-w-0 max-w-[130px] shrink cursor-pointer items-center gap-1.5 rounded-full bg-inset px-2 text-[11.5px] text-ink-2 ring-1 ring-line-soft transition-colors hover:bg-hover hover:text-ink @lg:max-w-[220px] @lg:px-2.5 @xl:max-w-[260px]"
+                className={[
+                  'hx-focus h-[26px] min-w-0 max-w-[130px] shrink cursor-pointer items-center gap-1.5 rounded-full bg-inset px-2 text-[11.5px] text-ink-2 ring-1 ring-line-soft transition-colors hover:bg-hover hover:text-ink @lg:max-w-[220px] @lg:px-2.5 @xl:max-w-[260px]',
+                  dense ? 'hidden @[380px]:inline-flex' : 'inline-flex',
+                ].join(' ')}
               >
                 <Icon name="folder" size={12} className="shrink-0" />
-                <span className="hidden min-w-0 truncate font-mono @md:inline" data-workspace-display-name>
+                <span
+                  className={[
+                    'hidden min-w-0 truncate font-mono',
+                    dense ? '@[560px]:inline' : '@md:inline',
+                  ].join(' ')}
+                  data-workspace-display-name
+                >
                   {readableWorkspaceName(workspace, t('chat.workspaceBoundLabel'))}
                 </span>
                 {workspace.kind === 'git_repo' && workspace.branch && (
-                  <span className="hidden shrink-0 items-center gap-0.5 font-mono text-[11px] text-ink-3 @xl:inline-flex">
+                  <span
+                    className={[
+                      'hidden shrink-0 items-center gap-0.5 font-mono text-[11px] text-ink-3',
+                      dense ? '@[960px]:inline-flex' : '@xl:inline-flex',
+                    ].join(' ')}
+                  >
                     <Icon name="branch" size={11} />
                     {workspace.branch}
                   </span>

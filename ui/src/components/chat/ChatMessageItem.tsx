@@ -299,7 +299,9 @@ function SystemNoticeMessageItem({
     const isForbiddenCode = isNonRetryableErrorCode(k.code)
     let isLatestUnansweredNotice = true
     if (snapshotEntries && snapshotEntries.length > 0) {
-      const hasAnswerAfterUser = trailing.some((e) => e.kind.kind === 'assistant_message')
+      const hasAnswerAfterUser = trailing.some(
+        (e) => e.kind.kind === 'assistant_message' && !isInterruptedAssistant(e.kind),
+      )
       const trailingNotices = trailing.filter((e) => e.kind.kind === 'system_notice')
       isLatestUnansweredNotice =
         lastUserIdx >= 0 && !hasAnswerAfterUser && trailingNotices[trailingNotices.length - 1]?.seq === entry.seq

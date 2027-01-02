@@ -61,7 +61,7 @@ export function HexCliStatusCard({
     modeOverride ??
     (driftStatus === 'stale_target'
       ? 'update_available'
-      : cliStatus === 'installed'
+      : cliStatus === 'installed' || driftStatus === 'current'
         ? installedVersion && installedVersion !== appVer
           ? 'update_available'
           : 'installed'
@@ -153,18 +153,35 @@ export function HexCliStatusCard({
           {effectiveMode === 'update_available' && (
             <>
               <span className="font-mono text-[11px] tabular-nums text-ink-3" data-hex-cli-delta>
-                v{installedVersion ?? APP_VERSION} → v{appVer}
+                {installedVersion && installedVersion !== appVer
+                  ? `v${installedVersion} → v${appVer}`
+                  : t('hexCli.staleTargetDelta', { version: appVer })}
               </span>
-              <Button
-                size="xs"
-                variant="ink"
-                loading={busy}
-                disabled={autoInstallDisabled}
-                data-hex-cli-update-btn
-                onClick={() => void handleInstall()}
-              >
-                <span className="truncate">{t('hexCli.updateBtn')}</span>
-              </Button>
+              {autoInstallDisabled && manualCommand ? (
+                <Button
+                  size="xs"
+                  variant="ink"
+                  data-hex-cli-copy-update-btn
+                  onClick={() => {
+                    setShowManualFallback(true)
+                    copyText(manualCommand, t('hexCli.manualCmdCopied'))
+                  }}
+                >
+                  <Copy className="size-3" />
+                  <span className="truncate">{t('hexCli.copyUpdateCmd')}</span>
+                </Button>
+              ) : (
+                <Button
+                  size="xs"
+                  variant="ink"
+                  loading={busy}
+                  disabled={autoInstallDisabled}
+                  data-hex-cli-update-btn
+                  onClick={() => void handleInstall()}
+                >
+                  <span className="truncate">{t('hexCli.updateBtn')}</span>
+                </Button>
+              )}
             </>
           )}
 
@@ -206,7 +223,7 @@ export function HexCliStatusCard({
         </div>
       )}
 
-      {(showManualFallback || cliStatus === 'blocked') && (
+      {(showManualFallback || (cliStatus === 'blocked' && effectiveMode !== 'installed')) && (
         <div
           data-slot="hex-cli-manual-bar"
           className="flex flex-col gap-1.5 rounded-[var(--r-sm)] bg-inset px-3 py-2 text-[11.5px] ring-1 ring-line-soft"

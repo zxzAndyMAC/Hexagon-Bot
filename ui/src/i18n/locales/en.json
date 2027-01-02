@@ -2245,7 +2245,9 @@
     "manualCmdCopied": "Manual install command copied",
     "manualCmdUnavailable": "Bundled hex CLI binary is not available in this build.",
     "ephemeralBundleHint": "Running from a read-only or temporary volume; this command installs an independent copy.",
-    "notOnPathHint": "~/.local/bin is not currently on your login PATH. Add it to your shell profile to run hex directly."
+    "notOnPathHint": "~/.local/bin is not currently on your login PATH. Add it to your shell profile to run hex directly.",
+    "staleTargetDelta": "Target drifted → v{{version}}",
+    "copyUpdateCmd": "Copy update command"
   },
   "storage": {
     "diskTitle": "Local Storage",

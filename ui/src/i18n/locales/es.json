@@ -2245,7 +2245,9 @@
     "manualCmdCopied": "Comando manual copiado",
     "manualCmdUnavailable": "El binario integrado de hex CLI no está disponible en esta compilación.",
     "ephemeralBundleHint": "Ejecutándose desde un volumen de solo lectura o temporal; este comando instala una copia independiente.",
-    "notOnPathHint": "~/.local/bin no está en tu PATH de inicio de sesión. Agrégalo a tu perfil de shell para ejecutar hex directamente."
+    "notOnPathHint": "~/.local/bin no está en tu PATH de inicio de sesión. Agrégalo a tu perfil de shell para ejecutar hex directamente.",
+    "staleTargetDelta": "Destino desactualizado → v{{version}}",
+    "copyUpdateCmd": "Copiar comando de actualización"
   },
   "storage": {
     "diskTitle": "Almacenamiento local",

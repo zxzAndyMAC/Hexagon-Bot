@@ -11,6 +11,7 @@ import type {
 import i18n from '@/i18n'
 import { resolveEffectiveBotRoute } from '@/lib/botReasoningPrefs'
 import { formatProtocolErrorMessage } from '@/lib/formatProtocolError'
+import { clearPersistedLastActiveSessionIfMatches } from '@/lib/uiLayoutPersistence'
 import { toDaemonWireEffort } from '@/lib/vendorReasoning'
 import { dedupeBoundWorkspaces, isTrustedDaemonWorkspace } from '@/lib/workspaceScope'
 import {
@@ -362,6 +363,7 @@ export function createSessionControlSlice<T extends W3Slice & W3SliceHost>(
         })
         if (res.op === 'session_meta_updated') {
           const updated = res.summary
+          if (updated.archived) clearPersistedLastActiveSessionIfMatches(sessionId)
           set((s) => {
             const existsInSessions = s.sessions.some((x) => x.session_id === sessionId)
             const nextSessions =

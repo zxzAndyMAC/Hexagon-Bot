@@ -4,7 +4,7 @@
 // Zero hardcoded org names: resolves authoritative remote via `resolve_workspace_git_remote`.
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Link2 } from 'lucide-react'
+import { AlertTriangle, Link2, X } from 'lucide-react'
 import type {
   WorkspaceScope,
   WorktreeReclaimOutcome,
@@ -12,13 +12,14 @@ import type {
 } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
 import { readableWorkspaceName } from '@/lib/workspaceScope'
-import { validateGitBranchName } from '@/stores/gitSearchSlice'
+import { selectGitSearchBucket, validateGitBranchName } from '@/stores/gitSearchSlice'
 import { EMPTY_WORKSPACE_SETS, selectPrimaryWorkspaceSet } from '@/stores/workspaceWorkbenchSlice'
 import { selectActiveWorktreeHeadOid } from '@/stores/worktreeGitHubSlice'
 import { Icon } from '@/components/Icon'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Dot } from '@/components/ui/dot'
+import { IconButton } from '@/components/ui/icon-button'
 import { Input } from '@/components/ui/input'
 import {
   Dialog,
@@ -157,6 +158,7 @@ export function WorktreeGitHubPanel({
 }) {
   const { t } = useTranslation()
   const worktreesByScope = useAppStore((s) => s.worktreesByScope)
+  const gitSearchByScope = useAppStore((s) => s.gitSearchByScope)
   const selectingWorktreeId = useAppStore((s) => s.selectingWorktreeId)
   const reclaimingWorktreeIds = useAppStore((s) => s.reclaimingWorktreeIds)
   const worktreeReclaimNotice = useAppStore((s) => s.worktreeReclaimNotice)
@@ -175,9 +177,12 @@ export function WorktreeGitHubPanel({
   const resolveWorkspaceGitRemote = useAppStore((s) => s.resolveWorkspaceGitRemote)
   const fetchGitHubSummary = useAppStore((s) => s.fetchGitHubSummary)
   const prepareScmHookPlan = useAppStore((s) => s.prepareScmHookPlan)
+  const clearGitOpError = useAppStore((s) => s.clearGitOpError)
 
   const [newBranch, setNewBranch] = useState('')
+  const [creatingWorktree, setCreatingWorktree] = useState(false)
   const [switchingId, setSwitchingId] = useState<string | null>(null)
+  const [switchSubmittingId, setSwitchSubmittingId] = useState<string | null>(null)
   const [switchBranchDraft, setSwitchBranchDraft] = useState('')
   const [switchValidationError, setSwitchValidationError] = useState<string | null>(null)
   const [prDialogOpen, setPrDialogOpen] = useState(false)
@@ -269,6 +274,8 @@ export function WorktreeGitHubPanel({
     return null
   }
 
+  const gitBucket = selectGitSearchBucket(gitSearchByScope, scopeId)
+  const worktreeError = gitBucket.gitOpError?.surface === 'worktree' ? gitBucket.gitOpError : null
   const worktrees: WorktreeSummary[] = worktreesByScope[scopeId] ?? []
   const activeWorkspaceSet = selectPrimaryWorkspaceSet(workspaceSets, scopeId)
   const linkedRoots = activeWorkspaceSet?.linked_roots ?? []
@@ -357,14 +364,47 @@ export function WorktreeGitHubPanel({
           )}
         </div>
 
+        {worktreeError && (
+          <div
+            role="alert"
+            data-worktree-error-banner=""
+            data-worktree-error-code={worktreeError.code ?? undefined}
+            data-worktree-error-op={worktreeError.op}
+            className="flex items-start justify-between gap-2 rounded-[var(--r-sm)] border-l-2 border-l-[var(--red)] bg-inset px-2.5 py-2 text-[11.5px] text-ink ring-1 ring-line"
+          >
+            <div className="flex min-w-0 flex-1 items-start gap-1.5">
+              <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-red-ink" aria-hidden="true" />
+              <span className="min-w-0 break-words leading-snug">{worktreeError.message}</span>
+            </div>
+            <IconButton
+              size="sm"
+              data-worktree-error-dismiss=""
+              label={t('common.dismiss')}
+              onClick={() => clearGitOpError(scopeId)}
+              className="size-5 shrink-0"
+            >
+              <X className="size-3" />
+            </IconButton>
+          </div>
+        )}
+
         <form
           className="flex items-center gap-1.5"
           onSubmit={(e) => {
             e.preventDefault()
             const branch = newBranch.trim()
-            if (!branch) return
-            void createManagedWorktree(scopeId, branch, gitWorkspace.branch ?? 'main')
-            setNewBranch('')
+            if (!branch || creatingWorktree) return
+            setCreatingWorktree(true)
+            void (async () => {
+              try {
+                const created = await createManagedWorktree(scopeId, branch, gitWorkspace.branch ?? 'main')
+                if (mountedRef.current && created) {
+                  setNewBranch('')
+                }
+              } finally {
+                if (mountedRef.current) setCreatingWorktree(false)
+              }
+            })()
           }}
         >
           <Input
@@ -375,7 +415,14 @@ export function WorktreeGitHubPanel({
             aria-label={t('git.createBranchPlaceholder')}
             className="h-7 flex-1 font-mono text-[11.5px]"
           />
-          <Button size="xs" variant="default" type="submit" disabled={!newBranch.trim()} data-worktree-create-btn>
+          <Button
+            size="xs"
+            variant="default"
+            type="submit"
+            disabled={!newBranch.trim() || creatingWorktree}
+            loading={creatingWorktree}
+            data-worktree-create-btn
+          >
             <Icon name="plus" size={12} />
             {t('git.createWorktree')}
           </Button>
@@ -523,13 +570,22 @@ export function WorktreeGitHubPanel({
                             return
                           }
                           setSwitchValidationError(null)
+                          if (switchSubmittingId === wt.worktree_id) return
+                          setSwitchSubmittingId(wt.worktree_id)
                           void (async () => {
-                            const updated = await switchWorktreeBranch(wt.worktree_id, scopeId, validation.name)
-                            if (updated && repoSlug) {
-                              await fetchGitHubDualSummary(scopeId, repoSlug, updated.head_oid ?? null)
+                            try {
+                              const updated = await switchWorktreeBranch(wt.worktree_id, scopeId, validation.name)
+                              if (!mountedRef.current) return
+                              if (updated) {
+                                setSwitchingId(null)
+                                if (repoSlug) {
+                                  await fetchGitHubDualSummary(scopeId, repoSlug, updated.head_oid ?? null)
+                                }
+                              }
+                            } finally {
+                              if (mountedRef.current) setSwitchSubmittingId(null)
                             }
                           })()
-                          setSwitchingId(null)
                         }}
                       >
                         <Input
@@ -543,7 +599,14 @@ export function WorktreeGitHubPanel({
                           aria-label={t('git.switchBranchPlaceholder')}
                           className="h-7 flex-1 font-mono text-[11.5px]"
                         />
-                        <Button size="xs" variant="primary" type="submit" data-worktree-switch-submit={wt.worktree_id}>
+                        <Button
+                          size="xs"
+                          variant="primary"
+                          type="submit"
+                          loading={switchSubmittingId === wt.worktree_id}
+                          disabled={switchSubmittingId === wt.worktree_id}
+                          data-worktree-switch-submit={wt.worktree_id}
+                        >
                           {t('common.confirm')}
                         </Button>
                       </form>

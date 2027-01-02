@@ -24,6 +24,7 @@ import {
 import type { W3Slice, W3SliceHost } from './w3Types'
 
 const UPGRADE_ACK_COMMITTED_KEY = 'hex.upgrade.ackCommitted'
+const UPGRADE_RESUME_CONSUMED_KEY = 'hex.upgrade.resumeConsumedAt'
 
 function readAckCommittedWatermark(): string | null {
   try {
@@ -37,6 +38,24 @@ function writeAckCommittedWatermark(watermark: string): void {
   try {
     if (typeof localStorage !== 'undefined') {
       localStorage.setItem(UPGRADE_ACK_COMMITTED_KEY, watermark)
+    }
+  } catch {
+    // Ignore storage access or quota failures
+  }
+}
+
+function readResumeConsumedWatermark(): string | null {
+  try {
+    return typeof localStorage !== 'undefined' ? localStorage.getItem(UPGRADE_RESUME_CONSUMED_KEY) : null
+  } catch {
+    return null
+  }
+}
+
+function writeResumeConsumedWatermark(watermark: string): void {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(UPGRADE_RESUME_CONSUMED_KEY, watermark)
     }
   } catch {
     // Ignore storage access or quota failures
@@ -455,12 +474,30 @@ export function createUpgradeOpsSlice<T extends W3Slice & W3SliceHost>(
         let restoredCount = 0
         if (resumeState) {
           restoredCount = (resumeState.open_session_ids ?? []).filter((id) => validSessionIds.has(id)).length
-          if (!userNavigated && resumeState.active_session_id && validSessionIds.has(resumeState.active_session_id) && get().activeSessionId !== resumeState.active_session_id) {
-            void get().selectSession(resumeState.active_session_id)
-          }
-          if (!userNavigated && resumeState.split_session_id && validSessionIds.has(resumeState.split_session_id)) {
-            if (get().splitLayout === '1x1') get().setSplitLayout('1x2')
-            void get().setSplitPaneSession(1, resumeState.split_session_id)
+          const resumeWatermark =
+            resumeState.updated_at_ms != null && resumeState.updated_at_ms > 0
+              ? String(resumeState.updated_at_ms)
+              : null
+          const resumeUnconsumed =
+            opts?.restoredVersion != null ||
+            !resumeWatermark ||
+            resumeWatermark !== readResumeConsumedWatermark()
+          if (resumeUnconsumed && !userNavigated) {
+            let appliedResume = false
+            if (resumeState.active_session_id && validSessionIds.has(resumeState.active_session_id)) {
+              appliedResume = true
+              if (get().activeSessionId !== resumeState.active_session_id) {
+                void get().selectSession(resumeState.active_session_id)
+              }
+            }
+            if (resumeState.split_session_id && validSessionIds.has(resumeState.split_session_id)) {
+              appliedResume = true
+              if (get().splitLayout === '1x1') get().setSplitLayout('1x2')
+              void get().setSplitPaneSession(1, resumeState.split_session_id)
+            }
+            if ((appliedResume || (state.sessions.length > 0 && Boolean(resumeState.active_session_id))) && resumeWatermark) {
+              writeResumeConsumedWatermark(resumeWatermark)
+            }
           }
         }
 

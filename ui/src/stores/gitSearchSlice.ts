@@ -47,10 +47,13 @@ export interface BranchSwitchNotice {
   stashRef?: string | null
 }
 
+export type GitOpErrorSurface = 'source_control' | 'worktree'
+
 export interface GitOpErrorRecord {
   op: string
   message: string
   code?: string | null
+  surface?: GitOpErrorSurface
 }
 
 export interface GitSearchScopeBucket {
@@ -160,6 +163,7 @@ export interface GitSearchSlice {
   setGitCommitDraftMessage: (scopeId: WorkspaceScopeId, message: string) => void
   setGitCommitAmend: (scopeId: WorkspaceScopeId, amend: boolean) => void
   clearBranchSwitchNotice: (scopeId: WorkspaceScopeId) => void
+  setGitOpError: (scopeId: WorkspaceScopeId, error: GitOpErrorRecord | null) => void
   clearGitOpError: (scopeId: WorkspaceScopeId) => void
 
   quickOpenFiles: (
@@ -390,7 +394,7 @@ export function createGitSearchSlice<T extends GitSearchSliceHost>(
     const message = formatProtocolErrorMessage(pe)
     patchBucket(scopeId, (b) => ({
       ...b,
-      gitOpError: { op, message, code: pe.code },
+      gitOpError: { op, message, code: pe.code, surface: 'source_control' },
     }))
     get().pushToast({ tone: 'err', text: message, code: pe.code })
     return pe
@@ -489,7 +493,7 @@ export function createGitSearchSlice<T extends GitSearchSliceHost>(
           patchBucket(scopeId, (b) => ({
             ...b,
             gitStatusLoading: false,
-            gitStatusError: pe.code === 'unsupported' ? null : formatted,
+            gitStatusError: pe.code === 'unsupported' || pe.code === 'user_cancelled' ? null : formatted,
           }))
           if (pe.code !== 'unsupported' && pe.code !== 'user_cancelled') {
             get().pushToast({ tone: 'err', text: formatted, code: pe.code })
@@ -812,12 +816,17 @@ export function createGitSearchSlice<T extends GitSearchSliceHost>(
                 get().listGitStashes(scopeId),
                 refreshLoadedWorkingDiffs(scopeId),
               ])
+              const partialMsg =
+                remaining > 0
+                  ? i18n.t('git.scStashPartialCleanupNotice', { stashRef, count: remaining })
+                  : i18n.t('git.scStashPartialCleanupGeneric', { stashRef })
+              patchBucket(scopeId, (b) => ({
+                ...b,
+                gitOpError: { op: 'stash:push', message: partialMsg, code: pe.code, surface: 'source_control' },
+              }))
               get().pushToast({
                 tone: 'info',
-                text:
-                  remaining > 0
-                    ? i18n.t('git.scStashPartialCleanupNotice', { stashRef, count: remaining })
-                    : i18n.t('git.scStashPartialCleanupGeneric', { stashRef }),
+                text: partialMsg,
               })
             } else {
               notifyWriteErr(scopeId, `stash:${op.kind}`, err)
@@ -900,7 +909,7 @@ export function createGitSearchSlice<T extends GitSearchSliceHost>(
           const pe = normalizeProtocolError(err)
           // Graceful degradation when AI draft backend is unavailable; never blocks deterministic commit.
           if (pe.code !== 'unsupported' && pe.code !== 'backend_unavailable') {
-            notifyErr(err)
+            notifyWriteErr(scopeId, 'draft_commit', err)
           }
         }
         return null
@@ -947,6 +956,7 @@ export function createGitSearchSlice<T extends GitSearchSliceHost>(
         } catch (err) {
           if (get().client !== client) return { ok: false }
           const pe = normalizeProtocolError(err)
+          if (pe.code === 'user_cancelled') return { ok: false }
           const stashRef = stashDirty ? extractStashRef(pe.details, pe.message) : null
           if (stashDirty && stashRef) {
             const keptMsg = i18n.t('git.branchSwitchFailedStashKept', { stashRef })
@@ -985,13 +995,9 @@ export function createGitSearchSlice<T extends GitSearchSliceHost>(
           patchBucket(scopeId, (b) => ({
             ...b,
             branchSwitchNotice: { kind: 'error', message: localizedMessage },
-            ...(pe.code !== 'user_cancelled'
-              ? { gitOpError: { op: 'switch_branch', message: localizedMessage, code: pe.code } }
-              : {}),
+            gitOpError: { op: 'switch_branch', message: localizedMessage, code: pe.code, surface: 'source_control' },
           }))
-          if (pe.code !== 'user_cancelled') {
-            get().pushToast({ tone: 'err', text: localizedMessage, code: pe.code })
-          }
+          get().pushToast({ tone: 'err', text: localizedMessage, code: pe.code })
           return { ok: false, errorMessage: localizedMessage }
         }
       }),
@@ -1041,8 +1047,12 @@ export function createGitSearchSlice<T extends GitSearchSliceHost>(
       patchBucket(scopeId, (b) => ({ ...b, branchSwitchNotice: null }))
     },
 
+    setGitOpError: (scopeId, error) => {
+      patchBucket(scopeId, (b) => ({ ...b, gitOpError: error }))
+    },
+
     clearGitOpError: (scopeId) => {
-      patchBucket(scopeId, (b) => ({ ...b, gitOpError: null, gitStatusError: null }))
+      patchBucket(scopeId, (b) => ({ ...b, gitOpError: null, gitStatusError: null, branchSwitchNotice: null }))
     },
 
     quickOpenFiles: async (scopeId, query, activeSessionId = null, limit = 40) => {
