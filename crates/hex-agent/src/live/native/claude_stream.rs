@@ -155,6 +155,23 @@ impl<H: NativeHost> Run<'_, H> {
                         .any(|c| matches!(c["type"].as_str(), Some("tool_use" | "tool_result")))
                 });
             match event["type"].as_str() {
+                Some("assistant") if !self.id.is_empty() && event["session_id"] == self.id => {
+                    for item in event["message"]["content"].as_array().into_iter().flatten() {
+                        if item["type"] == "tool_use" {
+                            let op = match item["name"].as_str() {
+                                Some("Read") => "read_file",
+                                Some("Grep" | "Glob") => "search",
+                                _ => continue,
+                            };
+                            self.observe_read(
+                                &item["id"],
+                                op,
+                                Self::read_paths(&item["input"]),
+                                false,
+                            );
+                        }
+                    }
+                }
                 Some("control_request") => {
                     if !self.text.is_empty() {
                         separate = true;

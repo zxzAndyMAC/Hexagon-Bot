@@ -281,21 +281,20 @@ pub fn capture_watermark(
 ) -> Result<PreSwitchWatermark> {
     let canon = root.canonicalize()?;
     let src_name = agent.and_then(|a| (a != Agent::Devin).then(|| a.binary()));
-    let (mut scanner, mut cursors) = (Scanner::new(0), Vec::new());
+    let mut cursors = Vec::new();
     let ns = |t: SystemTime| t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-    if let Some((src, rel)) = src_name.and_then(source_meta) {
+    if let Some((_, rel)) = src_name.and_then(source_meta) {
         for p in collect_watchable_transcripts(&home.join(rel), cache) {
-            if let Ok(c) = p.canonicalize() {
-                let _ = scanner.scan(src, &c, cache);
-                if let Some(cur) = scanner.cursor(src, &c) {
-                    cursors.push(SavedCursor(
-                        c.display().to_string(),
-                        (cur.stamp.inode, cur.stamp.size, ns(cur.stamp.modified)),
-                        cur.offset,
-                        ContentDigest::from_bytes(cur.anchor).to_hex(),
-                        cur.wal.as_ref().map(|w| (w.inode, w.size, ns(w.modified))),
-                    ));
-                }
+            if let Ok(c) = p.canonicalize()
+                && let Ok(cur) = hex_telemetry::local::watermark_cursor(&c, cache)
+            {
+                cursors.push(SavedCursor(
+                    c.display().to_string(),
+                    (cur.stamp.inode, cur.stamp.size, ns(cur.stamp.modified)),
+                    cur.offset,
+                    ContentDigest::from_bytes(cur.anchor).to_hex(),
+                    cur.wal.as_ref().map(|w| (w.inode, w.size, ns(w.modified))),
+                ));
             }
         }
     }

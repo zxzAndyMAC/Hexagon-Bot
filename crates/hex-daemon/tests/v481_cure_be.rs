@@ -3034,6 +3034,17 @@ for line in sys.stdin:
             assert r['id']==70+i and r['result']['outcome']['optionId']=='allow'
             with open(path,'x',encoding='utf-8') as f:f.write(text)
             update(sessionUpdate='tool_call_update',toolCallId=key,status='completed')
+        if case in ('reads','flood'):
+            for n,path in enumerate(['朝霞.txt','暮云.txt']):
+                call=dict(kind='read',toolCallId='read-'+str(n),rawInput=dict(path=path))
+                if n==1:
+                    send(id=90,method='session/request_permission',params=dict(sessionId=sid,toolCall=call,options=opts))
+                    assert json.loads(next(sys.stdin))['result']['outcome']['optionId']=='allow'
+                update(sessionUpdate='tool_call',**call)
+                update(sessionUpdate='tool_call_update',status='completed',**call,rawOutput='private-481-stdout')
+            if case=='flood':
+                for n,path in enumerate(['.env','.git/config','.hexagon/hooks.json','.hexignore','../outside','/etc/passwd','ghp_1234567890abcdefghijklmnop']*6):
+                    update(sessionUpdate='tool_call',kind='search',toolCallId='private-481-key-'+str(n),locations=[dict(path=path)],content=['private-481-body'])
         if case=='resource_link':
             update(sessionUpdate='agent_message_chunk',content=dict(type='resource_link',name='report',uri='file:///display-only'))
         if case=='invalid':
@@ -3250,6 +3261,7 @@ exec /usr/bin/python3 -IBu "$HOME/peer.py" 2>>"$HOME/errors"
     )?;
     let topic = serde_json::to_string(&StreamTopic::SessionTimeline { session_id: sid })?;
     let mut stmt = db.prepare("SELECT body FROM wire_log WHERE topic=? ORDER BY seq")?;
+    let mut reads = vec![];
     let mut commits = std::collections::BTreeSet::new();
     let mut settled = std::collections::BTreeSet::new();
     let mut completed = 0;
@@ -3264,6 +3276,11 @@ exec /usr/bin/python3 -IBu "$HOME/peer.py" 2>>"$HOME/errors"
             StreamDeltaEvent::ToolEvent {
                 turn_id, receipt, ..
             } if turn_id == turn && receipt.status == ToolExecutionStatus::Committed => {
+                if receipt.tier == ToolExecutionTier::ReadChip {
+                    assert!(receipt.payload.is_none());
+                    reads.push(receipt.affected_target);
+                    continue;
+                }
                 if receipt
                     .digest
                     .as_ref()
@@ -3285,6 +3302,18 @@ exec /usr/bin/python3 -IBu "$HOME/peer.py" 2>>"$HOME/errors"
     assert_eq!(commits, settled);
     let timeline = serde_json::to_string(&snapshot.entries)?;
     assert!(!timeline.contains("private-481-") && !timeline.contains("display-only"));
+    if matches!(case, "reads" | "flood") {
+        assert_eq!(reads.len(), if case == "reads" { 2 } else { 32 });
+        assert_eq!(reads[0].as_deref(), Some("朝霞.txt"));
+        assert_eq!(reads[1].as_deref(), Some("暮云.txt"));
+        assert!(reads[2..].iter().all(Option::is_none));
+        assert!(snapshot.entries.iter().any(|e| matches!(&e.kind,
+            TimelineEntryKind::AssistantMessage { turn_id, text, tool_receipts, .. }
+                if *turn_id == turn && text.is_empty() && tool_receipts.len() == (2 + reads.len()).min(16)
+                && tool_receipts.iter().filter(|r| r.tier == ToolExecutionTier::WriteOrCommandCard).count()==2)));
+        assert_eq!((completed, failures.len()), (1, 0));
+        return Ok(());
+    }
     // INV-V410-SEC5-03: genuine tool-only success and recovery both keep empty text.
     assert!(snapshot.entries.iter().any(|e| matches!(&e.kind,
         TimelineEntryKind::AssistantMessage { turn_id, text, tool_receipts, .. }
@@ -3332,6 +3361,12 @@ exec /usr/bin/python3 -IBu "$HOME/peer.py" 2>>"$HOME/errors"
         assert!(!timeline.contains("Turn failed after modifying workspace files"));
     }
     Ok(())
+}
+
+#[test]
+fn inv_v416_sec5_01_to_05_native_reads_are_bounded_and_private() -> Test {
+    agy_settlement("reads", None)?;
+    agy_settlement("flood", None)
 }
 
 #[test]
@@ -4176,7 +4211,7 @@ fn v49_migration_preserves_the_v48_catalog_and_rejects_downgrade() -> Test {
     let upgraded = upgrade::open(root, &System)?;
     assert_eq!(
         upgrade::status(&upgraded)?.current_version,
-        option_env!("HEX_APP_VERSION").unwrap_or("4.16.0")
+        option_env!("HEX_APP_VERSION").unwrap_or("4.17.0")
     );
     drop(upgraded);
     assert_eq!(catalog()?, before);

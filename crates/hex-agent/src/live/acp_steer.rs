@@ -98,6 +98,7 @@ impl AcpSteerState {
         steer_id: String,
         text: &str,
         redactor: &SecretRedactor,
+        anchor: Option<String>,
     ) -> Result<Outbound> {
         if self.capability != SteerCapability::OverlappingPrompt {
             return Err(AgentError::Incompatible);
@@ -109,13 +110,19 @@ impl AcpSteerState {
             return Err(AgentError::Denied);
         }
         let rpc_id = self.reserve_id()?;
+        let prompt: Vec<_> = anchor
+            .as_deref()
+            .into_iter()
+            .chain([text])
+            .map(|s| json!({"type":"text","text":s}))
+            .collect();
         let frame = rpc(json!({
             "jsonrpc": "2.0",
             "id": rpc_id,
             "method": "_session/steering",
             "params": {
                 "sessionId": session_id,
-                "prompt": [{"type": "text", "text": text}],
+                "prompt": prompt,
             }
         }))?;
         self.pending = Some(PendingAcpSteer { rpc_id, steer_id });

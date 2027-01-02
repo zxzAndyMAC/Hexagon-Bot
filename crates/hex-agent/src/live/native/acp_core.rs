@@ -169,7 +169,7 @@ impl<H: NativeHost> Run<'_, H> {
                     if self.steering.len() >= 64 || s.steer_id.len() > 256 || s.text.len() > 65536 {
                         return Err(Denied);
                     }
-                    let out = wire.steer.start_steer(&self.id, s.steer_id, &s.text, self.guard())?;
+                    let out = wire.steer.start_steer(&self.id, s.steer_id, &s.text, self.guard(), self.continuity_anchor())?;
                     self.send(frame(out)?).await?;
                     deadline = Some(tokio::time::Instant::now() + Duration::from_millis(ACP_STEER_GRACE_MS));
                     continue;

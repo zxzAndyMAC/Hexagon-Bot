@@ -1159,7 +1159,22 @@ fn real_native_turns_intersect_permissions_and_consume_exactly_one_attestation()
         let tmp = TempDir::new_in("/tmp")?;
         let home = home(&tmp)?;
         let dir = workspace(&home)?;
-        let _events = fixture(&home, engine, peer)?;
+        let (marker, read) = match engine {
+            Agent::Codex => (
+                "case \"$line\" in\n    *steer_me*",
+                r#"emit '{"method":"item/completed","params":{"threadId":"bound1","turnId":"t","item":{"type":"commandExecution","id":"inspect","command":"cat source.rs","commandActions":[{"type":"read","path":"source.rs"}],"status":"completed","exitCode":0,"aggregatedOutput":"private-stdout"}}}'"#,
+            ),
+            Agent::Claude => (
+                "emit '{\"type\":\"control_request\",\"request_id\":\"shell\"",
+                r#"emit '{"type":"assistant","session_id":"bound1","message":{"content":[{"type":"tool_use","name":"Read","id":"inspect","input":{"file_path":"source.rs"}}]}}'"#,
+            ),
+            _ => (
+                "emit '{\"jsonrpc\":\"2.0\",\"id\":\"outside\"",
+                r#"emit '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"bound1","update":{"sessionUpdate":"tool_call","toolCallId":"inspect","kind":"search","locations":[{"path":"source.rs"}],"rawOutput":"private-stdout"}}}'"#,
+            ),
+        };
+        let peer = peer.replace(marker, &format!("{read}\n{marker}"));
+        let _events = fixture(&home, engine, &peer)?;
         let d = daemon(&home)?;
         let mut c = d.client()?;
         let (bot, scope) = setup(&mut c, engine, &dir)?;
@@ -1206,6 +1221,36 @@ fn real_native_turns_intersect_permissions_and_consume_exactly_one_attestation()
                 ));
             }
             let text = answer(&mut c, &id, &turn)?;
+            // INV-V416-SEC5-03: passive reads never request approval or own a write.
+            let ServerFrame::QueryResult {
+                result: R::SessionLoaded { snapshot },
+                ..
+            } = c.ping(query_frame(Q::LoadSession {
+                session_id: id.clone(),
+                since_seq: None,
+                limit: None,
+            }))?
+            else {
+                return Err("load".into());
+            };
+            let chips: Vec<_> = snapshot
+                .entries
+                .iter()
+                .filter_map(|e| match &e.kind {
+                    protocol::TimelineEntryKind::AssistantMessage { tool_receipts, .. } => {
+                        Some(tool_receipts)
+                    }
+                    _ => None,
+                })
+                .flatten()
+                .filter(|r| r.tier == protocol::ToolExecutionTier::ReadChip)
+                .collect();
+            assert_eq!(chips.len(), 1, "{engine:?} {mode:?}");
+            assert_eq!(chips[0].affected_target.as_deref(), Some("source.rs"));
+            assert!(
+                chips[0].payload.is_none()
+                    && !serde_json::to_string(&chips)?.contains("private-stdout")
+            );
             if mode == ReadOnlyPlan {
                 assert_eq!(text, "sourceOK new denied");
                 assert!(!target.exists());
@@ -1321,6 +1366,11 @@ fn inv_v415_sec4_06_invalid_pending_cannot_erase_ack() -> Test {
     codex_segment("aB3dE9fG2hJ5kL8mN1pQ4rS7tU0v-W3xY", true)
 }
 
+#[test]
+fn inv_v416_sec3_01_02_04_07_codex_item_tail() -> Test {
+    codex_segment("红屋", false)
+}
+
 fn codex_segment(tail: &str, rejected: bool) -> Test {
     let _serial = SERIAL
         .lock()
@@ -1330,7 +1380,24 @@ fn codex_segment(tail: &str, rejected: bool) -> Test {
     let dir = workspace(&home)?;
     let pre_ack = r#"emit '{"method":"item/agentMessage/delta","params":{"threadId":"bound1","turnId":"t","delta":"pre-ack"}}'; recv turn/steer"#;
     let script = CODEX.replace("recv turn/steer", &pre_ack.replace("pre-ack", tail));
-    let _events = fixture(&home, Agent::Codex, &script)?;
+    let delayed = tail == "红屋";
+    let script = if delayed {
+        CODEX.replace("recv turn/steer; emit '{\"id\":4,\"result\":{\"turnId\":\"t\"}}'",r#"
+emit '{"method":"item/started","params":{"threadId":"bound1","turnId":"t","item":{"type":"agentMessage","id":"old"}}}'
+emit '{"method":"item/agentMessage/delta","params":{"threadId":"bound1","turnId":"t","itemId":"old","delta":"红屋held"}}'
+emit '{"method":"item/permissions/requestApproval","id":"probe","params":{"threadId":"bound1","turnId":"t","permissions":{}}}'
+recv probe
+record ready yes
+recv turn/steer
+record steer "$line"
+emit '{"id":4,"result":{"turnId":"t"}}'
+emit '{"method":"item/started","params":{"threadId":"bound1","turnId":"t","item":{"type":"reasoning","id":"reason"}}}'
+emit '{"method":"item/agentMessage/delta","params":{"threadId":"bound1","turnId":"t","itemId":"old","delta":"顶、绿屋顶和蓝屋顶，从天空往"}}'
+emit '{"method":"item/completed","params":{"threadId":"bound1","turnId":"t","item":{"type":"agentMessage","id":"old"}}}'"#)
+    } else {
+        script
+    };
+    let mut events = fixture(&home, Agent::Codex, &script)?;
     let d = daemon(&home)?;
     let mut c = d.client()?;
     let (bot, scope) = setup(&mut c, Agent::Codex, &dir)?;
@@ -1342,6 +1409,9 @@ fn codex_segment(tail: &str, rejected: bool) -> Test {
         SessionPermissionMode::ReadOnlyPlan,
     )?;
     let turn = send_msg(&mut c, &id, "steer_me")?;
+    if delayed {
+        events.wait("ready")?;
+    }
     let start = Instant::now();
     while backend(&mut c, Agent::Codex)?.steer_capability != SteerCapability::ActiveToolBoundary {
         if start.elapsed() > Duration::from_secs(4) {
@@ -1396,11 +1466,27 @@ fn codex_segment(tail: &str, rejected: bool) -> Test {
     assert_eq!(
         segments,
         [
-            ("pre-ack", true),
+            (
+                if delayed {
+                    "红屋held顶、绿屋顶和蓝屋顶，从天空往"
+                } else {
+                    "pre-ack"
+                },
+                true
+            ),
             ("redirect", false),
             ("sourceOK new denied", false)
         ]
     );
+    if delayed {
+        let rpc: serde_json::Value = serde_json::from_str(&events.wait("steer")?)?;
+        let p = &rpc["params"];
+        assert!(p.get("additionalContext").is_none());
+        assert_eq!(p["input"].as_array().ok_or("input")?.len(), 2);
+        let anchor = p["input"][0]["text"].as_str().ok_or("anchor")?;
+        assert!(anchor.contains("红屋") && !anchor.contains("held") && anchor.len() <= 3200);
+        assert_eq!(p["input"][1]["text"], "redirect");
+    }
     d.stop()
 }
 

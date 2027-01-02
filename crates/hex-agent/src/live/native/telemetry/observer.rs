@@ -1,12 +1,73 @@
 use super::*;
 
 impl<H: NativeHost> Run<'_, H> {
+    pub(in crate::live::native) fn observe_read<'a>(
+        &self,
+        id: &Value,
+        op: &'static str,
+        paths: impl Iterator<Item = &'a Value>,
+        failed: bool,
+    ) {
+        let Ok(key) = super::super::session::acp_identifier(id) else {
+            return;
+        };
+        let targets = paths
+            .take(65)
+            .map(|p| {
+                p.as_str()
+                    .filter(|s| s.len() <= 4096)
+                    .unwrap_or_default()
+                    .to_owned()
+            })
+            .collect();
+        self.host().on_telemetry(ReadTool {
+            key: key.to_owned(),
+            op,
+            targets,
+            failed,
+        });
+    }
+
+    pub(in crate::live::native) fn read_paths(input: &Value) -> impl Iterator<Item = &Value> {
+        super::super::session::NativeBinding::PATH_KEYS
+            .split_ascii_whitespace()
+            .filter_map(|k| input.get(k))
+    }
+
     pub(in crate::live::native) fn observe_codex_telemetry(
         &self,
         v: &Value,
         active: &str,
         usage: &mut CodexUsage,
     ) {
+        let p = &v["params"];
+        let item = &p["item"];
+        if v.get("id").is_none()
+            && v["method"] == "item/completed"
+            && p["threadId"] == self.id
+            && p["turnId"] == active
+            && item["type"] == "commandExecution"
+            && let Some(actions) = item["commandActions"].as_array()
+            && !actions.is_empty()
+            && actions
+                .iter()
+                .all(|a| matches!(a["type"].as_str(), Some("read" | "listFiles" | "search")))
+            && matches!(item["status"].as_str(), Some("completed" | "failed"))
+        {
+            let op = match actions[0]["type"].as_str() {
+                Some("search") => "search",
+                Some("listFiles") => "list_dir",
+                _ => "read_file",
+            };
+            self.observe_read(
+                &item["id"],
+                op,
+                actions.iter().filter_map(|a| a.get("path")),
+                item["status"] == "failed"
+                    || item["exitCode"].as_i64().is_some_and(|n| n != 0)
+                    || !item["error"].is_null(),
+            );
+        }
         if let Some(event) = usage.observe(v, &self.id, active) {
             if let Usage { .. } = &event
                 && let Some(n) = usage.last_seen.and_then(|last| last.input)
@@ -29,6 +90,29 @@ impl<H: NativeHost> Run<'_, H> {
             return;
         }
         let u = &p["update"];
+        if matches!(
+            u["sessionUpdate"].as_str(),
+            Some("tool_call" | "tool_call_update")
+        ) && matches!(u["kind"].as_str(), Some("read" | "search"))
+        {
+            let paths = Self::read_paths(&u["rawInput"]).chain(
+                u["locations"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|l| &l["path"]),
+            );
+            self.observe_read(
+                &u["toolCallId"],
+                if u["kind"] == "search" {
+                    "search"
+                } else {
+                    "read_file"
+                },
+                paths,
+                matches!(u["status"].as_str(), Some("failed" | "cancelled")),
+            );
+        }
         let event = match u["sessionUpdate"].as_str() {
             Some("agent_thought_chunk") => Some(Reasoning),
             Some("tool_call" | "tool_call_update") => tool(

@@ -418,3 +418,59 @@ fn inv_v415_sec4_01_04_06_two_boundaries_and_cancel() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn inv_v416_sec2_02_05_to_08_failure_publication_fence() -> Result<()> {
+    for cause in [
+        "timeout",
+        "backend",
+        "redaction",
+        "output",
+        "logout",
+        "unknown",
+    ] {
+        let home = tempfile::tempdir()?;
+        let (rt, _workers, mut active) = fixture(home.path(), false)?;
+        let active = active.remove(0);
+        let sid = active.session_id.clone();
+        rt.store.db.write_transaction(move |tx| {
+            let token = TurnCancel::default();
+            let lease = TurnCancel::default();
+            let unknown = std::sync::atomic::AtomicBool::new(false);
+            let text = format!("revokemarker {}", "字".repeat(27414)) + "ok";
+            assert_eq!(text.len(), 82257);
+            let marker: &[u8] = if cause == "redaction" {
+                b"revokemarker"
+            } else {
+                b""
+            };
+            let output = project::VisibleOutput::fixture(&text, marker);
+            commit_failure(tx, output, &token, Some(&lease), &unknown, |db, output| {
+                let wrote =
+                    recover_failure_projection(db, &active, SafeU64::ZERO, vec![], None, output)?;
+                if wrote {
+                    assert_eq!(sensitive(db)?, [1, 1, 1]);
+                    match cause {
+                        "output" => token.revoke_output(),
+                        "logout" => lease.cancel(),
+                        "unknown" => unknown.store(true, std::sync::atomic::Ordering::Release),
+                        _ => {}
+                    }
+                }
+                Ok(())
+            })
+        })?;
+        rt.store.db.call(move |db| {
+            if matches!(cause,"timeout"|"backend") {
+                assert_eq!(sensitive(db)?,[1,1,1]);
+                let row = db.query_row("SELECT body FROM wire_timeline ORDER BY seq DESC LIMIT 1",[],|r| r.get::<_,String>(0))?;
+                assert!(matches!(sessions::history_entry(db,&sid,row)?.kind,
+                    TimelineEntryKind::AssistantMessage{interrupted:true,text,..} if text.len()==82257));
+            } else {
+                assert_eq!(sensitive(db)?,[0;3],"{cause}");
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}

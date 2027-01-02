@@ -22,6 +22,7 @@ pub mod opencode_acp;
 mod prepare;
 mod process;
 pub mod session;
+mod steer_anchor;
 mod stream;
 mod telemetry;
 mod trust;

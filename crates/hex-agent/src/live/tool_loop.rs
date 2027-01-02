@@ -267,6 +267,7 @@ impl<H: LiveHost> LiveTurn<'_, H> {
                     }
                 };
                 self.check()?;
+                self.session.touch_activity(self.host.now().as_u64());
                 results.push(ToolResultRecord {
                     call_id: call.call_id.clone(),
                     content: exec.content,

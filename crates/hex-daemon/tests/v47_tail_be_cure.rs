@@ -217,10 +217,10 @@ fn inv_v47_tail_05_11_upgrade_and_warm_boot() -> Test {
     old["active_ver"] = "0.1.0".into();
     fs::write(&state, serde_json::to_vec(&old)?)?;
     let migrated = Store::open(root)?;
-    assert_eq!(upgrade::status(&migrated)?.current_version, "4.16.0");
+    assert_eq!(upgrade::status(&migrated)?.current_version, "4.17.0");
     drop(migrated);
     let current: serde_json::Value = serde_json::from_slice(&fs::read(&state)?)?;
-    assert_eq!(current["active_ver"], "4.16.0");
+    assert_eq!(current["active_ver"], "4.17.0");
     let before = fs::metadata(&md)?;
     let start = Instant::now();
     let _store = Store::open(root)?;
@@ -239,10 +239,10 @@ fn inv_v47_tail_05_11_upgrade_and_warm_boot() -> Test {
         .arg("--version")
         .output()?;
     assert!(version.status.success());
-    assert_eq!(String::from_utf8(version.stdout)?.trim(), "hex 4.16.0");
+    assert_eq!(String::from_utf8(version.stdout)?.trim(), "hex 4.17.0");
     let config: serde_json::Value =
         serde_json::from_str(include_str!("../../hex-desktop/tauri.conf.json"))?;
-    assert_eq!(config["version"], "4.16.0");
+    assert_eq!(config["version"], "4.17.0");
     Ok(())
 }
 

@@ -1,13 +1,11 @@
 //! A registered, isolated process is the unit of persistence. The daemon owns
 //! CheckedRoot, OS confinement, the approval ledger and the transcript watermark.
-use super::{
-    process::{Channel, alive},
-    *,
-};
+use super::*;
 use hex_core::{
     BotId, ContentDigest, SessionId, SessionPermissionMode as Mode,
     ToolPermissionVerdict as Verdict, ToolRiskClass as Risk, sha256,
 };
+use process::{Channel, alive};
 use std::{collections::HashSet, process::Child, time::Instant};
 use tokio::sync::mpsc;
 
@@ -170,6 +168,7 @@ pub(super) struct Run<'a, H: NativeHost> {
     pub sequence: u64,
     pub text: Zeroizing<String>,
     pub(super) stream: super::stream::StreamSanitizer,
+    pub(super) gate: super::steer_anchor::CodexMsgSteerGate,
     pub steering: Vec<(String, SteerDisposition)>,
 }
 
@@ -420,6 +419,7 @@ impl Installation {
             sequence: 0,
             text: Zeroizing::default(),
             stream: super::stream::StreamSanitizer::default(),
+            gate: Default::default(),
             steering: Vec::new(),
         };
         let turn_settled = AtomicBool::new(false);

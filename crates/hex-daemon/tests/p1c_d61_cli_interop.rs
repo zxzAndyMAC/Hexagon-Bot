@@ -888,3 +888,30 @@ fn inv_v413_sec8_cli_lease_fail_closed_without_proven_exit() -> Test {
     let _ = handle.join();
     res
 }
+
+#[test]
+fn inv_v416_sec8b_01_03_watermark_skips_large_unparseable_history() -> Test {
+    use hex_daemon::pty::cli_lease::{
+        capture_watermark, evaluate_exit_reconciliation, resolve_agent,
+    };
+    use std::io::{Seek, SeekFrom, Write};
+    let tmp = TempDir::new()?;
+    let home = tmp.path();
+    let cache = home.join("cache");
+    let dir = private_dir(home, ".claude/projects")?;
+    let mut file = fs::File::create(dir.join("session.jsonl"))?;
+    file.seek(SeekFrom::Start(70 << 20))?;
+    file.write_all(b"invalid history\n")?;
+    file.write_all(&vec![b' '; 65537])?;
+    let perm = hex_core::SessionPermissionMode::WorkspaceAuto;
+    let wm = capture_watermark(home, home, resolve_agent("claude"), false, perm, &cache)?;
+    assert_eq!(wm.cursors.len(), 1);
+    let saved = serde_json::to_string(&wm)?;
+    let exit = || evaluate_exit_reconciliation(Some(&saved), home, home, &cache, "", perm);
+    assert_eq!(exit()?.detected_turns, 0);
+    file.write_all(include_bytes!(
+        "../../hex-telemetry/tests/fixtures/claude.jsonl"
+    ))?;
+    assert_eq!(exit()?.detected_turns, 1);
+    Ok(())
+}

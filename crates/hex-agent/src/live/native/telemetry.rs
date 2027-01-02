@@ -15,6 +15,18 @@ impl<H: NativeHost> Run<'_, H> {
         capability == hex_core::SteerCapability::OverlappingPrompt
     }
 
+    pub(super) fn claim_steer_ack(&mut self, id: &str, disposition: SteerDisposition) {
+        self.host()
+            .on_telemetry(SteerSettled(id.to_owned(), disposition));
+        self.steering.push((id.to_owned(), disposition));
+    }
+
+    pub(super) fn publish_boundary(&mut self, id: String) -> crate::Result<()> {
+        let result = self.flush_at_steer_boundary();
+        self.host().on_telemetry(SteerBoundary(id));
+        result
+    }
+
     pub(super) fn record_steer(
         &mut self,
         settled: impl IntoIterator<Item = (String, SteerDisposition)>,
@@ -23,15 +35,10 @@ impl<H: NativeHost> Run<'_, H> {
         for (id, disposition) in settled {
             // Claim delivery before a tail callback can block or cancel. Only the
             // boundary event is ordered behind the preceding text in the host queue.
-            self.host()
-                .on_telemetry(SteerSettled(id.clone(), disposition));
-            if disposition == SteerDisposition::Injected {
-                if result.is_ok() {
-                    result = self.flush_at_steer_boundary();
-                }
-                self.host().on_telemetry(SteerBoundary(id.clone()));
+            self.claim_steer_ack(&id, disposition);
+            if disposition == SteerDisposition::Injected && result.is_ok() {
+                result = self.publish_boundary(id);
             }
-            self.steering.push((id, disposition));
         }
         result
     }
@@ -54,6 +61,12 @@ pub enum NativeTelemetryEvent {
     Generation,
     Reasoning,
     StreamFinished,
+    ReadTool {
+        key: String,
+        op: &'static str,
+        targets: Vec<String>,
+        failed: bool,
+    },
     Tool {
         key: String,
         started: bool,

@@ -577,3 +577,45 @@ fn request_effects_keep_wall_clock_and_reconciliation_out_of_window() {
     g.record(4100, Phase::Stop);
     assert_eq!(g.metrics().window_tok_s, None);
 }
+
+#[test]
+fn inv_v416_sec8b_01_02_cursor_matches_scanned_anchor_across_blocks() -> Test {
+    let home = tempfile::tempdir()?;
+    let cache = home.path().join("cache");
+    let path = home.path().join("history.jsonl");
+    let mut seed = 0x41608_u32;
+    for n in 0..32 {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        let offset = 1 + seed as usize % 2048;
+        let mut bytes = vec![b' '; offset];
+        bytes[offset - 1] = b'\n';
+        bytes.resize(
+            offset
+                + match n {
+                    0 => 0,
+                    1 => 65535,
+                    2 => 65536,
+                    _ => seed as usize % 200000,
+                },
+            b'x',
+        );
+        fs::write(&path, bytes)?;
+        let c = watermark_cursor(&path, &cache)?;
+        let mut scan = Scanner::new(1);
+        assert!(scan.scan(Source::Claude, &path, &cache)?.is_empty());
+        assert_eq!(c.offset, offset as u64);
+        assert_eq!(
+            c.anchor,
+            scan.cursor(Source::Claude, &path).ok_or("cursor")?.anchor
+        );
+    }
+    fs::write(&path, b"")?;
+    assert_eq!(watermark_cursor(&path, &cache)?.offset, 0);
+    fs::File::create(&path)?.set_len((8 << 20) + 1)?;
+    assert!(matches!(watermark_cursor(&path, &cache), Err(Error::Limit)));
+    assert_eq!(
+        Scanner::new(0).scan(Source::Codex, &path, &cache),
+        Err(Error::Limit)
+    );
+    Ok(())
+}

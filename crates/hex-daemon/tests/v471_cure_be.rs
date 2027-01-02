@@ -753,6 +753,27 @@ def approve(cmd,ok=True,source='agent',cwd=root,actions=None,**extra):
     item.update(status='completed' if ok else 'declined',exitCode=0 if ok else None)
     send(method='item/completed',params=dict(ctx,item=item))
 def matrix():
+    # INV-V416-SEC1-01..03: inactive permission fields and verified aliases only.
+    for key in ('macos','macOs'):
+        for value in (None,{},dict(accessibility=False,automation=None)):
+            approve('ls .',grantRoot='',additionalPermissions={key:value})
+        for value in (True,dict(accessibility=True),dict(automation=['x']),dict(extra={})):
+            approve('ls .',False,additionalPermissions={key:value})
+    for path in ('../docs',str(root/'../docs'),'/etc'):
+        approve('ls',False,additionalPermissions=dict(fileSystem=dict(read=[path])))
+    rng=random.Random(0x41601)
+    flags=['--almost-all','--human-readable','--classify','--group-directories-first','--reverse','--size','--color never']
+    for _ in range(8):
+        rng.shuffle(flags)
+        for d in (root,ro):
+            cmd='ls '+' '.join(flags)+' '+str(d)
+            approve(cmd)
+            approve(cmd, d==ro, actions=[dict(type='listFiles',command=cmd,path='docs')])
+    for c in ('ls ..','cd .. && ls','ls /etc','ls docs://','ls .env','ls .git','ls alias','ls --color always .'):
+        approve(c,False)
+    for flag in ('-L','-alL','-H','--dereference'):
+        for d in (root,ro):
+            approve('ls '+flag+' '+str(d),False)
     # INV-V47-SEC1-01
     for s in ('agent','userShell','unifiedExecStartup','unifiedExecInteraction'):
         approve('ls -la',source=s)
@@ -908,6 +929,9 @@ for line in sys.stdin:
                 approve("rg -q 'http://www.w3.org/2000/svg' README.md")
             (home/direct).touch()
         elif not (home/'assigned').exists():
+            # INV-V416-SEC1-06: one corrected probe before delegation.
+            approve('ls ..',False)
+            approve('ls -la '+str(ro))
             args=dict(title='Review',delegate=True,owner_bot_id=(home/'owner').read_text(),instruction='Read both')
             assert group_call('group_create_task',args)['delegated']
             (home/'assigned').touch()
@@ -1578,7 +1602,7 @@ fn v48_reopens_v47_schema_and_rejects_downgrade() -> Test {
     let upgraded = upgrade::open(&run, &System)?;
     assert_eq!(
         upgrade::status(&upgraded)?.current_version,
-        option_env!("HEX_APP_VERSION").unwrap_or("4.16.0")
+        option_env!("HEX_APP_VERSION").unwrap_or("4.17.0")
     );
     drop(upgraded);
     assert!(before == schema()?);

@@ -324,6 +324,19 @@ echo '{"method":"mcpServer/startupStatus/updated","params":{"name":"ade","status
 echo '{"id":2,"result":{"approvalsReviewer":"user","approvalPolicy":"on-request","sandbox":'"$sb"',"thread":{"id":"th-stream"}}}'
 read -r _turn
 echo '{"id":3,"result":{"turn":{"id":"tu-stream"}}}'
+case "$_turn" in
+*lecture416*)
+    line='LECTURE_LINE' || exit 97
+    i=0
+    while [ "$i" -lt 27 ]; do
+        echo '{"method":"item/agentMessage/delta","params":{"threadId":"th-stream","turnId":"tu-stream","itemId":"m1","delta":"'"$line"'"}}'
+        i=$((i+1))
+    done
+    echo '{"method":"item/agentMessage/delta","params":{"threadId":"th-stream","turnId":"tu-stream","itemId":"m1","delta":"LECTURE_TAIL"}}'
+    echo '{"method":"turn/completed","params":{"threadId":"th-stream","turn":{"id":"tu-stream","status":"failed","error":{"code":503}}}}'
+    read -r _eof || true
+    exit 0;;
+esac
 echo '{"method":"item/agentMessage/delta","params":{"threadId":"th-stream","turnId":"tu-stream","itemId":"m1","delta":"First chunk "}}'
 /bin/sleep 0.07
 echo '{"method":"item/agentMessage/delta","params":{"threadId":"th-stream","turnId":"tu-stream","itemId":"m1","delta":"Second chunk "}}'
@@ -336,7 +349,12 @@ echo '{"method":"item/agentMessage/delta","params":{"threadId":"th-stream","turn
 echo '{"method":"turn/completed","params":{"threadId":"th-stream","turn":{"id":"tu-stream","status":"completed"}}}'
 read -r _eof || true
 "#;
-    write_exec(&home.join(".local/bin/codex"), codex_script)?;
+    let line = "字".repeat(1000);
+    let tail = format!("{}END", "文".repeat(418));
+    let codex_script = codex_script
+        .replace("LECTURE_LINE", &line)
+        .replace("LECTURE_TAIL", &tail);
+    write_exec(&home.join(".local/bin/codex"), &codex_script)?;
 
     let daemon = DaemonHandle::start(&home, HostServices::default().with_home_dir(home.clone()))?;
     let mut ctrl = daemon.peer()?;
@@ -442,6 +460,38 @@ read -r _eof || true
         "committed assistant text must match streamed deltas byte-for-byte"
     );
 
+    // INV-V416-SEC2-02..04: a transient failure keeps the full safe suffix and remains retryable.
+    drop(sub);
+    let body = format!("{}{tail}", line.repeat(27));
+    assert_eq!(body.len(), 82257);
+    ctrl.cmd(send_msg(session.session_id.clone(), "lecture416"))?;
+    let snapshot = wait_settled(&mut ctrl, &session.session_id)?;
+    let [.., partial, notice] = snapshot.entries.as_slice() else {
+        return Err("missing failure".into());
+    };
+    assert!(matches!(
+        notice.kind,
+        TimelineEntryKind::SystemNotice { .. }
+    ));
+    let TimelineEntryKind::AssistantMessage {
+        interrupted,
+        full_text_bytes: Some(bytes),
+        full_text_sha256: Some(hash),
+        text,
+        ..
+    } = &partial.kind
+    else {
+        return Err("missing full text".into());
+    };
+    assert_eq!(bytes.get(), 82257);
+    assert_eq!(hash.as_str(), hex_core::sha256(body.as_bytes()).to_hex());
+    assert!(body.starts_with(text) && !text.is_empty());
+    assert!(*interrupted);
+    ctrl.cmd(C::RetryLastTurn {
+        session_id: session.session_id.clone(),
+        command_id: uuid::Uuid::now_v7().to_string().into(),
+    })?;
+    wait_settled(&mut ctrl, &session.session_id)?;
     daemon.shutdown()
 }
 
@@ -845,6 +895,8 @@ echo '{{"method":"item/agentMessage/delta","params":{{"threadId":"th-cancel","tu
                 "/bin/sleep 30",
                 r#"read -r steer
 echo '{"id":4,"result":{"turnId":"tu-cancel"}}'
+echo '{"method":"item/agentMessage/delta","params":{"threadId":"th-cancel","turnId":"tu-cancel","itemId":"m1","delta":"after ACK"}}'
+echo '{"method":"item/started","params":{"threadId":"th-cancel","turnId":"tu-cancel","item":{"type":"userMessage","id":"m2"}}}'
 /bin/sleep 30"#,
             )
         } else {
@@ -1003,6 +1055,18 @@ echo '{"id":4,"result":{"turnId":"tu-cancel"}}'
         assert_eq!(messages.len(), 1, "with_steer={with_steer}");
         assert!(messages[0].0.starts_with("Visible") && messages[0].1);
         let check = |snap: &protocol::CanonicalSessionSnapshot| {
+            if with_steer {
+                // No item/completed: the next userMessage seals the old item before cancellation.
+                assert_eq!(
+                    snap.entries
+                        .iter()
+                        .filter(|e| matches!(&e.kind,
+                    TimelineEntryKind::AssistantMessage {text, interrupted:true, ..}
+                    if text == "Visible buffered tail after ACK"))
+                        .count(),
+                    1
+                );
+            }
             assert_eq!(snap.entries.iter().filter(|e|matches!(&e.kind,TimelineEntryKind::UserMessage{steered_turn_id:Some(tid),text,..} if tid==&turn_id && text==&instruction)).count(),usize::from(with_steer));
         };
         check(&snapshot);

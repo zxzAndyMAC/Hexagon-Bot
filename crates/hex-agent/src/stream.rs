@@ -713,6 +713,7 @@ pub(crate) enum Protocol {
 pub struct Session {
     pub(crate) spec: OpenSpec,
     pub(crate) cancel: Option<live::TurnCancel>,
+    pub(crate) activity: Option<tokio::sync::watch::Sender<tokio::time::Instant>>,
     pub(crate) protocol: Protocol,
     harness: harness::Harness,
     prompt: String,
@@ -771,6 +772,7 @@ impl Session {
         let s = Self {
             ready,
             cancel: None,
+            activity: None,
             spec,
             protocol,
             harness: Default::default(),
@@ -904,7 +906,8 @@ impl Session {
             return Err(AgentError::Stale);
         }
         let session_id = a.session.as_deref().ok_or(AgentError::Stale)?;
-        a.steer.start_steer(session_id, steer_id, text, redactor)
+        a.steer
+            .start_steer(session_id, steer_id, text, redactor, None)
     }
     fn emit(&mut self, h: &mut dyn AgentHostPort, mut payload: Payload) -> Result<()> {
         // A host callback may cancel while processing one frame of a batch.
@@ -949,6 +952,8 @@ impl Session {
         } else {
             Origin::Live
         };
+        let progress = matches!(&payload, Payload::Delta(_,s) | Payload::Snapshot(_,s)
+            | Payload::ThinkingDelta(s) | Payload::ToolArgumentsDelta {fragment:s,..} if !s.is_empty());
         let result = h.emit(Event {
             fence: self.spec.fence.clone(),
             seq: self.seq,
@@ -957,8 +962,18 @@ impl Session {
         });
         if result.is_err() {
             self.terminal = Some(Stop::Interrupted)
+        } else if progress && !stale {
+            self.touch_activity(h.now().as_u64());
         }
         result
+    }
+    pub(crate) fn touch_activity(&mut self, now: u64) {
+        if let Some(sender) = &self.activity
+            && now < self.spec.deadline_ms
+        {
+            self.spec.deadline_ms = self.spec.deadline_ms.max(now.saturating_add(300_000));
+            sender.send_replace(tokio::time::Instant::now());
+        }
     }
     pub fn headers(&mut self, status: u16, retry_after_s: Option<u64>) -> Result<()> {
         let Protocol::Api(api) = &mut self.protocol else {

@@ -2258,6 +2258,12 @@ impl Host {
                         ));
                     }
                     Err(err) => {
+                        if matches!(
+                            err,
+                            Error::Rpc(ErrorCode::AuthExpired | ErrorCode::SecretRedactionBlocked)
+                        ) {
+                            self.control.block_partial(&self.token);
+                        }
                         self.preserve_direct_failure_receipts();
                         return Err(err);
                     }
@@ -3190,6 +3196,9 @@ impl Host {
         self.lease.take();
         self.refund_unsent(native, &observed)?;
         let auth_rejected = is_http_auth_rejection(native, observed.status, &result);
+        if auth_rejected {
+            self.control.block_partial(&self.token);
+        }
         if auth_rejected && let Some(service_id) = route.service_id().cloned() {
             let providers = self.rt.providers.clone();
             let updated = self.rt.store.db.call(move |db| {
@@ -3301,6 +3310,9 @@ impl Host {
     /// BEFORE `fail_with_message` appends the error `SystemNotice` (`INV-D81-06`).
     fn preserve_direct_failure_receipts(&mut self) {
         if !self.dispatched
+            || self
+                .unknown_side_effect
+                .load(std::sync::atomic::Ordering::Acquire)
             || self.token.is_cancelled()
                 && !self
                     .services
@@ -3321,7 +3333,7 @@ impl Host {
         let preserved_output = self.take_visible_output();
         let turn_id = self.lane.active.turn_id.clone();
         let through = self.through;
-        let wrote = self.rt.store.db.write(move |db| {
+        let wrote = self.write_failure(preserved_output, None, move |db, output| {
             let Ok(active) = Active::get(db, &turn_id) else {
                 return Ok(false);
             };
@@ -3329,15 +3341,54 @@ impl Host {
                 db,
                 &active,
                 through,
-                collected,
-                lane_receipt,
-                &preserved_output,
+                collected.clone(),
+                lane_receipt.clone(),
+                output,
             )
         });
         if matches!(wrote, Ok(true)) {
             self.rt.changes.notify();
         }
     }
+
+    fn write_failure<T: Send + 'static>(
+        &self,
+        output: project::VisibleOutput,
+        lease: Option<&TurnCancel>,
+        publish: impl Fn(&Connection, &project::VisibleOutput) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let token = self.token.clone();
+        let lease = lease.cloned();
+        let unknown = self.unknown_side_effect.clone();
+        self.rt.store.db.write_transaction(move |tx| {
+            commit_failure(tx, output, &token, lease.as_ref(), &unknown, publish)
+        })
+    }
+}
+
+// A lost publication fence drops only speculative text. Keep independently verified receipts.
+fn commit_failure<T>(
+    tx: rusqlite::Transaction<'_>,
+    mut output: project::VisibleOutput,
+    token: &TurnCancel,
+    lease: Option<&TurnCancel>,
+    unknown: &std::sync::atomic::AtomicBool,
+    publish: impl Fn(&Connection, &project::VisibleOutput) -> Result<T>,
+) -> Result<T> {
+    use zeroize::Zeroize;
+    tx.execute_batch("SAVEPOINT failure_partial")?;
+    let mut result = publish(&tx, &output)?;
+    let guards = TurnCancel::publication_guards(&mut vec![token], &mut lease.into_iter().collect());
+    if !output.text.is_empty()
+        && (guards.is_none() || unknown.load(std::sync::atomic::Ordering::Acquire))
+    {
+        tx.execute_batch("ROLLBACK TO failure_partial")?;
+        output.text.zeroize();
+        result = publish(&tx, &output)?;
+    }
+    tx.commit()?;
+    drop(guards);
+    Ok(result)
 }
 
 fn recover_failure_projection(
@@ -3380,7 +3431,7 @@ fn recover_failure_projection(
         db,
         &mut session,
         TimelineEntryKind::AssistantMessage {
-            interrupted: false,
+            interrupted: true,
             full_text_bytes: None,
             full_text_sha256: None,
             bot_id: t.bot_id.clone(),
