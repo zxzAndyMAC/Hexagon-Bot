@@ -18,6 +18,8 @@ pub(in crate::transport::wire) use background::generate;
 #[cfg(test)]
 mod cancel_tests;
 mod coalesce;
+#[cfg(test)]
+mod design_w_tests;
 mod grant;
 #[path = "../guardian.rs"]
 pub(in crate::transport::wire::turns) mod guardian;
@@ -567,49 +569,153 @@ struct Host {
     actual: Option<u64>,
     imported: Option<core::HandoffCapsule>,
 }
+#[cfg(test)]
+thread_local! {
+    static ON_QUEUE: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+
+type WorktreeKey = (u64, u64);
+type Wake = std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>;
+
+struct QueueWaiter {
+    ticket: u64,
+    wake: Wake,
+}
+
+#[derive(Default)]
+struct QueueSlot {
+    holder: Option<u64>,
+    waiters: VecDeque<QueueWaiter>,
+}
+
+#[derive(Default)]
+struct RegistryState {
+    next_ticket: u64,
+    slots: HashMap<WorktreeKey, QueueSlot>,
+}
+
+#[derive(Default)]
 struct WorktreeWriteRegistry {
-    active: std::sync::Mutex<std::collections::HashSet<(u64, u64)>>,
-    released: std::sync::Condvar,
+    state: std::sync::Mutex<RegistryState>,
+}
+
+struct WaiterCleanupGuard<'a> {
+    registry: &'a WorktreeWriteRegistry,
+    key: WorktreeKey,
+    ticket: u64,
+    armed: bool,
+}
+
+impl Drop for WaiterCleanupGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.registry.remove_waiter(self.key, self.ticket);
+        }
+    }
 }
 
 impl WorktreeWriteRegistry {
     fn global() -> &'static Self {
         static REG: std::sync::OnceLock<WorktreeWriteRegistry> = std::sync::OnceLock::new();
-        REG.get_or_init(|| Self {
-            active: std::sync::Mutex::new(std::collections::HashSet::new()),
-            released: std::sync::Condvar::new(),
-        })
+        REG.get_or_init(Self::default)
     }
 
-    fn acquire(&self, key: (u64, u64), cancel: &TurnCancel) -> Result<WorktreeWriteGuard> {
-        let mut active = self.active.lock().map_err(|_| Error::Stopped)?;
-        while active.contains(&key) {
-            if cancel.is_cancelled() {
-                return Err(Error::Stale);
-            }
-            let (guard, _) = self
-                .released
-                .wait_timeout(active, Duration::from_millis(25))
-                .map_err(|_| Error::Stopped)?;
-            active = guard;
-        }
+    fn acquire(&self, key: WorktreeKey, cancel: &TurnCancel) -> Result<WorktreeWriteGuard> {
+        let mut state = self.state.lock().map_err(|_| Error::Stopped)?;
         if cancel.is_cancelled() {
             return Err(Error::Stale);
         }
-        active.insert(key);
-        Ok(WorktreeWriteGuard { key })
+        let ticket = state.next_ticket;
+        state.next_ticket = ticket.checked_add(1).ok_or(Error::Stopped)?;
+        let slot = state.slots.entry(key).or_default();
+        if slot.holder.is_none() && slot.waiters.is_empty() {
+            slot.holder = Some(ticket);
+            return Ok(WorktreeWriteGuard { key, ticket });
+        }
+        let wake = Wake::default();
+        slot.waiters.push_back(QueueWaiter {
+            ticket,
+            wake: wake.clone(),
+        });
+        drop(state);
+        let mut cleanup = WaiterCleanupGuard {
+            registry: self,
+            key,
+            ticket,
+            armed: true,
+        };
+        #[cfg(test)]
+        if let Some(f) = ON_QUEUE.take() {
+            f();
+        }
+
+        let mut ready = wake.0.lock().map_err(|_| Error::Stopped)?;
+        while !*ready {
+            if cancel.is_cancelled() {
+                return Err(Error::Stale);
+            }
+            (ready, _) = wake
+                .1
+                .wait_timeout(ready, Duration::from_millis(25))
+                .map_err(|_| Error::Stopped)?;
+        }
+        drop(ready);
+        let mut state = self.state.lock().map_err(|_| Error::Stopped)?;
+        if cancel.is_cancelled() {
+            return Err(Error::Stale);
+        }
+        let slot = state.slots.get_mut(&key).ok_or(Error::Stopped)?;
+        if slot.holder.is_some() || slot.waiters.front().map(|w| w.ticket) != Some(ticket) {
+            return Err(Error::Stopped);
+        }
+        slot.waiters.pop_front();
+        slot.holder = Some(ticket);
+        cleanup.armed = false;
+        Ok(WorktreeWriteGuard { key, ticket })
     }
 
-    fn release(&self, key: (u64, u64)) {
-        if let Ok(mut active) = self.active.lock() {
-            active.remove(&key);
-            self.released.notify_all();
+    fn remove_waiter(&self, key: WorktreeKey, ticket: u64) {
+        self.depart(key, |slot| slot.waiters.retain(|w| w.ticket != ticket));
+    }
+
+    fn release(&self, key: WorktreeKey, ticket: u64) {
+        self.depart(key, |slot| {
+            if slot.holder == Some(ticket) {
+                slot.holder = None;
+            }
+        });
+    }
+
+    fn depart(&self, key: WorktreeKey, remove: impl FnOnce(&mut QueueSlot)) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(slot) = state.slots.get_mut(&key) else {
+            return;
+        };
+        remove(slot);
+        if slot.holder.is_some() {
+            return;
         }
+        let Some(next) = slot.waiters.front() else {
+            state.slots.remove(&key);
+            return;
+        };
+        // The head stays queued while state is unlocked, so newcomers cannot barge.
+        let wake = next.wake.clone();
+        drop(state);
+        *wake
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        wake.1.notify_one();
     }
 }
 
 struct WorktreeWriteGuard {
-    key: (u64, u64),
+    key: WorktreeKey,
+    ticket: u64,
 }
 
 impl WorktreeWriteGuard {
@@ -691,7 +797,7 @@ fn writer_rechecks_identity_after_acquisition_and_observes_cancel() -> Result<()
 
 impl Drop for WorktreeWriteGuard {
     fn drop(&mut self) {
-        WorktreeWriteRegistry::global().release(self.key);
+        WorktreeWriteRegistry::global().release(self.key, self.ticket);
     }
 }
 

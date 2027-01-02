@@ -911,6 +911,7 @@ pub use remote::{
     MAX_REMOTE_URL_BYTES, REMOTE_RESOLVE_TIMEOUT, parse_git_remote_url, resolve_named_remote,
     resolve_origin_remote,
 };
+mod shadow_cache;
 pub mod shadow_checkpoint;
 pub(crate) mod shadow_diff;
 mod shadow_git;

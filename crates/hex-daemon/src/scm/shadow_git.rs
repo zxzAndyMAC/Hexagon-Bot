@@ -5,6 +5,7 @@
 //! `-c core.hooksPath=/dev/null` flags so malicious workspace hooks or filters can never run.
 
 use super::{
+    shadow_cache::Tree,
     shadow_io::{
         load_workspace_shield, open_dir_nofollow, stream_vetted_files, write_info_exclude,
     },
@@ -73,6 +74,8 @@ impl ShadowGit {
     }
 
     pub(crate) fn init_bare(&self) -> Result<()> {
+        #[cfg(test)]
+        super::shadow_cache::GIT.set(super::shadow_cache::GIT.get() + 1);
         let out = Command::new("/usr/bin/git")
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
@@ -97,6 +100,7 @@ impl ShadowGit {
             .env("PATH", "/usr/bin:/bin")
             .env("LC_ALL", "C")
             .env("GIT_DIR", &self.git_dir)
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
             .env("GIT_WORK_TREE", &self.workspace_root)
             .env("GIT_INDEX_FILE", index_file)
             .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -120,6 +124,8 @@ impl ShadowGit {
     }
 
     pub(crate) fn run_bytes(&self, index_file: &Path, args: &[&str]) -> Result<Vec<u8>> {
+        #[cfg(test)]
+        super::shadow_cache::GIT.set(super::shadow_cache::GIT.get() + 1);
         let out = self.command(index_file).args(args).output()?;
         if !out.status.success() {
             return Err(Error::Denied);
@@ -133,6 +139,8 @@ impl ShadowGit {
         args: &[&str],
         payload: &[u8],
     ) -> Result<String> {
+        #[cfg(test)]
+        super::shadow_cache::GIT.set(super::shadow_cache::GIT.get() + 1);
         let mut child = self
             .command(index_file)
             .args(args)
@@ -154,6 +162,8 @@ impl ShadowGit {
     }
 
     pub(crate) fn rev_parse_optional(&self, rev: &str) -> Result<Option<String>> {
+        #[cfg(test)]
+        super::shadow_cache::GIT.set(super::shadow_cache::GIT.get() + 1);
         let out = self
             .command(&self.default_index())
             .args(["rev-parse", "--verify", "--quiet", rev])
@@ -237,9 +247,13 @@ impl ShadowGit {
             }
             base.insert(path, original);
         }
+        self.write_map(&base)
+    }
+
+    fn write_map(&self, files: &BTreeMap<String, (bool, String)>) -> Result<String> {
         let mut info = Vec::new();
-        for (path, (exec, oid)) in base {
-            let mode = if exec { "100755" } else { "100644" };
+        for (path, (exec, oid)) in files {
+            let mode = if *exec { "100755" } else { "100644" };
             write!(info, "{mode} {oid}\t{path}\0")?;
         }
         self.write_tree(&info)
@@ -273,26 +287,18 @@ impl ShadowGit {
 
     pub(crate) fn capture_workspace_tree(
         &self,
-        latest_tree: Option<String>,
+        prev: Option<&Tree>,
         max_file_bytes: u64,
-    ) -> Result<(String, Vec<String>)> {
+    ) -> Result<(Tree, Vec<String>)> {
         let root_fd = open_dir_nofollow(&self.workspace_root)?;
         let (shield, raw_hexignore) = load_workspace_shield(&root_fd)?;
-        let prev = match latest_tree {
-            Some(tree) => {
-                let map = self.read_tree_map(&tree)?;
-                Some((tree, map))
-            }
-            None => None,
-        };
-        let mut info = Vec::new();
-        let mut seen = 0_usize;
-        let mut all_matched = prev.is_some();
+        let mut files = BTreeMap::new();
+        let mut all_matched = true;
         let default_idx = self.default_index();
         let skipped = stream_vetted_files(&root_fd, &shield, max_file_bytes, |file| {
-            seen += 1;
-            let unchanged = prev.as_ref().is_some_and(|(_, map)| {
-                map.get(file.rel_path)
+            let unchanged = prev.is_some_and(|tree| {
+                tree.files
+                    .get(file.rel_path)
                     .is_some_and(|(exec, oid)| *exec == file.executable && oid == &file.blob_oid)
             });
             if !unchanged {
@@ -306,23 +312,24 @@ impl ShadowGit {
                     return Err(Error::Invalid);
                 }
             }
-            let mode = if file.executable { "100755" } else { "100644" };
-            info.extend_from_slice(mode.as_bytes());
-            info.push(b' ');
-            info.extend_from_slice(file.blob_oid.as_bytes());
-            info.push(b'\t');
-            info.extend_from_slice(file.rel_path.as_bytes());
-            info.push(0);
+            files.insert(file.rel_path.to_owned(), (file.executable, file.blob_oid));
             Ok(())
         })?;
         write_info_exclude(&self.git_dir, raw_hexignore.as_deref(), &skipped)?;
         if all_matched
-            && let Some((tree, map)) = &prev
-            && seen == map.len()
+            && let Some(tree) = prev
+            && files.len() == tree.files.len()
         {
             return Ok((tree.clone(), skipped));
         }
-        Ok((self.write_tree(&info)?, skipped))
+        let oid = self.write_map(&files)?;
+        Ok((
+            Tree {
+                oid,
+                files: files.into(),
+            },
+            skipped,
+        ))
     }
 
     fn write_tree(&self, info: &[u8]) -> Result<String> {
