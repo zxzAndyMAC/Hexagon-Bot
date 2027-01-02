@@ -93,6 +93,7 @@ pub struct Change {
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Stamp {
+    pub device: u64,
     pub inode: u64,
     pub size: u64,
     pub modified: SystemTime,
@@ -100,10 +101,14 @@ pub struct Stamp {
 impl Stamp {
     fn read(m: &fs::Metadata) -> Result<Self> {
         #[cfg(unix)]
-        let inode = std::os::unix::fs::MetadataExt::ino(m);
+        let (device, inode) = {
+            use std::os::unix::fs::MetadataExt;
+            (m.dev(), m.ino())
+        };
         #[cfg(not(unix))]
-        let inode = 0;
+        let (device, inode) = (0, 0);
         Ok(Self {
+            device,
             inode,
             size: m.len(),
             modified: m.modified()?,
@@ -119,6 +124,7 @@ pub struct Cursor {
 }
 #[derive(Clone, Default)]
 pub struct Checkpoint {
+    pub skipped: std::collections::HashSet<(Source, u64, u64)>,
     pub cursors: HashMap<(Source, DigestId), Cursor>,
     pub seen: HashMap<(Source, DigestId), Counts>,
     pub host: u64,
@@ -294,7 +300,19 @@ impl Scanner {
         wal_name.push("-wal");
         let wal_path = Path::new(&wal_name);
         let wal = if db { optional_stamp(wal_path)? } else { None };
-        let old = self.cursor(source, path);
+        let identity = |s: &Stamp| (source, s.device, s.inode);
+        let mut old = self.cursor(source, path);
+        if delta {
+            if self.state.skipped.contains(&identity(&stamp)) {
+                return Err(Error::Changed);
+            }
+            // A replacement keeps the path guard. Only a new path may inherit a moved cursor.
+            if old.is_none() && stamp.inode != 0 {
+                old = self.state.cursors.iter().find_map(|((src, _), c)| {
+                    (*src == source && identity(&c.stamp) == identity(&stamp)).then_some(c)
+                });
+            }
+        }
         let mut start = 0;
         if let Some(c) = old {
             if c.stamp == stamp
@@ -305,7 +323,7 @@ impl Scanner {
                 return Ok(vec![]);
             }
             if lines
-                && stamp.inode == c.stamp.inode
+                && identity(&stamp) == identity(&c.stamp)
                 && stamp.size >= c.stamp.size
                 && (stamp.size > c.stamp.size || stamp.modified == c.stamp.modified)
                 && c.offset <= stamp.size

@@ -3,7 +3,30 @@ use super::*;
 use serde_json::json;
 
 impl<H: NativeHost> Run<'_, H> {
+    // A terminal reply can settle the transport, never an outstanding tool.
+    pub(in crate::live::native) fn transport_failure<T>(&mut self, error: AgentError) -> Result<T> {
+        let auth = error == AgentError::AuthExpired;
+        if auth {
+            self.host().revoke_output();
+        }
+        if !self.tool_observed && self.in_flight_direct_effects.is_empty() {
+            // A short final token can still be buffered by the stream redactor.
+            if error == Unavailable && !self.text.is_empty() {
+                self.finish_stream()?;
+            }
+            match self.host().quiesce(self.binding(), self.turn) {
+                Ok(()) => self.lease.unresolved = false,
+                Err(err) if !auth => return Err(err),
+                Err(_) => {} // Keep the lease unresolved without masking credential expiry.
+            }
+        }
+        Err(error)
+    }
+
     pub(in crate::live::native) fn codex_failure<T>(&mut self, error: AgentError) -> Result<T> {
+        if error != AgentError::AuthExpired {
+            self.finish_deferred()?;
+        }
         self.mark_denied(error, AcpDiagnostic::StopRefusal);
         self.transport_failure(error)
     }
@@ -84,9 +107,9 @@ impl<H: NativeHost> Run<'_, H> {
     pub(super) fn report_result(&mut self, result: &Result<()>, acp: bool) {
         let host = self.host();
         if let Err(err) = result {
-            let boundary = self.finish_deferred();
-            let denied = boundary == Err(Denied)
-                || (!self.text.is_empty() && self.finish_stream() == Err(Denied));
+            let denied = *err != AgentError::AuthExpired
+                && (self.finish_deferred() == Err(Denied)
+                    || (!self.text.is_empty() && self.finish_stream() == Err(Denied)));
             if denied && self.diagnostic.is_none() {
                 self.mark_output_denied();
             }
@@ -685,33 +708,46 @@ impl<H: NativeHost> Run<'_, H> {
                 }
                 continue;
             }
-            if v["id"] != id {
-                return Err(AgentError::Incompatible);
-            }
-            if let Some(error) = v.get("error") {
-                let code = error["code"].as_i64().ok_or(AgentError::Incompatible)?;
-                if code == -32601 || !error["message"].is_string() || v.get("result").is_some() {
-                    return Err(AgentError::Incompatible);
-                }
-                let reason = if code == 401 {
-                    AgentError::AuthExpired
-                } else if code == 429 {
-                    AgentError::Budget
-                } else if !matches!(code, -32099..=-32000 | -32603 | 408 | 500..=599) {
-                    Denied
-                } else {
-                    crate::live::native::codex_app_server::service_error(&error["data"])
-                };
-                if self.turn > 0 {
-                    return self.transport_failure(reason);
-                }
-                return Err(reason);
-            }
-            if !v["result"].is_object() {
-                return Err(AgentError::Incompatible);
-            }
+            self.check_codex_reply(&v, id, AgentError::Incompatible)?;
             return Ok(v["result"].take());
         }
+    }
+
+    pub(in crate::live::native) fn check_codex_reply(
+        &mut self,
+        v: &Value,
+        id: u64,
+        mismatch: AgentError,
+    ) -> Result<()> {
+        if v["id"] != id {
+            return Err(mismatch);
+        }
+        if let Some(error) = v.get("error") {
+            let code = error["code"].as_i64().ok_or(mismatch)?;
+            if code == -32601 || !error["message"].is_string() || v.get("result").is_some() {
+                return Err(mismatch);
+            }
+            let reason = if code == 401 {
+                AgentError::AuthExpired
+            } else if code == 429 {
+                AgentError::Budget
+            } else if !matches!(code, -32099..=-32000 | -32603 | 408 | 500..=599) {
+                Denied
+            } else {
+                crate::live::native::codex_app_server::service_error(&error["data"])
+            };
+            if mismatch == Stale && reason != AgentError::AuthExpired {
+                return Err(Stale);
+            }
+            if self.turn > 0 {
+                return self.transport_failure(reason);
+            }
+            return Err(reason);
+        }
+        if !v["result"].is_object() {
+            return Err(mismatch);
+        }
+        Ok(())
     }
 
     pub(in crate::live::native) async fn await_ade(

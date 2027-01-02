@@ -231,7 +231,8 @@ impl<H: NativeHost> Run<'_, H> {
             let p = &v["params"];
             let Some(method) = v["method"].as_str() else {
                 let (id, name) = pending.take().ok_or(AgentError::InvalidFrame)?;
-                if v["id"] != id || v["result"]["turnId"] != active || v.get("error").is_some() {
+                self.check_codex_reply(&v, id, Stale)?;
+                if v["result"]["turnId"] != active {
                     return Err(Stale);
                 }
                 self.ack_codex(name)?;
@@ -370,7 +371,6 @@ impl<H: NativeHost> Run<'_, H> {
                 if p["threadId"] != self.id || p["turn"]["id"] != active {
                     return self.transport_failure(Stale);
                 }
-                self.finish_deferred()?;
                 match p["turn"]["status"].as_str() {
                     Some("completed") => {}
                     Some("interrupted")
@@ -389,6 +389,7 @@ impl<H: NativeHost> Run<'_, H> {
                     }
                     _ => return self.transport_failure(AgentError::Incompatible),
                 }
+                self.finish_deferred()?;
                 if let Some((_, id)) = pending {
                     self.record_steer([(id, SteerDisposition::Unknown)])?;
                 }

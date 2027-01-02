@@ -299,6 +299,24 @@ fn check_live_route(
 const MAX_NATIVE_READ_RECEIPTS: usize = 32;
 
 impl NativeRun {
+    // Separate pre-ACK output from boundary events and drain both before the exit check.
+    #[cfg(debug_assertions)]
+    fn drain_barrier(&self) -> agent::Result<()> {
+        #[cfg(debug_assertions)]
+        if let Some(barrier) = &self.channel.quiesce_barrier {
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.event_tx
+                .send(NativeBridgeEvent::Drain(tx))
+                .map_err(|_| Denied)?;
+            rx.recv_timeout(Duration::from_secs(5))
+                .map_err(|_| Denied)?;
+            barrier
+                .send(self.parent.output_revoked())
+                .map_err(|_| Denied)?;
+        }
+        Ok(())
+    }
+
     fn read_target(&self, paths: &[String]) -> Option<String> {
         let root = self.root.as_ref()?;
         if paths.len() > 64 {
@@ -675,6 +693,8 @@ impl NativeHost for NativeRun {
                 return;
             }
             SteerSettled(id, agent::live::SteerDisposition::Injected) => {
+                #[cfg(debug_assertions)]
+                let _ = self.drain_barrier();
                 return self.steer.confirm(&id, &self.redactor, &self.secret);
             }
             SteerSettled(id, d) => NativeBridgeEvent::SteerSettled(id, d),
@@ -702,6 +722,8 @@ impl NativeHost for NativeRun {
     }
 
     fn quiesce(&self, binding: &NativeBinding, turn: u64) -> agent::Result<()> {
+        #[cfg(debug_assertions)]
+        self.drain_barrier()?;
         if turn != 1
             || self.binding()? != *binding
             || !self.active.swap(false, Ordering::AcqRel)

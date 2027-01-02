@@ -3209,15 +3209,25 @@ esac"#,
 
 #[test]
 fn v417_codex_auth_revokes_pending_output() -> Test {
-    native_auth_failure(Agent::Codex)
+    native_auth_failure(Agent::Codex, None)
 }
 
 #[test]
 fn v417_claude_auth_revokes_pending_output() -> Test {
-    native_auth_failure(Agent::Claude)
+    native_auth_failure(Agent::Claude, None)
 }
 
-fn native_auth_failure(engine: Agent) -> Test {
+#[test]
+fn v417_codex_auth_steer_rpc_401() -> Test {
+    native_auth_failure(Agent::Codex, Some(false))
+}
+
+#[test]
+fn v417_codex_auth_after_ack_with_open_item() -> Test {
+    native_auth_failure(Agent::Codex, Some(true))
+}
+
+fn native_auth_failure(engine: Agent, ack: Option<bool>) -> Test {
     let _serial = SERIAL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -3241,22 +3251,62 @@ fn native_auth_failure(engine: Agent) -> Test {
     };
     let prefix = base.split_once(marker).ok_or("peer")?.0;
     let delta = delta.replace("BODY", &"revokemarker safe text ".repeat(160));
+    let end = match ack {
+        None => end.into(),
+        Some(false) => r#"recv turn/steer
+emit '{"id":4,"error":{"code":401,"message":"expired"}}'"#
+            .to_owned(),
+        Some(true) => format!(
+            r#"recv turn/steer
+emit '{{"id":4,"result":{{"turnId":"t"}}}}'
+{end}"#
+        ),
+    };
     let peer = format!("{prefix}\n{}\n{end}", format!("{delta}\n").repeat(22));
-    let _events = fixture(&home, engine, &peer)?;
+    let mut events = fixture(&home, engine, &peer)?;
     let lease = TurnCancel::default();
     let token = lease.clone();
+    #[cfg(debug_assertions)]
+    let (barrier, drained) = mpsc::channel();
     let d = with_transport(&home, move |target| {
-        Some(InferenceLease::new(
+        let lease = InferenceLease::new(
             target,
             Instant::now() + Duration::from_secs(60),
             token.clone(),
-        ))
+        );
+        #[cfg(debug_assertions)]
+        let mut lease = lease;
+        #[cfg(debug_assertions)]
+        if ack == Some(true) {
+            lease.quiesce_barrier = Some(barrier.clone());
+        }
+        Some(lease)
     })?;
     let mut c = d.client()?;
     let (bot, scope) = setup(&mut c, engine, &dir)?;
     let id = create(&mut c, bot, scope)?;
     let turn = send_msg(&mut c, &id, "read")?;
+    let pid = events.wait("leader")?.trim().parse()?;
+    if ack.is_some() {
+        let start = Instant::now();
+        while backend(&mut c, engine)?.steer_capability != SteerCapability::ActiveToolBoundary {
+            if start.elapsed() > Duration::from_secs(4) {
+                return Err("missing handshake".into());
+            }
+            wait_ms(10);
+        }
+        command(
+            &mut c,
+            C::SteerTurn {
+                session_id: id.clone(),
+                turn_id: turn.clone(),
+                text: "redirect".into(),
+                attachment_tokens: vec![],
+            },
+        )?;
+    }
     wait_idle(&mut c, &id)?;
+    assert_group_gone(pid)?;
     assert!(!lease.is_cancelled());
     assert_eq!(
         backend(&mut c, engine)?.orthogonal.auth,
@@ -3264,6 +3314,10 @@ fn native_auth_failure(engine: Agent) -> Test {
     );
     let db = Connection::open(home.join(".hexagon/v2/db/main.sqlite"))?;
     let count = |sql| db.query_row::<i64, _, _>(sql, [], |r| r.get(0));
+    let users = count(
+        "SELECT count(*) FROM wire_timeline WHERE json_extract(body,'$.kind.text')='redirect' AND json_extract(body,'$.kind.steered_turn_id') IS NOT NULL",
+    )?;
+    assert_eq!(users, i64::from(ack == Some(true)));
     assert_eq!(
         [
             count("SELECT count(*) FROM wire_timeline WHERE body LIKE '%revokemarker%'")?,
@@ -3281,6 +3335,11 @@ fn native_auth_failure(engine: Agent) -> Test {
         |r| r.get(0),
     )?;
     assert_eq!(code, "auth_expired");
+    #[cfg(debug_assertions)]
+    if ack == Some(true) {
+        assert!(!drained.try_recv()?, "revoked before ACK");
+        assert!(drained.try_recv()?, "quiesced before revocation");
+    }
     d.stop()
 }
 

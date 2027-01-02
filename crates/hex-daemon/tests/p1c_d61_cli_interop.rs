@@ -946,6 +946,8 @@ fn v417_failed_watermark_never_replays_a_valid_prefix() -> Test {
     let saved = serde_json::to_string(&wm)?;
     let exit = || evaluate_exit_reconciliation(Some(&saved), home, home, &cache, "", perm);
     assert_eq!(exit()?.detected_turns, 0);
+    fs::rename(&path, dir.join("retired.jsonl"))?;
+    assert_eq!(exit()?.detected_turns, 0);
     fs::write(dir.join("new.jsonl"), sample)?;
     assert_eq!(exit()?.detected_turns, 1);
     Ok(())
@@ -966,11 +968,11 @@ fn v417_changed_watermark_skips_replaced_history() -> Test {
     let perm = hex_core::SessionPermissionMode::WorkspaceAuto;
     let wm = capture_watermark(home, home, resolve_agent("claude"), false, perm, &cache)?;
     let saved = serde_json::to_string(&wm)?;
-    fs::rename(&path, dir.join("retired"))?;
+    fs::rename(&path, dir.join("retired.jsonl"))?;
     fs::write(&path, sample)?;
-    assert_eq!(
-        evaluate_exit_reconciliation(Some(&saved), home, home, &cache, "", perm)?.detected_turns,
-        0
-    );
+    let exit = || evaluate_exit_reconciliation(Some(&saved), home, home, &cache, "", perm);
+    assert_eq!(exit()?.detected_turns, 0);
+    fs::write(dir.join("new.jsonl"), sample)?;
+    assert_eq!(exit()?.detected_turns, 1);
     Ok(())
 }

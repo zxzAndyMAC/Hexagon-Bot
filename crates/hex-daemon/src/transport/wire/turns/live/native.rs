@@ -99,6 +99,8 @@ use hex_telemetry::timing::{Phase, Wait};
 use std::sync::mpsc::Sender;
 
 enum NativeBridgeEvent {
+    #[cfg(debug_assertions)]
+    Drain(Sender<()>),
     ReadTool(Box<ToolReceiptSummary>),
     SteerSettled(String, agent::live::SteerDisposition),
     Delta(String),
@@ -822,6 +824,11 @@ impl Host {
             while let Ok(event) = event_rx.try_recv() {
                 require(!channel.is_revoked() && !host.token.is_cancelled())?;
                 let payload = match event {
+                    #[cfg(debug_assertions)]
+                    NativeBridgeEvent::Drain(done) => {
+                        let _ = done.send(());
+                        continue;
+                    }
                     NativeBridgeEvent::ReadTool(receipt) => {
                         let gate = host.coalescer.gate();
                         let _guard = gate.lock().map_err(|_| Error::Stopped)?;

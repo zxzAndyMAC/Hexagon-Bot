@@ -47,6 +47,8 @@ impl InferenceLease {
         revoked: hex_agent::live::TurnCancel,
     ) -> Self {
         Self {
+            #[cfg(debug_assertions)]
+            quiesce_barrier: None,
             budget: None,
             host_home: None,
             target: std::sync::Arc::new(target.clone()),
