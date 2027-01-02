@@ -1500,6 +1500,131 @@ printf 'bytes=%s\n' "$(wc -c < i7.html)" && test -s i7.html"#;
     }
 
     #[test]
+    fn inv_v418_sec1_04_to_07_sec2_01_commands() -> Result<()> {
+        let (_temp, root) = fixture()?;
+        let ctx = ParseCtx {
+            root: &root,
+            linked_roots: &[],
+            red: &Red::new(),
+            shell: true,
+            skill: false,
+        };
+        let parse = |cmd: &str, a: &str, b: &str| {
+            let item = json!({"command":cmd,"cwd":root.path(),"commandActions":[{"type":"unknown","command":a},{"type":"unknown","command":b}]});
+            ctx.parse_codex("commandExecution", &item, &item)
+        };
+        let safe = |cmd: &str| {
+            tools::is_safe_workspace_shell_for_bucket(
+                &root,
+                None,
+                true,
+                &[],
+                hex_core::SessionPermissionMode::WorkspaceAuto,
+                cmd,
+                None,
+                Risk::CommandExec,
+                false,
+                false,
+            )
+        };
+        assert!(
+            std::process::Command::new("/usr/bin/git")
+                .args(["init", "-q"])
+                .current_dir(root.path())
+                .status()?
+                .success()
+        );
+        std::fs::write(root.path().join("out.txt"), "prior")?;
+        let last = "git status";
+        let mut seed = 0x41801_u32;
+        for _ in 0..32 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let q = if seed & 1 == 0 { "'" } else { "\"" };
+            let sep = if seed & 2 == 0 { ";" } else { "\n" };
+            let first = format!("git commit -m {q}feat{sep} drag {seed}{q}");
+            let cmd = format!("{first} && {last}");
+            let result = parse(&cmd, &first, last);
+            assert!(result.is_ok(), "{cmd} {:?}", result.err());
+            assert!(safe(&first), "{first}");
+            assert!(parse(&cmd, &format!("{first}{sep}"), last).is_err());
+            assert!(parse(&format!("{first}{sep}{last}"), &first, last).is_err());
+        }
+        let sink = "cat <<'EOF' > out.txt";
+        let check = "wc -l out.txt";
+        for op in [
+            ";",
+            "||",
+            "|",
+            "&",
+            "&&\n",
+            "; true &&",
+            "&& wc -l out.txt &&",
+        ] {
+            let cmd = format!("{sink} {op} {check}\nhello\nEOF");
+            assert!(parse(&cmd, sink, check).is_err(), "{cmd}");
+        }
+        let trailing = format!("{sink}\nhello\nEOF\n{check}");
+        assert!(parse(&trailing, sink, check).is_err());
+        let sink = "cat <<'EOF' > app.js";
+        let check = "node --check app.js";
+        let cmd = format!("{sink} && {check}\nlet a = 1;\nEOF");
+        assert!(parse(&cmd, sink, check).is_ok(), "{cmd}");
+        for bad in [
+            "node app.js",
+            "node --check other.js",
+            "node --check .env",
+            "node --check app.js -e hi",
+        ] {
+            assert!(parse(&cmd, sink, bad).is_err());
+            assert!(parse(&cmd.replace(check, bad), sink, bad).is_err());
+        }
+        for first in ["printf ok > out.txt", "cat <<'EOF' > out.txt"] {
+            let suffix = if first.starts_with("cat") {
+                "\nhello\nEOF"
+            } else {
+                ""
+            };
+            let cmd = format!("{first} && wc -l out.txt{suffix}");
+            assert!(parse(&cmd, first, "wc -l out.txt").is_ok(), "{cmd}");
+            for bad in [
+                "cat .env",
+                "printf $(pwd)",
+                "printf `pwd`",
+                "echo '",
+                "cat <<EOF > out.txt",
+                "printf ok >> out.txt",
+            ] {
+                assert!(parse(&cmd, bad, "wc -l out.txt").is_err(), "{bad}");
+            }
+            for path in [".git/config", "../out", ".env"] {
+                assert!(
+                    parse(
+                        &cmd.replace("out.txt", path),
+                        &first.replace("out.txt", path),
+                        &format!("wc -l {path}")
+                    )
+                    .is_err()
+                );
+            }
+        }
+        for cmd in [
+            "git commit --no-verify",
+            "git commit -n",
+            "git commit -an",
+            "git commit -m -- -n",
+            "git commit --no-ver",
+            "npx playwright",
+            "npx --version",
+            "npx --offline playwright --version",
+            "npx --no-install vitest",
+            "npx vitest",
+        ] {
+            assert!(!safe(cmd), "{cmd}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn inv_v415_sec1_04_05_bucket_probes() -> Result<()> {
         let (_temp, root) = fixture()?;
         let safe = |cmd| {

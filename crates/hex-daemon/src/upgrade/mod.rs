@@ -20,7 +20,7 @@ use std::{
 };
 const VERSION: &str = match option_env!("HEX_APP_VERSION") {
     Some(version) => version,
-    None => "4.18.0",
+    None => "4.19.0",
 };
 const TRIAL_TIMEOUT_MS: u64 = 30_000;
 const FILES: [&str; 3] = ["main.sqlite", "main.sqlite-wal", "main.sqlite-shm"];
@@ -853,12 +853,14 @@ pub(crate) fn locked_for_version(
             store.repair_memory()?;
             store.recover_moves()?;
             resume::recover(&store, observer)?;
-            store
-                .db
-                .call(|db| Ok(db.execute_batch("PRAGMA shrink_memory;")?))?;
-            telemetry
-                .actor()
-                .call(|db| Ok(db.execute_batch("PRAGMA shrink_memory;")?))?;
+            store.db.call(|db| {
+                db.flush_prepared_statement_cache();
+                Ok(db.execute_batch("PRAGMA shrink_memory;")?)
+            })?;
+            telemetry.actor().call(|db| {
+                db.flush_prepared_statement_cache();
+                Ok(db.execute_batch("PRAGMA shrink_memory;")?)
+            })?;
             Ok(Boot {
                 store,
                 epoch,

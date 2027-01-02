@@ -606,8 +606,16 @@ pub(super) fn list(
     include_archived: bool,
     runs: &[CuaRunSnapshot],
 ) -> Result<R> {
-    let mut sessions = SessionSummary::all(db)?;
-    sessions.retain(|s| include_archived || !s.archived);
+    let mut stmt = db.prepare(
+        "SELECT body FROM wire_records WHERE kind=?1
+        AND (?2 OR NOT coalesce(json_extract(body,'$.archived'),0)) ORDER BY rowid",
+    )?;
+    let mut sessions = stmt
+        .query_map(params![SessionSummary::NAME, include_archived], |r| {
+            r.get(0)
+        })?
+        .map(|row| decode(row?))
+        .collect::<Result<Vec<SessionSummary>>>()?;
     project_labels(db, &mut sessions)?;
     sessions.retain(|s| matches_search(&s.title, &search));
     sessions.reverse();
@@ -910,4 +918,20 @@ fn inv_v412_sec4_08_cjk_markdown_tables_advance_near_cap_and_preserve_ascii_word
     let cut = chunk_end(&ascii, 0, 23); // lands inside `ta|sk-list`
     assert_eq!(&ascii[..cut], format!("{} ", "a".repeat(20)));
     assert!(ascii[cut..].starts_with("task-list"));
+}
+
+#[test]
+fn inv_v418_sec7a_exclude_archived_before_decoding() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    Store::open(home.path())?.db.call(|db| {
+        db.execute(
+            "INSERT INTO wire_records(kind,id,body) VALUES(?,?,?)",
+            [SessionSummary::NAME, &fresh(), r#"{"archived":true}"#],
+        )?;
+        assert!(
+            matches!(list(db,None,None,false,&[])?,R::SessionList{sessions} if sessions.is_empty())
+        );
+        assert!(list(db, None, None, true, &[]).is_err());
+        Ok(())
+    })
 }

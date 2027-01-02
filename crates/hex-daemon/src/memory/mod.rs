@@ -48,10 +48,11 @@ impl WorkspaceScope {
             return Err(Error::Invalid);
         }
         let root = cwd.canonicalize()?;
-        if !root.is_dir() {
+        let root_meta = root.symlink_metadata()?;
+        if !root_meta.is_dir() || root_meta.file_type().is_symlink() {
             return Err(Error::Invalid);
         }
-        if let Some(cached) = scope_cache::lookup(&root) {
+        if let Some(cached) = scope_cache::lookup(&root, &root_meta) {
             return Ok(cached);
         }
         if scope_cache::is_definitely_non_git(&root) {

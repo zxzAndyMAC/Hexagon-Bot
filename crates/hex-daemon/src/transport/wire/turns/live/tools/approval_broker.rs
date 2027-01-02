@@ -34,6 +34,9 @@ pub(crate) enum SessionGrantBucket {
 #[derive(Serialize, Deserialize)]
 struct LiveTicket {
     entry: NeedsYouEntry,
+    // Keep the attested entry intact. Only the display copy may enter the timeline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    receipt_target: Option<String>,
     generation: Option<String>,
     turn: TurnSummary,
     args: [u8; 32],
@@ -48,6 +51,8 @@ struct LiveTicket {
 }
 
 struct PendingWaiter {
+    started: Option<Instant>,
+    delegated_specialist: bool,
     store: Store,
     changes: Changes,
     session_id: SessionId,
@@ -58,6 +63,8 @@ struct PendingWaiter {
 
 #[derive(Clone, Default)]
 pub(in crate::transport::wire::turns) struct ApprovalBroker {
+    pub(in crate::transport::wire::turns) logs: Option<Arc<Logs>>,
+    pub(in crate::transport::wire::turns::live) delegated_specialist: bool,
     pending: Arc<Mutex<HashMap<ToolApprovalId, PendingWaiter>>>,
     // Only the turn-local clone holds this link. A stale bridge must fail closed.
     pub(in crate::transport::wire::turns::live) shadow:
@@ -71,6 +78,7 @@ pub(in crate::transport::wire::turns::live) struct ApprovalRequestSpec<'a> {
     pub call_id: &'a str,
     pub tool_name: &'a str,
     pub target: &'a str,
+    pub receipt_target: Option<String>,
     pub tier: AutonomyTier,
     pub requires_host_approval_receipt: bool,
     pub high_severity: bool,
@@ -79,6 +87,39 @@ pub(in crate::transport::wire::turns::live) struct ApprovalRequestSpec<'a> {
 }
 
 impl ApprovalBroker {
+    pub(in crate::transport::wire::turns::live) fn policy(
+        &self,
+        a: &Active,
+        tool: Tag,
+        decision: Tag,
+        reason: Tag,
+        preview: Option<&str>,
+    ) {
+        if let Some(logs) = self.logs.as_ref().filter(|l| l.enabled()) {
+            let reason = if decision == Tag::EscalateL2
+                && preview.is_some_and(|s| s.split_ascii_whitespace().next() == Some("npx"))
+            {
+                Tag::NpxL2
+            } else {
+                reason
+            };
+            logs.policy(
+                &a.session_id,
+                &a.turn_id,
+                tool,
+                decision,
+                reason,
+                if decision == Tag::Deny { preview } else { None },
+            );
+        }
+    }
+    pub(in crate::transport::wire::turns::live) fn expire(
+        &self,
+        id: &ToolApprovalId,
+    ) -> Result<()> {
+        self.retire_as(id, Tag::Timeout)?;
+        self.remove(id).map_err(|_| Error::Stale)
+    }
     pub(in crate::transport::wire::turns::live) fn boundary(
         &self,
     ) -> Result<Option<SharedBoundary>> {
@@ -108,7 +149,7 @@ impl ApprovalBroker {
         let entry = NeedsYouEntry {
             item_id: fresh().into(),
             title: "Tool permission".into(),
-            summary: summary.clone(),
+            summary,
             severity: if spec.high_severity {
                 NeedsYouSeverity::High
             } else {
@@ -129,18 +170,19 @@ impl ApprovalBroker {
             rev: 1.into(),
             created_at_ms: now()?,
         };
+        let shown = spec.receipt_target.as_ref().unwrap_or(&target_bounded);
         let receipt = ToolReceiptSummary {
             call_id: spec.call_id.to_owned(),
             tool_name: spec.tool_name.to_owned(),
             tier: ToolExecutionTier::WriteOrCommandCard,
             status: ToolExecutionStatus::Running,
-            summary,
+            summary: format!("{} — {}", spec.tool_name, shown),
             digest: None,
-            affected_target: Some(target_bounded.clone()),
+            affected_target: Some(shown.clone()),
             payload: Some(ToolReceiptPayload::Approval {
                 approval_id: approval_id.clone(),
                 tool_name: spec.tool_name.to_owned(),
-                target: target_bounded.clone(),
+                target: shown.clone(),
                 tier: spec.tier,
                 requires_host_approval_receipt: spec.requires_host_approval_receipt,
                 resolution: None,
@@ -167,6 +209,12 @@ impl ApprovalBroker {
             map.insert(
                 approval_id.clone(),
                 PendingWaiter {
+                    started: self
+                        .logs
+                        .as_ref()
+                        .filter(|l| l.enabled())
+                        .map(|_| Instant::now()),
+                    delegated_specialist: self.delegated_specialist,
                     store: rt.store.clone(),
                     changes: rt.changes.clone(),
                     session_id: spec.active.session_id.clone(),
@@ -204,6 +252,7 @@ impl ApprovalBroker {
                 )?;
                 let ticket = LiveTicket {
                     entry,
+                    receipt_target: spec.receipt_target,
                     generation,
                     turn: active.summary.clone(),
                     args,
@@ -238,6 +287,21 @@ impl ApprovalBroker {
         }
         if let Some(b) = segment.as_mut() {
             b.waiters.insert(approval_id.clone());
+        }
+        drop(segment);
+        if let Some(logs) = &self.logs {
+            let a = spec.active;
+            logs.approval(
+                &a.session_id,
+                &a.turn_id,
+                &approval_id,
+                Tag::Requested,
+                self.delegated_specialist,
+                0,
+            );
+            if paused {
+                logs.turn(&a.session_id, &a.turn_id, Tag::PausedHuman, None, None);
+            }
         }
         rt.changes.notify();
         Ok((approval_id, rx))
@@ -345,10 +409,26 @@ impl ApprovalBroker {
             .lock()
             .ok()
             .and_then(|mut map| map.remove(approval_id));
-        if let Some(mut w) = waiter
-            && let Some(tx) = w.tx.take()
-        {
+        if let Some(tx) = waiter.as_ref().and_then(|w| w.tx.as_ref()) {
             let _ = tx.send(res);
+        }
+        drop(_decision);
+        if let Some(w) = &waiter
+            && let Some(logs) = self.logs.as_ref().filter(|l| l.enabled())
+        {
+            let state = if res == ToolApprovalResolution::Rejected {
+                Tag::Declined
+            } else {
+                Tag::Approved
+            };
+            logs.approval(
+                &w.session_id,
+                &w.turn_id,
+                approval_id,
+                state,
+                w.delegated_specialist,
+                w.started.map_or(0, |s| s.elapsed().as_millis() as u64),
+            );
         }
         k.changes.notify();
         Ok(Some(ack))
@@ -415,11 +495,34 @@ impl ApprovalBroker {
                     .map_err(|_| Error::Stopped)?
                     .contains_key(approval_id)
             {
-                return b
-                    .resume_after_human(approval_id.clone())
-                    .inspect_err(|_| b.cancel.cancel());
+                let debug = self
+                    .logs
+                    .as_ref()
+                    .filter(|l| l.enabled() && b.paused_for_human.is_some())
+                    .map(|logs| {
+                        let a = &b.lane.active;
+                        (logs, a.session_id.clone(), a.turn_id.clone())
+                    });
+                b.resume_after_human(approval_id.clone())
+                    .inspect_err(|_| b.cancel.cancel())?;
+                drop(b);
+                if let Some((logs, s, t)) = debug {
+                    logs.approval(
+                        &s,
+                        &t,
+                        approval_id,
+                        Tag::Resumed,
+                        self.delegated_specialist,
+                        0,
+                    );
+                    logs.turn(&s, &t, Tag::ResumedHuman, None, None);
+                }
+                return Ok(());
             }
             b.cancel.cancel();
+            drop(b);
+            self.retire(approval_id)?;
+            return Err(Error::Stale);
         }
         self.retire(approval_id)
     }
@@ -428,6 +531,9 @@ impl ApprovalBroker {
         &self,
         approval_id: &ToolApprovalId,
     ) -> Result<()> {
+        self.retire_as(approval_id, Tag::Cancelled)
+    }
+    fn retire_as(&self, approval_id: &ToolApprovalId, state: Tag) -> Result<()> {
         let Some(waiter) = self
             .pending
             .lock()
@@ -438,7 +544,12 @@ impl ApprovalBroker {
         };
         let aid = approval_id.clone();
         // A terminal reply and cancellation can race. Only the winner changes the ticket and inbox.
-        waiter.store.db.write(move |db| {
+        let debug = self
+            .logs
+            .as_ref()
+            .filter(|l| l.enabled())
+            .map(|logs| (logs, waiter.session_id.clone()));
+        let changed = waiter.store.db.write(move |db| {
             use rusqlite::OptionalExtension;
             let rejected = ToolApprovalResolution::Rejected;
             let row = db
@@ -452,9 +563,20 @@ impl ApprovalBroker {
             if let Some(body) = row {
                 w3_bots::refresh_pending(db, &waiter.session_id)?;
                 publish_closed(db, &waiter.session_id, body)?;
+                return Ok(true);
             }
-            Ok(())
+            Ok(false)
         })?;
+        if changed && let Some((logs, s)) = debug {
+            logs.approval(
+                &s,
+                &waiter.turn_id,
+                approval_id,
+                state,
+                waiter.delegated_specialist,
+                waiter.started.map_or(0, |s| s.elapsed().as_millis() as u64),
+            );
+        }
         waiter.changes.notify();
         Ok(())
     }
@@ -510,6 +632,17 @@ fn build_settled_receipt(
     else {
         return None;
     };
+    let target = match ticket.receipt_target.as_deref() {
+        Some(shown) => shown,
+        None if matches!(
+            tool_name.as_str(),
+            "native_command" | "native_unknown" | "run_shell"
+        ) =>
+        {
+            "<command>"
+        }
+        None => target,
+    };
     let rejected = resolution == ToolApprovalResolution::Rejected;
     Some(ToolReceiptSummary {
         call_id: ticket.call.clone(),
@@ -526,11 +659,11 @@ fn build_settled_receipt(
             format!("{tool_name} approved")
         },
         digest: None,
-        affected_target: Some(target.clone()),
+        affected_target: Some(target.to_owned()),
         payload: Some(ToolReceiptPayload::Approval {
             approval_id: approval_id.clone(),
             tool_name: tool_name.clone(),
-            target: target.clone(),
+            target: target.to_owned(),
             tier: *tier,
             requires_host_approval_receipt: *requires_host_approval_receipt
                 || ticket.entry.requires_host_approval_receipt,
@@ -547,6 +680,24 @@ pub(in crate::transport::wire::turns::live) fn settled_receipts_for_turn(
     session_id: &SessionId,
     turn_id: &TurnId,
 ) -> Result<Vec<ToolReceiptSummary>> {
+    settled_for_turn(db, session_id, turn_id, false)
+}
+
+// Skill checks must compare exact authorized paths, never shortened display strings.
+pub(in crate::transport::wire::turns::live) fn write_authorizations(
+    db: &Connection,
+    session_id: &SessionId,
+    turn_id: &TurnId,
+) -> Result<Vec<ToolReceiptSummary>> {
+    settled_for_turn(db, session_id, turn_id, true)
+}
+
+fn settled_for_turn(
+    db: &Connection,
+    session_id: &SessionId,
+    turn_id: &TurnId,
+    writes_only: bool,
+) -> Result<Vec<ToolReceiptSummary>> {
     let mut stmt = db.prepare(
         "SELECT body, resolution FROM tool_approvals
          WHERE session=? AND json_extract(body,'$.turn.turn_id')=?
@@ -561,7 +712,14 @@ pub(in crate::transport::wire::turns::live) fn settled_receipts_for_turn(
         let Ok(resolution) = serde_json::from_str::<ToolApprovalResolution>(&raw_res) else {
             continue;
         };
-        let ticket: LiveTicket = decode(raw_body)?;
+        let mut ticket: LiveTicket = decode(raw_body)?;
+        if writes_only {
+            if !matches!(&ticket.entry.detail,NeedsYouDetail::ToolApproval{tool_name,..} if matches!(tool_name.as_str(),"native_write"|"apply_patch"))
+            {
+                continue;
+            }
+            ticket.receipt_target = None;
+        }
         if ticket.turn.turn_id != *turn_id {
             continue;
         }
@@ -659,7 +817,7 @@ pub(in crate::transport::wire::turns::live) fn publish_reused_session_grant(
     call_id: String,
     approval_id: ToolApprovalId,
 ) -> ToolReceiptSummary {
-    let target_bounded = truncate_utf8(spec.target, 512);
+    let target_bounded = truncate_utf8(spec.receipt_target.as_deref().unwrap_or(spec.target), 512);
     let receipt = ToolReceiptSummary {
         call_id,
         tool_name: spec.tool_name.to_owned(),
@@ -709,6 +867,7 @@ mod tests {
         guardian: Option<StoredGuardian>,
     ) -> LiveTicket {
         LiveTicket {
+            receipt_target: None,
             entry: NeedsYouEntry {
                 item_id: fresh().into(),
                 title: "Tool permission".into(),
@@ -850,6 +1009,23 @@ mod tests {
             }
             other => return Err(format!("unexpected payload: {other:?}").into()),
         }
+        Ok(())
+    }
+
+    #[test]
+    fn fix15_legacy_command_never_replays_authorization_text() -> TestRes {
+        let ticket = sample_ticket(
+            &SessionId::new("s"),
+            &TurnId::new("t"),
+            "ap",
+            "call",
+            "native_command",
+            "cat /Volumes/QA Drive/private",
+            None,
+        );
+        let rejected =
+            build_settled_receipt(&ticket, ToolApprovalResolution::Rejected).ok_or("receipt")?;
+        assert!(!serde_json::to_string(&rejected)?.contains("QA Drive"));
         Ok(())
     }
 

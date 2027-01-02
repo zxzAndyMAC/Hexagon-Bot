@@ -935,6 +935,16 @@ fn is_safe_git_bucket_args(mut args: &[String]) -> bool {
     };
     // Never upgrade a failed read proof to an automatic grant via a looser option parser.
     match sub.as_str() {
+        "commit" => {
+            !overrides
+                && !rest.iter().any(|s| {
+                    if s.starts_with("--") {
+                        s.starts_with("--no-v") && "--no-verify".starts_with(s.as_str())
+                    } else {
+                        s.strip_prefix('-').is_some_and(|flags| flags.contains('n'))
+                    }
+                })
+        }
         "show" => false, // Only the native read proof checks the object type.
         "status" | "diff" | "log" | "branch" | "rev-parse" => {
             let mut paths = Vec::new();
@@ -1074,6 +1084,31 @@ sh bash zsh dash ksh fish csh tcsh eval exec env xargs nohup sudo su doas osascr
             }
             true
         })
+}
+
+// Only literal message arguments may span lines. Preserve every word for the path checks.
+pub(super) fn git_message_scan(script: &str) -> std::borrow::Cow<'_, str> {
+    let mut scan = std::borrow::Cow::Borrowed(script);
+    if script.contains('\n')
+        && let Some(commands) = shell_lex::lex_static_bucket_tokens(script)
+    {
+        for cmd in commands {
+            if shell_risk::std_bin(&cmd.command) == "git"
+                && let [sub, flag, msg, ..] = cmd.args.as_slice()
+                && sub == "commit"
+                && matches!(flag.as_str(), "-m" | "--message")
+                && msg.contains('\n')
+                && !msg.contains(['/', '\\', '$', '\x60'])
+                && script.matches(msg).count() == 1
+                && ['\'', '"']
+                    .iter()
+                    .any(|q| script.contains(&format!("{q}{msg}{q}")))
+            {
+                scan = scan.replace(msg, &msg.replace('\n', " ")).into();
+            }
+        }
+    }
+    scan
 }
 
 pub(super) fn check_shell_candidate(
@@ -1257,6 +1292,8 @@ pub(crate) fn is_safe_workspace_shell_for_bucket(
         scan_buf = p.scan_header;
         scan_buf.as_str()
     };
+    let normalized = git_message_scan(scan);
+    let scan = normalized.as_ref();
     let Some(cmds) = shell_lex::lex_static_bucket_tokens(scan) else {
         return false;
     };
@@ -1310,7 +1347,7 @@ fn confirmed_patch(
     );
     // The broker settles only after consuming the host receipt for this chat decision.
     ctx.rt.store.db.call(move |db| {
-        require(approval_broker::settled_receipts_for_turn(db, &sid, &tid)?.into_iter().any(|r|
+        require(approval_broker::write_authorizations(db, &sid, &tid)?.into_iter().any(|r|
             r.call_id == key && matches!(r.payload,Some(ToolReceiptPayload::Approval{
                 approval_id, tool_name, target: shown, requires_host_approval_receipt: true,
                 resolution:Some(ToolApprovalResolution::ApprovedOnce | ToolApprovalResolution::ApprovedSession), ..
@@ -1916,6 +1953,8 @@ pub(super) fn dispatch_coding_tool(
     call: ToolCallIntent,
     review: bool,
 ) -> Result<ToolCallExecution> {
+    let log =
+        |tool, decision, rule, preview| approvals.policy(ctx.active, tool, decision, rule, preview);
     match call.name.as_str() {
         TOOL_READ_FILE => {
             let target = call.args["rel_path"].as_str().unwrap_or("").to_owned();
@@ -2000,6 +2039,7 @@ pub(super) fn dispatch_coding_tool(
                 parent_cancel: ctx.cancel,
             };
             if !bot_allows || verdict == Verdict::DenyReadOnlyPlan {
+                log(Tag::ApplyPatch, Tag::Deny, Tag::ReadOnly, None);
                 let _ = guardian::record_deterministic(
                     &ctx.rt.store,
                     &g_input,
@@ -2012,12 +2052,14 @@ pub(super) fn dispatch_coding_tool(
                 });
             }
             if !preflight_apply_patch_paths(&ctx, &parsed) {
+                log(Tag::ApplyPatch, Tag::Deny, Tag::ProtectedPath, None);
                 return Ok(ToolCallExecution {
                     content: "Denied by workspace privacy/containment policy".into(),
                     is_error: true,
                 });
             }
             if !review && verdict == Verdict::AutoAllow {
+                log(Tag::ApplyPatch, Tag::AllowAuto, Tag::Policy, None);
                 return Ok(execute_apply_patch(
                     &ctx,
                     &call.call_id,
@@ -2029,6 +2071,7 @@ pub(super) fn dispatch_coding_tool(
             let bucket = (!review && !parsed.has_delete())
                 .then_some(SessionGrantBucket::WorkspaceWriteNonDestructive);
             let mut spec = ApprovalRequestSpec {
+                receipt_target: None,
                 active: ctx.active,
                 scope_id: Some(&ctx.root.scope),
                 generation: Some(&ctx.root.generation),
@@ -2042,6 +2085,7 @@ pub(super) fn dispatch_coding_tool(
                 mcp_min_autonomy: None,
             };
             if try_reuse_grant(&ctx, &spec, bucket)? {
+                log(Tag::ApplyPatch, Tag::AllowScoped, Tag::SessionGrant, None);
                 let _ = guardian::record_deterministic(
                     &ctx.rt.store,
                     &g_input,
@@ -2062,6 +2106,13 @@ pub(super) fn dispatch_coding_tool(
                 GuardianVerdictKind::EscalateNeedsYou,
                 "workspace file patch requires human approval",
             ));
+            approvals.policy(
+                ctx.active,
+                Tag::ApplyPatch,
+                Tag::EscalateL2,
+                Tag::Guardian,
+                Some(&target),
+            );
             let (approval_id, approval_rx) =
                 approvals.register_with_bucket(ctx.rt, spec, bucket)?;
             let decision = wait_for_approval(&approval_rx, ctx.cancel, approvals, &approval_id)?;
@@ -2095,6 +2146,7 @@ pub(super) fn dispatch_coding_tool(
                 }
             };
             if !ctx.private_shell(&parsed.command, None) {
+                log(Tag::RunShell, Tag::Deny, Tag::ProtectedPath, None);
                 return Ok(blocked("Replacement denied by PrivacyShield"));
             }
             let risk = classify_shell_risk(&parsed.command);
@@ -2115,6 +2167,7 @@ pub(super) fn dispatch_coding_tool(
                 parent_cancel: ctx.cancel,
             };
             if !bot_allows || verdict == Verdict::DenyReadOnlyPlan {
+                log(Tag::RunShell, Tag::Deny, Tag::ReadOnly, None);
                 let _ = guardian::record_deterministic(
                     &ctx.rt.store,
                     &g_input,
@@ -2127,6 +2180,7 @@ pub(super) fn dispatch_coding_tool(
                 });
             }
             if !review && verdict == Verdict::AutoAllow {
+                log(Tag::RunShell, Tag::AllowAuto, Tag::Policy, None);
                 let _ = guardian::record_deterministic(
                     &ctx.rt.store,
                     &g_input,
@@ -2137,12 +2191,14 @@ pub(super) fn dispatch_coding_tool(
             }
             let outcome = guardian::review_live_tool(ctx.rt, &g_input);
             if outcome.deny_hard {
+                log(Tag::RunShell, Tag::Deny, Tag::Guardian, None);
                 return Ok(ToolCallExecution {
                     content: format!("Denied by policy: {}", outcome.annotation.risk_note),
                     is_error: true,
                 });
             }
             if !review && outcome.allow_without_approval {
+                log(Tag::RunShell, Tag::AllowAuto, Tag::Guardian, None);
                 if ctx.cancel.is_cancelled() {
                     return Err(Error::Stale);
                 }
@@ -2176,7 +2232,14 @@ pub(super) fn dispatch_coding_tool(
                     outcome.annotation.verdict == GuardianVerdictKind::DenyPolicy,
                 ))
             .then_some(SessionGrantBucket::WorkspaceSafeCommand);
+            let red = redactor_with_canary(ctx.secret);
+            let display = |text: &str| {
+                hex_agent::live::NativeBinding::shell_receipt_text(text, &red, ctx.root.path())
+            };
+            let mut annotation = outcome.annotation;
+            annotation.risk_note = display(&annotation.risk_note);
             let spec = ApprovalRequestSpec {
+                receipt_target: Some(display(&target)),
                 active: ctx.active,
                 scope_id: Some(&ctx.root.scope),
                 generation: Some(&ctx.root.generation),
@@ -2188,13 +2251,21 @@ pub(super) fn dispatch_coding_tool(
                 high_severity: requires_host_approval_receipt
                     || risk == Risk::DestructiveMutation
                     || is_push_or_hook
-                    || outcome.annotation.verdict == GuardianVerdictKind::DenyPolicy,
-                guardian: Some(outcome.annotation),
+                    || annotation.verdict == GuardianVerdictKind::DenyPolicy,
+                guardian: Some(annotation),
                 mcp_min_autonomy: None,
             };
             if try_reuse_grant(&ctx, &spec, bucket)? {
+                log(Tag::RunShell, Tag::AllowScoped, Tag::SessionGrant, None);
                 return run_shell_with_shadow_taint(&ctx, &call.call_id, &parsed);
             }
+            approvals.policy(
+                ctx.active,
+                Tag::RunShell,
+                Tag::EscalateL2,
+                Tag::Guardian,
+                Some(&target),
+            );
             let (approval_id, approval_rx) =
                 approvals.register_with_bucket(ctx.rt, spec, bucket)?;
             let decision = wait_for_approval(&approval_rx, ctx.cancel, approvals, &approval_id)?;
@@ -2269,6 +2340,7 @@ pub(super) fn dispatch_coding_tool(
             let (approval_id, approval_rx) = approvals.register(
                 ctx.rt,
                 ApprovalRequestSpec {
+                    receipt_target: None,
                     active: ctx.active,
                     scope_id: Some(&ctx.root.scope),
                     generation: Some(&ctx.root.generation),

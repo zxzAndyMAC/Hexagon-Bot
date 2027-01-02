@@ -490,20 +490,25 @@ impl Host {
             p2::accounts_drafts::bind(&self.rt.store, &sid_e, &bid_e, provider)?;
         }
         let skill_root = root.clone();
-        let (active_ctx, skills, linked_roots, account) = self.rt.store.db.call(move |db| {
-            let session = SessionSummary::get(db, &sid_e)?;
-            let bot = Bot::get(db, &bid_e)?;
-            let active = context::epochs::active_for_bot(db, &sid_e, &bid_e)?;
-            let linked = p2::native_roots(db, &session, skill_root.as_ref().map(|r| r.path()))?;
-            let account =
-                p2::accounts_drafts::cli_home(db, &sid_e, &bid_e, active.epoch_no, protocol)?;
-            Ok((
-                active,
-                skills::resolve_bound_skills_for_turn(db, &session, &bot, skill_root.as_ref())?,
-                linked,
-                account,
-            ))
-        })?;
+        let turn = self.lane.active.turn_id.clone();
+        let (active_ctx, skills, linked_roots, account, delegated_specialist) =
+            self.rt.store.db.call(move |db| {
+                let session = SessionSummary::get(db, &sid_e)?;
+                let bot = Bot::get(db, &bid_e)?;
+                let active = context::epochs::active_for_bot(db, &sid_e, &bid_e)?;
+                let linked = p2::native_roots(db, &session, skill_root.as_ref().map(|r| r.path()))?;
+                let account =
+                    p2::accounts_drafts::cli_home(db, &sid_e, &bid_e, active.epoch_no, protocol)?;
+                Ok((
+                    active,
+                    skills::resolve_bound_skills_for_turn(db, &session, &bot, skill_root.as_ref())?,
+                    linked,
+                    account,
+                    CoordinatorWaveState::find(db, &sid_e)?.is_some_and(|wave| {
+                        wave.batch.iter().any(|p| p.turn.as_ref() == Some(&turn))
+                    }),
+                ))
+            })?;
         let mut scope = core::sha256(json(&(scope, anchor.identity()?))?.as_bytes()).to_hex();
         if !skills.is_empty() {
             let versions: Vec<_> = skills
@@ -729,11 +734,13 @@ impl Host {
         let prompt_digest = payload.turn_digest();
         let prompt_text = payload.user_message;
         let (event_tx, event_rx) = std::sync::mpsc::channel();
+        let mut approvals = self.services.approvals.clone();
+        approvals.delegated_specialist = delegated_specialist;
         let bridge = Arc::new(NativeRun {
             channel,
             rt: self.rt.clone(),
             lane: self.lane.clone(),
-            approvals: self.services.approvals.clone(),
+            approvals,
             parent: self.token.clone(),
             guard: AgentTreeTeardownGuard::new(TeardownScope::Turn, None),
             root,
@@ -1651,6 +1658,7 @@ impl NativeRun {
         let (id, rx) = self.approvals.register(
             &self.rt,
             tools::approval_broker::ApprovalRequestSpec {
+                receipt_target: None,
                 active,
                 scope_id: Some(&root.scope),
                 generation: Some(&root.generation),

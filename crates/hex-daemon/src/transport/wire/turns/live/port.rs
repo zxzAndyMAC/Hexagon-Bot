@@ -348,6 +348,7 @@ impl Host {
                     let (approval_id, approval_rx) = self.services.approvals.register(
                         &self.rt,
                         tools::approval_broker::ApprovalRequestSpec {
+                            receipt_target: None,
                             active: &self.lane.active,
                             scope_id: scope_id.as_ref(),
                             generation: generation.as_deref(),
@@ -1512,6 +1513,7 @@ mod d78_port_tests {
         let store = tempfile::tempdir()?;
         let turn = &lane.active.turn_id;
         let mut boundary = TurnShadowBoundary::begin(BeginShadowSpec {
+            logs: None,
             lane,
             v2_root: store.path(),
             canonical: &root,

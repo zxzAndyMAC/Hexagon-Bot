@@ -71,7 +71,8 @@ pub(super) struct Screencast {
     pub epoch: u64,
     pub on_screencast_frame: Arc<dyn Fn() + Send + Sync>,
     pub next_delivery: Instant,
-    pub frames: [Option<Vec<u8>>; 2],
+    pub frame: Option<Vec<u8>>,
+    pub scroll: Option<(f64, f64)>,
 }
 
 fn jpeg(data: &str) -> Option<Vec<u8>> {
@@ -88,6 +89,7 @@ fn jpeg(data: &str) -> Option<Vec<u8>> {
 #[derive(Default)]
 pub(super) struct Events {
     pub cast: Option<Screencast>,
+    pub scroll_revision: u64,
     pub epoch: u64,
     pub committed: u64,
     pub resize_epoch: Option<u64>,
@@ -490,9 +492,8 @@ impl Pump {
             if self.wake_pending {
                 let events = shared.events()?;
                 match &events.cast {
-                    Some(cast)
-                        if cast.frames[0].is_some() && Instant::now() < cast.next_delivery => {}
-                    Some(cast) if cast.frames[0].is_some() => {
+                    Some(cast) if cast.frame.is_some() && Instant::now() < cast.next_delivery => {}
+                    Some(cast) if cast.frame.is_some() => {
                         let wake = cast.on_screencast_frame.clone();
                         drop(events);
                         self.wake_pending = false;
@@ -642,15 +643,29 @@ impl Pump {
             // ACK even discarded pixels before decoding or touching the host.
             let id = self.send(io, "Page.screencastFrameAck", json!({"sessionId":session}))?;
             self.acks.push_back((id, Instant::now() + ACTION));
-            if let Some(bytes) = params["data"].as_str().and_then(jpeg) {
-                let mut events = shared.events()?;
-                let epoch = events.epoch;
-                if !events.navigating
-                    && let Some(cast) = events.cast.as_mut()
-                    && cast.epoch == epoch
-                {
-                    cast.frames[1] = cast.frames[0].replace(bytes);
-                    self.wake_pending = true;
+            let metadata = &params["metadata"];
+            let scroll = metadata["scrollOffsetX"]
+                .as_f64()
+                .zip(metadata["scrollOffsetY"].as_f64());
+            let pixels = params["data"].as_str().and_then(jpeg);
+            let mut events = shared.events()?;
+            let epoch = events.epoch;
+            if !events.navigating
+                && let Some(cast) = events.cast.as_mut()
+                && cast.epoch == epoch
+            {
+                // Observe transitions even when the 72 ms delivery window coalesces pixels.
+                let changed = scroll != cast.scroll || scroll.is_none();
+                cast.scroll = scroll;
+                if changed || pixels.is_some() {
+                    cast.frame = scroll.and(pixels);
+                    self.wake_pending |= cast.frame.is_some();
+                }
+                if changed {
+                    events.scroll_revision = events
+                        .scroll_revision
+                        .checked_add(1)
+                        .ok_or(Error::Protocol)?;
                 }
             }
             return Ok(());
@@ -687,7 +702,7 @@ impl Pump {
                     (method == "Page.frameResized" && events.resize_armed).then_some(before);
                 events.resize_armed = false;
                 if let Some(cast) = &mut events.cast {
-                    cast.frames = [None, None];
+                    cast.frame = None;
                 }
                 if let Some(ledger) = events.styles.upgrade() {
                     *ledger.lock().map_err(|_| Error::Disconnected)? = Default::default();

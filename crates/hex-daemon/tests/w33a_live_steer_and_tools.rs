@@ -1042,7 +1042,7 @@ fn run_shell_destructive_escalation_env_scrub_timeout_and_spool_canary() -> Test
         &mut io,
         "s3",
         "run_shell",
-        &json!({"command": "sleep 30", "timeout_ms": 200}),
+        &json!({"command":format!("echo '{}'; sleep 30",ws.canonicalize()?.display()), "timeout_ms": 200}),
         30,
     )?;
 
@@ -1073,6 +1073,16 @@ fn run_shell_destructive_escalation_env_scrub_timeout_and_spool_canary() -> Test
     };
     let (mut io, body4) = accept_http_json(&listener)?;
     assert_eq!(last_tool_result(&body4), "User denied tool execution");
+    let db = rusqlite::Connection::open(home.join(".hexagon/v2/db/main.sqlite"))?;
+    let body:String=db.query_row("SELECT body FROM wire_log WHERE json_extract(body,'$.delta.receipt.call_id')='s3' AND body LIKE '%timed out%'",[],|row|row.get(0))?;
+    let value: Value = serde_json::from_str(&body)?;
+    let receipt = &value["delta"]["receipt"];
+    assert_eq!(
+        receipt["payload"]["command"],
+        "echo '<workspace>'; sleep 30"
+    );
+    assert_eq!(receipt["affected_target"], receipt["payload"]["command"]);
+    assert!(!body.contains(ws.canonicalize()?.to_str().ok_or("workspace")?));
     send_sse_text(&mut io, "shell checks done", 50)?;
     wait_idle(&mut c, &session.session_id)?;
 

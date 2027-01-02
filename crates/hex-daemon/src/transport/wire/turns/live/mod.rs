@@ -365,8 +365,34 @@ impl Workers {
                 unknown_flag,
                 services.clone(),
             );
+            let active = &host.lane.active;
+            if let Some(logs) = &services.approvals.logs {
+                logs.turn(
+                    &active.session_id,
+                    &active.turn_id,
+                    Tag::Started,
+                    None,
+                    None,
+                );
+            }
             let run_result = host.execute();
             let cancelled = host.token.is_cancelled();
+            if let Some(logs) = services.approvals.logs.as_ref().filter(|l| l.enabled()) {
+                let phase = if cancelled {
+                    Tag::Cancelled
+                } else if run_result.is_err() {
+                    Tag::Failed
+                } else {
+                    Tag::Completed
+                };
+                logs.turn(
+                    &host.lane.active.session_id,
+                    &done_id,
+                    phase,
+                    run_result.as_ref().err().map(worker_error_code),
+                    None,
+                );
+            }
             let shutting_down = services
                 .shutting_down
                 .load(std::sync::atomic::Ordering::Acquire);
@@ -1983,6 +2009,7 @@ struct TurnShadowBoundary {
 }
 
 struct BeginShadowSpec<'a> {
+    logs: Option<&'a Logs>,
     lane: &'a Lane,
     v2_root: &'a std::path::Path,
     canonical: &'a std::path::Path,
@@ -2022,8 +2049,27 @@ impl TurnShadowBoundary {
         }
         // Acquire WorktreeWriteGuard FIRST, then re-check SQLite for any Pending/Interrupted
         // record on this root BEFORE capture_pre_turn (eliminating queued-writer TOCTOU!).
+        let wait = spec.logs.filter(|logs| logs.enabled()).map(|logs| {
+            logs.turn(
+                spec.session_id,
+                spec.turn_id,
+                Tag::WaitWriteLock,
+                None,
+                None,
+            );
+            (logs, Instant::now())
+        });
         let write_guard =
             WorktreeWriteRegistry::global().acquire((meta.dev(), meta.ino()), spec.cancel)?;
+        if let Some((logs, start)) = wait {
+            logs.turn(
+                spec.session_id,
+                spec.turn_id,
+                Tag::LockAcquired,
+                None,
+                Some(start.elapsed().as_millis() as u64),
+            );
+        }
         let root_identity = workspace::directory_fingerprint(spec.canonical, &meta)?;
         write_guard.verify(spec.canonical, &root_identity)?;
         let workspace_dir = spec.canonical.to_string_lossy().into_owned();
@@ -2995,6 +3041,7 @@ impl Host {
         let canonical = ws_path.canonicalize()?;
         let v2_root = crate::upgrade::data_root(&self.rt.store.root).to_path_buf();
         let boundary = TurnShadowBoundary::begin(BeginShadowSpec {
+            logs: self.services.approvals.logs.as_deref(),
             lane: &self.lane,
             v2_root: &v2_root,
             canonical: &canonical,

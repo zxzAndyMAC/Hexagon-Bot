@@ -1,4 +1,5 @@
 //! Authenticated application protocol. Never deserialize authority from a frame.
+use super::logs::{DebugEvent, Tag, sid_hash};
 use super::{Kernel, MAX_FRAME, Op, Session, Store, Transport};
 use crate::{Error, Result};
 use hex_protocol::{
@@ -244,6 +245,18 @@ impl Kernel {
         } else {
             None
         };
+        let rpc = trace.as_ref().and_then(|_| {
+            let value = match &frame {
+                ClientFrame::Query { query, .. } => serde_json::to_value(query),
+                ClientFrame::Command { command, .. } => serde_json::to_value(command),
+                _ => return None,
+            }
+            .ok()?;
+            Some((
+                value["op"].as_str()?.to_owned(),
+                value["session_id"].as_str().map(sid_hash),
+            ))
+        });
         let response = match frame {
             ClientFrame::Ping { seq } => ServerFrame::Pong {
                 seq,
@@ -384,6 +397,9 @@ impl Kernel {
                 return Ok(());
             }
         };
+        if let (Some((op, sid)), ServerFrame::Error { error, .. }) = (rpc, &response) {
+            self.logs.rpc(op, sid, error);
+        }
         if let Some((component, timer)) = trace {
             let session = match &response {
                 ServerFrame::CommandAck {
@@ -688,11 +704,13 @@ impl Kernel {
                 limit,
                 include_archived,
             } => {
-                self.turns.schedule_idle_reclaim();
                 let runs = self.cua.global(self.epoch)?.1.active_runs;
-                self.store
+                let result = self
+                    .store
                     .db
-                    .call(move |db| sessions::list(db, search, limit, include_archived, &runs))
+                    .call(move |db| sessions::list(db, search, limit, include_archived, &runs));
+                self.turns.schedule_idle_reclaim();
+                result
             }
             Q::LoadSession {
                 ref session_id,
@@ -721,6 +739,7 @@ impl Kernel {
                         snapshot.proposed_plans = kept;
                     }
                 }
+                self.turns.schedule_idle_reclaim();
                 Ok(result)
             }
             Q::ReadAttachmentPreview { .. } | Q::ReadAvatar { .. } | Q::GetAppSettings => {
@@ -746,8 +765,9 @@ impl Kernel {
             | Q::PreviewAccountSwitch { .. }
             | Q::GetSecretProviderStatus => p2::query(self, s, q),
             Q::ListUnifiedThreads { .. } => {
+                let result = p2::query(self, s, q);
                 self.turns.schedule_idle_reclaim();
-                p2::query(self, s, q)
+                result
             }
             Q::GetSessionDraft { session_id } => drafts::get(self, s, session_id),
             Q::GetActiveHiringSession => hiring::query(self, s, q),

@@ -209,9 +209,14 @@ impl NativeBinding {
                 })
                 .collect();
             params["developerInstructions"] = json!(format!(
-                "{}\nHexagon enforces {:?} for this session. workspace-write and untrusted are Codex transport settings, not Hexagon permission tiers. Use verified absolute linked_roots for read-only commands only. Read references first, then use apply_patch in the primary workspace. Avoid bare find and python3 -c. Never use alias:// in native commands. Never probe with ls .. or cd .. (parent directory). After a first read-only path or syntax denial, retry once using ls -la or rg --files with a verified absolute linked_roots path. Stop on repeated denial. When shell execution is enabled, search explicit files only using simple read commands (ls, find, rg, grep, cat, head, tail, sed -n, wc, tree); do not use python3 -c, node -e, or globs to read files. Never write read_only roots. When writable, invoke native apply_patch directly for .hexagon/skills/<name>/SKILL.md to request one-time approval. Never use shell or request_permissions for that edit. Never modify .hexagon/** metadata except through explicit host approval for a workspace skill. linked_roots={}",
+                "{}\nHexagon enforces {:?} for this session. workspace-write and untrusted are Codex transport settings, not Hexagon permission tiers. Use verified absolute linked_roots for read-only commands only. Read references first, then use apply_patch in the primary workspace. Avoid bare find and python3 -c.{} Never use alias:// in native commands. Never probe with ls .. or cd .. (parent directory). After a first read-only path or syntax denial, retry once using ls -la or rg --files with a verified absolute linked_roots path. Stop on repeated denial. When shell execution is enabled, search explicit files only using simple read commands (ls, find, rg, grep, cat, head, tail, sed -n, wc, tree); do not use python3 -c, node -e, or globs to read files. Never write read_only roots. When writable, invoke native apply_patch directly for .hexagon/skills/<name>/SKILL.md to request one-time approval. Never use shell or request_permissions for that edit. Never modify .hexagon/** metadata except through explicit host approval for a workspace skill. linked_roots={}",
                 sys.unwrap_or_default(),
                 self.mode(),
+                if self.mode() == Mode::WorkspaceAuto {
+                    " When shell execution is enabled, package runners such as npx require L2 human approval and Playwright is unavailable offline, so prefer node or node --test for workspace checks."
+                } else {
+                    ""
+                },
                 json!(links)
             ));
         } else if let Some(sys) = sys {
@@ -423,29 +428,97 @@ pub(in crate::live::native) fn codex_frame(frame: Result<Value>) -> Result<Value
     }
 }
 
-pub(in crate::live::native) fn codex_failed_effect_detail(
-    item: &Value,
-    red: &SecretRedactor,
-) -> String {
-    let label = item["exitCode"].as_i64().map_or_else(
-        || "Native action failed".to_owned(),
-        |code| format!("Native command failed (exit_code={code})"),
-    );
-    for key in ["aggregatedOutput", "stderr", "output", "error"] {
-        let field = &item[key];
-        let Some(raw) = field.as_str().or_else(|| field["message"].as_str()) else {
-            continue;
-        };
-        let mut cleaned = raw.to_owned();
-        cleaned.retain(|c| !c.is_control() || c == '\n');
-        let safe = hex_core::strip_host_home_prefixes(&red.redact_for_diagnostic(&cleaned));
-        let text = safe.trim();
-        if !text.is_empty() {
-            let start = text.ceil_char_boundary(text.len().saturating_sub(320));
-            return format!("{label}: {}", &text[start..]);
+fn symbolic_output(raw: &str, red: &SecretRedactor, mut paths: Vec<(&Path, String)>) -> String {
+    let mut clean = raw.to_owned();
+    clean.retain(|c| !c.is_control() || c == '\n');
+    let mut clean = red.redact_for_diagnostic(&clean);
+    paths.sort_by_key(|(p, _)| std::cmp::Reverse(p.as_os_str().len()));
+    for (path, alias) in paths {
+        if let Some(prefix) = path.to_str().filter(|s| s.len() > 1) {
+            clean = clean.replace(prefix, &alias);
         }
     }
-    label
+    for (prefix, depth, alias) in [
+        ("/private/var/folders/", 3, "<tmp>"),
+        ("/var/folders/", 3, "<tmp>"),
+        ("/Volumes/", 1, "<vol>"),
+    ] {
+        while let Some(i) = clean.find(prefix) {
+            let rest = &clean[i + prefix.len()..];
+            let end = rest
+                .find(|c| c == '\n' || (depth != 1 && matches!(c, '\'' | '"' | ':' | ' ')))
+                .unwrap_or(rest.len());
+            let n = rest[..end]
+                .match_indices('/')
+                .nth(depth - 1)
+                .map_or(end, |(j, _)| j);
+            clean.replace_range(i..i + prefix.len() + n, alias);
+        }
+    }
+    hex_core::strip_host_home_prefixes(&clean)
+}
+
+fn failure_tail(text: &str) -> String {
+    let noise =
+        |s: &str| s.contains("DARWIN_USER_CACHE_DIR") || s.contains("NSPOSIXErrorDomain Code=5");
+    let filtered;
+    let text = if text.lines().any(|s| !s.trim().is_empty() && !noise(s)) {
+        filtered = text
+            .lines()
+            .filter(|s| !noise(s))
+            .collect::<Vec<_>>()
+            .join("\n");
+        &filtered
+    } else {
+        text
+    };
+    let text = text.trim();
+    text[text.ceil_char_boundary(text.len().saturating_sub(320))..].to_owned()
+}
+
+impl NativeBinding {
+    pub fn sanitize_failed_effect_text(&self, raw: &str, red: &SecretRedactor) -> String {
+        let mut paths = vec![
+            (self.root.as_path(), "<workspace>".into()),
+            (self.private_home.as_path(), "<tmp>".into()),
+        ];
+        paths.extend(
+            self.linked_roots
+                .iter()
+                .map(|r| (r.root.as_path(), format!("<linked:{}>", r.alias))),
+        );
+        failure_tail(&symbolic_output(raw, red, paths))
+    }
+
+    pub fn shell_receipt_text(raw: &str, red: &SecretRedactor, root: &Path) -> String {
+        failure_tail(&symbolic_output(
+            raw,
+            red,
+            vec![(root, "<workspace>".into())],
+        ))
+    }
+
+    pub(in crate::live::native) fn codex_failure_text(
+        &self,
+        item: &Value,
+        red: &SecretRedactor,
+    ) -> String {
+        let label = item["exitCode"].as_i64().map_or_else(
+            || "Native action failed".to_owned(),
+            |code| format!("Native command failed (exit_code={code})"),
+        );
+        for key in ["aggregatedOutput", "stderr", "output", "error"] {
+            let field = &item[key];
+            let Some(raw) = field.as_str().or_else(|| field["message"].as_str()) else {
+                continue;
+            };
+            let text = self.sanitize_failed_effect_text(raw, red);
+            if !text.is_empty() {
+                return format!("{label}: {text}");
+            }
+        }
+        label
+    }
 }
 
 fn same_root(actual: &Value, expected: &Path) -> bool {
@@ -1250,9 +1323,9 @@ fn inv_v46_retry_resets_only_for_matching_progress() {
     }
 }
 
-#[test]
-fn inv_perm_02_a2_thread_echo_is_binding() {
-    let mut binding = NativeBinding {
+#[cfg(test)]
+pub(in crate::live::native) fn test_binding() -> NativeBinding {
+    NativeBinding {
         linked_roots: vec![LinkedNativeRoot {
             alias: "docs".into(),
             root: "/linked".into(),
@@ -1275,7 +1348,12 @@ fn inv_perm_02_a2_thread_echo_is_binding() {
         workspace_bound: true,
         expires: Instant::now() + Duration::from_secs(30),
         ade: None,
-    };
+    }
+}
+
+#[test]
+fn inv_perm_02_a2_thread_echo_is_binding() {
+    let mut binding = test_binding();
     for (mode, policy, kind) in [
         (Mode::ReadOnlyPlan, "on-request", "readOnly"),
         (Mode::ControlledApproval, "untrusted", "workspaceWrite"),
@@ -1362,29 +1440,90 @@ fn inv_perm_02_a2_thread_echo_is_binding() {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn inv_v418_sec2_01_hint_follows_effective_mode() {
+    let mut binding = test_binding();
+    binding.requested = Mode::FullAutonomy;
+    for mode in [
+        Mode::FullAutonomy,
+        Mode::WorkspaceAuto,
+        Mode::ControlledApproval,
+        Mode::ReadOnlyPlan,
+    ] {
+        binding.capability = mode;
+        let mut params = json!({});
+        binding.codex_instructions(&mut params, None);
+        let prompt = params["developerInstructions"].as_str().unwrap_or_default();
+        assert_eq!(
+            prompt.contains("npx require L2 human approval"),
+            mode == Mode::WorkspaceAuto
+        );
+        assert_eq!(prompt.contains("node --test"), mode == Mode::WorkspaceAuto);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn inv_v418_sec1_01_to_03_receipts() {
+    let red = SecretRedactor::new();
+    let mut binding = test_binding();
+    binding.root = "/Volumes/d/repo".into();
+    binding.private_home = "/private/p".into();
+    binding.linked_roots[0].root = "/Volumes/d/repo/docs".into();
+    let raw = "DARWIN_USER_CACHE_DIR\nNSPOSIXErrorDomain Code=5\nfatal: /Volumes/d/repo/file /Volumes/d/repo/docs/x /private/p/y /private/var/folders/ab/uuid/T/foo /Users/tester/test /Volumes/QA Drive/out /Users/enduser\n/home/lastuser";
+    let direct = NativeBinding::shell_receipt_text(raw, &red, &binding.root);
+    assert!(
+        direct.contains("<workspace>/file")
+            && !direct.contains("/Volumes/")
+            && !direct.contains("DARWIN")
+    );
+    let item = json!({"exitCode":128,"aggregatedOutput":raw});
+    let update = json!({"status":"failed","rawOutput":{"output":raw}});
+    for msg in [
+        binding.codex_failure_text(&item, &red),
+        super::super::gemini::acp_failure(&update, &red, &binding).unwrap_or_default(),
+    ] {
+        assert!(
+            msg.contains("fatal: <workspace>/file <linked:docs>/x <tmp>/y <tmp>/foo <home>/test"),
+            "{msg}"
+        );
+        assert!(!msg.contains("DARWIN") && !msg.contains("NSPOSIX"));
+        for forbidden in ["QA Drive", "Drive/", "enduser", "lastuser"] {
+            assert!(!msg.contains(forbidden), "{msg}");
+        }
+    }
+    assert!(
+        binding
+            .codex_failure_text(&json!({"stderr":"NSPOSIXErrorDomain Code=5"}), &red)
+            .contains("Code=5")
+    );
+}
+
 #[test]
 fn inv_v49_sec5_01_redact_before_utf8_tail() {
+    let binding = test_binding();
     let red = SecretRedactor::new();
     let label = "Native command failed (exit_code=128)";
     for output in [Value::Null, json!("  ")] {
         let mut item = json!({"exitCode":128,"aggregatedOutput":output});
-        assert_eq!(codex_failed_effect_detail(&item, &red), label);
+        assert_eq!(binding.codex_failure_text(&item, &red), label);
         item["error"] = json!({"message":"error detail"});
         assert_eq!(
-            codex_failed_effect_detail(&item, &red),
+            binding.codex_failure_text(&item, &red),
             format!("{label}: error detail")
         );
         item["output"] = json!("other");
         item["stderr"] = json!("fatal: actual");
         assert_eq!(
-            codex_failed_effect_detail(&item, &red),
+            binding.codex_failure_text(&item, &red),
             format!("{label}: fatal: actual")
         );
         item["aggregatedOutput"] = json!(format!(
             "{} fatal: /home/tester/repo ghp_1234567890abcdefghijklmnop",
             "字".repeat(180)
         ));
-        let detail = codex_failed_effect_detail(&item, &red);
+        let detail = binding.codex_failure_text(&item, &red);
         assert!(
             detail.contains("fatal:") && !detail.contains("tester") && !detail.contains("ghp_")
         );

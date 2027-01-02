@@ -137,14 +137,20 @@ pub(in crate::transport::wire) enum FastDbCheck {
     Drift,
 }
 
-pub(in crate::transport::wire) fn confirm_session_db(
+/// Only for a root just verified on disk by probe_hit. Compare the first
+/// persisted_roots row in scope order, even if an older root matches.
+pub(super) fn confirm_session_db(
     db: &Connection,
     sid: &SessionId,
     scope: &WorkspaceScopeId,
     generation: &str,
     dir_fp: &str,
+    path: &Path,
 ) -> Result<FastDbCheck> {
     use rusqlite::OptionalExtension;
+    let Some(path) = path.to_str() else {
+        return Ok(FastDbCheck::Drift);
+    };
     let mut stmt = db.prepare_cached(
         "SELECT
             json_extract(s.body, '$.workspace.scope_id') = ?2,
@@ -154,13 +160,19 @@ pub(in crate::transport::wire) fn confirm_session_db(
             EXISTS(SELECT 1 FROM workspace_sessions JOIN workspace_bindings USING(generation)
                    WHERE id=?1 AND scope=?2 AND generation=?3),
             NOT EXISTS(SELECT 1 FROM wire_records WHERE kind='Closing' AND id=?3),
-            EXISTS(SELECT 1 FROM workspace_paths WHERE generation=?3 AND directory=?4),
+            (SELECT r.generation = ?3 AND r.directory = ?4 AND r.canonical_path = ?5
+             FROM workspace_bindings b
+             JOIN workspace_paths p ON p.generation = b.generation
+             JOIN workspace_path_roots r
+               ON r.generation = p.generation AND r.directory = p.directory
+             WHERE b.scope = ?2
+             ORDER BY r.selected_at_ms DESC, r.rowid DESC LIMIT 1),
             s.body
          FROM wire_records s WHERE s.kind='SessionSummary' AND s.id=?1",
     )?;
     let row = stmt
         .query_row(
-            rusqlite::params![sid.as_str(), scope.as_str(), generation, dir_fp],
+            rusqlite::params![sid.as_str(), scope.as_str(), generation, dir_fp, path],
             |r| {
                 Ok((
                     r.get::<_, Option<bool>>(0)?,
@@ -169,7 +181,7 @@ pub(in crate::transport::wire) fn confirm_session_db(
                     r.get::<_, i64>(3)?,
                     r.get::<_, bool>(4)?,
                     r.get::<_, bool>(5)?,
-                    r.get::<_, bool>(6)?,
+                    r.get::<_, Option<bool>>(6)?,
                     r.get::<_, String>(7)?,
                 ))
             },
@@ -178,12 +190,7 @@ pub(in crate::transport::wire) fn confirm_session_db(
     let Some((scope_ok, running, archived, last_seq, bound, open, selected, body)) = row else {
         return Ok(FastDbCheck::Drift);
     };
-    if scope_ok != Some(true)
-        || !bound
-        || !open
-        || !selected
-        || !resources::active_root(db, scope, generation).is_ok_and(|r| r.directory == dir_fp)
-    {
+    if scope_ok != Some(true) || !bound || !open || selected != Some(true) {
         return Ok(FastDbCheck::Drift);
     }
     if running || archived || last_seq <= 0 {

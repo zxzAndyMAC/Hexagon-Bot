@@ -519,6 +519,35 @@ fn serve(listener: std::net::TcpListener, stop: UnixStream) -> std::io::Result<V
                     body,
                 )
             }
+            "/scroll" => ("text/html","default-src 'none'; script-src 'nonce-draw'; style-src 'nonce-draw'",r#"<!doctype html>
+<style nonce="draw">body{height:2000px}canvas{position:fixed;top:0;left:0}</style>
+<canvas role="img" aria-label="untouched" width="400" height="100"></canvas>
+<script nonce="draw">
+const c=document.querySelector("canvas"), p=c.getContext("2d");
+document.onpointerdown=()=>c.setAttribute("aria-label","dispatched");
+function tick(t){
+ scrollTo(0,t%1000<800?0:300);
+ p.fillStyle="hsl("+(t%360)+" 100% 50%)";p.fillRect(0,0,400,100);requestAnimationFrame(tick)
+}
+requestAnimationFrame(tick);
+</script>"#.to_owned()),
+            "/sliders" => ("text/html","default-src 'none'; script-src 'nonce-draw'; style-src 'nonce-draw'",r#"<!doctype html>
+<style nonce="draw">body{margin:0}input{display:block;width:416px;height:40px;margin:0;appearance:auto}
+#custom{appearance:none}#custom::-webkit-slider-thumb{appearance:none;background:blue;width:16px;height:30px}</style>
+<input type=range min=1000 max=1200 step=20 value=1000>
+<input id=custom type=range min=1000 max=1200 step=20 value=1000>
+<canvas role="img" width="400" height="100"></canvas>
+<script nonce="draw">
+const c=document.querySelector("canvas"), p=c.getContext("2d");
+const histories=[];
+for(const el of document.querySelectorAll("input")){
+ const values=[el.value]; histories.push(values);
+ el.onpointerdown=e=>el.setPointerCapture(e.pointerId);
+ el.onchange=()=>{values.push(el.value);c.setAttribute("aria-label", histories.map(a=>a.join("-")).join("/"))};
+}
+function tick(t){p.fillStyle="hsl("+(t%360)+" 100% 50%)";p.fillRect(0,0,400,100);requestAnimationFrame(tick)}
+requestAnimationFrame(tick);
+</script>"#.to_owned()),
             "/drag" => ("text/html","default-src 'none'; script-src 'nonce-draw'",r#"<!doctype html><canvas role="img" aria-label="blank" width="400" height="400"></canvas>
 <script nonce="draw">
 const c=document.querySelector("canvas"), p=c.getContext("2d");
@@ -997,6 +1026,14 @@ fn r2_damage_select_and_stale_input_recovery() -> Test {
                     matches!(image.query(chunk(&id, jpeg[1], 0, 3)?).map_err(|e| format!("previous: {e}"))?,
                     R::BrowserFrameChunk { mime_type, .. } if mime_type == "image/jpeg")
                 );
+            }
+            // Since v4.6 the transfer window is latest plus seven previous frames.
+            if delivered.len() == 8 {
+                assert_eq!(jpeg[7].get() - jpeg[0].get(), 7);
+                assert!(matches!(image.query(chunk(&id,jpeg[0],0,3)?)?,
+                    R::BrowserFrameChunk{mime_type,..} if mime_type=="image/jpeg"));
+            }
+            if delivered.len() == 9 {
                 refused(&d, chunk(&id, jpeg[0], 0, 3)?, ErrorCode::NotFound)?;
             }
             if delivered
@@ -1006,7 +1043,7 @@ fn r2_damage_select_and_stale_input_recovery() -> Test {
                 break;
             }
         }
-        assert!(jpeg.len() >= 7 && jpeg.windows(2).all(|s| s[1] > s[0]));
+        assert!(jpeg.len() >= 9 && jpeg.windows(2).all(|s| s[1] > s[0]));
         refused(&d, chunk(&id, jpeg[4], 32768, 1)?, ErrorCode::NotFound)?;
         let elapsed = delivered[delivered.len() - 1]
             .duration_since(delivered[0])
@@ -1207,5 +1244,253 @@ fn inv_v410_sec3_signed_canvas_refresh() -> Test {
     d.stop()?;
     check?;
     assert_eq!(served.map_err(|_| "http")??, ["/drag"]);
+    Ok(())
+}
+
+#[test]
+fn inv_v418_sec4_01_to_03_live_sliders() -> Test {
+    let Some(app) = std::env::var_os("HEX_WAVE_BROWSER") else {
+        return Ok(());
+    };
+    let _slot = cold_browser_slot()?;
+    let h = tempfile::tempdir()?;
+    let d = installed(&h, &app)?;
+    let id = session(&d, WorkspaceScope::Unbound)?;
+    open(&d, &id, VIEW)?;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let (done, stop) = UnixStream::pair()?;
+    let server = std::thread::spawn(move || serve(listener, stop));
+    let check = (|| -> Test {
+        d.client()?.cmd(C::NavigateBrowser {
+            session_id: id.clone(),
+            action: BrowserNavigationAction::Navigate {
+                url: format!("http://{addr}/sliders"),
+            },
+        })?;
+        d.client()?.cmd(C::SetDebugLogging { enabled: true })?;
+        let mut client = d.client()?;
+        let latest = |client: &mut Peer| -> Test<FrameId> {
+            let R::BrowserFrameSummary { frame: Some(f), .. } =
+                client.query(Q::GetBrowserFrameSummary {
+                    session_id: id.clone(),
+                })?
+            else {
+                return Err("frame".into());
+            };
+            Ok(f.frame_id)
+        };
+        let point = |x, y| ImagePoint {
+            x,
+            y,
+            width: 1280.,
+            height: 750.,
+        };
+        let mut next = || -> Test<FrameId> {
+            let until = Instant::now() + Duration::from_secs(4);
+            let mut previous = None;
+            while Instant::now() < until {
+                let frame = latest(&mut client)?;
+                if previous.as_ref().is_some_and(|p| p != &frame) {
+                    return previous.ok_or_else(|| "missing previous".into());
+                }
+                if matches!(client.query(chunk(&id,frame.sequence,0,1)?)?,R::BrowserFrameChunk{mime_type,..} if mime_type=="image/jpeg")
+                {
+                    previous = Some(frame);
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err("no live JPEG pair".into())
+        };
+        for y in [20., 60.] {
+            for (x, to) in [(8., 208.), (208., 368.)] {
+                let frame_id = next()?;
+                let action = BrowserInputAction::Drag {
+                    frame_id,
+                    points: vec![point(x, y), point(to, y)],
+                };
+                assert!(matches!(
+                    d.client()?.cmd(C::DispatchBrowserInput {
+                        session_id: id.clone(),
+                        action
+                    })?,
+                    A::BrowserInputDispatched {
+                        dispatched: true,
+                        outcome_unknown: false,
+                        ..
+                    }
+                ));
+            }
+        }
+        let stale = next()?;
+        let click = BrowserInputAction::Click {
+            frame_id: stale,
+            point: point(600., 60.),
+        };
+        d.client()?.cmd(C::DispatchBrowserInput {
+            session_id: id.clone(),
+            action: click,
+        })?;
+        let previous = next()?;
+        assert_eq!(
+            d.client()?.call(C::AnnotateBrowserElement {
+                session_id: id.clone(),
+                frame_id: previous,
+                point: point(40., 120.),
+                user_note: "stale".into(),
+            })?,
+            Err(ErrorCode::Conflict)
+        );
+        let old = next()?;
+        let frame_id = capture(&d, &id)?.frame_id;
+        let A::BrowserElementAnnotated { draft } = d.client()?.cmd(C::AnnotateBrowserElement {
+            session_id: id.clone(),
+            frame_id,
+            point: point(40., 120.),
+            user_note: "sliders".into(),
+        })?
+        else {
+            return Err("label".into());
+        };
+        writeln!(std::io::stderr(), "V418 headless sliders {:?}", draft.name)?;
+        assert_eq!(draft.name.as_deref(), Some("1000-1100-1180/1000-1100-1180"));
+        let action = BrowserInputAction::InsertText {
+            frame_id: old,
+            text: "private-password-v418".into(),
+        };
+        assert_eq!(
+            d.client()?.call(C::DispatchBrowserInput {
+                session_id: id.clone(),
+                action
+            })?,
+            Err(ErrorCode::Conflict)
+        );
+        let A::DebugBundleExported { archive_path, .. } =
+            d.client()?.cmd(C::ExportDebugBundle {
+                workspace_scope_id: None,
+            })?
+        else {
+            return Err("export".into());
+        };
+        let events = std::fs::read_to_string(archive_path)?;
+        assert!(events.contains("insert_text") && !events.contains("private-password-v418"));
+        assert_eq!(events.matches("resolved_live").count(), 5);
+        Ok(())
+    })();
+    drop(done);
+    let served = server.join();
+    d.client()?.cmd(C::CloseBrowserSession { session_id: id })?;
+    d.stop()?;
+    check?;
+    assert_eq!(served.map_err(|_| "http")??, ["/sliders"]);
+    Ok(())
+}
+
+#[test]
+fn fix15_live_scroll_history() -> Test {
+    let Some(app) = std::env::var_os("HEX_WAVE_BROWSER") else {
+        return Ok(());
+    };
+    let _slot = cold_browser_slot()?;
+    let h = tempfile::tempdir()?;
+    let d = installed(&h, &app)?;
+    let id = session(&d, WorkspaceScope::Unbound)?;
+    open(&d, &id, VIEW)?;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let (done, stop) = UnixStream::pair()?;
+    let server = std::thread::spawn(move || serve(listener, stop));
+    let check = (|| -> Test {
+        d.client()?.cmd(C::NavigateBrowser {
+            session_id: id.clone(),
+            action: BrowserNavigationAction::Navigate {
+                url: format!("http://{addr}/scroll"),
+            },
+        })?;
+
+        let mut client = d.client()?;
+        let point = ImagePoint {
+            x: 40.,
+            y: 40.,
+            width: 1280.,
+            height: 750.,
+        };
+        for request_b in [false, true] {
+            // Annotation freezes the previous trial. Start a fresh live history.
+            client.cmd(C::SetBrowserScreencast {
+                session_id: id.clone(),
+                active: true,
+            })?;
+            let until = Instant::now() + Duration::from_secs(5);
+            let (mut a, mut b) = (None, None);
+            let old = loop {
+                assert!(Instant::now() < until, "no A-B-A JPEG sequence");
+                std::thread::sleep(Duration::from_millis(15));
+                let R::BrowserFrameSummary { frame: Some(f), .. } =
+                    client.query(Q::GetBrowserFrameSummary {
+                        session_id: id.clone(),
+                    })?
+                else {
+                    continue;
+                };
+                let key = f.frame_id;
+                if !matches!(client.query(chunk(&id,key.sequence,0,1)?)?, R::BrowserFrameChunk{mime_type,..} if mime_type=="image/jpeg")
+                {
+                    continue;
+                }
+                match f.viewport_box.y {
+                    300. if a.is_some() => b = Some(key),
+                    0. if b.is_some() => {
+                        let a: FrameId = a.ok_or("missing A")?;
+                        let b: FrameId = b.ok_or("missing B")?;
+                        writeln!(
+                            std::io::stderr(),
+                            "JPEG 0/300/0 sequence {} {} {} request_b={request_b}",
+                            a.sequence.get(),
+                            b.sequence.get(),
+                            key.sequence.get()
+                        )?;
+                        assert_eq!(a.document_epoch, key.document_epoch);
+                        assert!(
+                            a.sequence < b.sequence
+                                && b.sequence < key.sequence
+                                && key.sequence.get() - a.sequence.get() <= 7
+                        );
+                        break if request_b { b } else { a };
+                    }
+                    0. => a = Some(key),
+                    _ => {}
+                }
+            };
+            assert_eq!(
+                client.call(C::DispatchBrowserInput {
+                    session_id: id.clone(),
+                    action: BrowserInputAction::Click {
+                        frame_id: old,
+                        point
+                    }
+                })?,
+                Err(ErrorCode::Conflict)
+            );
+            let frame_id = capture(&d, &id)?.frame_id;
+            let A::BrowserElementAnnotated { draft } = client.cmd(C::AnnotateBrowserElement {
+                session_id: id.clone(),
+                frame_id,
+                point,
+                user_note: "scroll".into(),
+            })?
+            else {
+                return Err("label".into());
+            };
+            assert_eq!(draft.name.as_deref(), Some("untouched"));
+        }
+        Ok(())
+    })();
+    drop(done);
+    let served = server.join();
+    d.client()?.cmd(C::CloseBrowserSession { session_id: id })?;
+    d.stop()?;
+    check?;
+    assert_eq!(served.map_err(|_| "http")??, ["/scroll"]);
     Ok(())
 }

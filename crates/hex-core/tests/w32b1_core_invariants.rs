@@ -1046,6 +1046,10 @@ fn group_tasks_proptest_page_budget_and_quota_invariants() {
 fn markdown_export_redaction_home_prefix_stripping_and_filenames() {
     // Host home prefix stripping across POSIX, Windows, URL, and Unicode
     assert_eq!(
+        strip_host_home_prefixes("/Users/alice\n/home/bob"),
+        "<home>\n<home>"
+    );
+    assert_eq!(
         strip_host_home_prefixes("Open /Users/alice/repo/src/lib.rs and /home/bob/文档/a.md"),
         "Open <home>/repo/src/lib.rs and <home>/文档/a.md"
     );

@@ -176,13 +176,13 @@ impl Streams {
                 Ok(None)
             })?;
             if let Some(current_head_seq) = stale {
-                return super::super::send(
+                return send_resync(
+                    k,
                     io,
-                    &ServerFrame::ResyncRequired {
-                        subscription_id: sub.id,
-                        reason: "daemon instance changed".into(),
-                        current_head_seq,
-                    },
+                    sub,
+                    current_head_seq,
+                    "daemon instance changed",
+                    Tag::DaemonInstanceChanged,
                 );
             }
         }
@@ -195,13 +195,13 @@ impl Streams {
                 .byte_index()
                 .check_exceeded(&sub.topic_key, sub.sent_cum_bytes)
         {
-            return super::super::send(
+            return send_resync(
+                k,
                 io,
-                &ServerFrame::ResyncRequired {
-                    subscription_id: sub.id,
-                    reason: lag::LAG_RESYNC_REASON.into(),
-                    current_head_seq: safe(head_seq)?,
-                },
+                sub,
+                safe(head_seq)?,
+                lag::LAG_RESYNC_REASON,
+                Tag::LagBudgetExceeded,
             );
         }
         let read_page = |topic| {
@@ -269,13 +269,13 @@ impl Streams {
                     if log.head_cum.saturating_sub(sub.sent_cum_bytes)
                         > lag::MAX_SUBSCRIBER_LAG_BYTES as u64
                     {
-                        return super::super::send(
+                        return send_resync(
+                            k,
                             io,
-                            &ServerFrame::ResyncRequired {
-                                subscription_id: sub.id,
-                                reason: lag::LAG_RESYNC_REASON.into(),
-                                current_head_seq: log.page.0,
-                            },
+                            sub,
+                            log.page.0,
+                            lag::LAG_RESYNC_REASON,
+                            Tag::LagBudgetExceeded,
                         );
                     }
                     next_cum_bytes = log.next_cum;
@@ -314,13 +314,13 @@ impl Streams {
                 sub.dirty = seq < head;
             }
             Ok((head, None)) if head != cursor => {
-                return super::super::send(
+                return send_resync(
+                    k,
                     io,
-                    &ServerFrame::ResyncRequired {
-                        subscription_id: sub.id,
-                        reason: "cursor outside contiguous history".into(),
-                        current_head_seq: head,
-                    },
+                    sub,
+                    head,
+                    "cursor outside contiguous history",
+                    Tag::CursorOutsideHistory,
                 );
             }
             Ok(_) => sub.dirty = false,
@@ -329,6 +329,36 @@ impl Streams {
         Ok(())
     }
 }
+fn send_resync(
+    k: &Kernel,
+    io: &mut impl Transport,
+    sub: Sub,
+    head: SafeU64,
+    reason: &str,
+    tag: Tag,
+) -> Result<()> {
+    k.logs.event(|| {
+        Some(DebugEvent::StreamResync {
+            topic_kind: serde_json::from_value(
+                serde_json::to_value(&sub.topic).ok()?["kind"].take(),
+            )
+            .ok()?,
+            subscription_id: sid_hash(sub.id.as_str()),
+            cursor: sub.cursor,
+            head,
+            reason: tag,
+        })
+    });
+    super::super::send(
+        io,
+        &ServerFrame::ResyncRequired {
+            subscription_id: sub.id,
+            reason: reason.into(),
+            current_head_seq: head,
+        },
+    )
+}
+
 pub(super) type Page = (SafeU64, Option<(SafeU64, StreamPayload)>);
 struct LogPage {
     page: Page,

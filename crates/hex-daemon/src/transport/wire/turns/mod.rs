@@ -5,6 +5,7 @@ use crate::transport::logs::{Component, Logs};
 use group_tasks::CoordinatorWaveState;
 use hex_core::{self as core, DecisionInput as Input, DomainEffect as Effect, LogicalTime};
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     collections::HashMap,
     sync::mpsc,
@@ -63,6 +64,7 @@ pub(in crate::transport) struct Engine {
     #[cfg(test)]
     reclaims: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     idle_deadline: std::sync::Arc<std::sync::Mutex<Option<Instant>>>,
+    idle_armed: std::sync::Arc<AtomicBool>,
     decisions: std::sync::Mutex<()>,
     turn_start: hex_core::lock_hierarchy::TurnStartMutex<()>,
     session_guards: SessionGuardMap,
@@ -178,7 +180,8 @@ impl Engine {
         let cancel_table = live::CancelTable::default();
         let worker_cancels = cancel_table.clone();
         let worker_cancel_ref = cancel_table.clone();
-        let approvals = live::tools::LiveApprovalBroker::default();
+        let mut approvals = live::tools::LiveApprovalBroker::default();
+        approvals.logs = Some(std::sync::Arc::new(logs.clone()));
         let acp_capabilities = live::steer::AcpCapabilityRegistry::default();
         let services = live::LiveServices {
             shutting_down: Default::default(),
@@ -192,16 +195,20 @@ impl Engine {
         let drain_pending = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let worker_drain_pending = std::sync::Arc::clone(&drain_pending);
         let idle = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let idle_armed = std::sync::Arc::new(AtomicBool::new(false));
+        let activity_armed = idle_armed.clone();
+        let worker_idle_armed = idle_armed.clone();
         let activity = idle.clone();
         let signal = relay.clone();
         let notify: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new(move || {
-            if let Ok(mut at) = activity.lock()
-                && at
-                    .replace(Instant::now() + Duration::from_secs(8))
-                    .is_none()
-                && let Some(tx) = signal.upgrade()
-            {
-                let _ = tx.try_send(Job::Activity);
+            if let Ok(mut at) = activity.lock() {
+                let previous = at.replace(Instant::now() + Duration::from_secs(8));
+                activity_armed.store(true, Ordering::Release);
+                if previous.is_none()
+                    && let Some(tx) = signal.upgrade()
+                {
+                    let _ = tx.try_send(Job::Activity);
+                }
             }
         });
         store.db.on_activity(notify.clone());
@@ -254,6 +261,8 @@ impl Engine {
                     let reclaim = idle.lock().ok().and_then(|mut at| {
                         if at.is_some_and(|due| Instant::now() >= due) {
                             *at = None;
+                            // Publish before queueing shrink so later reads can rearm.
+                            worker_idle_armed.store(false, Ordering::Release);
                             drop(at);
                             running.collect();
                             if !worker_cancel_ref.has_active() && lanes.is_empty() {
@@ -500,6 +509,7 @@ impl Engine {
             #[cfg(test)]
             reclaims,
             idle_deadline,
+            idle_armed,
             decisions: Default::default(),
             turn_start: hex_core::lock_hierarchy::TurnStartMutex::new(()),
             session_guards,
@@ -514,11 +524,15 @@ impl Engine {
         })
     }
     pub(super) fn schedule_idle_reclaim(&self) {
+        if self.idle_armed.load(Ordering::Acquire) {
+            return;
+        }
         if let Ok(mut deadline) = self.idle_deadline.lock()
             && deadline.is_none()
             && let Some(queue) = &self.queue
         {
             *deadline = Some(Instant::now() + Duration::from_secs(8));
+            self.idle_armed.store(true, Ordering::Release);
             let _ = queue.try_send(Job::Activity);
         }
     }
@@ -2132,6 +2146,43 @@ fn inv_v415_sec8_01_03_warm_connection_settings() -> Result<()> {
     for (key, expected) in [("cache_size", -512), ("mmap_size", 0), ("temp_store", 1)] {
         let n: i64 = db.pragma_query_value(None, key, |row| row.get(0))?;
         assert_eq!(n, expected, "{key}");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn schedule_idle_reclaim_rearms_after_worker_reclaims() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let store = Store::open(home.path())?;
+    let engine = Engine::new(
+        store.clone(),
+        Changes::default(),
+        Logs::new(home.path(), false, store.clone())?,
+        crate::telemetry_store::Telemetry::open(home.path())?,
+        Providers::default(),
+        w3_runtime::State::load(&store)?,
+        None,
+    )?;
+    for round in 1..=2 {
+        engine.schedule_idle_reclaim();
+        let deadline = engine.idle_deadline.lock().map_err(|_| Error::Stopped)?;
+        assert!(deadline.is_some());
+        let (tx, rx) = mpsc::channel();
+        thread::scope(|s| {
+            s.spawn(|| {
+                engine.schedule_idle_reclaim();
+                let _ = tx.send(());
+            });
+            let returned = rx.recv_timeout(Duration::from_secs(2));
+            drop(deadline);
+            assert!(returned.is_ok(), "armed read blocked on the deadline lock");
+        });
+        thread::sleep(Duration::from_secs(10));
+        assert_eq!(
+            engine.reclaims.load(std::sync::atomic::Ordering::Acquire),
+            round
+        );
     }
     Ok(())
 }

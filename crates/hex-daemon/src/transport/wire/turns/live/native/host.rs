@@ -869,13 +869,35 @@ impl NativeHost for NativeRun {
         if matches!(reason, agent::live::AcpRejectionReason::UserDeclined) {
             return Ok(());
         }
-        let summary = reason.message();
-        let affected_target = preview.filter(|_| {
-            !matches!(
-                reason,
-                agent::live::AcpRejectionReason::ProtectedPathDenied { .. }
-            )
-        });
+        use agent::live::AcpRejectionReason::*;
+        let rule = match reason {
+            ProtectedPathDenied { .. } => Tag::ProtectedPath,
+            SchemaRejected { .. } => Tag::CommandActionsMismatch,
+            ReadOnlyPlanDenied => Tag::ReadOnly,
+            CommandPolicyDenied => Tag::CommandPolicy,
+            PolicyDenied { reason } if reason.contains("escalat") => Tag::CodexNoEscalation,
+            _ => Tag::Policy,
+        };
+        self.approvals.policy(
+            &self.lane.active,
+            Tag::Native,
+            Tag::Deny,
+            rule,
+            preview.as_deref(),
+        );
+        let clean = |raw: &str| {
+            self.binding
+                .sanitize_failed_effect_text(raw, &self.redactor)
+        };
+        let summary = clean(&reason.message());
+        let affected_target = preview
+            .filter(|_| {
+                !matches!(
+                    reason,
+                    agent::live::AcpRejectionReason::ProtectedPathDenied { .. }
+                )
+            })
+            .map(|text| clean(&text));
         let turn = self.lane.active.turn_id.clone();
         self.rt
             .store
@@ -910,7 +932,23 @@ impl NativeHost for NativeRun {
         };
         receipt.status = ToolExecutionStatus::Failed;
         receipt.digest = None;
-        receipt.summary = summary.into();
+        receipt.summary = match summary.split_once(": ") {
+            Some((label, detail))
+                if label
+                    .strip_prefix("Native command failed (exit_code=")
+                    .and_then(|s| s.strip_suffix(')'))
+                    .is_some_and(|code| code.parse::<i64>().is_ok()) =>
+            {
+                format!(
+                    "{label}: {}",
+                    self.binding
+                        .sanitize_failed_effect_text(detail, &self.redactor)
+                )
+            }
+            _ => self
+                .binding
+                .sanitize_failed_effect_text(summary, &self.redactor),
+        };
         let turn = self.lane.active.turn_id.clone();
         self.rt
             .store

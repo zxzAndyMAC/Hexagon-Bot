@@ -986,7 +986,20 @@ for line in sys.stdin:
         elif not (home/'verified').exists():
             tasks=group_call('group_list_tasks',{})
             assert any(t['owner_bot_id']==(home/'owner').read_text() and t['status']=='in_progress' for t in tasks)
-            matrix()
+            if (home/'unattended').exists():
+                import time
+                start=time.monotonic()
+                approve("npx --offline playwright --version",False)
+                elapsed=time.monotonic()-start
+                assert 59 <= elapsed < 65,elapsed
+                item=dict(type='fileChange',id='resumed',changes=[dict(path='README.md',kind=dict(type='update'),diff='safe')])
+                send(method='item/started',params=dict(ctx,item=item))
+                assert ask('item/fileChange/requestApproval',itemId='resumed')['decision']=='accept'
+                item['status']='completed'
+                send(method='item/completed',params=dict(ctx,item=item))
+                approve('git commit -m "feat; drag"')
+            else:
+                matrix()
             (home/'verified').touch()
         elif not (home/'joined').exists():
             tasks=group_call('group_list_tasks',{})
@@ -1027,20 +1040,25 @@ fn inv_v47_sec1_05_only_system_aliases() {
 // INV-V47-SEC1-07. Lead -> durable coord-dispatch -> native specialist -> single join.
 #[test]
 fn inv_v47_sec1_01_through_07_coord_dispatch() -> Test {
-    native_peer(false, false)
+    native_peer(false, false, false)
 }
 
 #[test]
 fn inv_d57_ask_01_02_and_sec1b_hot_switch() -> Test {
-    native_peer(true, false)
+    native_peer(true, false, false)
 }
 
 #[test]
 fn inv_v417_sec1_atlas_coord_dispatch() -> Test {
-    native_peer(false, true)
+    native_peer(false, true, false)
 }
 
-fn native_peer(direct: bool, atlas: bool) -> Test {
+#[test]
+fn inv_v418_sec2_01_to_05_delegated_timeout_then_commit() -> Test {
+    native_peer(false, false, true)
+}
+
+fn native_peer(direct: bool, atlas: bool, unattended: bool) -> Test {
     use hex_daemon::transport::Reply;
     let tmp = tempfile::tempdir()?;
     let home = tmp.path();
@@ -1103,6 +1121,9 @@ fn native_peer(direct: bool, atlas: bool) -> Test {
         home.join(".codex/models_cache.json"),
         r#"{"models":[{"slug":"gpt-5.4","priority":1}]}"#,
     )?;
+    if unattended {
+        fs::write(home.join("unattended"), "")?;
+    }
     fs::write(home.join("peer.py"), CODEX)?;
     let bin = home.join(".local/bin/codex");
     fs::write(
@@ -1364,7 +1385,74 @@ exec /usr/bin/python3 -IBu "$HOME/peer.py" 2>>"$HOME/errors"
                 host_approval_receipt_id: Some(grant),
             },
         )?;
+        if unattended {
+            command(c, C::SetDebugLogging { enabled: true })?;
+        }
         let first_turn = send_msg(c, &sid, "Delegate review")?;
+        if unattended {
+            let until = Instant::now() + Duration::from_secs(75);
+            let mut seen = false;
+            while !home.join("joined").exists() {
+                let errors = fs::read_to_string(home.join("errors")).unwrap_or_default();
+                assert!(errors.is_empty() && Instant::now() < until, "{errors}");
+                let R::NeedsYouList { entries, .. } = query(
+                    c,
+                    Q::ListNeedsYou {
+                        workspace_scope_id: None,
+                        include_resolved: false,
+                    },
+                )?
+                else {
+                    return Err("needs you".into());
+                };
+                for e in entries {
+                    if let NeedsYouDetail::ToolApproval { target, .. } = e.detail {
+                        assert!(target.contains("npx"), "{target}");
+                        seen = true;
+                    }
+                }
+                wait_ms(200);
+            }
+            wait_idle(c, &sid)?;
+            assert!(seen && home.join("verified").exists());
+            let R::NeedsYouList { entries, .. } = query(
+                c,
+                Q::ListNeedsYou {
+                    workspace_scope_id: None,
+                    include_resolved: false,
+                },
+            )?
+            else {
+                return Err("needs you".into());
+            };
+            assert!(
+                !entries
+                    .iter()
+                    .any(|e| matches!(e.detail, NeedsYouDetail::ToolApproval { .. }))
+            );
+            let A::DebugBundleExported { archive_path, .. } = command(
+                c,
+                C::ExportDebugBundle {
+                    workspace_scope_id: None,
+                },
+            )?
+            else {
+                return Err("export".into());
+            };
+            let events = fs::read_to_string(archive_path)?;
+            for label in [
+                "npx_l2",
+                "\"delegated_specialist\":true",
+                "\"state\":\"timeout\"",
+                "resumed_human",
+                "allow_scoped",
+                "lock_acquired",
+            ] {
+                assert!(events.contains(label), "{label}");
+            }
+            assert!(!events.contains("Delegate review") && !events.contains("playwright"));
+            return Ok(());
+        }
         let deadline = Instant::now() + Duration::from_secs(45);
         let mut approved = false;
         while !home.join("joined").exists() {
@@ -1758,7 +1846,7 @@ fn v48_reopens_v47_schema_and_rejects_downgrade() -> Test {
     let upgraded = upgrade::open(&run, &System)?;
     assert_eq!(
         upgrade::status(&upgraded)?.current_version,
-        option_env!("HEX_APP_VERSION").unwrap_or("4.18.0")
+        option_env!("HEX_APP_VERSION").unwrap_or("4.19.0")
     );
     drop(upgraded);
     assert!(before == schema()?);

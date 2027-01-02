@@ -122,7 +122,10 @@ pub fn strip_host_home_prefixes(text: &str) -> String {
     let mut i = 0usize;
     while i < bytes.len() {
         if let Some(after) = match_home_prefix(text, i) {
-            out.push_str("<home>/");
+            out.push_str("<home>");
+            if matches!(bytes[after - 1], b'/' | b'\\') {
+                out.push('/');
+            }
             i = after;
             continue;
         }
@@ -350,7 +353,7 @@ fn match_home_prefix(text: &str, i: usize) -> Option<usize> {
         user_len += ch.len_utf8();
     }
     let sep_pos = user_start + user_len;
-    (user_len > 0 && text.as_bytes().get(sep_pos) == Some(&sep)).then_some(sep_pos + 1)
+    (user_len > 0).then_some(sep_pos + usize::from(text.as_bytes().get(sep_pos) == Some(&sep)))
 }
 
 fn sanitize_inline(raw: &str, redactor: &SecretRedactor) -> String {

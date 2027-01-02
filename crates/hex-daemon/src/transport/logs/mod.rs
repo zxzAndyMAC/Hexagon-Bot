@@ -1,8 +1,10 @@
 //! Closed field vocabulary for both sinks. No free-form strings, paths,
 //! request IDs, raw payloads, command lines or Debug representations.
+mod events;
 mod files;
 use super::{Error, Fence, Result, Uuid};
 use crate::platform::{Phase, Startup};
+pub(super) use events::{DebugEvent, Tag, sid_hash};
 use hex_protocol::SafeU64;
 use nix::{
     fcntl::{OFlag, openat},
@@ -49,6 +51,7 @@ impl From<&Error> for Failure {
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Component {
+    Event,
     Dispatch,
     Query,
     Command,
@@ -65,6 +68,8 @@ enum Level {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Line {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    event: Option<DebugEvent>,
     ts_ms: SafeU64,
     level: Level,
     component: Component,
@@ -98,6 +103,7 @@ pub(super) struct Logs {
     path: std::path::PathBuf,
     base: Arc<File>,
     enabled: Arc<AtomicBool>,
+    event_time: Arc<Mutex<u64>>,
     lock: Arc<Mutex<()>>,
     store: super::Store,
 }
@@ -151,6 +157,7 @@ impl Logs {
             enabled: Arc::new(AtomicBool::new(
                 enabled || std::env::var_os("HEX_DEBUG").is_some_and(|s| s == "1"),
             )),
+            event_time: Default::default(),
             lock: Default::default(),
             store,
         };
@@ -178,6 +185,7 @@ impl Logs {
             return;
         };
         let row = Line {
+            event: None,
             ts_ms,
             level: if error.is_some() {
                 Level::Warn
@@ -213,6 +221,7 @@ impl Logs {
             return;
         };
         let row = Line {
+            event: None,
             ts_ms,
             component,
             level: Level::Debug,
@@ -232,4 +241,42 @@ impl Logs {
             Source::Wire(session.and_then(|s| s.workspace.scope_id())),
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn fix15_resync_topics_reopen_and_export() -> Result<()> {
+    use hex_protocol::CommandResponse;
+    let dir = tempfile::tempdir()?;
+    let store = crate::store::Store::open(dir.path())?;
+    let logs = Logs::new(dir.path(), true, store)?;
+    let path = dir.path().join("logs/global/current.jsonl");
+    let kinds = "session_timeline compose_draft backend_status usage_micro_card cua_status cua_global_status browser_status pty_output service_events model_selection quota_windows keep_awake backend_update group_tasks app_update stt_model_download active_runs hiring workspace_diagnostics";
+    for kind in kinds.split_whitespace() {
+        logs.event(|| {
+            Some(DebugEvent::StreamResync {
+                topic_kind: serde_json::from_value(kind.into()).ok()?,
+                subscription_id: sid_hash("fixture"),
+                cursor: 1.into(),
+                head: 2.into(),
+                reason: Tag::LagBudgetExceeded,
+            })
+        });
+    }
+    let raw = std::fs::read_to_string(&path)?;
+    assert_eq!(raw.lines().count(), 19);
+    logs.reopen()?;
+    let CommandResponse::DebugBundleExported { archive_path, .. } = logs.export(None)? else {
+        return Err(Error::Invalid);
+    };
+    assert_eq!(std::fs::read_to_string(archive_path)?, raw);
+    std::fs::write(&path, raw.replace("usage_micro_card", "private_free_text"))?;
+    assert!(matches!(logs.export(None), Err(Error::Denied)));
+    logs.reopen()?;
+    assert!(!path.exists());
+    let CommandResponse::DebugBundleExported { archive_path, .. } = logs.export(None)? else {
+        return Err(Error::Invalid);
+    };
+    assert!(std::fs::read(archive_path)?.is_empty());
+    Ok(())
 }

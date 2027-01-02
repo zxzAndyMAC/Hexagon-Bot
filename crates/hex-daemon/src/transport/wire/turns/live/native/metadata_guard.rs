@@ -129,7 +129,7 @@ impl Snapshot {
         let ids = store.db.write(move |db| {
             let id = scope.as_str();
             if !incomplete && workspace::generation(db, &scope).ok().as_ref() == Some(&generation) {
-                for receipt in tools::approval_broker::settled_receipts_for_turn(db, &sid, &turn)? {
+                for receipt in tools::approval_broker::write_authorizations(db, &sid, &turn)? {
                     let Some(exact) = approved_skill_targets(&receipt, binding_generation) else { continue };
                     for path in exact.split(", ") {
                         if !after.files.contains_key(path) { continue; }
