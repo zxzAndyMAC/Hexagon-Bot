@@ -94,7 +94,7 @@ pub(super) struct VisibleOutput {
 #[derive(Default)]
 pub(super) struct SafePartialState {
     pub(super) visible: Option<(VisibleOutput, SafeU64, SafeU64, TurnCancel)>,
-    channel: Option<crate::platform::probe_cache::InferenceLease>,
+    pub(super) channel: Option<crate::platform::probe_cache::InferenceLease>,
     redaction_blocked: bool,
 }
 
@@ -130,7 +130,7 @@ impl Control {
 }
 
 impl SafePartialState {
-    fn append(&self, db: &Connection, active: &Active) -> Result<Option<&TurnCancel>> {
+    pub(super) fn append(&self, db: &Connection, active: &Active) -> Result<Option<&TurnCancel>> {
         let Some((visible, through, epoch, token)) = &self.visible else {
             return Ok(None);
         };
@@ -181,18 +181,21 @@ impl SafePartialState {
 // timeline, overflow and FTS writes together, keeping the cancellation terminal.
 pub(super) fn commit_cancel(
     tx: rusqlite::Transaction<'_>,
-    partials: &[(Active, SafePartialState)],
+    partials: &[(Active, SafePartialState, &steer::SteerMailbox)],
     #[cfg(test)] control: Option<&Control>,
 ) -> Result<()> {
     tx.execute_batch("SAVEPOINT partials")?;
     for _ in 0..=partials.len() {
         let mut outputs = Vec::new();
         let mut channels = Vec::new();
-        for (active, partial) in partials {
+        let mut confirmed = Vec::new();
+        for (active, partial, mailbox) in partials {
             if let Some(token) = partial.append(&tx, active)? {
                 outputs.push(token);
                 channels.extend(partial.channel.as_ref());
             }
+            confirmed.push((mailbox, mailbox.stage_confirmed(&tx, active, usize::MAX)?));
+            active.cancelled(&tx)?;
         }
         #[cfg(test)]
         if let Some(hook) = control.and_then(|c| c.staged.as_ref()) {
@@ -203,6 +206,9 @@ pub(super) fn commit_cancel(
             && channels.iter().all(|c| c.current())
         {
             tx.commit()?;
+            for (mailbox, outcomes) in confirmed {
+                mailbox.committed(outcomes);
+            }
             return Ok(());
         }
         tx.execute_batch("ROLLBACK TO partials")?;
@@ -415,7 +421,26 @@ impl Host {
 
     // HTTP chunks are not token boundaries. Keep an unfinished token outside
     // both the timer-driven coalescer and the recoverable assistant output.
-    fn publishable(&mut self, text: &str, finish: bool) -> Result<Option<String>> {
+    pub(super) fn record_partial(&self, next: &str) -> Result<()> {
+        let mut state = self.control.partial.lock().map_err(|_| Error::Stopped)?;
+        if !state.redaction_blocked && !self.token.is_cancelled() && !self.token.output_revoked() {
+            let (visible, ..) = state.visible.get_or_insert_with(|| {
+                (
+                    VisibleOutput {
+                        text: String::new(),
+                        redactor: self.redactor.clone(),
+                        secret: self.secret.clone(),
+                    },
+                    self.through,
+                    self.lane.active.summary.attempt_epoch,
+                    self.token.clone(),
+                )
+            });
+            visible.text.push_str(next);
+        }
+        Ok(())
+    }
+    pub(super) fn publishable(&mut self, text: &str, finish: bool) -> Result<Option<String>> {
         let mut next = std::mem::take(&mut self.pending_text);
         next.push_str(text);
         if self.cwd.is_none() {
@@ -842,25 +867,7 @@ impl Host {
             return Err(err);
         }
         if regular && let Some(next) = delta.as_deref() {
-            let mut state = self.control.partial.lock().map_err(|_| Error::Stopped)?;
-            if !state.redaction_blocked
-                && !self.token.is_cancelled()
-                && !self.token.output_revoked()
-            {
-                let (visible, ..) = state.visible.get_or_insert_with(|| {
-                    (
-                        VisibleOutput {
-                            text: String::new(),
-                            redactor: self.redactor.clone(),
-                            secret: self.secret.clone(),
-                        },
-                        self.through,
-                        lane.active.summary.attempt_epoch,
-                        self.token.clone(),
-                    )
-                });
-                visible.text.push_str(next);
-            }
+            self.record_partial(next)?;
         }
         let mut flush = if !non_delta && delta.is_some() && thinking.is_none() {
             let f = self.coalescer.buffer_text(

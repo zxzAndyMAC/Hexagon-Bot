@@ -310,6 +310,12 @@ pub fn create_commit(
     SecretRedactor::new()
         .inspect(message)
         .map_err(|_| Error::Rpc(ErrorCode::SecretRedactionBlocked))?;
+    if amend && super::head_commit(repo)?.is_none() {
+        return Err(Error::Public(
+            ErrorCode::ValidationFailed,
+            "Create a first commit before amending.",
+        ));
+    }
     verify_staged_commit_safe(repo, shield)?;
     let mut args = vec!["commit"];
     if skip_hooks {

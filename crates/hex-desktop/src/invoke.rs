@@ -437,7 +437,7 @@ async fn save_artifact_panel(
     let parent = view.clone();
     view.run_on_main_thread(move || {
         let state = parent.state::<Desktop>();
-        if workspace::valid_document(&parent, &state, page) {
+        if workspace::valid_document_live(&parent, &state, page) {
             let panel = rfd::AsyncFileDialog::new()
                 .set_parent(&parent)
                 .set_file_name(&file_name)

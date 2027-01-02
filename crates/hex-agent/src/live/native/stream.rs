@@ -307,6 +307,12 @@ impl StreamSanitizer {
         redactor: &SecretRedactor,
         host: &impl session::NativeHost,
     ) -> Result<String> {
+        self.flush(redactor, host)?;
+        let mut done = std::mem::take(self);
+        Ok(std::mem::take(&mut *done.emitted))
+    }
+
+    fn flush(&mut self, redactor: &SecretRedactor, host: &impl session::NativeHost) -> Result<()> {
         if self.poisoned {
             return Err(Denied);
         }
@@ -353,8 +359,10 @@ impl StreamSanitizer {
             }
             return Err(err);
         }
-        *self = Self::default();
-        Ok(std::mem::take(&mut *full))
+        let raw = std::mem::take(&mut self.pending);
+        self.append_raw_tail(&raw);
+        self.emitted = full;
+        Ok(())
     }
 }
 
@@ -377,6 +385,19 @@ impl<H: session::NativeHost> session::Run<'_, H> {
             return Err(err);
         }
         Ok(())
+    }
+
+    pub(super) fn flush_at_steer_boundary(&mut self) -> Result<()> {
+        let host = self.host();
+        self.stream.flush(host.redactor(), host).inspect_err(|err| {
+            if *err != Denied {
+                return;
+            }
+            host.revoke_output();
+            if self.stream.redaction_rejected() {
+                self.mark_output_redaction_blocked();
+            }
+        })
     }
 
     pub(super) fn finish_stream(&mut self) -> Result<String> {

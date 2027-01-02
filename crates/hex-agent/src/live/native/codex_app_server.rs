@@ -243,7 +243,7 @@ impl<H: NativeHost> Run<'_, H> {
                 if v["id"] != id || v["result"]["turnId"] != active || v.get("error").is_some() {
                     return Err(Stale);
                 }
-                self.record_steer([(name, SteerDisposition::Injected)]);
+                self.record_steer([(name, SteerDisposition::Injected)])?;
                 continue;
             };
             self.observe_codex_telemetry(&v, active, &mut usage);
@@ -319,7 +319,7 @@ impl<H: NativeHost> Run<'_, H> {
                             &AcpRejectionReason::PolicyDenied {
                                 reason: "Invalid scope, escalation or read-only mode",
                             },
-                            p,
+                            &json!({"item": item, "request": v}),
                         )?;
                         None
                     }
@@ -396,12 +396,12 @@ impl<H: NativeHost> Run<'_, H> {
                             .last
                             .filter(|_| err.is_null())
                             .unwrap_or_else(|| service_error(err));
-                        return self.transport_failure(reason);
+                        return self.codex_failure(reason);
                     }
                     _ => return self.transport_failure(AgentError::Incompatible),
                 }
                 if let Some((_, id)) = pending {
-                    self.record_steer([(id, SteerDisposition::Unknown)]);
+                    self.record_steer([(id, SteerDisposition::Unknown)])?;
                 }
                 return Ok(());
             } else if method == "error" {

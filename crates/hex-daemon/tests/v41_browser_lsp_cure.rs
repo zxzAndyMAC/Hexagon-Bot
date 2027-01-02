@@ -150,6 +150,187 @@ fn profiles(home: &Path) -> Test<Vec<PathBuf>> {
         .map(|e| e.path())
         .collect())
 }
+use std::{collections::BTreeMap, process::Output};
+type Members = BTreeMap<i32, (i32, String)>;
+
+fn members(leader: i32) -> Test<Members> {
+    let ps = std::process::Command::new("/bin/ps")
+        .env("LC_ALL", "C")
+        .args(["-axo", "pid=,ppid=,pgid=,lstart="])
+        .output()?;
+    assert!(ps.status.success() && ps.stderr.is_empty());
+    let mut group = Members::new();
+    let mut outside_parents = Vec::new();
+    for line in std::str::from_utf8(&ps.stdout)?.lines() {
+        let fields: Vec<_> = line.split_ascii_whitespace().collect();
+        if fields.len() != 8 {
+            return Err("invalid ps row".into());
+        }
+        let parent = fields[1].parse()?;
+        if fields[2].parse::<i32>()? == leader {
+            let pid = fields[0].parse()?;
+            assert!(group.insert(pid, (parent, fields[3..].join(" "))).is_none());
+        } else {
+            outside_parents.push(parent);
+        }
+    }
+    assert_eq!(
+        group.get(&leader).map(|m| m.0),
+        Some(std::process::id() as i32)
+    );
+    assert!(group.len() > 1);
+    assert!(outside_parents.iter().all(|p| !group.contains_key(p)));
+    Ok(group)
+}
+
+fn inspect_files(
+    path: &Path,
+    leader: i32,
+    before: &Members,
+    after: &Members,
+    files: &Output,
+) -> Test<Option<usize>> {
+    if !files.stderr.is_empty() || !matches!(files.status.code(), Some(0 | 1)) {
+        return Err(format!("lsof failed: {}", files.status).into());
+    }
+    let mut missing = before.clone();
+    let mut private = 0;
+    let mut has_file = false;
+    for row in std::str::from_utf8(&files.stdout)?.lines() {
+        let fields: Vec<_> = row
+            .strip_suffix('\0')
+            .ok_or("truncated lsof row")?
+            .split('\0')
+            .collect();
+        match fields.as_slice() {
+            [pid, pgid] if pid.starts_with('p') && pgid.starts_with('g') => {
+                if pgid[1..].parse::<i32>()? != leader
+                    || (!has_file && missing.len() < before.len())
+                {
+                    return Err("wrong group or empty process".into());
+                }
+                missing
+                    .remove(&pid[1..].parse::<i32>()?)
+                    .ok_or("unexpected lsof PID")?;
+                has_file = false;
+            }
+            // A closed vnode is not a socket and cannot establish PID coverage.
+            [fd, "a ", "nvnode: FD unavailable"]
+                if has_file
+                    && fd
+                        .strip_prefix('f')
+                        .is_some_and(|n| n.parse::<u32>().is_ok()) => {}
+            [fd, access, kind, rest @ ..]
+                if fd.starts_with('f')
+                    && fd.len() > 1
+                    && kind.starts_with('t')
+                    && missing.len() < before.len() =>
+            {
+                has_file = true;
+                let write = match *access {
+                    "aw" | "au" => true,
+                    "ar" | "a " => false,
+                    _ => return Err("unknown lsof access".into()),
+                };
+                if matches!(*kind, "tIPv4" | "tIPv6") {
+                    let ["PTCP", name, state, queues @ ..] = rest else {
+                        return Err("unexpected network descriptor".into());
+                    };
+                    let (local, remote) = name
+                        .strip_prefix('n')
+                        .and_then(|n| n.split_once("->"))
+                        .ok_or("unconnected socket")?;
+                    if !state.starts_with("TST=")
+                        || *state == "TST=LISTEN"
+                        || !queues
+                            .iter()
+                            .all(|q| q.starts_with("TQR=") || q.starts_with("TQS="))
+                        || !local.parse::<std::net::SocketAddr>()?.ip().is_loopback()
+                        || !remote.parse::<std::net::SocketAddr>()?.ip().is_loopback()
+                    {
+                        return Err("unexpected Chrome socket".into());
+                    }
+                    continue;
+                }
+                let name = match rest {
+                    [name] if name.starts_with('n') => &name[1..],
+                    [] if !matches!(*kind, "tREG" | "tDIR") => continue,
+                    _ => return Err(format!("invalid lsof descriptor {kind}").into()),
+                };
+                if Path::new(name).starts_with(path) {
+                    private += usize::from(write);
+                } else if name.contains("/Library/Application Support/Google/Chrome")
+                    || name.contains("/Library/Keychains/")
+                    || name.contains("/.hexagon/")
+                    || (write && name.starts_with("/Users/"))
+                {
+                    return Err("unexpected Chrome file".into());
+                }
+            }
+            _ => return Err("unrecognized lsof record".into()),
+        }
+    }
+    if !has_file
+        || private == 0
+        || before.iter().any(|(pid, id)| {
+            after
+                .get(pid)
+                .is_some_and(|seen| seen != id || missing.contains_key(pid))
+        })
+    {
+        return Err(format!("incomplete Chrome coverage or changed PID identity: {before:?} -> {after:?}, missing={missing:?}, private={private}").into());
+    }
+    if files.status.success() != missing.is_empty() {
+        return Err("unexplained lsof status".into());
+    }
+    Ok((before == after).then_some(private))
+}
+
+fn check_samples() -> Test {
+    use std::os::unix::process::ExitStatusExt;
+    let path = Path::new("/private/test");
+    let active = Members::from([(11, (1, "A".into())), (12, (11, "B".into()))]);
+    let mut initial = active.clone();
+    initial.insert(13, (11, "C".into()));
+    let mut files = Output {
+        status: std::process::ExitStatus::from_raw(1 << 8),
+        stdout: b"p11\0g11\0\nf3\0aw\0tREG\0n/private/test/file\0\np12\0g11\0\nf0\0ar\0tCHR\0n/dev/null\0\n".to_vec(),
+        stderr: vec![],
+    };
+    let inspect = |after, files: &Output| inspect_files(path, 11, &initial, after, files);
+    assert_eq!(inspect(&active, &files)?, None);
+    assert!(inspect(&initial, &files).is_err());
+    assert!(inspect_files(path, 11, &active, &active, &files).is_err());
+    let mut reused = active.clone();
+    reused.insert(12, (11, "later".into()));
+    assert!(inspect(&reused, &files).is_err());
+    files.stderr = b"permission denied".to_vec();
+    assert!(inspect(&active, &files).is_err());
+    files.stderr.clear();
+    files.status = std::process::ExitStatus::from_raw(2 << 8);
+    assert!(inspect(&active, &files).is_err());
+    files.status = std::process::ExitStatus::from_raw(0);
+    assert_eq!(inspect_files(path, 11, &active, &active, &files)?, Some(1));
+    assert_eq!(inspect_files(path, 11, &active, &initial, &files)?, None);
+    assert!(inspect(&active, &files).is_err());
+    files.status = std::process::ExitStatus::from_raw(1 << 8);
+    let good = files.stdout.len();
+    for bad in [
+        "f4\0au\0tIPv4\0PTCP\0n127.0.0.1:80\0TST=LISTEN\0\n",
+        "f4\0au\0tIPv4\0PTCP\0n127.0.0.1:80->192.0.2.1:90\0TST=ESTABLISHED\0\n",
+        "f4\0a \0nsocket: FD unavailable\0\n",
+        "f4\0a \0nvnode: Permission denied\0\n",
+        "unparsed\0\n",
+    ] {
+        files.stdout.truncate(good);
+        files.stdout.extend_from_slice(bad.as_bytes());
+        assert!(inspect(&active, &files).is_err());
+    }
+    files.stdout.clear();
+    assert!(inspect(&active, &files).is_err());
+    Ok(())
+}
+
 fn isolated(home: &Path) -> Test<(PathBuf, i32)> {
     let paths = profiles(home)?;
     assert_eq!(paths.len(), 1);
@@ -166,76 +347,46 @@ fn isolated(home: &Path) -> Test<(PathBuf, i32)> {
         .parse::<i32>()?;
     let pid = nix::unistd::Pid::from_raw(leader);
     assert_eq!(nix::unistd::getpgid(Some(pid))?, pid);
-    let ps = std::process::Command::new("/bin/ps")
-        .args(["-axo", "pid=,ppid=,pgid="])
-        .output()?;
-    let rows = String::from_utf8(ps.stdout)?;
-    let pids: Vec<Vec<i32>> = rows
-        .lines()
-        .map(|line| {
-            line.split_whitespace()
-                .filter_map(|s| s.parse().ok())
-                .collect()
-        })
-        .filter(|v: &Vec<i32>| v.len() == 3)
-        .collect();
-    assert!(
-        pids.iter()
-            .any(|p| p[0] == leader && p[1] == std::process::id() as i32)
-    );
-    let members: Vec<_> = pids
-        .iter()
-        .filter(|p| p[2] == leader)
-        .map(|p| p[0])
-        .collect();
-    assert!(members.len() > 1);
-    assert!(
-        pids.iter()
-            .all(|p| !members.contains(&p[1]) || p[2] == leader)
-    );
-    // Inspect just this test's child group, never browser processes selected by name.
-    let list = members
-        .iter()
-        .map(i32::to_string)
-        .collect::<Vec<_>>()
-        .join(",");
-    let files = std::process::Command::new("/usr/sbin/lsof")
-        .args(["-nP", "-p", &list, "-Ffan"])
-        .output()?;
-    assert!(files.status.success());
-    let mut write = false;
-    let mut private = 0;
-    for field in String::from_utf8(files.stdout)?.lines() {
-        if field.starts_with('f') {
-            write = false;
+    let mut before = members(leader)?;
+    for attempt in 0..8 {
+        if attempt > 0 {
+            thread::sleep(Duration::from_millis(50));
         }
-        if field == "aw" || field == "au" {
-            write = true;
+        // Intersect PGID and PID selectors so reused PIDs outside this group are never scanned.
+        let list = before
+            .keys()
+            .map(i32::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let files = std::process::Command::new("/usr/sbin/lsof")
+            .args([
+                "-nP",
+                "-a",
+                "-g",
+                &leader.to_string(),
+                "-p",
+                &list,
+                "-F0pgfatnPT",
+            ])
+            .output()?;
+        let after = members(leader)?;
+        for &old in before.keys().filter(|pid| !after.contains_key(pid)) {
+            assert_eq!(
+                nix::unistd::getpgid(Some(nix::unistd::Pid::from_raw(old))),
+                Err(nix::errno::Errno::ESRCH)
+            );
         }
-        if let Some(name) = field.strip_prefix('n')
-            && name.starts_with('/')
-        {
-            if Path::new(name).starts_with(&path) {
-                if write {
-                    private += 1;
-                }
-            } else {
-                assert!(
-                    !name.contains("/Library/Application Support/Google/Chrome")
-                        && !name.contains("/Library/Keychains/")
-                        && !name.contains("/.hexagon/")
-                );
-                assert!(!write || !name.starts_with("/Users/"));
-            }
+        if let Some(private) = inspect_files(&path, leader, &before, &after, &files)? {
+            writeln!(
+                std::io::stderr(),
+                "Chrome process group {leader} members={} profile=0700 cache=0700 SingletonSocket=private writable_private_descriptors={private}",
+                after.len()
+            )?;
+            return Ok((path, leader));
         }
+        before = after;
     }
-    assert!(private > 0);
-    writeln!(
-        std::io::stderr(),
-        "Chrome process group {leader} members={} profile=0700 cache=0700 SingletonSocket=private writable_private_descriptors={private}",
-        members.len()
-    )?;
-    Ok((path, leader))
+    Err("Chrome group did not stabilize".into())
 }
 fn retired((path, pgid): (PathBuf, i32)) {
     assert!(!path.exists());
@@ -246,6 +397,7 @@ fn retired((path, pgid): (PathBuf, i32)) {
 }
 #[test]
 fn real_chrome_pipe_wire_loopback_and_cleanup() -> Test {
+    check_samples()?;
     let temp = tempfile::Builder::new().prefix("v").tempdir()?;
     let home = temp.path().canonicalize()?;
     let sentinel = TcpListener::bind("127.0.0.1:0")?;

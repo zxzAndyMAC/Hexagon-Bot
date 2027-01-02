@@ -399,7 +399,7 @@ impl Installation {
         let (lease, pipe) = self
             .launch_bound(host, resume, &cancel)
             .inspect_err(|err| {
-                if acp && *err == Denied {
+                if (acp || self.engine == Engine::Codex) && *err == Denied {
                     host.on_acp_diagnostic(1, AcpDiagnostic::DeniedBinding);
                     host.on_driver_error(*err);
                 }
@@ -436,7 +436,7 @@ impl Installation {
             result = run.drive(self.acp_model.as_deref(), resume, turns, &turn_settled) => result,
             err = scope.watchdog(host, &cancel, pid, &turn_settled) => Err(run.watchdog_error(err, acp).await),
         };
-        run.report_result(&result, acp);
+        run.report_result(&result, acp || self.engine == Engine::Codex);
         let unresolved = run.lease.unresolved;
         host.set_unresolved_direct_effects(!run.in_flight_direct_effects.is_empty());
         drop(run);

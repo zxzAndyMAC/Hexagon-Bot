@@ -663,8 +663,11 @@ impl<'a> Worktrees<'a> {
     }
     pub fn switch(&self, c: &Checkout, name: &str) -> Result<()> {
         self.mutate(c, GitMutationKind::CheckoutBranch, None, || {
+            let old = head_commit(&c.path)?.ok_or(Error::Public(
+                hex_protocol::ErrorCode::ValidationFailed,
+                "Create a first commit before switching branches.",
+            ))?;
             branch(&c.path, name)?;
-            let old = git(&c.path, &["rev-parse", "HEAD"])?;
             let old_branch = git(&c.path, &["symbolic-ref", "--short", "HEAD"])?;
             if c.spec.kind() == CheckoutKind::ManagedWorktree {
                 // Drift must fail before switch. Keep the conditional UPDATE
@@ -1284,8 +1287,10 @@ pub fn scan_git_hooks(
     use std::{io::Read, os::unix::fs::OpenOptionsExt};
 
     let audited = hooks::audit_wt_git_config(repo)?;
+    if audited.common_dir != common_dir {
+        return Err(Error::Denied);
+    }
     let mut dirs = audited.hook_dirs;
-    dirs.push(common_dir.join("hooks"));
     let names: &[(&str, HookKind)] = match scope {
         GitHookScope::Commit => &[
             ("pre-commit", HookKind::CustomConfigHook),

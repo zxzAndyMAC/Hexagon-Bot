@@ -372,6 +372,7 @@ fn snapshot(
     )))
 }
 pub(crate) struct AuditedGitConfig {
+    pub(crate) common_dir: PathBuf,
     pub(crate) raw: String,
     pub(crate) hook_dirs: Vec<PathBuf>,
     pub(crate) custom_hooks: Vec<(String, PathBuf)>,
@@ -651,7 +652,7 @@ pub(crate) fn audit_git_config_at(
     let wt_cfg = git_dir.join("config.worktree");
     let has_wt_cfg = verify_config_file_meta(&wt_cfg, false)?;
 
-    let mut hook_dirs = vec![common_dir.join("hooks")];
+    let mut hook_dirs = Vec::new();
     let mut custom_hooks = Vec::new();
     let mut custom_hook_disables = Vec::new();
     let forbid_includes = !allow_pinned_hooks;
@@ -681,7 +682,14 @@ pub(crate) fn audit_git_config_at(
             &mut custom_hook_disables,
         )?;
     }
+    if !raw
+        .split_terminator('\0')
+        .any(|row| row == "core.hookspath\n/dev/null")
+    {
+        hook_dirs.push(common_dir.join("hooks"));
+    }
     Ok(AuditedGitConfig {
+        common_dir,
         raw,
         hook_dirs,
         custom_hooks,

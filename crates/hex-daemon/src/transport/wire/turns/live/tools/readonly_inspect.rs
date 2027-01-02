@@ -4,18 +4,116 @@ use super::shell_risk::{has_word, inspection_paths, safe_sed, std_bin};
 
 pub(in crate::transport::wire::turns::live) mod find;
 
-// Only short, non-recursive grep switches preserve the pipe as the sole input.
+pub(super) fn digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+pub(super) fn extract_git_ro(seg: &StaticBucketCommand) -> Option<Vec<String>> {
+    matches!(seg.command.as_str(), "git" | "/usr/bin/git").then_some(())?;
+    let mut args = seg.args.as_slice();
+    if args.first().is_some_and(|a| a == "--no-pager") {
+        args = &args[1..];
+    }
+    let (sub, args) = args.split_first()?;
+    let mut paths = Vec::new();
+    git_args(sub, args, &mut paths)?;
+    Some(paths)
+}
+
+pub(super) fn git_args(sub: &str, args: &[String], paths: &mut Vec<String>) -> Option<()> {
+    let mut metadata = sub == "log";
+    let mut index_diff = sub == "diff";
+    let flags = match sub {
+        "status" => {
+            "-s -b -sb -bs --short --branch --porcelain --porcelain=v1 --porcelain=v2 --untracked-files=no"
+        }
+        "diff" | "log" | "show" => "--oneline --no-color --no-ext-diff --no-textconv",
+        "rev-parse" => "--short --verify --abbrev-ref --show-toplevel --is-inside-work-tree",
+        "branch" => {
+            "--list --show-current --all --remotes --verbose --no-color -a -r -v -vv -av -avv"
+        }
+        _ => return None,
+    };
+    let mut it = args.iter().map(String::as_str);
+    while let Some(a) = it.next() {
+        if matches!(sub, "show" | "log" | "diff")
+            && has_word(
+                "--stat --shortstat --numstat --name-only --name-status --no-patch -s",
+                a,
+            )
+        {
+            metadata = true;
+            continue;
+        }
+        if sub == "diff" && matches!(a, "--cached" | "--staged") {
+            index_diff = false;
+            continue;
+        }
+        if has_word(flags, a) {
+            continue;
+        }
+        if sub == "log" && matches!(a, "-n" | "--max-count") {
+            digits(it.next()?).then_some(())?;
+            continue;
+        }
+        if sub == "log"
+            && a.strip_prefix("--max-count=")
+                .or_else(|| a.strip_prefix('-'))
+                .is_some_and(digits)
+        {
+            continue;
+        }
+        if a == "--" && !matches!(sub, "branch" | "rev-parse") {
+            for p in it {
+                (!p.is_empty() && !p.contains([':', '*', '?', '['])).then_some(())?;
+                paths.push(p.to_owned());
+            }
+            break;
+        }
+        if matches!(sub, "log" | "show" | "rev-parse" | "diff")
+            && (a == "HEAD"
+                || a.strip_prefix("HEAD~").is_some_and(digits)
+                || sub == "rev-parse"
+                    && (7..=64).contains(&a.len())
+                    && a.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            index_diff = false;
+            continue;
+        }
+        if sub == "status"
+            && !a.is_empty()
+            && !a.starts_with('-')
+            && !a.contains([':', '*', '?', '['])
+        {
+            paths.push(a.to_owned());
+            continue;
+        }
+        return None;
+    }
+    // A pathspec can name a directory in history even when it is a file today.
+    // Only an explicit working file against the index can carry patch text.
+    (!matches!(sub, "show" | "diff") || metadata || index_diff && !paths.is_empty()).then_some(())
+}
+
 pub(in crate::transport::wire::turns::live) fn stdin_search(seg: &StaticBucketCommand) -> bool {
     seg.after_pipe
-        && std_bin(&seg.command) == "grep"
-        && seg.args.iter().all(|arg| {
-            arg.strip_prefix('-')
-                .is_none_or(|flags| flags.chars().all(|c| "ainvHhFwxloqscIE".contains(c)))
-        })
+        && match std_bin(&seg.command) {
+            "rg" => !seg.args.iter().any(|a| a == "--files"),
+            "grep" => seg.args.iter().all(|arg| {
+                arg.strip_prefix('-')
+                    .is_none_or(|flags| flags.chars().all(|c| "ainvHhFwxloqscIE".contains(c)))
+            }),
+            _ => false,
+        }
 }
 
 // Only known switches can consume a non-path operand. Everything after -- is positional.
-pub(super) fn extract_tool(bin: &str, args: &[String], paths: &mut Vec<String>) -> Option<()> {
+pub(super) fn extract_tool(
+    bin: &str,
+    args: &[String],
+    stdin: bool,
+    paths: &mut Vec<String>,
+) -> Option<()> {
     let (flags, vals) = match bin {
         "sed" => ("nEr", ""),
         "rg" => (
@@ -48,7 +146,7 @@ pub(super) fn extract_tool(bin: &str, args: &[String], paths: &mut Vec<String>) 
     };
     let search = matches!(bin, "rg" | "grep");
     let (mut pat, mut dd) = (!(bin == "sed" || search), false);
-    let mut positional_pattern = false;
+    let mut positional_pattern = None;
     let mut it = args.iter().map(String::as_str);
     while let Some(a) = it.next() {
         if bin == "uniq" && !paths.is_empty() {
@@ -58,7 +156,7 @@ pub(super) fn extract_tool(bin: &str, args: &[String], paths: &mut Vec<String>) 
             dd = true;
         } else if !dd && a.starts_with('-') && a.len() > 1 {
             // A late explicit pattern would turn the original pattern into an unchecked path.
-            if positional_pattern && (a.starts_with("-e") || a == "--files") {
+            if positional_pattern.is_some() && a.starts_with("-e") {
                 return None;
             }
             if a == "-e" && (search || bin == "sed") {
@@ -66,11 +164,17 @@ pub(super) fn extract_tool(bin: &str, args: &[String], paths: &mut Vec<String>) 
                 (search || safe_sed(expr)).then_some(())?;
                 pat = true;
             } else if bin == "rg" && a == "--files" {
+                if let Some(path) = positional_pattern.take() {
+                    paths.insert(0, path);
+                }
                 pat = true;
             } else if bin == "rg" && a == "--color" {
                 (it.next()? == "never").then_some(())?;
             } else if has_word(vals, a) {
-                it.next()?;
+                let value = it.next()?;
+                if search && value.starts_with('-') {
+                    return None;
+                }
             } else if attached_read_option(bin, a, vals) {
                 pat |= search && a.starts_with("-e");
             } else {
@@ -78,7 +182,7 @@ pub(super) fn extract_tool(bin: &str, args: &[String], paths: &mut Vec<String>) 
             }
         } else if !pat {
             (bin != "sed" || safe_sed(a)).then_some(())?;
-            positional_pattern = search;
+            positional_pattern = search.then(|| a.to_owned());
             pat = true;
             if !search && !dd && it.clone().any(|rest| rest.starts_with('-') && rest != "-") {
                 return None;
@@ -87,7 +191,7 @@ pub(super) fn extract_tool(bin: &str, args: &[String], paths: &mut Vec<String>) 
             paths.push(a.to_owned());
         }
     }
-    if bin == "rg" && paths.is_empty() && args.first().is_some_and(|a| a == "--files") {
+    if bin == "rg" && paths.is_empty() && !stdin {
         paths.push(".".into());
     }
     pat.then_some(())
@@ -131,8 +235,49 @@ pub(super) fn safe_printf_args(args: &[String], is_env: fn(&str) -> bool) -> boo
     true
 }
 
+pub(in crate::transport::wire::turns::live) fn is_safe_rg_tree_args(
+    seg: &StaticBucketCommand,
+) -> bool {
+    let safe_glob = |g: &str| {
+        matches!(g, "!.git/**" | "!**/.git/**" | "!.git")
+            || g.strip_prefix("*.").is_some_and(|ext| {
+                !ext.is_empty()
+                    && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+                    && !ext.eq_ignore_ascii_case("env")
+                    && !hex_core::is_builtin_high_risk_segment(g)
+            })
+    };
+    seg.env_assigns.is_empty()
+        && seg.args.iter().enumerate().all(|(i, a)| match a.as_str() {
+            "--hidden" | "--no-ignore" => false,
+            "-g" | "--glob" => seg.args.get(i + 1).is_some_and(|v| safe_glob(v)),
+            _ => a.strip_prefix("--glob=").is_none_or(safe_glob),
+        })
+}
+
+// These must be options, not a pattern, option value, or operand following --.
+pub(in crate::transport::wire::turns::live) fn grep_tree(seg: &StaticBucketCommand) -> bool {
+    let (mut recursive, mut exclude) = (false, false);
+    let mut it = seg.args.iter().map(String::as_str);
+    while let Some(a) = it.next() {
+        match a {
+            "--" => break,
+            "--exclude-dir=.git" => exclude = true,
+            "-e" | "-A" | "-B" | "-C" | "-m" | "--max-count" | "--context" | "--after-context"
+            | "--before-context" | "--exclude" | "--include" | "--exclude-dir" | "--label"
+            | "-d" | "--devices" | "--directories" => {
+                it.next();
+            }
+            _ if a.starts_with('-') && !a.starts_with("--") && !a.starts_with("-e") => {
+                recursive |= a.contains(['r', 'R'])
+            }
+            _ => (),
+        }
+    }
+    recursive && exclude && seg.env_assigns.is_empty()
+}
+
 fn attached_read_option(bin: &str, arg: &str, vals: &str) -> bool {
-    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     if matches!(bin, "head" | "tail") && arg.strip_prefix('-').is_some_and(digits) {
         return true;
     }

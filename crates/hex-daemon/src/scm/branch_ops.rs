@@ -145,6 +145,12 @@ pub fn create_branch(
             return Err(Error::Invalid);
         }
     }
+    if !checkout && start_point.is_none() && super::head_commit(repo)?.is_none() {
+        return Err(Error::Public(
+            ErrorCode::ValidationFailed,
+            "Create a first commit before branching.",
+        ));
+    }
     let full = format!("refs/heads/{branch_name}");
     if run_br(repo, &["show-ref", "--verify", "--quiet", &full])?.success {
         return Err(Error::Stale);
@@ -205,7 +211,10 @@ pub fn run_stash_op(
                     *include_untracked,
                     message.as_deref().unwrap_or("Hexagon stash"),
                 )?
-                .ok_or(Error::Invalid)?,
+                .ok_or(Error::Public(
+                    ErrorCode::ValidationFailed,
+                    "No changes to stash.",
+                ))?,
             )
         }
         GitStashOp::Pop { index }

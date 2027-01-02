@@ -363,6 +363,26 @@ fn proposal() -> Value {
     json!({"members":[{"name":"Pilot","soul":"Plan my trip"}],"rationale":"Itinerary ready"})
 }
 #[test]
+fn background_draft_opens_before_deadline_on_loopback() -> Test {
+    let home = tempfile::tempdir()?;
+    let server = TcpListener::bind("127.0.0.1:0")?;
+    let route = direct(&server)?;
+    let daemon = boot(home.path(), json!([route]))?;
+    let mut client = daemon.client()?;
+    let goal = "Plan a walking tour";
+    let A::ComposeDraftStarted { draft_id } = client.cmd(compose_request(goal))? else {
+        return Err("draft".into());
+    };
+    // An expired OpenSpec stops compose_blocking before the first HTTP request.
+    let (mut io, body) = accept_body(&server)?;
+    let request: Value = serde_json::from_str(&body)?;
+    assert_eq!(request["model"], route["model"]);
+    assert!(request["messages"].to_string().contains(goal));
+    client.cmd(C::CancelComposerDraft { draft_id })?;
+    closed(&mut io)?;
+    daemon.stop()
+}
+#[test]
 fn model_draft_stream_source_and_accounting() -> Test {
     let h = tempfile::tempdir()?;
     let l = TcpListener::bind("127.0.0.1:0")?;
@@ -3559,7 +3579,10 @@ fn acp_steering(overlap: bool, eof: bool) -> Test {
         let snapshot = c.load(&id)?;
         assert_eq!(snapshot.entries.len(), 3);
         assert!(
-            matches!(&snapshot.entries[1].kind,TimelineEntryKind::UserMessage{steered_turn_id:Some(tid),text,..} if tid==&turn_id && text=="check comments")
+            matches!(&snapshot.entries[1].kind,TimelineEntryKind::AssistantMessage{turn_id:tid,interrupted:true,text,..} if tid==&turn_id && text=="ok ")
+        );
+        assert!(
+            matches!(&snapshot.entries[2].kind,TimelineEntryKind::UserMessage{steered_turn_id:Some(tid),text,..} if tid==&turn_id && text=="check comments")
         );
         let db = rusqlite::Connection::open(h.path().join(".hexagon/v2/db/main.sqlite"))?;
         let through: i64 = db.query_row(

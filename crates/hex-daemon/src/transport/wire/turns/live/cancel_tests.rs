@@ -241,28 +241,47 @@ fn v415_revoke_before_commit() -> Result<()> {
 
 #[test]
 fn v415_ack_before_consumer_cancel() -> Result<()> {
-    for order in ["first", "late", "none", "eof"] {
+    for order in ["first", "late", "none", "eof", "blocked"] {
         let tmp = tempfile::tempdir()?;
         let (rt, mut workers, turns) = fixture(tmp.path(), false)?;
         let a = &turns[0];
         let control = &workers.entries[&a.turn_id].control;
         let mb = control.steer();
         let text = format!("ackmarker {}", "word ".repeat(100));
-        mb.enqueue(text.clone(), "ackmarker".into(), true)?;
+        let (_, waiter) = mb.enqueue(text.clone(), "ackmarker".into(), true)?;
         let id = mb.pop_next().ok_or(Error::Invalid)?.steer_id;
         if order == "late" {
             control.cancel();
         }
-        let _held = (order != "none").then(|| native::held_ack(&mb, id.clone()));
+        if order != "none" {
+            let secret: &[u8] = if order == "blocked" {
+                b"ackmarker"
+            } else {
+                &[]
+            };
+            mb.confirm(&id, &core::SecretRedactor::new(), secret);
+        }
         if order == "eof" {
-            drop(_held);
-            mb.flush_confirmed(&rt, a)?;
-            let _duplicate = native::held_ack(&mb, id);
-            mb.flush_confirmed(&rt, a)?;
+            mb.flush_confirmed(&rt, a, control, None)?;
+            mb.confirm(&id, &core::SecretRedactor::new(), &[]);
+            mb.flush_confirmed(&rt, a, control, None)?;
         }
         workers.cancel(&rt, &a.session_id, &a.turn_id)?;
-        let db = Connection::open(rt.store.db.db_path())?;
         let expected = i64::from(matches!(order, "first" | "eof"));
+        let waiter = waiter.ok_or(Error::Stopped)?;
+        assert_eq!(
+            waiter.try_recv().ok(),
+            Some(match order {
+                "first" | "eof" => SteerDisposition::Injected,
+                "blocked" => SteerDisposition::Unknown,
+                _ => SteerDisposition::InterruptedForRequeue,
+            })
+        );
+        assert!(waiter.try_recv().is_err());
+        drop(workers);
+        drop(rt);
+        let reopened = Store::open(tmp.path())?;
+        let db = Connection::open(reopened.db.db_path())?;
         assert_eq!(
             db.query_row(
                 "SELECT count(*) FROM wire_timeline WHERE json_extract(body,'$.kind.text')=?",
@@ -353,6 +372,49 @@ fn v415_group_retry_skips_interrupted_effect_owner() -> Result<()> {
             Ok(legacy)
         })?;
         assert_eq!(bots, [turns[1].summary.bot_id.clone()]);
+    }
+    Ok(())
+}
+
+#[test]
+fn inv_v415_sec4_01_04_06_two_boundaries_and_cancel() -> Result<()> {
+    for revoke in [true, false] {
+        let tmp = tempfile::tempdir()?;
+        let (rt, mut workers, turns) = fixture(tmp.path(), false)?;
+        let a = &turns[0];
+        let c = &workers.entries[&a.turn_id].control;
+        let token = c.token.lock().map_err(|_| Error::Stopped)?.clone();
+        let mb = c.steer();
+        for (text, command) in [("first", "steer one"), ("first\n\nsecond", "steer two")] {
+            c.partial.lock().map_err(|_| Error::Stopped)?.visible = Some((
+                project::VisibleOutput::fixture(text, b""),
+                SafeU64::ZERO,
+                safe(1)?,
+                token.clone(),
+            ));
+            mb.enqueue(command.into(), command.into(), true)?;
+            let id = mb.pop_next().ok_or(Error::Invalid)?.steer_id;
+            mb.confirm(&id, &core::SecretRedactor::new(), &[]);
+            if command == "steer one" {
+                mb.flush_confirmed(&rt, a, c, None)?;
+            }
+        }
+        if revoke {
+            token.revoke_output();
+        }
+        workers.cancel(&rt, &a.session_id, &a.turn_id)?;
+        let db = Connection::open(rt.store.db.db_path())?;
+        let mut stmt =
+            db.prepare("SELECT json_extract(body,'$.kind.text') FROM wire_timeline ORDER BY seq")?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut expected = vec!["first", "steer one"];
+        if !revoke {
+            expected.push("second");
+        }
+        expected.push("steer two");
+        assert_eq!(rows, expected);
     }
     Ok(())
 }

@@ -803,10 +803,7 @@ impl Kernel {
                             let _ = request.done.send(outcome.map(|_| true));
                         }
                         if wake == ProbeEvent::Startup {
-                            let _ = kernel
-                                .store
-                                .db
-                                .call(|db| Ok(db.execute_batch("PRAGMA shrink_memory;")?));
+                            kernel.turns.schedule_idle_reclaim();
                         }
                         // The notification is coalesced. The request queue, epoch and per-engine
                         // flags are authoritative even when an event races a running batch.

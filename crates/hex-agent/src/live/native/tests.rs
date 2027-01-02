@@ -478,6 +478,8 @@ struct RecordingHost {
     deltas: std::sync::Mutex<Vec<String>>,
     gate_file: Option<PathBuf>,
     gate_after: usize,
+    cancel_on_tail: Option<TurnCancel>,
+    acknowledged: AtomicBool,
 }
 
 impl RecordingHost {
@@ -517,6 +519,8 @@ impl RecordingHost {
                 deltas: std::sync::Mutex::new(Vec::new()),
                 gate_file: None,
                 gate_after: 0,
+                cancel_on_tail: None,
+                acknowledged: AtomicBool::default(),
             },
         ))
     }
@@ -556,7 +560,25 @@ impl session::NativeHost for RecordingHost {
         Ok(())
     }
 
+    fn on_telemetry(&self, event: NativeTelemetryEvent) {
+        if matches!(
+            event,
+            NativeTelemetryEvent::SteerSettled(_, SteerDisposition::Injected)
+        ) && self
+            .cancel_on_tail
+            .as_ref()
+            .is_some_and(|token| !token.is_cancelled())
+        {
+            self.acknowledged.store(true, Ordering::Release);
+        }
+    }
+
     fn on_delta(&self, delta: &str) -> Result<()> {
+        if let Some(token) = &self.cancel_on_tail {
+            assert_eq!(delta, "heldtail");
+            token.cancel();
+            return Err(Stale);
+        }
         let count = {
             let mut guard = self.deltas.lock().map_err(|_| Stale)?;
             guard.push(delta.to_owned());
@@ -667,6 +689,8 @@ read -r _eof || true
         deltas: std::sync::Mutex::new(Vec::new()),
         gate_file: Some(gate.clone()),
         gate_after: 3,
+        cancel_on_tail: None,
+        acknowledged: AtomicBool::default(),
     };
     let (tx, rx) = session::native_mailbox();
     let (turn, _steer, done) = session::NativeTurn::prepare("stream test".into());
@@ -2104,6 +2128,63 @@ exit 0
     assert_eq!(
         host.diagnostics.lock().map_err(|_| "poison")?.as_slice(),
         &[(1, "acp_eof")]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn fix15_cancel_during_verified_ack_tail() -> Check {
+    use std::os::unix::fs::PermissionsExt;
+    let (tmp, mut host) = RecordingHost::dummy()?;
+    let home = tmp.path().canonicalize()?;
+    let bin = home.join(".local/bin");
+    for path in [
+        &home,
+        &home.join(".local"),
+        &bin,
+        &host.binding.root,
+        &host.binding.private_home,
+    ] {
+        fs::create_dir_all(path)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    let script = r#"#!/bin/sh
+set -eu
+read -r init
+echo '{"id":1,"result":{}}'
+read -r initialized
+read -r thread
+echo '{"id":2,"result":{"approvalsReviewer":"user","approvalPolicy":"on-request","sandbox":{"type":"readOnly","networkAccess":false},"thread":{"id":"th"}}}'
+read -r turn
+echo '{"id":3,"result":{"turn":{"id":"tu"}}}'
+read -r steer
+echo '{"method":"item/agentMessage/delta","params":{"threadId":"th","turnId":"tu","delta":"heldtail"}}'
+echo '{"id":4,"result":{"turnId":"tu"}}'
+read -r eof || true
+"#;
+    let path = bin.join("codex");
+    fs::write(&path, script)?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+    host.binding.binary = hex_core::sha256(script.as_bytes());
+    let install =
+        Installation::from_verified_path_with_home("codex", home, path, host.binding.binary, None)?;
+    let cancel = TurnCancel::default();
+    host.cancel_on_tail = Some(cancel.clone());
+    let (tx, rx) = session::native_mailbox();
+    let (turn, steer, _done) = session::NativeTurn::prepare("test".into());
+    steer
+        .send(SteerPayload {
+            steer_id: "one".into(),
+            text: "redirect".into(),
+        })
+        .await?;
+    tx.send(turn).await?;
+    drop(tx);
+    let _ = install.serve(&host, None, rx, cancel.clone()).await;
+    assert!(cancel.is_cancelled(), "never reached tail");
+    assert!(
+        host.acknowledged.load(Ordering::Acquire),
+        "ACK lost during drain"
     );
     Ok(())
 }

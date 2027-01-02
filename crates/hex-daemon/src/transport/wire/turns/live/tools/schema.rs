@@ -36,7 +36,7 @@ fn context_refs() -> Value {
 pub fn question_schema() -> Value {
     json!({
         "type":"object","additionalProperties":false,"required":["questions"],
-        "description":"Ask 1–4 questions with 2–4 options each. Combine 2–4 independent questions in one ask_question call. Use wizard_id only to resume.",
+        "description":"Ask 1–4 questions with 2–4 options each. Combine 2–4 independent questions in one ask_question call. Use wizard_id only to resume. Only clarify or request decisions. Never simulate controls or counters. Output ```html for widgets.",
         "properties":{
             "wizard_id":{"type":"string"},"timeout_ms":{"type":"integer"},
             "child_task_id":{"type":"string"},
@@ -61,6 +61,17 @@ pub(in crate::transport::wire) fn valid_question(input: &Value) -> bool {
     matches_schema(&question_schema(), input)
 }
 
+#[test]
+fn inv_v415_sec10_03_question_is_for_decisions_not_controls() {
+    for bound in [false, true] {
+        let tools = collaboration_tools(bound);
+        assert!(tools.iter().any(|tool| tool.name == TOOL_ASK_QUESTION
+            && tool.schema["description"].as_str().is_some_and(|s| {
+                s.contains("Never simulate controls or counters") && s.contains("```html")
+            })));
+    }
+}
+
 pub fn is_session_control_tool(name: &str) -> bool {
     GROUP_TOOLS.contains(&name)
         || matches!(
@@ -78,7 +89,7 @@ pub fn collaboration_tools(bound: bool) -> Vec<ToolDefinition> {
     if !bound {
         // Compact provider hint. The host validates the full nested schema before Pre.
         schema["description"] = json!(
-            "Ask 1–4 questions. Bundle 2–4 independent questions in one call. wizard_id resumes."
+            "Ask 1–4 questions. Bundle 2–4 independent questions in one call. wizard_id resumes. Only clarify or request decisions. Never simulate controls or counters. Output ```html for widgets."
         );
         schema["properties"]["questions"]["items"] = json!({
             "type":"object","required":["question_id","header","prompt","options"],

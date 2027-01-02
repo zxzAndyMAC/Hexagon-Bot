@@ -18,18 +18,29 @@ impl<H: NativeHost> Run<'_, H> {
     pub(super) fn record_steer(
         &mut self,
         settled: impl IntoIterator<Item = (String, SteerDisposition)>,
-    ) {
+    ) -> crate::Result<()> {
+        let mut result = Ok(());
         for (id, disposition) in settled {
+            // Claim delivery before a tail callback can block or cancel. Only the
+            // boundary event is ordered behind the preceding text in the host queue.
             self.host()
                 .on_telemetry(SteerSettled(id.clone(), disposition));
+            if disposition == SteerDisposition::Injected {
+                if result.is_ok() {
+                    result = self.flush_at_steer_boundary();
+                }
+                self.host().on_telemetry(SteerBoundary(id.clone()));
+            }
             self.steering.push((id, disposition));
         }
+        result
     }
 }
 
 pub enum NativeTelemetryEvent {
     SteerNegotiated(hex_core::SteerCapability),
     SteerSettled(String, SteerDisposition),
+    SteerBoundary(String),
     Usage {
         counts: TokenCounts,
         basis: CounterBasis,

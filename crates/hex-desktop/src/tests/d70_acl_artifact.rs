@@ -1364,3 +1364,41 @@ fn d75_resolve_tool_approval_reply_budget_is_15s() {
     assert_eq!(bridge::reply_budget(&frame), Duration::from_secs(15));
     assert!(!bridge::execution(&frame));
 }
+
+#[test]
+fn inv_v415_sec2_04_main_window_denies_webview_downloads() -> Test {
+    let config: tauri::Config = serde_json::from_str(include_str!("../../tauri.conf.json"))?;
+    assert_eq!(config.app.windows.len(), 1);
+    let main = &config.app.windows[0];
+    assert_eq!(main.label, "main");
+    assert!(!main.create);
+    let setup = include_str!("../main.rs")
+        .split_once("app.manage(state);")
+        .ok_or("missing state")?
+        .1;
+    assert!(setup.contains("WebviewWindowBuilder::from_config"));
+    assert!(setup.contains(".on_download(|_, _| false)"));
+    Ok(())
+}
+
+#[test]
+fn inv_v415_sec2_05_large_markdown_is_atomic_and_private() -> Test {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir()?;
+    let dest = dir.path().canonicalize()?.join("lecture.md");
+    let text = "## Lecture\n\n".repeat(16 * 1024);
+    let len =
+        invoke::write_artifact_atomic_0600(&dest, text.as_bytes()).map_err(|_| "export failed")?;
+    assert_eq!(len.get(), text.len() as u64);
+    assert_eq!(
+        Sha256::digest(std::fs::read(&dest)?),
+        Sha256::digest(text.as_bytes())
+    );
+    assert_eq!(
+        std::fs::metadata(&dest)?.permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(std::fs::read_dir(dir.path())?.count(), 1);
+    Ok(())
+}

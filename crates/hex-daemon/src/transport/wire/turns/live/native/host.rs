@@ -143,6 +143,15 @@ impl Host {
                 && !self.token.is_cancelled()
                 && !self.unknown_side_effect.load(Ordering::Acquire),
         )?;
+        let agent = route.native().ok_or(Error::Denied)?;
+        if let Some(root) = &self.lane.resources.root {
+            let sid = &self.lane.active.session_id;
+            handoff::TurnFailureDiagnostic::native_shield(
+                root.to_work_root(sid.clone())?.shield()?.state(),
+                agent.binary(),
+                sid,
+            )?;
+        }
         let direct = route.live_probe().is_some_and(|v| v.direct());
         let lane = self.lane.clone();
         let rights = self.rt.store.db.call(move |db| policy(db, &lane))?;
@@ -162,7 +171,6 @@ impl Host {
         };
         require(plan.is_none())?;
         let request = self.request_id.to_string();
-        let agent = route.native().ok_or(Error::Denied)?;
         use NativeProtocol::*;
         let protocol = match agent {
             Agent::Codex if route.live_probe().is_some_and(|v| v.report.legacy_codex) => {
@@ -578,14 +586,12 @@ impl NativeHost for NativeRun {
                 }
                 return;
             }
-            SteerSettled(id, d) => {
-                return self.steer.receive_native(
-                    &self.event_tx,
-                    &self.redactor,
-                    &self.secret,
-                    id,
-                    d,
-                );
+            SteerSettled(id, agent::live::SteerDisposition::Injected) => {
+                return self.steer.confirm(&id, &self.redactor, &self.secret);
+            }
+            SteerSettled(id, d) => NativeBridgeEvent::SteerSettled(id, d),
+            SteerBoundary(id) => {
+                NativeBridgeEvent::SteerSettled(id, agent::live::SteerDisposition::Injected)
             }
             ContextUsed(n) => NativeBridgeEvent::ContextUsed(n),
             RateLimits {

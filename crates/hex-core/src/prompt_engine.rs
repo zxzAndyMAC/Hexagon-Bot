@@ -18,9 +18,11 @@ const PLACEHOLDER_SOULS: &[&str] = &[
     "Décrivez le rôle, les limites et le style de collaboration de ce spécialiste.",
     "Descreva o foco, as restrições e o estilo de colaboração deste especialista.",
 ];
-const UNBOUND_RUNTIME_INFO: &str = "<runtime_info>\nHost: Hexagon desktop application.\nMode: Unbound read-only chat without a bound workspace. Do not fabricate files, repository state, or tool results. Answer directly and concisely.\n</runtime_info>";
+const UNBOUND_RUNTIME_INFO: &str = "<runtime_info>\nHexagon desktop. Read-only chat, no workspace. Be concise. Never invent files, repo state or tool results.\n</runtime_info>";
 const BOUND_RUNTIME_INFO: &str = "<runtime_info>\nHost: Hexagon desktop application.\nMode: Bound workspace engineering session. Respect host permission boundaries and report verified results accurately.\n</runtime_info>";
-const ADE_TOOLS_GUIDANCE: &str = "## Host Tools\nRespect host approvals. For choices use mcp__ade__ask_question (ask_question), never request_user_input_async. Use ASCII question_id and option_id, 2–4 options including any Skip, no extra fields. Combine 2–4 independent questions in one questions array. Never claim a questionnaire was sent unless the tool confirmed it.";
+pub const INLINE_ARTIFACT_GUIDANCE: &str = "For widgets/counters use live offline chat cards: fenced ```html or ```svg, inline CSS/JS only. No external URLs, network, localStorage, form submits or ask_question controls.";
+
+const ADE_TOOLS_GUIDANCE: &str = "## Host Tools\nRespect approvals. Use mcp__ade__ask_question only for clarification or decisions. Never use request_user_input_async. ASCII question_id/option_id, 2-4 options including any Skip, no extra fields. Batch 2-4 in questions. Claim delivery only on confirmation.";
 
 /// Returns `true` for blank souls, known placeholders, or `# <title>` + 7-locale template bodies.
 #[must_use]
@@ -219,7 +221,7 @@ pub fn compile_prompt_full(
         UNBOUND_RUNTIME_INFO
     };
     let runtime = non_empty(input.runtime_info_override.as_deref()).unwrap_or(default_rt);
-    let mut sections = vec![runtime.to_owned()];
+    let mut sections = vec![runtime.to_owned(), INLINE_ARTIFACT_GUIDANCE.to_owned()];
     if input.workspace_bound
         && let Some(perm) = non_empty(input.permission_guidance.as_deref())
     {

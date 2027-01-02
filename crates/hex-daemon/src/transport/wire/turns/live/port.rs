@@ -1382,10 +1382,45 @@ impl LiveHost for Host {
             self.control
                 .steer
                 .confirm(steer_id, &self.redactor, &self.secret);
+            if self
+                .control
+                .steer
+                .confirmed()
+                .map_err(|_| Denied)?
+                .first()
+                .is_none_or(|ack| ack.id != steer_id)
+            {
+                return Ok(());
+            }
+            let gate = self.coalescer.gate();
+            let _guard = gate.lock().map_err(|_| Denied)?;
+            let mut batch = self
+                .coalescer
+                .drain_all(None, None, MeasurementSource::Estimated)
+                .map_err(|_| Denied)?;
+            if !self.pending_text.is_empty() {
+                let tail = self.publishable("", true).and_then(|tail| {
+                    let tail = tail.ok_or(Error::Denied)?;
+                    let text = batch.text.get_or_insert_with(String::new);
+                    text.push_str(&tail);
+                    project::guard_visible(&self.redactor, &self.secret, text)?;
+                    Ok(tail)
+                });
+                let Ok(tail) = tail else {
+                    self.mark_redaction_blocked();
+                    // Revalidate and commit the accepted user input without this batch.
+                    self.control
+                        .steer
+                        .flush_confirmed(&self.rt, &self.lane.active, &self.control, None)
+                        .map_err(|_| Denied)?;
+                    return Err(Denied);
+                };
+                self.record_partial(&tail).map_err(|_| Denied)?;
+            }
             return self
                 .control
                 .steer
-                .flush_confirmed(&self.rt, &self.lane.active)
+                .flush_confirmed(&self.rt, &self.lane.active, &self.control, Some(batch))
                 .map_err(|_| Denied);
         }
         let Some(entry) = self.control.steer.settle(steer_id) else {

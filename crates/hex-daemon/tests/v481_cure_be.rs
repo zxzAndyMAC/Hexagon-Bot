@@ -2716,12 +2716,17 @@ fn inv_v48_sec5_02_workspace_auto_build_matrix() -> Test {
         "ninja",
         "ctest",
         "just test",
-        "git diff main..HEAD",
+        "git diff --stat HEAD",
         "/usr/bin/make test",
         "/usr/bin/python3 -m pytest",
     ];
     let wrapped = commands.map(|cmd| format!("/bin/zsh -lc '{cmd}'"));
-    review_cases(false, &wrapped.each_ref().map(|cmd| ("auto", cmd.as_str())))
+    let mut cases = wrapped
+        .each_ref()
+        .map(|cmd| ("auto", cmd.as_str()))
+        .to_vec();
+    cases.push(("deny", "/bin/zsh -lc 'git diff main..HEAD'"));
+    review_cases(false, &cases)
 }
 
 #[test]
@@ -4171,7 +4176,7 @@ fn v49_migration_preserves_the_v48_catalog_and_rejects_downgrade() -> Test {
     let upgraded = upgrade::open(root, &System)?;
     assert_eq!(
         upgrade::status(&upgraded)?.current_version,
-        option_env!("HEX_APP_VERSION").unwrap_or("4.15.0")
+        option_env!("HEX_APP_VERSION").unwrap_or("4.16.0")
     );
     drop(upgraded);
     assert_eq!(catalog()?, before);

@@ -7,6 +7,31 @@ pub(super) struct TurnFailureDiagnostic {
     pub details: Option<String>,
 }
 impl TurnFailureDiagnostic {
+    pub(super) fn native_shield(
+        state: &core::HexignoreState,
+        engine: &str,
+        session: &SessionId,
+    ) -> Result<()> {
+        use hex_core::HexignoreState as Shield;
+        let (reason, action) = match state {
+            Shield::Absent | Shield::Active { rule_count: 0 } => return Ok(()),
+            Shield::Active { .. } => (
+                "active",
+                ErrorRecoveryAction::SwitchBackend {
+                    session_id: session.clone(),
+                },
+            ),
+            Shield::Error { .. } => ("error", ErrorRecoveryAction::None),
+        };
+        let mut error = ProtocolError::new(
+            ErrorCode::PolicyHardRefusal,
+            "The native sandbox cannot enforce this workspace's .hexignore policy.",
+        )
+        .with_details(format!("native_hexignore_{reason}:{engine}"));
+        error.recovery_action = action;
+        Err(crate::Error::Protocol(Box::new(error)))
+    }
+
     pub(super) fn new(
         code: ErrorCode,
         engine: &str,

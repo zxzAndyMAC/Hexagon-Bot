@@ -98,21 +98,6 @@ impl NativePlan {
 use hex_telemetry::timing::{Phase, Wait};
 use std::sync::mpsc::Sender;
 
-impl steer::SteerMailbox {
-    fn receive_native(
-        &self,
-        tx: &Sender<NativeBridgeEvent>,
-        guard: &core::SecretRedactor,
-        secret: &[u8],
-        id: String,
-        d: agent::live::SteerDisposition,
-    ) {
-        if d == agent::live::SteerDisposition::Injected {
-            self.confirm(&id, guard, secret);
-        }
-        let _ = tx.send(NativeBridgeEvent::SteerSettled(id, d));
-    }
-}
 enum NativeBridgeEvent {
     SteerSettled(String, agent::live::SteerDisposition),
     Delta(String),
@@ -147,19 +132,6 @@ impl Drop for MeterWaitGuard {
             .tx
             .send(NativeBridgeEvent::MeterPhase(Phase::End(self.wait)));
     }
-}
-
-#[cfg(test)]
-pub(super) fn held_ack(mb: &steer::SteerMailbox, id: String) -> impl Sized {
-    let (tx, rx) = std::sync::mpsc::channel();
-    mb.receive_native(
-        &tx,
-        &core::SecretRedactor::new(),
-        &[],
-        id,
-        agent::live::SteerDisposition::Injected,
-    );
-    rx
 }
 
 #[test]
@@ -371,7 +343,11 @@ fn preserve_native_failure_state(
     };
     // Reuse the terminal projection to subtract persisted text and avoid re-emitting ToolEvents.
     recover_failure_projection(db, active, through, extra, None, visible)?;
-    Ok(notice.map(|message| FailureNotice { message, cause }))
+    Ok(notice.map(|message| FailureNotice {
+        message,
+        cause,
+        protocol: None,
+    }))
 }
 
 // Shadow Git omits ignored trees and unreadable entries. Do not infer zero writes from them.
@@ -463,12 +439,11 @@ impl Host {
         if let Some(root) = &root {
             require(path == root.path())?;
             // Report pre-existing exclusions before starting a native session.
-            if !matches!(
+            handoff::TurnFailureDiagnostic::native_shield(
                 root.shield()?.state(),
-                core::HexignoreState::Absent | core::HexignoreState::Active { rule_count: 0 }
-            ) {
-                return Err(Error::Rpc(ErrorCode::PolicyHardRefusal));
-            }
+                route.native().ok_or(Error::Denied)?.binary(),
+                &self.lane.active.session_id,
+            )?;
         }
 
         let meta = path.symlink_metadata()?;
@@ -702,6 +677,7 @@ impl Host {
             load_session: resume.clone(),
         };
         let acp_mode = matches!(protocol, GeminiAcp | AgyAcp | OpenCodeAcp);
+        let diagnostics = acp_mode || protocol == CodexAppServer;
         let driver = if acp_mode {
             spec.backend.transport = core::BackendTransport::Acp;
             spec.backend.protocol = core::ProtocolAxis::Acp;
@@ -709,9 +685,15 @@ impl Host {
         } else {
             driver
         };
-        let session = runtime
-            .open(self, driver, spec, attr)
-            .map_err(|_| Error::Denied)?;
+        let session = runtime.open(self, driver, spec, attr).map_err(|err| {
+            if protocol == CodexAppServer && err == agent::AgentError::Denied {
+                self.native_failure_notice = Some(FailureNotice {
+                    cause: Some(agent::live::AcpDiagnostic::DeniedOpen),
+                    ..Default::default()
+                });
+            }
+            native_open_error(err)
+        })?;
         let Transport::Native(install) = self.bind_dispatch(&fence).map_err(|err| match err {
             agent::AgentError::UnknownWrite => Error::OutcomeUnknown,
             agent::AgentError::Unavailable => Error::Rpc(ErrorCode::BackendUnavailable),
@@ -904,7 +886,7 @@ impl Host {
         let mut host_stream_redaction = false;
         let record_drain_err =
             |err: &Error, host_stream: &mut bool, host_stream_redaction: &mut bool| {
-                if acp_mode {
+                if diagnostics {
                     *host_stream = true;
                     if matches!(err, Error::Rpc(ErrorCode::SecretRedactionBlocked)) {
                         *host_stream_redaction = true;
@@ -916,11 +898,12 @@ impl Host {
                 record_drain_err(err, &mut host_stream, &mut host_stream_redaction)
             })
         });
-        // A terminal error can skip every remaining tick. Flush only ACKs,
-        // never pending output, after the driver has stopped producing events.
-        self.control
-            .steer
-            .flush_confirmed(&self.rt, &self.lane.active)?;
+        // Even a reconciliation failure must not orphan an already accepted steer.
+        if result.is_err() {
+            self.control
+                .steer
+                .flush_confirmed(&self.rt, &self.lane.active, &self.control, None)?;
+        }
         self.native_spawn_attempted = bridge.registered.load(Ordering::Acquire);
         let mcp_seen = launcher.as_ref().map(|g| g.tool_observed());
         drop(launcher);
@@ -981,6 +964,10 @@ impl Host {
             })?;
             Ok(reply)
         });
+        // A terminal error can skip a tick. Retain confirmed ACKs and only verified output.
+        self.control
+            .steer
+            .flush_confirmed(&self.rt, &self.lane.active, &self.control, None)?;
         let agent_output_redacted = !host_stream
             && matches!(
                 bridge.acp_diagnostic.get(),
@@ -1058,6 +1045,7 @@ impl Host {
             self.native_failure_notice = Some(FailureNotice {
                 message: String::new(),
                 cause: Some(cause),
+                protocol: None,
             });
         }
         let reply = match result {
@@ -1181,7 +1169,7 @@ impl Host {
         self.coalescer.close();
         self.lease.take();
         if let Err(err) = settled {
-            let settled_cause = acp_mode.then_some(
+            let settled_cause = diagnostics.then_some(
                 if matches!(err, Error::Rpc(ErrorCode::SecretRedactionBlocked)) {
                     agent::live::AcpDiagnostic::HostStreamRedaction
                 } else {
@@ -1209,6 +1197,7 @@ impl Host {
                 settled_cause.map(|cause| FailureNotice {
                     message: String::new(),
                     cause: Some(cause),
+                    protocol: None,
                 })
             });
             return Err(err);
@@ -1765,6 +1754,13 @@ fn inv_v46_sec3_settled_eof_retains_driver_failure() {
     assert!(matches!(driver_failure(Stale, false, true), Error::Stale));
 }
 
+fn native_open_error(err: agent::AgentError) -> Error {
+    match err {
+        agent::AgentError::Timeout => Error::Timeout,
+        _ => map_agent_error(err, None, false),
+    }
+}
+
 fn driver_failure(cause: agent::AgentError, unresolved: bool, confirmed: bool) -> Error {
     use agent::AgentError::*;
     if unresolved || !confirmed {
@@ -1781,4 +1777,23 @@ fn driver_failure(cause: agent::AgentError, unresolved: bool, confirmed: bool) -
         Denied => Error::Rpc(ErrorCode::PolicyHardRefusal),
         _ => Error::Rpc(ErrorCode::BackendUnavailable),
     }
+}
+
+#[test]
+fn inv_v415_sec1_02_native_open_preserves_failure_kind() {
+    use agent::AgentError::*;
+    assert!(matches!(native_open_error(Timeout), Error::Timeout));
+    assert!(matches!(native_open_error(Stale), Error::Stale));
+    assert!(matches!(
+        native_open_error(Unavailable),
+        Error::Rpc(ErrorCode::BackendUnavailable)
+    ));
+    assert!(matches!(
+        native_open_error(UnknownWrite),
+        Error::OutcomeUnknown
+    ));
+    assert_eq!(
+        worker_error_code(&native_open_error(Denied)),
+        ErrorCode::PolicyHardRefusal
+    );
 }

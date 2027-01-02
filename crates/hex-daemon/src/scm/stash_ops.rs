@@ -11,7 +11,7 @@ use nix::{
 use std::{
     collections::BTreeMap,
     fs::{File, Metadata},
-    os::unix::fs::{MetadataExt, PermissionsExt},
+    os::unix::fs::{FileExt, MetadataExt, PermissionsExt},
     path::Path,
     time::{Duration, Instant},
 };
@@ -29,6 +29,15 @@ impl Repo<'_> {
         data: Option<&[u8]>,
         file: Option<File>,
     ) -> Result<String> {
+        String::from_utf8(self.bytes(args, idx, data, file)?).map_err(|_| Error::Denied)
+    }
+    fn bytes(
+        &self,
+        args: &[&str],
+        idx: Option<&Path>,
+        data: Option<&[u8]>,
+        file: Option<File>,
+    ) -> Result<Vec<u8>> {
         let left = Duration::from_secs(15)
             .checked_sub(self.start.elapsed())
             .ok_or(Error::Stale)?;
@@ -36,13 +45,52 @@ impl Repo<'_> {
         if !out.success || out.stdout_truncated {
             return Err(Error::Stale);
         }
-        String::from_utf8(out.stdout).map_err(|_| Error::Denied)
+        Ok(out.stdout)
     }
     fn git(&self, args: &[&str]) -> Result<String> {
         Ok(self
             .run(args, None, None, None)?
             .trim_end_matches('\n')
             .into())
+    }
+    fn blob(&self, rel: &str) -> Result<(String, Metadata)> {
+        let (file, meta) = open_rel_file_nofollow_with_stat(self.root, rel)?;
+        let path = format!("--path={rel}");
+        let blob = self.run(
+            &["hash-object", "-w", &path, "--stdin"],
+            None,
+            None,
+            Some(file.try_clone()?),
+        )?;
+        let oid = blob.trim();
+        // The audited Git runner forbids external filters. Prove that checkout
+        // reverses built-in conversion byte for byte on the same pinned file.
+        let restored = self.bytes(&["cat-file", "--filters", &path, oid], None, None, None)?;
+        if restored.len() as u64 != meta.len() {
+            return Err(blocked());
+        }
+        let mut buf = [0; 8192];
+        for (i, chunk) in restored.chunks(buf.len()).enumerate() {
+            let offset = (i * buf.len()) as u64;
+            file.read_exact_at(&mut buf[..chunk.len()], offset)?;
+            if chunk != &buf[..chunk.len()] {
+                return Err(blocked());
+            }
+        }
+        if !same(&meta, &file.metadata()?) {
+            return Err(Error::Stale);
+        }
+        Ok((oid.into(), meta))
+    }
+    fn snapshot(&self, rel: &str, data: &mut String) -> Result<(String, Metadata)> {
+        let (oid, meta) = self.blob(rel)?;
+        let mode = if meta.mode() & 0o100 == 0 {
+            "100644"
+        } else {
+            "100755"
+        };
+        data.push_str(&format!("{mode} {oid}\t{rel}\0"));
+        Ok((format!("{mode} blob {oid}"), meta))
     }
     fn tree(&self, idx: &Path) -> Result<String> {
         Ok(self
@@ -52,12 +100,21 @@ impl Repo<'_> {
     }
 }
 
+fn blocked() -> Error {
+    Error::Public(
+        ErrorCode::SecretRedactionBlocked,
+        "A tracked change is protected or has an unsafe file type. Nothing was stashed.",
+    )
+}
+
 fn same(a: &Metadata, b: &Metadata) -> bool {
     a.dev() == b.dev()
         && a.ino() == b.ino()
         && a.size() == b.size()
         && a.mtime() == b.mtime()
         && a.mtime_nsec() == b.mtime_nsec()
+        && a.ctime() == b.ctime()
+        && a.ctime_nsec() == b.ctime_nsec()
         && a.mode() == b.mode()
         && b.nlink() == 1
 }
@@ -107,7 +164,7 @@ pub(super) fn push(
     msg: &str,
 ) -> Result<Option<String>> {
     if matches!(shield.state(), HexignoreState::Error { .. }) {
-        return Err(Error::Denied);
+        return Err(blocked());
     }
     ensure_no_index_lock(root)?;
     let repo = Repo {
@@ -120,12 +177,7 @@ pub(super) fn push(
     let head = repo
         .git(&["rev-parse", "--verify", "--quiet", "HEAD"])
         .map_err(|_| Error::Invalid)?;
-    // status and add -u can read tracked files even before porcelain reports a change.
-    let index_paths = repo.git(&["ls-files", "-z"])?;
-    for path in index_paths.split_terminator('\0') {
-        validate_literal_rel_path(path, shield)?;
-        verify_rel_path_nofollow(root, path, true, true)?;
-    }
+    let index = repo.git(&["write-tree"])?;
     let status = repo.git(&[
         "status",
         "--porcelain=v2",
@@ -146,45 +198,63 @@ pub(super) fn push(
             continue;
         }
         let row = record.strip_prefix("1 ").ok_or(Error::Stale)?;
-        let rel = row.splitn(8, ' ').nth(7).ok_or(Error::Denied)?;
-        validate_literal_rel_path(rel, shield)?;
-        verify_rel_path_nofollow(root, rel, true, true)?;
+        let mut fields = row.splitn(8, ' ');
+        let xy = fields.next().ok_or(Error::Stale)?.as_bytes();
+        let sub = fields.next();
+        let modes = [fields.next(), fields.next(), fields.next()];
+        let indexed = fields.nth(1).ok_or(Error::Stale)?;
+        let rel = fields.next().ok_or(Error::Stale)?;
+        if !matches!(xy, [b'.' | b'A' | b'M' | b'D', b'.' | b'M' | b'D'])
+            || sub != Some("N...")
+            || modes
+                .iter()
+                .any(|m| !matches!(*m, Some("000000" | "100644" | "100755")))
+            || validate_literal_rel_path(rel, shield).is_err()
+            || verify_rel_path_nofollow(root, rel, true, true).is_err()
+        {
+            return Err(blocked());
+        }
+        let deleted = xy.contains(&b'D');
         let meta = match root.join(rel).symlink_metadata() {
-            Ok(m) if !row.starts_with('D') && m.is_file() && m.nlink() == 1 => Some(m),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            _ => return Err(Error::Denied),
+            Ok(m) if !deleted && m.is_file() && m.nlink() == 1 => Some(m),
+            Err(e) if deleted && e.kind() == std::io::ErrorKind::NotFound => None,
+            _ => return Err(Error::Stale),
         };
-        tracked.insert(rel, meta);
+        // A staged-only path may have changed between status and our first stat.
+        if let (b'.', Some(before)) = (xy[1], &meta) {
+            let (oid, opened) = repo.blob(rel)?;
+            if !same(before, &opened) || oid != indexed {
+                return Err(Error::Stale);
+            }
+        }
+        tracked.insert(rel, (xy[1], meta));
+    }
+    // Restoring attribute rules could change the checkout conversion itself.
+    if tracked
+        .keys()
+        .chain(&candidates)
+        .any(|rel| Path::new(rel).ends_with(".gitattributes"))
+    {
+        return Err(blocked());
     }
     if tracked.is_empty() && candidates.is_empty() {
+        if include && status.split_terminator('\0').any(|s| s.starts_with("? ")) {
+            return Err(Error::Public(
+                ErrorCode::ValidationFailed,
+                "Only protected or unsupported untracked files remain. Nothing was stashed.",
+            ));
+        }
         return Ok(None);
     }
     let temp = tempfile::Builder::new()
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir()?;
-    let index = repo.git(&["write-tree"])?;
     let second = repo.git(&["commit-tree", &index, "-p", &head, "-m", "index"])?;
     let mut saved = BTreeMap::new();
     let mut data = String::new();
     for rel in candidates {
-        let (file, meta) = open_rel_file_nofollow_with_stat(root, rel)?;
-        let blob = repo.run(
-            &["hash-object", "-w", "--stdin"],
-            None,
-            None,
-            Some(file.try_clone()?),
-        )?;
-        if !same(&meta, &file.metadata()?) {
-            return Err(Error::Stale);
-        }
-        let mode = if meta.mode() & 0o100 == 0 {
-            "100644"
-        } else {
-            "100755"
-        };
-        let oid = blob.trim();
-        data.push_str(&format!("{mode} {oid}\t{rel}\0"));
-        saved.insert(rel, (format!("{mode} blob {oid}"), meta));
+        let (entry, meta) = repo.snapshot(rel, &mut data)?;
+        saved.insert(rel, (entry, meta));
     }
     let third = if saved.is_empty() {
         None
@@ -198,10 +268,28 @@ pub(super) fn push(
         )?;
         Some(repo.git(&["commit-tree", &repo.tree(&u)?, "-m", "untracked"])?)
     };
-    let w = temp.path().join("w.idx");
-    repo.run(&["read-tree", &index], Some(&w), None, None)?;
-    repo.run(&["add", "-u"], Some(&w), None, None)?;
-    let work = repo.tree(&w)?;
+    let work = if tracked.is_empty() {
+        index.clone()
+    } else {
+        let w = temp.path().join("w.idx");
+        repo.run(&["read-tree", &index], Some(&w), None, None)?;
+        data.clear();
+        for (rel, (change, before)) in &tracked {
+            match (change, before) {
+                (b'.', _) => (),
+                (b'D', None) => data.push_str(&format!("0 {}\t{rel}\0", "0".repeat(head.len()))),
+                (b'M', Some(meta)) if same(meta, &repo.snapshot(rel, &mut data)?.1) => (),
+                _ => return Err(Error::Stale),
+            }
+        }
+        repo.run(
+            &["update-index", "-z", "--index-info"],
+            Some(&w),
+            Some(data.as_bytes()),
+            None,
+        )?;
+        repo.tree(&w)?
+    };
     let mut args = vec!["commit-tree", &work, "-p", &head, "-p", &second, "-m", msg];
     if let Some(id) = &third {
         args.extend(["-p", id]);
@@ -225,20 +313,20 @@ pub(super) fn push(
             return Err(conflict(saved.len()));
         }
     }
+    if repo.git(&["rev-parse", "HEAD"])? != head || repo.git(&["write-tree"])? != index {
+        return Err(conflict(saved.len()));
+    }
     if !tracked.is_empty() {
-        if repo.git(&["rev-parse", "HEAD"])? != head
-            || repo.git(&["write-tree"])? != index
-            || repo
-                .run(&["diff", "--quiet"], Some(&w), None, None)
-                .is_err()
-            || tracked.iter().any(|(path, before)| {
-                match (before, root.join(path).symlink_metadata()) {
-                    (Some(m), Ok(n)) => !same(m, &n),
-                    (None, Err(e)) => e.kind() != std::io::ErrorKind::NotFound,
-                    _ => true,
-                }
-            })
-        {
+        if tracked.iter().any(|(path, (_, before))| {
+            if verify_rel_path_nofollow(root, path, true, true).is_err() {
+                return true;
+            }
+            match (before, root.join(path).symlink_metadata()) {
+                (Some(m), Ok(n)) => !same(m, &n),
+                (None, Err(e)) => e.kind() != std::io::ErrorKind::NotFound,
+                _ => true,
+            }
+        }) {
             return Err(conflict(saved.len()));
         }
         // Limit restoration to verified dirty paths. A repository-wide hard reset can delete new obstructions.

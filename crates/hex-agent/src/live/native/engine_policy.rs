@@ -174,14 +174,6 @@ pub(in crate::live::native) fn safe_rejection_preview(
     red: &SecretRedactor,
 ) -> Option<String> {
     // Never project arbitrary operands, scripts, paths or environment values.
-    let raw = request.to_string();
-    red.inspect_workspace_source(&raw).ok()?;
-    if raw
-        .split(|c: char| !c.is_ascii_alphanumeric() && !".-_".contains(c))
-        .any(binding::protected_segment)
-    {
-        return None;
-    }
     let preview = binding::command_preview(request, red)?;
     red.inspect_workspace_source(&preview).ok()?;
     Some(preview)

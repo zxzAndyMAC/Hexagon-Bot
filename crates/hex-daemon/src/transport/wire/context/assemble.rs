@@ -98,11 +98,17 @@ pub(super) fn constitution(instruction: &str, bot: &Bot, coordination: &str) -> 
     } else {
         &bot.soul.markdown
     };
-    [instruction, soul, coordination, NAVIGATION]
-        .into_iter()
-        .filter(|s| !s.trim().is_empty())
-        .collect::<Vec<_>>()
-        .join("\n\n")
+    [
+        instruction,
+        soul,
+        coordination,
+        NAVIGATION,
+        hex_core::prompt_engine::INLINE_ARTIFACT_GUIDANCE,
+    ]
+    .into_iter()
+    .filter(|s| !s.trim().is_empty())
+    .collect::<Vec<_>>()
+    .join("\n\n")
 }
 
 pub(in crate::transport::wire) fn assemble(

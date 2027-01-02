@@ -2124,13 +2124,13 @@ fn r2_redteam_2_large_epoch1_no_false_overflow_and_history_zero_leak() -> Test {
     };
     let sid = session.session_id;
 
-    // Preserve the 2094-token conversation after navigation (+11) and bundled questions (+13).
+    // Preserve 2094 conversation tokens alongside 246 B of rules and 2754 B of tools.
     send_cmd(
         &mut c,
         C::SetContextPolicy {
             session_id: sid.clone(),
             auto_compact_threshold_pct: Some(60),
-            working_budget_tokens: Some(SafeU64::from_u32(4824)),
+            working_budget_tokens: Some(SafeU64::from_u32(4893)),
         },
     )?;
 
@@ -2148,14 +2148,16 @@ fn r2_redteam_2_large_epoch1_no_false_overflow_and_history_zero_leak() -> Test {
                 .next()
                 .ok_or("epoch1 request")?;
             let system = body["messages"][0]["content"].as_str().ok_or("system")?;
-            assert_eq!(system.len(), 69);
+            assert_eq!(system.len(), 69 + 2 + 175);
             let rules = system.len().div_ceil(4) as u64;
             let bytes = body.to_string().len();
             body.as_object_mut()
                 .and_then(|m| m.remove("tools"))
                 .ok_or("tools")?;
-            let tools = (bytes - body.to_string().len()).div_ceil(4) as u64;
-            assert_eq!((rules, tools), (18, 664));
+            let tool_bytes = bytes - body.to_string().len();
+            assert_eq!(tool_bytes, 2654 + 100);
+            let tools = tool_bytes.div_ceil(4) as u64;
+            assert_eq!((rules, tools), (62, 689));
             assert_eq!(body["max_tokens"], 2048);
             let R::SessionLoaded { snapshot } = send_query(
                 &mut c,
@@ -2174,10 +2176,10 @@ fn r2_redteam_2_large_epoch1_no_false_overflow_and_history_zero_leak() -> Test {
             assert_eq!(parts.output_reserve.get(), 2048);
             assert_eq!((parts.mcp_schemas.get(), parts.memory.get()), (0, 0));
             let budget = usage.working_budget_tokens.ok_or("budget")?.get();
-            assert_eq!(budget, 4824);
+            assert_eq!(budget, 4893);
             let available = budget - parts.system_rules.get() - parts.output_reserve.get();
             assert_eq!(available, 2094);
-            assert_eq!(available, 4800 - 7 - 651 - 2048);
+            assert_eq!(available, 4893 - 62 - 689 - 2048);
         }
     }
 
