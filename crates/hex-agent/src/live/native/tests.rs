@@ -1799,7 +1799,6 @@ fn v44_only_availability_errors_enable_switching() {
     use serde_json::json;
     for code in [
         "badRequest",
-        "unauthorized",
         "inferenceHookDenied",
         "sandboxError",
         "bioPolicy",
@@ -1816,14 +1815,23 @@ fn v44_only_availability_errors_enable_switching() {
         service_error(&json!({"codexErrorInfo":"rateLimitExceeded"})),
         AgentError::Budget
     );
+    assert_eq!(
+        service_error(&json!({"codexErrorInfo":"unauthorized"})),
+        AgentError::AuthExpired
+    );
     for status in [401, 403, 429, 503] {
         for error in [json!({"httpStatusCode":status}), json!({"code":status})] {
             assert_eq!(service_error(&error) == Unavailable, status == 503);
+            assert_eq!(
+                service_error(&error) == AgentError::AuthExpired,
+                status == 401
+            );
         }
         let err = service_error(
             &json!({"codexErrorInfo":{"httpConnectionFailed":{"httpStatusCode":status}}}),
         );
         assert_eq!(err == Unavailable, status == 503);
+        assert_eq!(err == AgentError::AuthExpired, status == 401);
     }
 }
 

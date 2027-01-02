@@ -23,16 +23,11 @@ pub(super) fn configure(command: &mut Command, selection: &[String]) {
 // CodexErrorInfo is a tagged union. Quota, policy and credential errors are never a 503.
 pub(super) fn service_error(error: &Value) -> AgentError {
     let info = &error["codexErrorInfo"];
-    if error["code"] == 429 || error["httpStatusCode"] == 429 {
-        return AgentError::Budget;
+    if info == "unauthorized" {
+        return AgentError::AuthExpired;
     }
-    // Explicit client errors override a missing or contradictory availability tag.
-    for key in ["code", "httpStatusCode"] {
-        if let Some(status) = error.get(key).filter(|v| !v.is_null())
-            && !matches!(status.as_u64(), Some(408 | 500..=599))
-        {
-            return Denied;
-        }
+    if let Some(reason) = binding::http_failure(error) {
+        return reason;
     }
     match info.as_str() {
         Some("contextWindowExceeded") => AgentError::TooLarge,
@@ -57,11 +52,7 @@ pub(super) fn service_error(error: &Value) -> AgentError {
                 "responseTooManyFailedAttempts",
             ] {
                 if let Some(data) = info.get(tag).filter(|d| d.is_object()) {
-                    return match data["httpStatusCode"].as_u64() {
-                        Some(429) => AgentError::Budget,
-                        None | Some(408 | 500..=599) => Unavailable,
-                        _ => Denied,
-                    };
+                    return binding::http_failure(data).unwrap_or(Unavailable);
                 }
             }
             Denied
@@ -409,7 +400,11 @@ impl<H: NativeHost> Run<'_, H> {
                 {
                     return self.transport_failure(Stale);
                 }
-                retry.record(service_error(&p["error"]), p["willRetry"] == true);
+                let reason = service_error(&p["error"]);
+                if reason == AgentError::AuthExpired {
+                    return self.codex_failure(reason);
+                }
+                retry.record(reason, p["willRetry"] == true);
             }
         }
     }

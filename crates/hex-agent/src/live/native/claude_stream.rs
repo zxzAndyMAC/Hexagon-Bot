@@ -165,9 +165,9 @@ impl<H: NativeHost> Run<'_, H> {
                             };
                             self.observe_read(
                                 &item["id"],
-                                op,
+                                Some(op),
                                 Self::read_paths(&item["input"]),
-                                false,
+                                None,
                             );
                         }
                     }
@@ -221,6 +221,7 @@ impl<H: NativeHost> Run<'_, H> {
                             // Do not turn a budget, policy or authentication failure into a transient outage.
                             let status = event["api_error_status"].as_u64();
                             let reason = match status {
+                                Some(401) => AgentError::AuthExpired,
                                 Some(429) => AgentError::Budget,
                                 Some(408 | 500..=599) => Unavailable,
                                 _ => Denied,

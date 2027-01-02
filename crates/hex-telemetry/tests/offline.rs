@@ -79,6 +79,10 @@ fn checkpoint_partial_utf8_rotation_and_truncation() -> Test {
     f.write_all(&next.as_bytes()[split..])?;
     assert_eq!(s.scan(Source::Claude, &path, &cache)?.len(), 1);
     fs::write(&path, row.replace("req-a", "req-c"))?;
+    assert_eq!(
+        s.scan_delta(Source::Claude, &path, &cache),
+        Err(Error::Changed)
+    );
     assert_eq!(s.scan(Source::Claude, &path, &cache)?.len(), 1);
     fs::rename(&path, root.path().join("rotated.jsonl"))?;
     fs::write(&path, format!("{row}{}", row.replace("req-a", "req-d")))?;

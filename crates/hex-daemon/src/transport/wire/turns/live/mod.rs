@@ -4084,6 +4084,7 @@ fn map_agent_error(
         agent::AgentError::Denied if explicit_redaction => {
             Error::Rpc(ErrorCode::SecretRedactionBlocked)
         }
+        agent::AgentError::AuthExpired => Error::Rpc(ErrorCode::AuthExpired),
         agent::AgentError::Denied => Error::Rpc(ErrorCode::PolicyHardRefusal),
         agent::AgentError::Conflict => Error::Rpc(ErrorCode::Conflict),
         agent::AgentError::Budget => Error::Rpc(ErrorCode::QuotaExhausted),

@@ -271,6 +271,21 @@ impl Scanner {
     /// Caller supplies a canonical, allowlisted regular file and cache root.
     /// Commit the returned replacements with the checkpoint, or discard both.
     pub fn scan(&mut self, source: Source, path: &Path, cache: &Path) -> Result<Vec<Change>> {
+        self.scan_inner(source, path, cache, false)
+    }
+
+    /// Lease deltas cannot replay old JSONL rows on rotation or loss of the anchor.
+    pub fn scan_delta(&mut self, source: Source, path: &Path, cache: &Path) -> Result<Vec<Change>> {
+        self.scan_inner(source, path, cache, true)
+    }
+
+    fn scan_inner(
+        &mut self,
+        source: Source,
+        path: &Path,
+        cache: &Path,
+        delta: bool,
+    ) -> Result<Vec<Change>> {
         let (mut file, stamp) = open_input(path, cache)?;
         let db = path.extension().is_some_and(|x| x == "db");
         let compressed = path.extension().is_some_and(|x| x == "zst");
@@ -297,6 +312,8 @@ impl Scanner {
                 && anchor(&mut file, c.offset)? == c.anchor
             {
                 start = c.offset
+            } else if delta && lines {
+                return Err(Error::Changed);
             }
         }
         file.seek(SeekFrom::Start(start))?;

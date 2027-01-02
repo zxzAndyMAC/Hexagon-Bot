@@ -361,8 +361,32 @@ fn v415_group_retry_skips_interrupted_effect_owner() -> Result<()> {
             )?;
             assert_eq!(changed, 1);
             let legacy = plan_retry(db,&sid)?.retry_bots;
+            // A read label cannot mask a command, an unknown outcome or an adjacent effect.
+            let mut seed = 0x41704_u32;
+            for i in 0..32 {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let mut reads = vec![ToolReceiptSummary {
+                    tier: ToolExecutionTier::ReadChip, tool_name: "read_file".into(),
+                    status: ToolExecutionStatus::Committed, ..receipt.clone()
+                }; 1 + (seed as usize % 15)];
+                let index = (seed >> 16) as usize % reads.len();
+                match i % 4 {
+                    0 => reads[index] = receipt.clone(),
+                    1 => reads[index].tool_name = "run_shell".into(),
+                    2 => reads[index].status = ToolExecutionStatus::OutcomeUnknown,
+                    _ => {}
+                }
+                db.execute("UPDATE wire_timeline SET body=json_set(body,'$.kind.tool_receipts',json(?))
+                    WHERE json_extract(body,'$.kind.turn_id')=?", [json(&reads)?, owner.to_string()])?;
+                let bots = plan_retry(db,&sid)?.retry_bots;
+                if i % 4 == 3 {
+                    assert_eq!(bots.len(),2);
+                } else {
+                    assert_eq!(bots,legacy);
+                }
+            }
             // No assistant projection or stream replay is required for a durable effect.
-            db.execute("UPDATE wire_timeline SET body=json_remove(body,'$.kind.tool_receipts[0]')
+            db.execute("UPDATE wire_timeline SET body=json_set(body,'$.kind.tool_receipts',json('[]'))
                 WHERE json_extract(body,'$.kind.turn_id')=?", [owner.as_str()])?;
             active.publish_effect(db, receipt.clone())?;
             active.publish_effect(db, receipt)?;

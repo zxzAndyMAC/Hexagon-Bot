@@ -762,7 +762,7 @@ impl NativeRun {
                     .result_key
                     .clone()
                     .unwrap_or_else(|| app.call.digest.to_hex());
-                self.emit_native_read_receipt(&key, op, paths, false);
+                self.observe_native_read(&key, Some(op), paths, None);
             }
             if self.root.is_none() {
                 return self.await_result(app.result_key, app.call.digest.to_hex(), app.hook);

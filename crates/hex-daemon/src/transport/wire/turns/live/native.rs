@@ -188,7 +188,7 @@ struct NativeRun {
     prompt: core::ContentDigest,
     pending: Mutex<Option<Approved>>,
     write_paths: Mutex<WritePaths>,
-    read_calls: Mutex<std::collections::HashSet<String>>,
+    read_calls: Mutex<Vec<ToolReceiptSummary>>,
     post_hooks: Mutex<std::collections::HashMap<String, Option<EffectCalls>>>,
     in_flight_receipts: DirectEffects,
     steer: steer::SteerMailbox,
@@ -1770,7 +1770,11 @@ impl NativeRun {
         if !self.parent.is_cancelled() && !self.channel.current() {
             return Err(Error::Timeout);
         }
-        if let Some(err) = stream_err {
+        // Revoking pending text can itself make a concurrent drain stale.
+        if let Some(err) = stream_err
+            && !(matches!(err, Error::Stale)
+                && self.driver_error.get() == Some(&agent::AgentError::AuthExpired))
+        {
             return Err(err);
         }
         result.map_err(|err| {
@@ -1801,6 +1805,7 @@ fn inv_v46_sec3_settled_eof_retains_driver_failure() {
         (Unavailable, ErrorCode::BackendUnavailable),
         (TooLarge, ErrorCode::ContextOverflow),
         (Budget, ErrorCode::QuotaExhausted),
+        (AuthExpired, ErrorCode::AuthExpired),
         (Timeout, ErrorCode::BackendUnavailable),
         (InvalidFrame, ErrorCode::InvalidFrame),
     ] {
@@ -1837,6 +1842,7 @@ fn driver_failure(cause: agent::AgentError, unresolved: bool, confirmed: bool) -
         Stale => Error::Stale,
         Conflict => Error::Rpc(ErrorCode::Conflict),
         UnknownWrite => Error::OutcomeUnknown,
+        AuthExpired => Error::Rpc(ErrorCode::AuthExpired),
         Denied => Error::Rpc(ErrorCode::PolicyHardRefusal),
         _ => Error::Rpc(ErrorCode::BackendUnavailable),
     }

@@ -3045,6 +3045,7 @@ for line in sys.stdin:
             if case=='flood':
                 for n,path in enumerate(['.env','.git/config','.hexagon/hooks.json','.hexignore','../outside','/etc/passwd','ghp_1234567890abcdefghijklmnop']*6):
                     update(sessionUpdate='tool_call',kind='search',toolCallId='private-481-key-'+str(n),locations=[dict(path=path)],content=['private-481-body'])
+                    update(sessionUpdate='tool_call_update',toolCallId='private-481-key-'+str(n),status='completed')
         if case=='resource_link':
             update(sessionUpdate='agent_message_chunk',content=dict(type='resource_link',name='report',uri='file:///display-only'))
         if case=='invalid':

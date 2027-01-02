@@ -35,6 +35,8 @@ pub struct PreSwitchWatermark {
     pub telemetry_source: Option<String>,
     pub cursors: Vec<SavedCursor>,
     #[serde(default)]
+    pub skipped_transcripts: Vec<PathBuf>,
+    #[serde(default)]
     pub auth_config_fingerprints: Vec<(String, String)>,
     pub rules_fingerprints: Vec<(String, String)>,
     pub permission_mode: String,
@@ -282,6 +284,7 @@ pub fn capture_watermark(
     let canon = root.canonicalize()?;
     let src_name = agent.and_then(|a| (a != Agent::Devin).then(|| a.binary()));
     let mut cursors = Vec::new();
+    let mut skipped_transcripts = Vec::new();
     let ns = |t: SystemTime| t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     if let Some((_, rel)) = src_name.and_then(source_meta) {
         for p in collect_watchable_transcripts(&home.join(rel), cache) {
@@ -295,6 +298,9 @@ pub fn capture_watermark(
                     ContentDigest::from_bytes(cur.anchor).to_hex(),
                     cur.wal.as_ref().map(|w| (w.inode, w.size, ns(w.modified))),
                 ));
+            } else {
+                // A missing baseline must never turn an existing transcript into a new one.
+                skipped_transcripts.push(p);
             }
         }
     }
@@ -303,6 +309,7 @@ pub fn capture_watermark(
         git_head: capture_git_head(&canon),
         telemetry_source: src_name.map(str::to_owned),
         cursors,
+        skipped_transcripts,
         auth_config_fingerprints: config_fingerprints(home, src_name.unwrap_or_default()),
         rules_fingerprints: capture_rules_fingerprints(&canon),
         permission_mode: format!("{perm:?}"),
@@ -396,8 +403,9 @@ fn scan_delta(wm: &PreSwitchWatermark, home: &Path, cache: &Path) -> (u32, Vec<S
     }
     let (mut scanner, mut turns, mut notes) = (Scanner::restore(cp), 0u32, Vec::new());
     for p in collect_watchable_transcripts(&home.join(rel), cache) {
-        if let Ok(c) = p.canonicalize()
-            && let Ok(ch) = scanner.scan(src, &c, cache)
+        if !wm.skipped_transcripts.contains(&p)
+            && let Ok(c) = p.canonicalize()
+            && let Ok(ch) = scanner.scan_delta(src, &c, cache)
         {
             turns = turns.saturating_add(ch.len() as u32);
             for item in ch.iter().take(MAX_CLI_RECONCILE_ITEMS) {

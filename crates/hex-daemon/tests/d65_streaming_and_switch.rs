@@ -326,6 +326,14 @@ read -r _turn
 echo '{"id":3,"result":{"turn":{"id":"tu-stream"}}}'
 case "$_turn" in
 *lecture416*)
+    source=$(/bin/cat source.txt)
+    echo '{"method":"item/completed","params":{"threadId":"th-stream","turnId":"tu-stream","item":{"id":"read1","type":"commandExecution","command":"cat source.txt","commandActions":[{"type":"read","path":"source.txt"}],"status":"completed","exitCode":0}}}'
+    if [ "$source" = retry ]; then
+        echo '{"method":"item/agentMessage/delta","params":{"threadId":"th-stream","turnId":"tu-stream","itemId":"m1","delta":"retried"}}'
+        echo '{"method":"turn/completed","params":{"threadId":"th-stream","turn":{"id":"tu-stream","status":"completed"}}}'
+        read -r _eof || true
+        exit 0
+    fi
     line='LECTURE_LINE' || exit 97
     i=0
     while [ "$i" -lt 27 ]; do
@@ -375,9 +383,18 @@ read -r _eof || true
             health: FallbackSlotHealth::Ready,
         }],
     })?;
+    let repo = home.join("repo");
+    fs::create_dir(&repo)?;
+    fs::write(repo.join("source.txt"), "initial")?;
+    let A::WorkspaceBound { scope } = ctrl.cmd(C::BindWorkspacePath {
+        raw_path: repo.to_str().ok_or("path")?.into(),
+    })?
+    else {
+        return Err("bind".into());
+    };
     let A::SessionCreated { session } = ctrl.cmd(C::CreateSession {
         target: SessionTarget::DirectBot { bot_id },
-        workspace: WorkspaceScope::Unbound,
+        workspace: scope,
         title: None,
         is_instant: true,
     })?
@@ -385,6 +402,11 @@ read -r _eof || true
         return Err("create session".into());
     };
 
+    ctrl.cmd(C::SetSessionPermissionMode {
+        session_id: session.session_id.clone(),
+        mode: protocol::SessionPermissionMode::ReadOnlyPlan,
+        host_approval_receipt_id: None,
+    })?;
     let mut sub = daemon.peer()?;
     let sub_id = sub.subscribe_timeline(&session.session_id)?;
     ctrl.cmd(send_msg(session.session_id.clone(), "stream please"))?;
@@ -475,6 +497,7 @@ read -r _eof || true
     ));
     let TimelineEntryKind::AssistantMessage {
         interrupted,
+        tool_receipts,
         full_text_bytes: Some(bytes),
         full_text_sha256: Some(hash),
         text,
@@ -487,11 +510,40 @@ read -r _eof || true
     assert_eq!(hash.as_str(), hex_core::sha256(body.as_bytes()).to_hex());
     assert!(body.starts_with(text) && !text.is_empty());
     assert!(*interrupted);
-    ctrl.cmd(C::RetryLastTurn {
+    assert_eq!(tool_receipts.len(), 1);
+    let r = &tool_receipts[0];
+    assert_eq!(r.tier, protocol::ToolExecutionTier::ReadChip);
+    assert_eq!(r.status, protocol::ToolExecutionStatus::Committed);
+    assert_eq!(r.affected_target.as_deref(), Some("source.txt"));
+    drop(ctrl);
+    daemon.shutdown()?;
+    fs::write(repo.join("source.txt"), "retry")?;
+    let daemon = DaemonHandle::start(&home, HostServices::default().with_home_dir(home.clone()))?;
+    let mut ctrl = daemon.peer()?;
+    wait_ready(&mut ctrl, Agent::Codex)?;
+    let retry = || C::RetryLastTurn {
         session_id: session.session_id.clone(),
-        command_id: uuid::Uuid::now_v7().to_string().into(),
+        command_id: fresh_id().into(),
+    };
+    let cmd = retry();
+    let ack = ctrl.cmd(cmd.clone())?;
+    assert!(
+        matches!(&ack,A::LastTurnRetried{dispatched_turn_ids,..} if dispatched_turn_ids.len()==1)
+    );
+    let snapshot = wait_settled(&mut ctrl, &session.session_id)?;
+    assert_eq!(ctrl.cmd(cmd)?, ack);
+    ctrl.send(&ClientFrame::Command {
+        request_id: fresh_id().into(),
+        command: retry(),
     })?;
-    wait_settled(&mut ctrl, &session.session_id)?;
+    assert!(
+        matches!(ctrl.recv()?,ServerFrame::Error { error,.. } if error.code == protocol::ErrorCode::Conflict)
+    );
+    let retried = snapshot.entries.iter().filter(|e| {
+        matches!(&e.kind,
+        TimelineEntryKind::AssistantMessage {text, interrupted:false,..} if text=="retried")
+    });
+    assert_eq!(retried.count(), 1);
     daemon.shutdown()
 }
 

@@ -1166,11 +1166,13 @@ fn real_native_turns_intersect_permissions_and_consume_exactly_one_attestation()
             ),
             Agent::Claude => (
                 "emit '{\"type\":\"control_request\",\"request_id\":\"shell\"",
-                r#"emit '{"type":"assistant","session_id":"bound1","message":{"content":[{"type":"tool_use","name":"Read","id":"inspect","input":{"file_path":"source.rs"}}]}}'"#,
+                r#"emit '{"type":"assistant","session_id":"bound1","message":{"content":[{"type":"tool_use","name":"Read","id":"inspect","input":{"file_path":"source.rs"}}]}}'
+emit '{"type":"user","session_id":"bound1","message":{"content":[{"type":"tool_result","tool_use_id":"inspect","is_error":false}]}}'"#,
             ),
             _ => (
                 "emit '{\"jsonrpc\":\"2.0\",\"id\":\"outside\"",
-                r#"emit '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"bound1","update":{"sessionUpdate":"tool_call","toolCallId":"inspect","kind":"search","locations":[{"path":"source.rs"}],"rawOutput":"private-stdout"}}}'"#,
+                r#"emit '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"bound1","update":{"sessionUpdate":"tool_call","toolCallId":"inspect","kind":"search","locations":[{"path":"source.rs"}],"rawOutput":"private-stdout"}}}'
+emit '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"bound1","update":{"sessionUpdate":"tool_call_update","toolCallId":"inspect","status":"completed"}}}'"#,
             ),
         };
         let peer = peer.replace(marker, &format!("{read}\n{marker}"));
@@ -3203,4 +3205,191 @@ esac"#,
     }
     assert!(rx.try_recv().is_err());
     d.stop()
+}
+
+#[test]
+fn v417_codex_auth_revokes_pending_output() -> Test {
+    native_auth_failure(Agent::Codex)
+}
+
+#[test]
+fn v417_claude_auth_revokes_pending_output() -> Test {
+    native_auth_failure(Agent::Claude)
+}
+
+fn native_auth_failure(engine: Agent) -> Test {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let tmp = TempDir::new_in("/tmp")?;
+    let home = home(&tmp)?;
+    let dir = workspace(&home)?;
+    let (base, marker, delta, end) = if engine == Agent::Codex {
+        (
+            CODEX,
+            "case \"$line\" in\n    *steer_me*",
+            r#"emit '{"method":"item/agentMessage/delta","params":{"threadId":"bound1","turnId":"t","itemId":"m","delta":"BODY"}}'"#,
+            r#"emit '{"method":"turn/completed","params":{"threadId":"bound1","turn":{"id":"t","status":"failed","error":{"codexErrorInfo":"unauthorized"}}}}'"#,
+        )
+    } else {
+        (
+            CLAUDE,
+            "emit '{\"type\":\"control_request\"",
+            r#"emit '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"BODY"}}}'"#,
+            r#"emit '{"type":"result","session_id":"bound1","is_error":true,"subtype":"error_during_execution","api_error_status":401}'"#,
+        )
+    };
+    let prefix = base.split_once(marker).ok_or("peer")?.0;
+    let delta = delta.replace("BODY", &"revokemarker safe text ".repeat(160));
+    let peer = format!("{prefix}\n{}\n{end}", format!("{delta}\n").repeat(22));
+    let _events = fixture(&home, engine, &peer)?;
+    let lease = TurnCancel::default();
+    let token = lease.clone();
+    let d = with_transport(&home, move |target| {
+        Some(InferenceLease::new(
+            target,
+            Instant::now() + Duration::from_secs(60),
+            token.clone(),
+        ))
+    })?;
+    let mut c = d.client()?;
+    let (bot, scope) = setup(&mut c, engine, &dir)?;
+    let id = create(&mut c, bot, scope)?;
+    let turn = send_msg(&mut c, &id, "read")?;
+    wait_idle(&mut c, &id)?;
+    assert!(!lease.is_cancelled());
+    assert_eq!(
+        backend(&mut c, engine)?.orthogonal.auth,
+        protocol::AuthState::Authenticated
+    );
+    let db = Connection::open(home.join(".hexagon/v2/db/main.sqlite"))?;
+    let count = |sql| db.query_row::<i64, _, _>(sql, [], |r| r.get(0));
+    assert_eq!(
+        [
+            count("SELECT count(*) FROM wire_timeline WHERE body LIKE '%revokemarker%'")?,
+            count("SELECT count(*) FROM wire_records WHERE kind='AssistantFullText'")?,
+            count(
+                "SELECT count(*) FROM session_history_fts WHERE session_history_fts MATCH 'revokemarker'"
+            )?,
+        ],
+        [0; 3]
+    );
+    let code: String = db.query_row(
+        "SELECT json_extract(body,'$.delta.error.code') FROM wire_log
+         WHERE json_extract(body,'$.delta.turn_id')=? AND json_extract(body,'$.delta.kind')='turn_failed'",
+        [turn.as_str()],
+        |r| r.get(0),
+    )?;
+    assert_eq!(code, "auth_expired");
+    d.stop()
+}
+
+#[test]
+fn v417_native_read_results_are_correlated() -> Test {
+    use protocol::{ToolExecutionStatus as Status, ToolExecutionTier};
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut observed = vec![];
+    for (engine, base, marker, frames) in [
+        (
+            Agent::Codex,
+            CODEX,
+            "case \"$line\" in\n    *steer_me*",
+            r#"
+emit '{"method":"item/started","params":{"threadId":"bound1","turnId":"t","item":{"id":"probe","type":"commandExecution","source":"agent","command":"cat source.rs","cwd":"'"$PWD"'","commandActions":[{"type":"unknown","command":"cat source.rs"}],"status":"inProgress"}}}'
+emit '{"method":"item/commandExecution/requestApproval","id":"approval","params":{"threadId":"bound1","turnId":"t","itemId":"probe","command":"cat source.rs","cwd":"'"$PWD"'","commandActions":[{"type":"unknown","command":"cat source.rs"}]}}'
+answer
+test "$result" = allowed || exit 93
+emit '{"method":"item/completed","params":{"threadId":"bound1","turnId":"t","item":{"id":"probe","type":"commandExecution","status":"completed","exitCode":1,"aggregatedOutput":"private-stdout"}}}'
+emit '{"method":"item/agentMessage/delta","params":{"threadId":"bound1","turnId":"t","delta":"done"}}'
+emit '{"method":"turn/completed","params":{"threadId":"bound1","turn":{"id":"t","status":"completed"}}}'"#,
+        ),
+        (
+            Agent::Claude,
+            CLAUDE,
+            "emit '{\"type\":\"control_request\"",
+            r#"
+emit '{"type":"assistant","session_id":"bound1","message":{"content":[{"type":"tool_use","name":"Read","id":"probe","input":{"file_path":"source.rs"}},{"type":"tool_use","name":"Read","id":"unfinished","input":{"file_path":"source.rs"}}]}}'
+emit '{"type":"user","session_id":"bound1","message":{"content":[{"type":"tool_result","tool_use_id":"probe","is_error":true,"content":"private-stdout"}]}}'
+emit '{"type":"result","subtype":"success","session_id":"bound1","is_error":false,"result":"done"}'"#,
+        ),
+        (
+            Agent::Gemini,
+            ACP,
+            "emit '{\"jsonrpc\":\"2.0\",\"id\":\"outside\"",
+            r#"
+for status in cancelled failed completed; do
+    emit '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"bound1","update":{"sessionUpdate":"tool_call","kind":"search","toolCallId":"'"$status"'","status":"pending"}}}'
+    emit '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"bound1","update":{"sessionUpdate":"tool_call_update","toolCallId":"'"$status"'","status":"'"$status"'","locations":[{"path":"source.rs"}],"rawOutput":"private-stdout"}}}'
+done
+emit '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"bound1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"done"}}}}'
+emit '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'"#,
+        ),
+    ] {
+        let tmp = TempDir::new_in("/tmp")?;
+        let home = home(&tmp)?;
+        let dir = workspace(&home)?;
+        let peer = format!("{}\n{frames}", base.split_once(marker).ok_or("peer")?.0);
+        let _events = fixture(&home, engine, &peer)?;
+        let d = if engine == Agent::Codex {
+            plain_daemon(&home)?
+        } else {
+            daemon(&home)?
+        };
+        let mut c = d.client()?;
+        let (bot, scope) = setup(&mut c, engine, &dir)?;
+        let id = create(&mut c, bot, scope)?;
+        raise_autonomy_and_mode(
+            &mut c,
+            &id,
+            AutonomyTier::L3,
+            SessionPermissionMode::WorkspaceAuto,
+        )?;
+        let turn = send_msg(&mut c, &id, "inspect")?;
+        wait_idle(&mut c, &id)?;
+        let R::SessionLoaded { snapshot } = query(
+            &mut c,
+            Q::LoadSession {
+                session_id: id,
+                since_seq: None,
+                limit: None,
+            },
+        )?
+        else {
+            return Err("snapshot".into());
+        };
+        assert!(
+            snapshot.entries.iter().any(|e| matches!(&e.kind,
+            protocol::TimelineEntryKind::AssistantMessage {turn_id,text,..}
+                if *turn_id == turn && text == "done")),
+            "{engine:?}"
+        );
+        assert!(!serde_json::to_string(&snapshot.entries)?.contains("private-stdout"));
+        for entry in snapshot.entries {
+            if let protocol::TimelineEntryKind::AssistantMessage { tool_receipts, .. } = entry.kind
+            {
+                for r in tool_receipts
+                    .into_iter()
+                    .filter(|r| r.tier == ToolExecutionTier::ReadChip)
+                {
+                    assert!(r.payload.is_none());
+                    observed.push((engine, r.status, r.affected_target));
+                }
+            }
+        }
+        d.stop()?;
+    }
+    let expected = |engine, status| (engine, status, Some("source.rs".to_owned()));
+    assert_eq!(
+        observed,
+        [
+            expected(Agent::Codex, Status::Failed),
+            expected(Agent::Claude, Status::Failed),
+            expected(Agent::Gemini, Status::Failed),
+            expected(Agent::Gemini, Status::Failed),
+            expected(Agent::Gemini, Status::Committed)
+        ]
+    );
+    Ok(())
 }

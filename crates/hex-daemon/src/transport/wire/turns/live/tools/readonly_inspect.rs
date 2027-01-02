@@ -168,7 +168,7 @@ pub(super) fn extract_tool(
                     paths.insert(0, path);
                 }
                 pat = true;
-            } else if matches!(bin, "rg" | "ls") && a == "--color" {
+            } else if bin == "rg" && a == "--color" {
                 (it.next()? == "never").then_some(())?;
             } else if has_word(vals, a) {
                 let value = it.next()?;

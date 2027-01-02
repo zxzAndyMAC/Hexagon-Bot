@@ -761,8 +761,11 @@ def matrix():
             approve('ls .',False,additionalPermissions={key:value})
     for path in ('../docs',str(root/'../docs'),'/etc'):
         approve('ls',False,additionalPermissions=dict(fileSystem=dict(read=[path])))
+    approve('ls --color never README.md',False)
+    approve('ls --color=never README.md')
+    approve('ls --color never .',False,cwd=ro)
     rng=random.Random(0x41601)
-    flags=['--almost-all','--human-readable','--classify','--group-directories-first','--reverse','--size','--color never']
+    flags=['--almost-all','--human-readable','--classify','--group-directories-first','--reverse','--size','--color=never']
     for _ in range(8):
         rng.shuffle(flags)
         for d in (root,ro):
@@ -1008,6 +1011,22 @@ fn native_peer(direct: bool) -> Test {
         fs::write(root.join("source"), "linked")?;
         fs::hard_link(root.join("source"), root.join("hard"))?;
         std::os::unix::fs::symlink(home, root.join("alias"))?;
+        if dir == "repo" {
+            std::os::unix::fs::symlink(home, root.join("never"))?;
+            for args in [vec!["--color", "never"], vec!["--color=never"]] {
+                let output = std::process::Command::new("/bin/ls")
+                    .current_dir(&root)
+                    .args(&args)
+                    .arg("README.md")
+                    .output()?;
+                assert!(output.status.success());
+                let listing = String::from_utf8(output.stdout)?;
+                assert!(listing.contains("README.md"));
+                assert_eq!(listing.contains("never"), args.len() == 2, "{listing}");
+            }
+        } else {
+            fs::write(root.join("never"), "safe")?;
+        }
         let skill = private_dir(&root, ".hexagon/skills/demo")?;
         fs::write(skill.join("SKILL.md"), "safe")?;
     }

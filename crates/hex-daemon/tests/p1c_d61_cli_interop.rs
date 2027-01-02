@@ -915,3 +915,62 @@ fn inv_v416_sec8b_01_03_watermark_skips_large_unparseable_history() -> Test {
     assert_eq!(exit()?.detected_turns, 1);
     Ok(())
 }
+
+#[test]
+fn v417_failed_watermark_never_replays_a_valid_prefix() -> Test {
+    use hex_daemon::pty::cli_lease::{
+        capture_watermark, evaluate_exit_reconciliation, resolve_agent,
+    };
+    use hex_telemetry::local::{Error, watermark_cursor};
+    use std::io::Write;
+    let tmp = TempDir::new()?;
+    let home = tmp.path();
+    let cache = home.join("cache");
+    let dir = private_dir(home, ".claude/projects")?;
+    let path = dir.join("old.jsonl");
+    let mut file = fs::File::create(&path)?;
+    let sample = include_bytes!("../../hex-telemetry/tests/fixtures/claude.jsonl");
+    let mut block = vec![b' '; 65536];
+    block[65535] = b'\n';
+    block[..sample.len()].copy_from_slice(sample);
+    file.write_all(&block)?;
+    block[..sample.len()].fill(b' ');
+    block[..2].copy_from_slice(b"{}");
+    for _ in 1..1024 {
+        file.write_all(&block)?;
+    }
+    file.set_len(72 << 20)?;
+    assert!(matches!(watermark_cursor(&path, &cache), Err(Error::Limit)));
+    let perm = hex_core::SessionPermissionMode::WorkspaceAuto;
+    let wm = capture_watermark(home, home, resolve_agent("claude"), false, perm, &cache)?;
+    let saved = serde_json::to_string(&wm)?;
+    let exit = || evaluate_exit_reconciliation(Some(&saved), home, home, &cache, "", perm);
+    assert_eq!(exit()?.detected_turns, 0);
+    fs::write(dir.join("new.jsonl"), sample)?;
+    assert_eq!(exit()?.detected_turns, 1);
+    Ok(())
+}
+
+#[test]
+fn v417_changed_watermark_skips_replaced_history() -> Test {
+    use hex_daemon::pty::cli_lease::{
+        capture_watermark, evaluate_exit_reconciliation, resolve_agent,
+    };
+    let tmp = TempDir::new()?;
+    let home = tmp.path();
+    let cache = home.join("cache");
+    let dir = private_dir(home, ".claude/projects")?;
+    let path = dir.join("old.jsonl");
+    let sample = include_bytes!("../../hex-telemetry/tests/fixtures/claude.jsonl");
+    fs::write(&path, sample)?;
+    let perm = hex_core::SessionPermissionMode::WorkspaceAuto;
+    let wm = capture_watermark(home, home, resolve_agent("claude"), false, perm, &cache)?;
+    let saved = serde_json::to_string(&wm)?;
+    fs::rename(&path, dir.join("retired"))?;
+    fs::write(&path, sample)?;
+    assert_eq!(
+        evaluate_exit_reconciliation(Some(&saved), home, home, &cache, "", perm)?.detected_turns,
+        0
+    );
+    Ok(())
+}

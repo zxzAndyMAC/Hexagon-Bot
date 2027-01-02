@@ -4,9 +4,9 @@ impl<H: NativeHost> Run<'_, H> {
     pub(in crate::live::native) fn observe_read<'a>(
         &self,
         id: &Value,
-        op: &'static str,
+        op: Option<&'static str>,
         paths: impl Iterator<Item = &'a Value>,
-        failed: bool,
+        failed: Option<bool>,
     ) {
         let Ok(key) = super::super::session::acp_identifier(id) else {
             return;
@@ -47,25 +47,34 @@ impl<H: NativeHost> Run<'_, H> {
             && p["threadId"] == self.id
             && p["turnId"] == active
             && item["type"] == "commandExecution"
-            && let Some(actions) = item["commandActions"].as_array()
-            && !actions.is_empty()
-            && actions
-                .iter()
-                .all(|a| matches!(a["type"].as_str(), Some("read" | "listFiles" | "search")))
-            && matches!(item["status"].as_str(), Some("completed" | "failed"))
+            && matches!(
+                item["status"].as_str(),
+                Some("completed" | "failed" | "cancelled" | "declined")
+            )
         {
-            let op = match actions[0]["type"].as_str() {
-                Some("search") => "search",
-                Some("listFiles") => "list_dir",
-                _ => "read_file",
+            let actions = item["commandActions"].as_array().filter(|actions| {
+                actions
+                    .iter()
+                    .all(|a| matches!(a["type"].as_str(), Some("read" | "listFiles" | "search")))
+            });
+            let op = match actions
+                .and_then(|a| a.first())
+                .and_then(|a| a["type"].as_str())
+            {
+                Some("search") => Some("search"),
+                Some("listFiles") => Some("list_dir"),
+                Some("read") => Some("read_file"),
+                _ => None,
             };
             self.observe_read(
                 &item["id"],
                 op,
-                actions.iter().filter_map(|a| a.get("path")),
-                item["status"] == "failed"
-                    || item["exitCode"].as_i64().is_some_and(|n| n != 0)
-                    || !item["error"].is_null(),
+                actions.into_iter().flatten().filter_map(|a| a.get("path")),
+                Some(
+                    item["status"] != "completed"
+                        || item["exitCode"].as_i64().is_some_and(|n| n != 0)
+                        || !item["error"].is_null(),
+                ),
             );
         }
         if let Some(event) = usage.observe(v, &self.id, active) {
@@ -93,7 +102,7 @@ impl<H: NativeHost> Run<'_, H> {
         if matches!(
             u["sessionUpdate"].as_str(),
             Some("tool_call" | "tool_call_update")
-        ) && matches!(u["kind"].as_str(), Some("read" | "search"))
+        ) && (u["kind"].is_null() || matches!(u["kind"].as_str(), Some("read" | "search")))
         {
             let paths = Self::read_paths(&u["rawInput"]).chain(
                 u["locations"]
@@ -104,13 +113,19 @@ impl<H: NativeHost> Run<'_, H> {
             );
             self.observe_read(
                 &u["toolCallId"],
-                if u["kind"] == "search" {
-                    "search"
-                } else {
-                    "read_file"
+                match u["kind"].as_str() {
+                    Some("search") => Some("search"),
+                    Some("read") => Some("read_file"),
+                    _ => None,
                 },
                 paths,
-                matches!(u["status"].as_str(), Some("failed" | "cancelled")),
+                match u["status"].as_str() {
+                    Some("failed" | "cancelled") => Some(true),
+                    Some("completed") => {
+                        Some(super::super::gemini::acp_failure(u, self.guard()).is_some())
+                    }
+                    _ => None,
+                },
             );
         }
         let event = match u["sessionUpdate"].as_str() {

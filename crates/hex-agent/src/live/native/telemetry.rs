@@ -63,9 +63,9 @@ pub enum NativeTelemetryEvent {
     StreamFinished,
     ReadTool {
         key: String,
-        op: &'static str,
+        op: Option<&'static str>,
         targets: Vec<String>,
-        failed: bool,
+        failed: Option<bool>,
     },
     Tool {
         key: String,

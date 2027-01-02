@@ -90,7 +90,8 @@ impl<H: NativeHost> Run<'_, H> {
             if denied && self.diagnostic.is_none() {
                 self.mark_output_denied();
             }
-            if denied
+            if *err == AgentError::AuthExpired
+                || denied
                 || self.stream.is_poisoned()
                 || matches!(
                     self.diagnostic,
@@ -375,6 +376,20 @@ impl NativeBinding {
             return Err(Stale);
         }
         Ok(())
+    }
+}
+
+pub(in crate::live::native) fn http_failure(error: &Value) -> Option<AgentError> {
+    let statuses = [&error["code"], &error["httpStatusCode"]];
+    if statuses.iter().any(|s| **s == 401) {
+        Some(AgentError::AuthExpired)
+    } else if statuses.iter().any(|s| **s == 429) {
+        Some(AgentError::Budget)
+    } else {
+        statuses
+            .iter()
+            .any(|s| !s.is_null() && !matches!(s.as_u64(), Some(408 | 500..=599)))
+            .then_some(Denied)
     }
 }
 
@@ -678,7 +693,9 @@ impl<H: NativeHost> Run<'_, H> {
                 if code == -32601 || !error["message"].is_string() || v.get("result").is_some() {
                     return Err(AgentError::Incompatible);
                 }
-                let reason = if code == 429 {
+                let reason = if code == 401 {
+                    AgentError::AuthExpired
+                } else if code == 429 {
                     AgentError::Budget
                 } else if !matches!(code, -32099..=-32000 | -32603 | 408 | 500..=599) {
                     Denied
