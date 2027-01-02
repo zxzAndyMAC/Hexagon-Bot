@@ -1121,10 +1121,9 @@ describe('V412 §5 Track 2 (INV-V412-SEC5-08..14): Permission-Level & Workspace-
     'zh-TW': ['受控審批', '工作區自動'],
   }
 
-  it('INV-V412-SEC5-08..12: routes all 3 policy boundary details + bare PolicyDenied across 7 locales by (workspaceBound, effectivePermissionMode) without suggesting upgrade in auto/controlled modes', async () => {
+  it('INV-V412-SEC5-08..12: routes policy boundary details + bare PolicyDenied across 7 locales by (workspaceBound, effectivePermissionMode) without suggesting upgrade in auto/controlled modes, and preserves V416 §1 non-collapsed Invalid scope guidance', async () => {
     const probes = [
       'PolicyDenied: Workspace permission boundary',
-      'PolicyDenied: Invalid scope, escalation or read-only mode',
       'PolicyDenied: Only workspace reads can be granted',
     ]
 
@@ -1175,6 +1174,14 @@ describe('V412 §5 Track 2 (INV-V412-SEC5-08..14): Permission-Level & Workspace-
           }
         }
       }
+
+      // V416 §1 (INV-V416-SEC1-05): Invalid scope, escalation or read-only mode maps directly without collapsing into workspace boundary auto
+      const invalidScopeAuto = matchSystemRejectionMessage(
+        'PolicyDenied: Invalid scope, escalation or read-only mode',
+        { effectivePermissionMode: 'workspace_auto', workspaceBound: true },
+      )
+      expect(invalidScopeAuto?.reason).toBe(L.policyDeniedInvalidScopeEscalationOrReadOnly)
+      expect(invalidScopeAuto?.reason).not.toBe(L.policyDeniedWorkspaceBoundaryAuto)
 
       // Unbound bare PolicyDenied also triggers policyDeniedUnboundWorkspace
       expect(
@@ -1441,7 +1448,7 @@ describe('V412 §6 Track 1 (INV-V412-SEC6-01..08): PtyDrawer Manual Size Persist
   it('INV-V412-SEC4-12, SEC5-13, SEC6-08: enforces 7-locale 3,205-key symmetry, 0 FORBIDDEN_RE, 0 Latin CJK leaks for all V413 keys', () => {
     const enFlat = flattenKeys(enLocale)
     const enKeys = Object.keys(enFlat).sort()
-    expect(enKeys).toHaveLength(3231)
+    expect(enKeys).toHaveLength(3233)
 
     const v413Keys = [
       'chat.loadingSession',
@@ -1457,7 +1464,7 @@ describe('V412 §6 Track 1 (INV-V412-SEC6-01..08): PtyDrawer Manual Size Persist
     for (const [locale, data] of Object.entries(ALL_LOCALES) as Array<[LocaleCode, typeof enLocale]>) {
       const flat = flattenKeys(data)
       const keys = Object.keys(flat).sort()
-      expect(keys, `${locale} key count`).toHaveLength(3231)
+      expect(keys, `${locale} key count`).toHaveLength(3233)
       expect(keys, `${locale} key set`).toEqual(enKeys)
       for (const k of v413Keys) {
         const val = flat[k]

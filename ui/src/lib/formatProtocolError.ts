@@ -11,6 +11,7 @@ import type {
   TimelineEntry,
 } from '@hexagon/protocol-ts'
 import i18n from '@/i18n'
+import { isInterruptedAssistant } from '@/lib/timelineEntryFlags'
 import { findLastUserIndexInActiveEpoch } from '@/stores/sessionEpochSlice'
 
 export type StructuredErrorCategory =
@@ -407,7 +408,6 @@ export interface PermissionHintContext {
 
 const POLICY_BOUNDARY_CONTEXT_AWARE_KEYS = new Set<string>([
   'errors.policyDeniedWorkspaceBoundary',
-  'errors.policyDeniedInvalidScopeEscalationOrReadOnly',
   'errors.policyDeniedOnlyWorkspaceReads',
 ])
 
@@ -1153,7 +1153,9 @@ export function isInlineSessionErrorVisibleInChat(params: {
   }
   const lastUserIdx = findLastUserIndexInActiveEpoch(entries)
   if (lastUserIdx < 0) return false
-  return !entries.slice(lastUserIdx + 1).some((e) => e.kind.kind === 'assistant_message')
+  return !entries
+    .slice(lastUserIdx + 1)
+    .some((e) => e.kind.kind === 'assistant_message' && !isInterruptedAssistant(e.kind))
 }
 
 export function shouldSuppressSystemNoticeEntry(params: {

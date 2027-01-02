@@ -6,12 +6,13 @@
 // - ZERO `--force` / destructive discard wording; guides intentional discard to Source Control.
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Check, ChevronDown, GitBranch, Plus, Search } from 'lucide-react'
+import { Check, ChevronDown, GitBranch, Plus, Search, X } from 'lucide-react'
 import type { SessionId, WorkspaceScope, WorkspaceScopeId, WorktreeSummary } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
 import { formatProtocolErrorMessage } from '@/lib/formatProtocolError'
 import { selectGitSearchBucket, validateGitBranchName } from '@/stores/gitSearchSlice'
 import { Button } from '@/components/ui/button'
+import { IconButton } from '@/components/ui/icon-button'
 import { Input } from '@/components/ui/input'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
@@ -65,6 +66,7 @@ export function BranchWorktreePopover({
   const switchGitBranch = useAppStore((s) => s.switchGitBranch)
   const createGitBranch = useAppStore((s) => s.createGitBranch)
   const clearBranchSwitchNotice = useAppStore((s) => s.clearBranchSwitchNotice)
+  const clearGitOpError = useAppStore((s) => s.clearGitOpError)
   const bindWorkspace = useAppStore((s) => s.bindWorkspace)
 
   const bucket = selectGitSearchBucket(gitSearchByScope, scopeId)
@@ -499,34 +501,56 @@ export function BranchWorktreePopover({
           </div>
         )}
 
-        {/* Branch Switch Notice (conflict abort / stash kept / localized error) */}
-        {(scopeMismatchNotice || bucket.branchSwitchNotice) && (
-          <div
-            role="alert"
-            data-branch-switch-notice={scopeMismatchNotice ? 'error' : bucket.branchSwitchNotice?.kind}
-            className="shrink-0 rounded-[var(--r-xs)] border-l-2 border-l-[var(--orange)] bg-inset px-2 py-1.5 text-[11px] text-ink"
-          >
-            <p>
-              {scopeMismatchNotice ??
-                (bucket.branchSwitchNotice &&
-                /^unauthorized$/i.test(bucket.branchSwitchNotice.message.trim())
-                  ? t('git.branchSwitchUnauthorizedRebind')
-                  : bucket.branchSwitchNotice?.kind === 'error'
-                    ? formatProtocolErrorMessage({
-                        code: 'internal',
-                        message: bucket.branchSwitchNotice.message,
-                        retryable: false,
-                        recovery_action: { kind: 'none' },
-                      })
-                    : bucket.branchSwitchNotice?.message)}
-            </p>
-            {!scopeMismatchNotice && bucket.branchSwitchNotice?.stashRef && (
-              <code data-branch-stash-ref className="mt-0.5 block font-mono text-[10.5px] text-ink-2">
-                {bucket.branchSwitchNotice.stashRef}
-              </code>
-            )}
-          </div>
-        )}
+        {/* Branch Switch / Git Op Notice (conflict abort / stash kept / localized error) */}
+        {(() => {
+          const activeBannerMessage =
+            scopeMismatchNotice ??
+            (bucket.branchSwitchNotice
+              ? /^unauthorized$/i.test(bucket.branchSwitchNotice.message.trim())
+                ? t('git.branchSwitchUnauthorizedRebind')
+                : bucket.branchSwitchNotice.kind === 'error'
+                  ? formatProtocolErrorMessage({
+                      code: 'internal',
+                      message: bucket.branchSwitchNotice.message,
+                      retryable: false,
+                      recovery_action: { kind: 'none' },
+                    })
+                  : bucket.branchSwitchNotice.message
+              : bucket.gitOpError?.message ?? null)
+          if (!activeBannerMessage) return null
+          const activeBannerKind = scopeMismatchNotice
+            ? 'error'
+            : bucket.branchSwitchNotice?.kind ?? (bucket.gitOpError ? 'error' : undefined)
+          return (
+            <div
+              role="alert"
+              data-branch-switch-notice={activeBannerKind}
+              data-branch-error-code={bucket.gitOpError?.code ?? undefined}
+              className="flex shrink-0 items-start justify-between gap-2 rounded-[var(--r-xs)] border-l-2 border-l-[var(--orange)] bg-inset px-2 py-1.5 text-[11px] text-ink"
+            >
+              <div className="min-w-0 flex-1">
+                <p className="break-words">{activeBannerMessage}</p>
+                {!scopeMismatchNotice && bucket.branchSwitchNotice?.stashRef && (
+                  <code data-branch-stash-ref className="mt-0.5 block font-mono text-[10.5px] text-ink-2">
+                    {bucket.branchSwitchNotice.stashRef}
+                  </code>
+                )}
+              </div>
+              <IconButton
+                size="sm"
+                data-branch-error-dismiss=""
+                label={t('common.dismiss')}
+                onClick={() => {
+                  setScopeMismatchNotice(null)
+                  if (scopeId) clearGitOpError(scopeId)
+                }}
+                className="size-5 shrink-0"
+              >
+                <X className="size-3" />
+              </IconButton>
+            </div>
+          )
+        })()}
 
         {/* B3: Unsaved Drafts Prompt -> strictly checks saved & refreshes git status before proceeding */}
         {promptStage === 'save_drafts' && pendingBranch && (

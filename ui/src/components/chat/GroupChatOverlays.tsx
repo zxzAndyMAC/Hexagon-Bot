@@ -108,7 +108,7 @@ export function GroupChatHeaderControls({ group, sessionId }: { group: Group; se
             setNameDraft(group.display_name)
             setRenaming(true)
           }}
-          className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-[6px] px-1.5 text-[11.5px] text-ink-2 hover:bg-hover hover:text-ink"
+          className="hidden h-6 cursor-pointer items-center gap-1 rounded-[6px] px-1.5 text-[11.5px] text-ink-2 hover:bg-hover hover:text-ink @[600px]:inline-flex"
         >
           <Pencil className="size-3" />
         </button>
@@ -118,6 +118,8 @@ export function GroupChatHeaderControls({ group, sessionId }: { group: Group; se
       <button
         type="button"
         data-group-members-trigger
+        aria-label={`${group.display_name} (${memberBots.length})`}
+        title={`${group.display_name} (${memberBots.length})`}
         onClick={() => {
           setTasksOpen(false)
           setMembersOpen((v) => !v)
@@ -128,21 +130,24 @@ export function GroupChatHeaderControls({ group, sessionId }: { group: Group; se
         ].join(' ')}
       >
         {memberBots.length > 0 ? (
-          <span className="flex items-center -space-x-1.5" aria-hidden="true">
-            {memberBots.slice(0, 3).map((m) => (
-              <BotAvatarWithPresence
-                key={m.bot_id}
-                id={m.bot_id}
-                name={m.display_name}
-                colorToken={m.color_token}
-                customAvatar={resolveAvatar('bot', m.bot_id, m.avatar?.hash)}
-                variant="chip"
-                cutoutBg="page"
-              />
-            ))}
-          </span>
+          <>
+            <Users className="size-3.5 shrink-0 @[580px]:hidden" aria-hidden="true" />
+            <span className="hidden items-center -space-x-1.5 @[580px]:flex" aria-hidden="true">
+              {memberBots.slice(0, 3).map((m) => (
+                <BotAvatarWithPresence
+                  key={m.bot_id}
+                  id={m.bot_id}
+                  name={m.display_name}
+                  colorToken={m.color_token}
+                  customAvatar={resolveAvatar('bot', m.bot_id, m.avatar?.hash)}
+                  variant="chip"
+                  cutoutBg="page"
+                />
+              ))}
+            </span>
+          </>
         ) : (
-          <Users className="size-3.5" />
+          <Users className="size-3.5" aria-hidden="true" />
         )}
         <span className="font-mono tabular-nums">{memberBots.length}</span>
       </button>
@@ -163,7 +168,7 @@ export function GroupChatHeaderControls({ group, sessionId }: { group: Group; se
         ].join(' ')}
       >
         <CheckSquare className="size-3.5 shrink-0" />
-        <span className="hidden @lg:inline">{t('group.tasksTitle')}</span>
+        <span className="hidden @[920px]:inline">{t('group.tasksTitle')}</span>
         {taskTotalCount > 0 && (
           <span data-group-tasks-badge className="font-mono text-[10.5px] text-ink-3 tabular-nums">
             {taskTotalCount}

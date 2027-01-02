@@ -2245,7 +2245,9 @@
     "manualCmdCopied": "手動コマンドをコピーしました",
     "manualCmdUnavailable": "このビルドでは同梱の hex CLI バイナリを利用できません。",
     "ephemeralBundleHint": "読み取り専用または一時ボリュームから実行中のため、独立したコピーを配置します。",
-    "notOnPathHint": "~/.local/bin がログイン PATH に含まれていません。シェル設定に追加すると hex を直接実行できます。"
+    "notOnPathHint": "~/.local/bin がログイン PATH に含まれていません。シェル設定に追加すると hex を直接実行できます。",
+    "staleTargetDelta": "リンク先が古い状態 → v{{version}}",
+    "copyUpdateCmd": "更新コマンドをコピー"
   },
   "storage": {
     "diskTitle": "ローカルストレージ",

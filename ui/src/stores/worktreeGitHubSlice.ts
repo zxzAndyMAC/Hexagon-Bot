@@ -13,7 +13,7 @@ import i18n from '@/i18n'
 import { formatBranchSwitchError, formatProtocolErrorMessage } from '@/lib/formatProtocolError'
 import type { ToastTone } from '@/components/ui/sonner'
 import { normalizeProtocolError, type HexClient } from '@/transport'
-import type { GitSearchScopeBucket } from './gitSearchSlice'
+import type { GitOpErrorRecord, GitSearchScopeBucket } from './gitSearchSlice'
 import { computeWorkspaceCheckoutSig, type IdeWorkspaceSlice } from './ideWorkspaceSlice'
 
 export interface GitHubPrWatchState {
@@ -28,7 +28,7 @@ export interface GitHubFailedCheckLogState {
 
 export type CreateGitHubPrResult =
   | { ok: true; pr: { repository: string; prNumber: SafeU64; url: string; headRef: string; baseRef: string; draft: boolean } }
-  | { ok: false; error: string }
+  | { ok: false; error: string; cancelled?: boolean }
 
 export interface WorktreeGitHubSlice {
   worktreesByScope: Record<WorkspaceScopeId, WorktreeSummary[]>
@@ -84,6 +84,8 @@ export interface WorktreeGitHubHostState extends WorktreeGitHubSlice {
   resolveNeedsYou: (entry: NeedsYouEntry, decision: NeedsYouDecision, note?: string | null) => Promise<'resolved' | 'cancelled' | 'failed'>
   pushToast: (toast: { tone: ToastTone; text: string; code?: string }) => number
   gitSearchByScope?: Record<string, GitSearchScopeBucket>
+  setGitOpError?: (scopeId: WorkspaceScopeId, error: GitOpErrorRecord | null) => void
+  clearGitOpError?: (scopeId: WorkspaceScopeId) => void
   ideGitStatusByScope?: Record<WorkspaceScopeId, GitWorkingStatus | null>
   refreshGitWorkingStatus?: (scopeId: WorkspaceScopeId) => Promise<unknown>
   listGitBranches?: (scopeId: WorkspaceScopeId, limit?: number | null) => Promise<unknown>
@@ -139,6 +141,29 @@ export function createWorktreeGitHubSlice<T extends WorktreeGitHubHostState>(
     return next
   }
 
+  const findScopeIdByWorktreeId = (worktreeId: WorktreeId): WorkspaceScopeId | null => {
+    for (const [scopeId, list] of Object.entries(get().worktreesByScope)) {
+      if (list.some((w) => w.worktree_id === worktreeId)) return scopeId
+    }
+    return null
+  }
+
+  const recordWorktreeWriteErr = (
+    scopeId: WorkspaceScopeId | null,
+    op: string,
+    err: unknown,
+    formattedMsg?: string,
+  ) => {
+    const pe = normalizeProtocolError(err)
+    if (pe.code === 'user_cancelled') return pe
+    const message = formattedMsg ?? formatProtocolErrorMessage(pe)
+    if (scopeId) {
+      get().setGitOpError?.(scopeId, { op, message, code: pe.code, surface: 'worktree' })
+    }
+    get().pushToast({ tone: 'err', text: message, code: pe.code })
+    return pe
+  }
+
   return {
     worktreesByScope: {}, selectingWorktreeId: null, reclaimingWorktreeIds: {}, worktreeReclaimNotice: null,
     gitRemoteByScope: {}, gitRemoteLoadedByScope: {}, githubHeadShaByScope: {},
@@ -164,13 +189,17 @@ export function createWorktreeGitHubSlice<T extends WorktreeGitHubHostState>(
         }
         return res.worktrees
       } catch (err) {
-        if (get().client === client) deps.pushErrorToast(normalizeProtocolError(err))
+        if (get().client === client) {
+          const pe = normalizeProtocolError(err)
+          if (pe.code !== 'user_cancelled') deps.pushErrorToast(pe)
+        }
         return []
       }
     },
 
     createManagedWorktree: async (workspaceScopeId, branchName, baseRef = null) => {
       const client = get().client
+      get().clearGitOpError?.(workspaceScopeId)
       try {
         const res = await client.command({
           op: 'create_managed_worktree', workspace_scope_id: workspaceScopeId,
@@ -184,13 +213,14 @@ export function createWorktreeGitHubSlice<T extends WorktreeGitHubHostState>(
         get().pushToast({ tone: 'ok', text: i18n.t('git.worktreeCreatedToast', { branch: res.worktree.branch_name }) })
         return res.worktree
       } catch (err) {
-        if (get().client === client) deps.pushErrorToast(normalizeProtocolError(err))
+        if (get().client === client) recordWorktreeWriteErr(workspaceScopeId, 'create_managed_worktree', err)
         return null
       }
     },
 
     switchWorktreeBranch: async (worktreeId, workspaceScopeId, branchName) => {
       const client = get().client
+      get().clearGitOpError?.(workspaceScopeId)
       try {
         const res = await client.command({ op: 'switch_worktree_branch', worktree_id: worktreeId, branch_name: branchName })
         if (get().client !== client || res.op !== 'worktree_switched') return null
@@ -251,9 +281,7 @@ export function createWorktreeGitHubSlice<T extends WorktreeGitHubHostState>(
       } catch (err) {
         if (get().client === client) {
           const pe = normalizeProtocolError(err)
-          if (pe.code !== 'user_cancelled') {
-            get().pushToast({ tone: 'err', text: formatBranchSwitchError(pe, branchName), code: pe.code })
-          }
+          recordWorktreeWriteErr(workspaceScopeId, 'switch_worktree_branch', pe, formatBranchSwitchError(pe, branchName))
         }
         return null
       }
@@ -262,6 +290,7 @@ export function createWorktreeGitHubSlice<T extends WorktreeGitHubHostState>(
     selectActiveWorktree: async (workspaceScopeId, worktreeId) => {
       if (get().selectingWorktreeId) return null
       const client = get().client
+      get().clearGitOpError?.(workspaceScopeId)
       set({ selectingWorktreeId: worktreeId } as Partial<T>)
       try {
         const res = await client.command({
@@ -344,8 +373,7 @@ export function createWorktreeGitHubSlice<T extends WorktreeGitHubHostState>(
         return selected
       } catch (err) {
         if (get().client === client) {
-          const pe = normalizeProtocolError(err)
-          if (pe.code !== 'user_cancelled') deps.pushErrorToast(pe)
+          recordWorktreeWriteErr(workspaceScopeId, 'select_active_worktree', err)
         }
         return null
       } finally {
@@ -357,6 +385,7 @@ export function createWorktreeGitHubSlice<T extends WorktreeGitHubHostState>(
 
     reclaimManagedWorktree: async (worktreeId, workspaceScopeId, stage) => {
       const client = get().client
+      get().clearGitOpError?.(workspaceScopeId)
       if (stage !== undefined) {
         try {
           const res = await client.command({ op: 'reclaim_managed_worktree', worktree_id: worktreeId, stage })
@@ -365,7 +394,7 @@ export function createWorktreeGitHubSlice<T extends WorktreeGitHubHostState>(
           if (res.outcome.kind === 'transitioned') await get().refreshWorktrees(workspaceScopeId)
           return res.outcome
         } catch (err) {
-          if (get().client === client) deps.pushErrorToast(normalizeProtocolError(err))
+          if (get().client === client) recordWorktreeWriteErr(workspaceScopeId, 'reclaim_managed_worktree', err)
           return null
         }
       }
@@ -403,7 +432,7 @@ export function createWorktreeGitHubSlice<T extends WorktreeGitHubHostState>(
             }
           } catch (err) {
             if (get().client !== client) return null
-            deps.pushErrorToast(normalizeProtocolError(err))
+            recordWorktreeWriteErr(workspaceScopeId, 'reclaim_managed_worktree', err)
             if (anyTransitioned) await get().refreshWorktrees(workspaceScopeId)
             return null
           }
@@ -444,7 +473,8 @@ export function createWorktreeGitHubSlice<T extends WorktreeGitHubHostState>(
       } catch (err) {
         if (get().client !== client || remoteSeqByScope.get(workspaceScopeId) !== seq) return null
         set((s) => ({ gitRemoteLoadedByScope: { ...s.gitRemoteLoadedByScope, [workspaceScopeId]: true } }) as Partial<T>)
-        deps.pushErrorToast(normalizeProtocolError(err))
+        const pe = normalizeProtocolError(err)
+        if (pe.code !== 'user_cancelled') deps.pushErrorToast(pe)
         return null
       }
     },
@@ -545,7 +575,8 @@ export function createWorktreeGitHubSlice<T extends WorktreeGitHubHostState>(
         return null
       } catch (err) {
         if (get().client !== client || summarySeqByScopeKind.get(seqKey) !== seq) return null
-        deps.pushErrorToast(normalizeProtocolError(err))
+        const pe = normalizeProtocolError(err)
+        if (pe.code !== 'user_cancelled') deps.pushErrorToast(pe)
         return null
       } finally {
         const remaining = bumpPending(client, -1)
@@ -579,6 +610,9 @@ export function createWorktreeGitHubSlice<T extends WorktreeGitHubHostState>(
       } catch (err) {
         if (get().client !== client) return { ok: false, error: i18n.t('git.prStaleScope') }
         const error = normalizeProtocolError(err)
+        if (error.code === 'user_cancelled') {
+          return { ok: false, error: '', cancelled: true }
+        }
         deps.pushErrorToast(error)
         return { ok: false, error: formatProtocolErrorMessage(error) }
       } finally {
@@ -641,6 +675,7 @@ export function createWorktreeGitHubSlice<T extends WorktreeGitHubHostState>(
       if (get().githubWatchPendingByKey[key]) return null
       const clampedAttempts = Math.max(0, Math.min(MAX_GITHUB_AUTO_FIX_ATTEMPTS, Math.floor(autoFixMaxAttempts)))
       const prevWatch = get().githubPrWatchByKey[key]
+      get().clearGitOpError?.(workspaceScopeId)
       set((s) => ({ githubWatchPendingByKey: { ...s.githubWatchPendingByKey, [key]: true } }) as Partial<T>)
       try {
         const resolvedScope = accountScope ?? deriveAccountScope(get().gitRemoteByScope[workspaceScopeId], repository)
@@ -665,7 +700,7 @@ export function createWorktreeGitHubSlice<T extends WorktreeGitHubHostState>(
           else delete next[key]
           return { githubPrWatchByKey: next } as Partial<T>
         })
-        deps.pushErrorToast(normalizeProtocolError(err))
+        recordWorktreeWriteErr(workspaceScopeId, 'watch_git_hub_pull_request', err)
         return null
       } finally {
         if (get().client === client) {
@@ -680,13 +715,17 @@ export function createWorktreeGitHubSlice<T extends WorktreeGitHubHostState>(
 
     prepareScmHookPlan: async (worktreeId, action, hooksEnabledByUser = true) => {
       const client = get().client
+      const scopeId = findScopeIdByWorktreeId(worktreeId)
+      if (scopeId) get().clearGitOpError?.(scopeId)
       try {
         const res = await client.command({ op: 'prepare_scm_hook_plan', worktree_id: worktreeId, action, hooks_enabled_by_user: hooksEnabledByUser })
         if (get().client !== client || res.op !== 'scm_hook_plan_prepared') return null
         set({ pendingHookPlan: res.plan, lastHookOutcome: null } as Partial<T>)
         return res.plan
       } catch (err) {
-        if (get().client === client) deps.pushErrorToast(normalizeProtocolError(err))
+        if (get().client === client) {
+          recordWorktreeWriteErr(findScopeIdByWorktreeId(worktreeId) ?? scopeId, 'prepare_scm_hook_plan', err)
+        }
         return null
       }
     },
@@ -694,12 +733,21 @@ export function createWorktreeGitHubSlice<T extends WorktreeGitHubHostState>(
     executeApprovedScmHook: async (plan) => {
       const state = get()
       const client = state.client
+      const scopeId = findScopeIdByWorktreeId(plan.worktree_id)
+      if (scopeId) get().clearGitOpError?.(scopeId)
       try {
         if (client.mode === 'tauri') {
           const entry = state.needsYouEntries.find(
             (e) => e.detail.kind === 'hook_approval' && e.detail.summary.plan_id === plan.plan_id,
           )
-          if (!entry) { get().pushToast({ tone: 'err', text: i18n.t('needsYou.missingAuthoritativeEntry') }); return null }
+          if (!entry) {
+            const msg = i18n.t('needsYou.missingAuthoritativeEntry')
+            if (scopeId) {
+              get().setGitOpError?.(scopeId, { op: 'execute_approved_scm_hook', message: msg, code: 'not_found', surface: 'worktree' })
+            }
+            get().pushToast({ tone: 'err', text: msg })
+            return null
+          }
           const status = await state.resolveNeedsYou(entry, { kind: 'approve' }, null)
           if (get().client !== client || status !== 'resolved') return null
           const outcome: HookExecutionOutcome = { kind: 'executed_approved', plan_id: plan.plan_id, combined_digest: plan.combined_digest }
@@ -714,10 +762,20 @@ export function createWorktreeGitHubSlice<T extends WorktreeGitHubHostState>(
         if (get().client !== client || res.op !== 'scm_hook_executed') return null
         set({ pendingHookPlan: null, lastHookOutcome: res.outcome } as Partial<T>)
         const ok = res.outcome.kind === 'executed_approved' || res.outcome.kind === 'executed_with_hooks_disabled'
+        if (!ok && scopeId) {
+          get().setGitOpError?.(scopeId, {
+            op: 'execute_approved_scm_hook',
+            message: i18n.t('git.hookRejectedToast'),
+            code: 'conflict',
+            surface: 'worktree',
+          })
+        }
         get().pushToast({ tone: ok ? 'ok' : 'err', text: ok ? i18n.t('git.hookExecutedToast') : i18n.t('git.hookRejectedToast') })
         return res.outcome
       } catch (err) {
-        if (get().client === client) deps.pushErrorToast(normalizeProtocolError(err))
+        if (get().client === client) {
+          recordWorktreeWriteErr(findScopeIdByWorktreeId(plan.worktree_id) ?? scopeId, 'execute_approved_scm_hook', err)
+        }
         return null
       }
     },

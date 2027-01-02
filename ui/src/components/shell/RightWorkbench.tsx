@@ -211,7 +211,7 @@ export function RightWorkbench({ clearMacTrafficLights = false }: { clearMacTraf
                       }
                     }}
                     className={[
-                      'group/tab inline-flex h-[30px] min-w-[104px] max-w-[180px] shrink-0 items-center gap-1.5 rounded-[7px] px-2 text-[11.5px] transition-colors',
+                      'group/tab inline-flex h-[30px] min-w-[68px] max-w-[168px] shrink items-center gap-1 rounded-[7px] px-1.5 text-[11.5px] transition-colors',
                       isActive
                         ? 'bg-surface font-medium text-ink shadow-[var(--shadow-xs)]'
                         : 'text-ink-2 hover:bg-hover hover:text-ink',
@@ -221,7 +221,7 @@ export function RightWorkbench({ clearMacTrafficLights = false }: { clearMacTraf
                       type="button"
                       title={tabTitle}
                       onClick={() => activateWorkbenchTab(tab.id)}
-                      className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left"
+                      className="flex min-w-0 flex-1 cursor-pointer items-center gap-1 text-left"
                     >
                       <TabIcon className="size-3.5 shrink-0 text-ink-3" aria-hidden="true" />
                       <span className="min-w-0 truncate">{tabTitle}</span>
