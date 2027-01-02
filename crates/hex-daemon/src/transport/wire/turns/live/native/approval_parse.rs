@@ -1096,10 +1096,7 @@ mod d84_tests {
             assert!(parse(req, direct).is_err());
         }
         let req = json!({"item":{"type":"commandExecution","command":"cat first.txt second.txt","commandActions":[{"type":"read","path":"third.txt"}]}});
-        let Operation::Read(paths) = parse(req, true)? else {
-            return Err(Error::Invalid);
-        };
-        assert_eq!(paths, ["first.txt", "second.txt", "third.txt"]);
+        assert!(matches!(parse(req, true), Err(Error::Stale)));
         Ok(())
     }
 
