@@ -203,6 +203,13 @@ export interface StreamSubscriptionHandle {
 export interface ResyncNotice {
   trigger: 'resync_required' | 'daemon_instance_epoch_changed' | 'backend_unavailable' | 'system_wake'
   subscriptionId: SubscriptionId | null
+  /** V418 (§3): Triggering stream topic for scoped `resync_required` notices. */
+  topic?: StreamTopic | null
+  /**
+   * V418 (§3): Set by `resyncHandler` when an actively running `session_timeline` stream
+   * must resubscribe with `sinceSeq: undefined` (`null` on wire) to replay `TurnStarted` + deltas.
+   */
+  forceReplayFromStart?: boolean
   reason: string
   /**
    * Authoritative stream head seq for same-instance `resync_required` ONLY.

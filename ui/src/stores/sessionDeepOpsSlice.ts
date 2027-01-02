@@ -198,7 +198,10 @@ export function createSessionDeepOpsSlice<T extends W3Slice & W3SliceHost>(
     deleteSession: async (sessionId) => {
       const client = get().client
       set({ sessionDeepOpPending: `delete:${sessionId}` } as Partial<T>)
+      let detachedActiveSub = false
       try {
+        detachedActiveSub = Boolean(await get().detachSessionSubscription?.(sessionId))
+        if (get().client !== client) return false
         const res = await client.command({
           op: 'delete_session',
           session_id: sessionId,
@@ -302,8 +305,14 @@ export function createSessionDeepOpsSlice<T extends W3Slice & W3SliceHost>(
           get().pushToast({ tone: 'ok', text: i18n.t('sessions.deleteSuccess') })
           return true
         }
+        if (detachedActiveSub && get().client === client && get().activeSessionId === sessionId) {
+          await get().selectSession(sessionId).catch(() => {})
+        }
         return false
       } catch (err) {
+        if (detachedActiveSub && get().client === client && get().activeSessionId === sessionId) {
+          await get().selectSession(sessionId).catch(() => {})
+        }
         if (get().client === client) pushErr(err)
         return false
       } finally {

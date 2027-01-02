@@ -1195,6 +1195,7 @@
     "unboundWorkspaceMemory": "请先绑定工作目录，再编辑工作区记忆。",
     "secretRedactionBlocked": "检测到疑似敏感密钥信息，已阻止此操作以保护密钥安全。",
     "secretRedactionStagedBlocked": "暂存区或受保护工作区文件中检测到敏感信息，已阻止提交或储藏。请先清理或取消暂存敏感内容后重试。",
+    "stashProtectedTrackedBlocked": "无法创建储藏：存在未提交的受保护或不支持的已跟踪文件变更（例如 .hexignore、.env* 或 .gitattributes，默认在源代码管理面板中隐藏）。请先在终端中提交、还原或处理这些变更后再重试，本次未创建任何储藏。",
     "maxBotHops": "群聊已达到 Bot 接力次数上限。",
     "cuaUnsupported": "当前环境不支持后台自动化操控。",
     "cuaPermissionMissing": "缺少 macOS 辅助功能或屏幕录制权限。",

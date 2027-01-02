@@ -539,7 +539,7 @@ export function BranchWorktreePopover({
               <IconButton
                 size="sm"
                 data-branch-error-dismiss=""
-                label={t('common.dismiss')}
+                label={t('common.close')}
                 onClick={() => {
                   setScopeMismatchNotice(null)
                   if (scopeId) clearGitOpError(scopeId)

@@ -821,17 +821,11 @@ export class TauriTransport implements HexClient {
     }
 
     if (isResyncRequiredFrame(frame)) {
-      // O(1) drop for late ResyncRequired targeting an already invalidated subscription_id.
-      if (!this.subscriptions.has(frame.subscription_id)) return
+      // O(1) drop for late ResyncRequired targeting an already invalidated or disposed subscription_id.
+      const targetSub = this.subscriptions.get(frame.subscription_id)
+      if (!targetSub || targetSub.handleState.disposed) return
       const headSeq = assertSafeU64(frame.current_head_seq, 'current_head_seq')
-      this.triggerResync({
-        trigger: 'resync_required',
-        subscriptionId: frame.subscription_id,
-        reason: frame.reason,
-        currentHeadSeq: headSeq,
-        previousEpoch: this.daemonInstanceEpoch,
-        daemonInstanceEpoch: this.daemonInstanceEpoch,
-      })
+      this.triggerScopedResync(targetSub, headSeq, frame.reason)
       return
     }
 
@@ -903,6 +897,49 @@ export class TauriTransport implements HexClient {
       }
       this.hostCommandAckHandler?.(frame.result, frame.request_id)
     }
+  }
+
+  /**
+   * V418 (§3): Scoped single-subscription resync for same-epoch `ServerFrame::ResyncRequired`.
+   * Tears down and resubscribes ONLY `targetSub`, leaving all healthy sibling streams untouched.
+   */
+  private triggerScopedResync(targetSub: SubRecord, headSeq: SafeU64, reason: string): void {
+    this.subscriptions.delete(targetSub.id)
+    this.retiredSubscriptionIds.add(targetSub.id)
+    targetSub.lastSeq = null
+
+    const notice: ResyncNotice = {
+      trigger: 'resync_required',
+      subscriptionId: targetSub.id,
+      topic: targetSub.topic,
+      reason,
+      currentHeadSeq: headSeq,
+      previousEpoch: this.daemonInstanceEpoch,
+      daemonInstanceEpoch: this.daemonInstanceEpoch,
+    }
+
+    this.resyncChain = this.resyncChain.then(async () => {
+      if (this.disposed) return
+      const bridge = await this.getBridge().catch(() => null)
+      if (bridge) {
+        await bridge
+          .invoke<void>('hex_stream_unsubscribe', { subscriptionId: targetSub.id })
+          .catch(() => {})
+      }
+
+      if (this.disposed) return
+      this.inRecovery = true
+      try {
+        await this.resyncHandler?.(notice)
+      } catch (err) {
+        this.hostErrorHandler?.(normalizeProtocolError(err), null)
+      } finally {
+        this.inRecovery = false
+      }
+
+      if (this.disposed || targetSub.handleState.disposed) return
+      await this.resubscribeBatch([{ record: targetSub, resumeSeq: null }], notice, false)
+    })
   }
 
   /**
@@ -1174,13 +1211,17 @@ export class TauriTransport implements HexClient {
       if (this.disposed || prev.handleState.disposed) continue
 
       const nextId = this.nextSubscriptionId(prev.topic)
-      // Same-instance ResyncRequired resumes ONLY the triggering subscription from `current_head_seq`.
+      // Active running SessionTimeline self-resync forces full wire_log replay (`sinceSeq: undefined`).
+      // Same-instance ResyncRequired otherwise resumes ONLY the triggering subscription from `current_head_seq`.
       // Same-epoch reconnect resumes every subscription from its exact `resumeSeq` (`lastSeq`).
       // Epoch change or unknown-epoch recovery MUST omit `sinceSeq` (`undefined`).
-      const sinceSeq =
-        notice.trigger === 'resync_required' &&
-        notice.subscriptionId === prev.id &&
-        notice.currentHeadSeq !== null
+      const forceFullReplay =
+        prev.topic.kind === 'session_timeline' && Boolean(notice.forceReplayFromStart)
+      const sinceSeq = forceFullReplay
+        ? undefined
+        : notice.trigger === 'resync_required' &&
+            notice.subscriptionId === prev.id &&
+            notice.currentHeadSeq !== null
           ? assertSafeU64(notice.currentHeadSeq, 'current_head_seq')
           : preserveLastSeq && item.resumeSeq !== null
             ? assertSafeU64(item.resumeSeq, 'last_seq')

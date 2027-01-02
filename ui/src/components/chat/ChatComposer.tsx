@@ -19,6 +19,7 @@ import {
   type TextEditResult,
 } from '@/lib/markdownComposer'
 import { formatBytes } from '@/lib/formatBytes'
+import { resolveActiveTurnIdForCancel } from '@/lib/runningTurnTruth'
 import { toastError } from '@/toast'
 import { AttachmentCard } from './ChatMessageParts'
 import { ComposerAttachmentTray } from './ComposerAttachmentTray'
@@ -728,9 +729,12 @@ export function ChatComposer(props: ChatComposerProps) {
     const item = enqueueComposerMessage(sessionId, trimmedDraft, mentions)
     if (!item) return
     if (mode === 'live_steer') {
-      const activeTurn = useAppStore.getState().liveTurns[sessionId] ?? liveTurn
-      if (activeTurn) {
-        await steerActiveTurn(sessionId, activeTurn.turn_id, item.text, { queueItemId: item.id })
+      const turnId =
+        useAppStore.getState().liveTurns[sessionId]?.turn_id ??
+        liveTurn?.turn_id ??
+        resolveActiveTurnIdForCancel(useAppStore.getState(), sessionId)
+      if (turnId) {
+        await steerActiveTurn(sessionId, turnId, item.text, { queueItemId: item.id })
       }
     } else if (mode === 'cancel_and_requeue') {
       await interruptAndRequeueQueued(sessionId, item.id)
@@ -768,8 +772,10 @@ export function ChatComposer(props: ChatComposerProps) {
           onRemove={(id) => removeQueuedMessage(sessionId, id)}
           onLiveSteer={(id) => {
             const target = queuedMessages.find((m) => m.id === id)
-            if (target && liveTurn) {
-              void steerActiveTurn(sessionId, liveTurn.turn_id, target.text, { queueItemId: target.id })
+            const turnId =
+              liveTurn?.turn_id ?? resolveActiveTurnIdForCancel(useAppStore.getState(), sessionId)
+            if (target && turnId) {
+              void steerActiveTurn(sessionId, turnId, target.text, { queueItemId: target.id })
             }
           }}
           onInterruptAndRequeue={(id) => void interruptAndRequeueQueued(sessionId, id)}

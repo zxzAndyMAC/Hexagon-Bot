@@ -285,6 +285,8 @@ export function createHiringSlice<T extends W3Slice & W3SliceHost>(
       try {
         if (existing) {
           await abortActiveDictationControl()
+          const hadHiringSub = Boolean(hiringSub && hiringSubId === existing.hiring_id)
+          await detachHiringSub()
           const cancelRes = await client.command({
             op: 'cancel_hiring_session',
             hiring_id: existing.hiring_id,
@@ -292,10 +294,12 @@ export function createHiringSlice<T extends W3Slice & W3SliceHost>(
           })
           if (get().client !== client || epoch !== hiringEpoch || gen !== requestGen) return null
           if (cancelRes.op !== 'hiring_session_closed') {
+            if (hadHiringSub && get().hiringSession?.hiring_id === existing.hiring_id) {
+              await ensureHiringSubscription(existing.hiring_id, epoch)
+            }
             set({ hiringSubmitting: false } as Partial<T>)
             return null
           }
-          await detachHiringSub()
           detachTtsListener()
           set({
             ...makeInitialHiringSliceData(),
@@ -342,8 +346,12 @@ export function createHiringSlice<T extends W3Slice & W3SliceHost>(
       } catch (err) {
         const pe = normalizeProtocolError(err)
         failOp(client, epoch, err)
-        if (pe.code === 'conflict' && get().client === client && epoch === hiringEpoch) {
-          await get().refreshActiveHiringSession()
+        if (get().client === client && epoch === hiringEpoch) {
+          if (pe.code === 'conflict') {
+            await get().refreshActiveHiringSession()
+          } else if (existing && get().hiringSession?.hiring_id === existing.hiring_id) {
+            await ensureHiringSubscription(existing.hiring_id, epoch)
+          }
         }
         return null
       } finally {
@@ -549,13 +557,17 @@ export function createHiringSlice<T extends W3Slice & W3SliceHost>(
       set({ hiringSubmitting: true } as Partial<T>)
       try {
         await abortActiveDictationControl()
+        const hadHiringSub = Boolean(hiringSub && hiringSubId === session.hiring_id)
+        await detachHiringSub()
         const res = await client.command({ op: 'cancel_hiring_session', hiring_id: session.hiring_id, reason })
         if (get().client !== client || epoch !== hiringEpoch) return false
         if (res.op !== 'hiring_session_closed') {
+          if (hadHiringSub && get().hiringSession?.hiring_id === session.hiring_id) {
+            await ensureHiringSubscription(session.hiring_id, epoch)
+          }
           set({ hiringSubmitting: false } as Partial<T>)
           return false
         }
-        await detachHiringSub()
         detachTtsListener()
         set({
           ...makeInitialHiringSliceData(),
@@ -567,6 +579,9 @@ export function createHiringSlice<T extends W3Slice & W3SliceHost>(
         return true
       } catch (err) {
         if (get().client === client && epoch === hiringEpoch) {
+          if (get().hiringSession?.hiring_id === session.hiring_id) {
+            await ensureHiringSubscription(session.hiring_id, epoch)
+          }
           pushErr(err)
           set({ hiringSubmitting: false } as Partial<T>)
         }

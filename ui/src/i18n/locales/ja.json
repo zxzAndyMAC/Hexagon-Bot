@@ -1195,6 +1195,7 @@
     "unboundWorkspaceMemory": "ワークスペースメモリを編集する前に作業ディレクトリを紐づけてください。",
     "secretRedactionBlocked": "機密情報が含まれている可能性があるため、認証情報を保護するためにこの操作を中止しました。",
     "secretRedactionStagedBlocked": "Git のステージング領域または保護対象ファイルに機密情報が検出されたため、コミットまたはスタッシュを中止しました。機密内容を削除またはアンステージしてから再試行してください。",
+    "stashProtectedTrackedBlocked": "保護対象または未対応の追跡中ファイル（.hexignore、.env*、.gitattributes など。ソース管理パネルでは非表示）に未コミットの変更があるためスタッシュを中止しました。ターミナルでコミット・復元・対処してから再試行してください。スタッシュは作成されていません。",
     "maxBotHops": "グループ会話の Bot 連携上限に達しました。",
     "cuaUnsupported": "現在の環境ではバックグラウンド自動操作はサポートされていません。",
     "cuaPermissionMissing": "macOS のアクセシビリティまたは画面収録の権限が不足しています。",

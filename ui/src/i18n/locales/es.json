@@ -1195,6 +1195,7 @@
     "unboundWorkspaceMemory": "Vincula primero un directorio de trabajo antes de editar la memoria del espacio.",
     "secretRedactionBlocked": "Se detectó posible información confidencial; esta operación fue bloqueada para proteger tus credenciales.",
     "secretRedactionStagedBlocked": "Se detectó información confidencial en el área de preparación de Git o en archivos protegidos del espacio de trabajo. Elimina o quita del área de preparación el contenido confidencial antes de confirmar o guardar en stash.",
+    "stashProtectedTrackedBlocked": "Se bloqueó el stash porque un archivo rastreado protegido o no compatible (como .hexignore, .env* o .gitattributes) tiene cambios sin confirmar y está oculto en Control de código fuente. Confírmalo, reviértelo o gestiónalo en una terminal antes de volver a intentarlo. No se creó ningún stash.",
     "maxBotHops": "La conversación grupal alcanzó el límite máximo de turnos entre Bots.",
     "cuaUnsupported": "La automatización en segundo plano no es compatible con este entorno.",
     "cuaPermissionMissing": "Faltan permisos de Accesibilidad o Grabación de pantalla en macOS.",

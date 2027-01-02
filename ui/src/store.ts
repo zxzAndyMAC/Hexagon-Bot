@@ -160,6 +160,13 @@ import {
 } from './transport'
 import { SIDEBAR_DEFAULT_WIDTH, SIDECAR_DEFAULT_WIDTH } from './layout'
 import { abortActiveDictationControl } from './stores/dictationMutex'
+import {
+  needsActiveRunningTurnRehydration,
+  pruneLiveTurnsForResync,
+  resolveActiveTurnIdForCancel,
+  shouldForceSessionTimelineReplay,
+  shouldResyncClearActiveSessionLiveTurns,
+} from './lib/runningTurnTruth'
 
 export type MainView = 'chat' | 'needs-you' | 'projects' | 'bots' | 'hiring' | 'usage'
 
@@ -521,6 +528,7 @@ export interface AppState extends ThemeSlice, Omit<W3Slice, 'reviewProposedPlan'
 
   setSessionSearch: (q: string) => void
   selectSession: (sessionId: SessionId) => Promise<void>
+  detachSessionSubscription: (sessionId: SessionId) => Promise<boolean>
   setSessionDraft: (sessionId: SessionId, text: string) => void
   addPastedSnippet: (sessionId: SessionId, snippet: PastedSnippet) => void
   removePastedSnippet: (sessionId: SessionId, snippetId: string) => void
@@ -832,11 +840,13 @@ export const useAppStore = create<AppState>((set, get) => {
           : Promise.resolve(null),
       ])
       if (get().client !== client) return
+      const clearLive = shouldResyncClearActiveSessionLiveTurns(notice, activeSessionId, activeSessSnap)
+      if (shouldForceSessionTimelineReplay(notice, activeSessionId, activeSessSnap, get().activeRuns)) notice.forceReplayFromStart = true
+      if (clearLive && activeSessionId) streamCoalescer.clear(activeSessionId)
 
       set((s) => {
         const nextSnapshots = { ...s.snapshots }
-        const nextLiveTurns = { ...s.liveTurns }
-        const nextLiveTurnsBySession = { ...s.liveTurnsBySession }
+        const { liveTurns: nextLiveTurns, liveTurnsBySession: nextLiveTurnsBySession } = pruneLiveTurnsForResync(s.liveTurns, s.liveTurnsBySession, activeSessionId, clearLive)
         const nextSessions = sessRes && sessRes.op === 'session_list' ? sessRes.sessions : s.sessions
         const nextBots = botsRes && botsRes.op === 'bot_list' ? botsRes.bots : s.bots
         const nextChains = chainsRes && chainsRes.op === 'fallback_chain_list' ? chainsRes.chains : s.fallbackChains
@@ -844,36 +854,18 @@ export const useAppStore = create<AppState>((set, get) => {
         let nextCua = s.cuaSnapshot
         let nextPlanVersions = s.planVersionById
         if (activeSessionId && activeSessSnap) {
-          const mergedSnap = applyMonotonicSnapshotPlans(
-            s.snapshots[activeSessionId],
-            activeSessSnap,
-            nextPlanVersions,
-          )
+          const mergedSnap = applyMonotonicSnapshotPlans(s.snapshots[activeSessionId], activeSessSnap, nextPlanVersions)
           nextSnapshots[activeSessionId] = mergedSnap.snapshot
           nextPlanVersions = mergedSnap.planVersionById
-          delete nextLiveTurns[activeSessionId]
-          delete nextLiveTurnsBySession[activeSessionId]
-          if (activeSessSnap.active_cua !== undefined) {
-            nextCua = activeSessSnap.active_cua ?? nextCua
-          }
+          if (activeSessSnap.active_cua !== undefined) nextCua = activeSessSnap.active_cua ?? nextCua
         }
         if (cuaGlobalRes && cuaGlobalRes.op === 'cua_global_snapshot') {
           nextCuaGlobal = cuaGlobalRes.snapshot
-          const preferred =
-            (activeSessionId
-              ? cuaGlobalRes.snapshot.active_runs.find((r) => r.session_id === activeSessionId)
-              : undefined) ??
-            cuaGlobalRes.snapshot.active_runs[0] ??
-            null
+          const preferred = (activeSessionId ? cuaGlobalRes.snapshot.active_runs.find((r) => r.session_id === activeSessionId) : undefined) ?? cuaGlobalRes.snapshot.active_runs[0] ?? null
           nextCua = cuaGlobalRes.snapshot.active_run_count > 0 ? preferred : null
         }
         const nextOverrides = pruneInvalidOverrides(
-          s.overrideBackendBySession,
-          nextSessions,
-          nextSnapshots,
-          nextBots,
-          s.groups,
-          nextChains,
+          s.overrideBackendBySession, nextSessions, nextSnapshots, nextBots, s.groups, nextChains,
         )
         return {
           daemonInstanceEpoch: notice.daemonInstanceEpoch ?? client.getDaemonInstanceEpoch(),
@@ -881,8 +873,7 @@ export const useAppStore = create<AppState>((set, get) => {
             boundWsRes && boundWsRes.op === 'bound_workspaces'
               ? dedupeBoundWorkspaces(boundWsRes.workspaces)
               : s.boundWorkspaces,
-          boundWorkspacesLoaded:
-            boundWsRes && boundWsRes.op === 'bound_workspaces' ? true : s.boundWorkspacesLoaded,
+          boundWorkspacesLoaded: boundWsRes && boundWsRes.op === 'bound_workspaces' ? true : s.boundWorkspacesLoaded,
           sessions: nextSessions,
           bots: nextBots,
           fallbackChains: nextChains,
@@ -898,7 +889,7 @@ export const useAppStore = create<AppState>((set, get) => {
         }
       })
       if (activeSessionId && get().client === client) {
-        if (activeSessSnap) get().reconcileSessionQueueAfterSnapshot(activeSessionId, activeSessSnap, { autoDrain: true, recordInitialHeadSeq: true })
+        if (activeSessSnap && clearLive) get().reconcileSessionQueueAfterSnapshot(activeSessionId, activeSessSnap, { autoDrain: true, recordInitialHeadSeq: true })
         void get().refreshAskWizards(activeSessionId, true)
         void get().refreshQuestionBubbles(activeSessionId, false)
       }
@@ -1581,6 +1572,7 @@ export const useAppStore = create<AppState>((set, get) => {
     }))
     // Frozen R5 contract: clear notification sessionId to null when leaving session view; restore when returning.
     if (activeView !== 'chat') inlineArtifactPool.hibernateAll()
+    else if (needsActiveRunningTurnRehydration(get())) void get().selectSession(get().activeSessionId!)
     void get().syncNotificationContext(activeView === 'chat' ? get().activeSessionId : null)
   },
   setSidebarWidth: (sidebarWidth) => set({ sidebarWidth }),
@@ -2108,6 +2100,14 @@ export const useAppStore = create<AppState>((set, get) => {
   },
 
   setSessionSearch: (sessionSearch) => set({ sessionSearch }),
+
+  detachSessionSubscription: async (sessionId) => {
+    const cur = subRegistry.sessionSub
+    if (!cur || cur.topic.kind !== 'session_timeline' || cur.topic.session_id !== sessionId) return false
+    subRegistry.sessionSub = null
+    await cur.unsubscribe().catch(() => {})
+    return true
+  },
 
   selectSession: async (sessionId) => {
     const prevSessionId = get().activeSessionId
@@ -2698,10 +2698,10 @@ export const useAppStore = create<AppState>((set, get) => {
   },
 
   cancelActiveTurn: async (sessionId) => {
-    const live = get().liveTurns[sessionId]
-    if (!live || live.status !== 'streaming') return true
+    const turnId = resolveActiveTurnIdForCancel(get(), sessionId)
+    if (!turnId) return true
     try {
-      await get().client.command({ op: 'cancel_turn', session_id: sessionId, turn_id: live.turn_id })
+      await get().client.command({ op: 'cancel_turn', session_id: sessionId, turn_id: turnId })
       return true
     } catch (err) {
       const error = normalizeProtocolError(err)

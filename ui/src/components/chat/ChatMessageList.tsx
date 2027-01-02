@@ -221,6 +221,7 @@ function resolveRestoreTargetIdx(
 export function ChatMessageList({
   entries,
   liveTurn,
+  sessionRunning = false,
   sessionId,
   isGroupChat,
   bots,
@@ -252,6 +253,7 @@ export function ChatMessageList({
 }: {
   entries: TimelineEntry[]
   liveTurn?: LiveTurnViewModel
+  sessionRunning?: boolean
   sessionId: SessionId | null
   isGroupChat: boolean
   bots: Bot[]
@@ -1556,7 +1558,7 @@ export function ChatMessageList({
             spacingKind={spacingKind}
             retryPrompt={retryPrompts[origIdx] ?? null}
             hasTurnFailureNotice={failedTurnAssistantIndices.has(origIdx)}
-            liveTurnActive={hasLiveTurn}
+            liveTurnActive={hasLiveTurn || sessionRunning}
             switched={switched}
             bots={bots}
             resolveBotAvatar={resolveBotAvatar}
@@ -1599,6 +1601,7 @@ export function ChatMessageList({
       sessionId,
       isGroupChat,
       hasLiveTurn,
+      sessionRunning,
       bots,
       resolveBotAvatar,
       backendDisplayName,

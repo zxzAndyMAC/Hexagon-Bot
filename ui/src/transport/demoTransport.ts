@@ -1838,27 +1838,32 @@ export class DemoTransport implements HexClient {
     this.hostCommandAckHandler?.(result, requestId)
   }
 
-  /** Helper for tests/demos to trigger same-instance ResyncRequired with new unique subscription_id rotation. */
+  /** Helper for tests/demos to trigger scoped same-instance ResyncRequired with new unique subscription_id rotation. */
   public async simulateResyncRequired(options?: {
     subscriptionId?: SubscriptionId
+    topic?: StreamTopic
     reason?: string
     currentHeadSeq?: SafeU64
   }): Promise<void> {
-    const previousSubs = [...this.subs.values()]
+    const activeSubs = [...this.subs.values()]
+    const topicKey = options?.topic ? JSON.stringify(options.topic) : null
     const targetSub =
-      (options?.subscriptionId ? this.subs.get(options.subscriptionId) : previousSubs[0]) ?? null
-    if (!targetSub) return
+      (options?.subscriptionId
+        ? this.subs.get(options.subscriptionId)
+        : topicKey
+          ? activeSubs.find((s) => JSON.stringify(s.topic) === topicKey)
+          : activeSubs[0]) ?? null
+    if (!targetSub || targetSub.handleState.disposed) return
     const headSeq = assertSafeU64(options?.currentHeadSeq ?? this.streamSeq, 'current_head_seq')
 
-    for (const sub of previousSubs) {
-      this.retiredSubIds.add(sub.id)
-      sub.lastSeq = null
-    }
-    this.subs.clear()
+    this.subs.delete(targetSub.id)
+    this.retiredSubIds.add(targetSub.id)
+    targetSub.lastSeq = null
 
     const notice: ResyncNotice = {
       trigger: 'resync_required',
       subscriptionId: targetSub.id,
+      topic: targetSub.topic,
       reason: options?.reason ?? 'buffer_lagged',
       currentHeadSeq: headSeq,
       previousEpoch: this.daemonInstanceEpoch,
@@ -1866,21 +1871,20 @@ export class DemoTransport implements HexClient {
     }
     await this.resyncHandler?.(notice)
 
-    for (const prev of previousSubs) {
-      if (prev.handleState.disposed) continue
-      const nextId = this.nextUniqueSubId(prev.topic)
-      const sinceSeq = prev.id === targetSub.id ? headSeq : null
-      const fresh: DemoSub = {
-        id: nextId,
-        topic: prev.topic,
-        handlers: prev.handlers,
-        lastSeq: sinceSeq,
-        handleState: prev.handleState,
-      }
-      prev.handleState.currentId = nextId
-      prev.handleState.sub = fresh
-      this.subs.set(nextId, fresh)
+    if (targetSub.handleState.disposed) return
+    const nextId = this.nextUniqueSubId(targetSub.topic)
+    const sinceSeq =
+      targetSub.topic.kind === 'session_timeline' && notice.forceReplayFromStart ? null : headSeq
+    const fresh: DemoSub = {
+      id: nextId,
+      topic: targetSub.topic,
+      handlers: targetSub.handlers,
+      lastSeq: sinceSeq,
+      handleState: targetSub.handleState,
     }
+    targetSub.handleState.currentId = nextId
+    targetSub.handleState.sub = fresh
+    this.subs.set(nextId, fresh)
   }
 
   /** Helper for tests/demos to simulate a daemon restart (`daemon_instance_epoch` increment). */

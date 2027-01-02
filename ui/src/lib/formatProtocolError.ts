@@ -63,8 +63,10 @@ const OUTPUT_TRUNCATED_OVERFLOW_RE =
 const REJECTED_ACTION_RE = /requested\s+action\s+was\s+rejected\.?/i
 const NATIVE_HEXIGNORE_ACTIVE_RE = /\bnative_hexignore_active(?::([^\s:,;]+))?/i
 const NATIVE_HEXIGNORE_ERROR_RE = /\bnative_hexignore_error(?::([^\s:,;]+))?/i
+const STASH_DIRTY_PROTECTED_RE =
+  /\bstash_dirty_protected_file\b|tracked\s+change\s+is\s+protected\s+or\s+has\s+an\s+unsafe\s+file\s+type/i
 const GIT_STAGED_SECRET_REDACTION_RE =
-  /staged\s+file\(s\)\s+blocked\s+by\s+privacyshield|sensitive\s+data\s+detected\s+in\s+the\s+index|(?:\bstash\b|\bindex\b|\bstaged\b).*(?:privacyshield|protected|sensitive)|(?:privacyshield|protected|sensitive).*(?:\bstash\b|\bindex\b|\bstaged\b)/i
+  /staged\s+file\(s\)\s+blocked\s+by\s+privacyshield|sensitive\s+data\s+detected\s+in\s+the\s+index|(?:\bstash(?:ed|ing)?\b|\bindex\b|\bstaged\b).*(?:privacyshield|protected|sensitive)|(?:privacyshield|protected|sensitive).*(?:\bstash(?:ed|ing)?\b|\bindex\b|\bstaged\b)/i
 const CURRENT_PERMISSIONS_DENIED_RE =
   /\bthe\s+current\s+permissions\s+do\s+not\s+allow\s+this\s+operation\.?/i
 const TURN_NOT_COMPLETED_RE = /^the\s+turn\s+could\s+not\s+be\s+completed\.?$/i
@@ -2338,6 +2340,9 @@ export function formatProtocolErrorMessage(error: ProtocolError): string {
     case 'unbound_workspace_memory_denied':
       return i18n.t('errors.unboundWorkspaceMemory')
     case 'secret_redaction_blocked':
+      if (STASH_DIRTY_PROTECTED_RE.test(raw)) {
+        return i18n.t('errors.stashProtectedTrackedBlocked')
+      }
       return GIT_STAGED_SECRET_REDACTION_RE.test(raw)
         ? i18n.t('errors.secretRedactionStagedBlocked')
         : i18n.t('errors.secretRedactionBlocked')
